@@ -430,18 +430,29 @@ struct Store
         self.log_read(t, table, p, None)
         self.translated_hits(table, out)
 
-    private[terndb] get_in(*self, t: &Txn, table: u64, key: Value) -> Result[Option[StoredRow], CodecError]
+    private[terndb] get_in(*self, t: &Txn, table: u64, key: Value) -> Result[Option[StoredRow], CodecError] =
+        Ok(self.key_hit_in(t, table, key)?.map(h -> h.row))
+
+    /** The row of `table` whose key is equal to `key` visible to `t`, with its own key, which under a
+     * nondeterministic component may differ from `key` in octets (DISK §4.6 rule 4). The read is
+     * logged as the point read of `key`; under a nondeterministic key, whose equal keys a point read
+     * cannot name, as a read of every row.
+     */
+    private[terndb] key_hit_in(*self, t: &Txn, table: u64, key: Value) -> Result[Option[Hit], CodecError]
         live(t)?
         val d = self.table_data(table)?
-        self.log_read(t, table, all_rows(), Some(key))
 
-        val s = self.slot_at(d, key)? match
-            Some(s) -> s
-            None -> return Ok(None)
+        if nondeterministic_key(d.key_spec.view())
+            self.log_read(t, table, all_rows(), None)
+        else
+            self.log_read(t, table, all_rows(), Some(key))
 
-        self.visible(d, s, t.snapshot, t.id)? match
-            Some(r) -> Ok(Some(self.translated(table, r)?))
-            None -> Ok(None)
+        for s in self.equal_slots(d, key)?
+            self.visible(d, s, t.snapshot, t.id)? match
+                Some(r) -> return Ok(Some(Hit(s.key, self.translated(table, r)?)))
+                None -> ()
+
+        Ok(None)
 
     private[terndb] scan_range_in(*self, t: &Txn, table: u64, lo: KeyBound, hi: KeyBound, logged: Pred) -> Result[Buf[Hit], CodecError]
         live(t)?
@@ -473,24 +484,23 @@ struct Store
         val d = self.table_data(table)?
         val key = self.key_of(d, row)?
 
-        val s = self.slot_at(d, key)? match
-            Some(s) -> s
-            None -> return self.install(t, d, key, Some(row))
+        // The key is taken by any row whose key is equal to it, which under a nondeterministic
+        // collation may differ from it in octets (DISK §4.6 rule 4).
+        for s in self.equal_slots(d, key)?
+            val lock = self.lock_of(s)
+            if lock != 0 && lock != t.id then return self.wait_on(t, lock)
+            if self.visible(d, s, t.snapshot, t.id)?.is_some() then return duplicate()
 
-        val lock = self.lock_of(s)
-        if lock != 0 && lock != t.id then return self.wait_on(t, lock)
-        if self.visible(d, s, t.snapshot, t.id)?.is_some() then return duplicate()
+            // A key this transaction deleted is free for it again.
+            if owns(s, t.id) then continue
 
-        // A key this transaction deleted is free for it again.
-        if owns(s, t.id) then return self.install(t, d, key, Some(row))
-
-        // A live key committed after the snapshot is a race at snapshot and serializable (rule 4); at
-        // read committed the check reads the newest committed version, as rule 3 does.
-        self.newest_committed(d, s)? match
-            Some(v) -> if v.row.is_some()
-                if t.level == ReadCommitted then return duplicate()
-                return fail("T1001", "the key was inserted by a transaction that committed after the snapshot")
-            None -> ()
+            // A live key committed after the snapshot is a race at snapshot and serializable (rule 4);
+            // at read committed the check reads the newest committed version, as rule 3 does.
+            self.newest_committed(d, s)? match
+                Some(v) -> if v.row.is_some()
+                    if t.level == ReadCommitted then return duplicate()
+                    return fail("T1001", "the key was inserted by a transaction that committed after the snapshot")
+                None -> ()
 
         self.install(t, d, key, Some(row))
     end insert_in
@@ -550,16 +560,17 @@ struct Store
         val d = self.table_data(table)?
 
         // As `modify_in`: nothing is written until no row the statement writes is locked.
+        // A new row's key is checked against every row whose key is equal to it, as `insert_in` does.
         for c in changes
-            val key = c match
-                Put(row) -> self.key_of(d, row)?
-                Replace(k, _) | Remove(k) -> k
+            val slots = c match
+                Put(row) -> self.equal_slots(d, self.key_of(d, row)?)?
+                Replace(k, _) | Remove(k) -> self.slot_at(d, k)? match
+                    Some(s) -> items_of([s])
+                    None -> buf[Slot]()
 
-            self.slot_at(d, key)? match
-                Some(s) ->
-                    val lock = self.lock_of(s)
-                    if lock != 0 && lock != t.id then return self.wait_on(t, lock)
-                None -> ()
+            for s in slots
+                val lock = self.lock_of(s)
+                if lock != 0 && lock != t.id then return self.wait_on(t, lock)
 
         var n: usize = 0
 
@@ -899,6 +910,43 @@ struct Store
         self.rows.current(d.oid, kb.view())? match
             Some(img) -> Ok(Some(Slot(key, kb, img)))
             None -> Ok(None)
+
+    /** Every row of `d`, ghost or not, whose key is equal to `key` under the key's collations: the
+     * row keyed `key` itself, and under a nondeterministic component every row whose key differs from
+     * it only in strings that collation makes equal (DISK §4.6 rule 4). Those rows' keys share
+     * `equality_prefix`, so only the range of keys beginning with it is read, and each is tested by
+     * its equality key only when the prefix is not the whole of it.
+     */
+    private[terndb] equal_slots(self, d: &TableData, key: Value) -> Result[Buf[Slot], CodecError]
+        val out = buf[Slot]()
+
+        if !nondeterministic_key(d.key_spec.view())
+            self.slot_at(d, key)? match
+                Some(s) -> out.push(s)
+                None -> ()
+
+            return Ok(out)
+
+        val parts = key match
+            Record(fs) -> fs
+            _ -> return fail("D1001", "a primary key is not a record")
+
+        val (prefix, whole) = equality_prefix(d.key_spec.view(), parts.view())?
+        val want = if whole then prefix.copy() else equality_key(d.key_spec.view(), parts.view())?
+        val hi = successor(prefix) match
+            Some(x) -> KeyExcl(x)
+            None -> KeyAny
+
+        for r in self.rows.table_rows(d.oid, KeyIncl(prefix), hi)?
+            val k = self.key_value(d, r.key.view())?
+
+            val equal = whole || (k match
+                Record(fs) -> equality_key(d.key_spec.view(), fs.view())?.view() == want.view()
+                _ -> false)
+
+            if equal then out.push(Slot(k, r.key, r.row))
+
+        Ok(out)
 
     /** The live transaction holding `s`'s write lock, by a version or `LOCK_ONLY`; 0 for none. */
     private[terndb] lock_of(self, s: Slot) -> u64 = if self.rows.is_active(s.img.header.txn) then s.img.header.txn else 0
