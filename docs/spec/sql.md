@@ -80,9 +80,9 @@ says so.
 
 ### 2.3 Operators and punctuation
 
-The tokens are `( ) , ; . + - * / % = < > <= >= <> != || :: [ ] : @> <@ &&`, each taking its longest spelling; `!=`
-is `<>`. Any other character outside a string, identifier or comment (`^ & | ! ? { } @ # ~` and the like, and a
-lone `&`) is `Q8003`.
+The tokens are `( ) , ; . + - * / % = < > <= >= <> != || :: [ ] : @> <@ << <<= >> >>= && & | ~`, each taking its
+longest spelling (`a<<<b` is `a << < b`); `!=` is `<>`. Any other character outside a string, identifier or comment
+(`^ ! ? { } # ` and the like, and a lone `@`) is `Q8003`.
 
 ### 2.4 String constants
 
@@ -276,7 +276,7 @@ action       = NO ACTION | RESTRICT | CASCADE | SET NULL | SET DEFAULT
 
 ```
 drop          = DROP ( TABLE | VIEW | SCHEMA ) [IF EXISTS] qname [CASCADE | RESTRICT]
-              | DROP ( INDEX | TYPE ) [IF EXISTS] qname [RESTRICT]
+              | DROP ( INDEX | TYPE | DOMAIN ) [IF EXISTS] qname [RESTRICT]
 create_index  = CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON qname "(" key {"," key} ")" [WHERE expr]
 key           = ( name | "(" expr ")" ) [ASC | DESC]
 create_schema = CREATE SCHEMA [IF NOT EXISTS] name
@@ -284,8 +284,9 @@ create_view   = CREATE [OR REPLACE] VIEW qname AS query
 ```
 
 1. `DropTable { table, if_exists, cascade }`, `DropView`, `DropNamespace { name, … }`, `DropIndex { index,
-   if_exists }` and `DropType { type_name, if_exists }` ([DDL] §3.2). A list of names is `Q8005`; `DROP INDEX …
-   CASCADE` and `DROP TYPE … CASCADE` are `Q8005`.
+   if_exists }` and `DropType { type_name, if_exists }` ([DDL] §3.2), which `DROP DOMAIN` is too (§3.9 rule 4). A
+   list of names is `Q8005`; `DROP INDEX … CASCADE`, `DROP TYPE … CASCADE` and `DROP DOMAIN … CASCADE` are
+   `Q8005`.
 2. `CreateIndex { name, def: { table, unique, keys, predicate }, if_not_exists }`: a column key is `column`, a
    parenthesised one `expr` (§3.4 rule 7); `NULLS FIRST`/`LAST` is `Q8005` (an index orders nulls itself, [DDL]
    §2.5 rule 1), and so is `CONCURRENTLY`. An index needs a name.
@@ -359,6 +360,54 @@ alter_type  = ALTER TYPE qname ( ADD VALUE [IF NOT EXISTS] string [(BEFORE | AFT
 4. A type a script creates, changes or drops is known as it then is to the statements after it, as a table is
    (§1 rule 5): its name, its labels after `ADD VALUE` and `RENAME VALUE`, and, after `RENAME TO` or `DROP TYPE`,
    no longer under the old name.
+
+### 3.9 CREATE DOMAIN, ALTER DOMAIN and DROP DOMAIN
+
+```
+create_domain = CREATE DOMAIN qname [AS] type { domain_clause }
+domain_clause = DEFAULT bexpr | NOT NULL | NULL | domain_check
+domain_check  = [CONSTRAINT name] CHECK "(" expr ")"
+alter_domain  = ALTER DOMAIN qname ( SET DEFAULT bexpr | DROP DEFAULT | SET NOT NULL | DROP NOT NULL
+                                   | ADD domain_check | DROP CONSTRAINT name [RESTRICT]
+                                   | RENAME TO name | RENAME CONSTRAINT name TO name )
+drop          = DROP DOMAIN [IF EXISTS] qname [RESTRICT]
+```
+
+The surface is ISO/IEC 9075-2 §11.24–§11.30 (`<domain definition>`, `<alter domain statement>`, `<drop domain
+statement>`) and PostgreSQL 17's `CREATE DOMAIN`, `ALTER DOMAIN` and `DROP DOMAIN`.
+
+1. `CREATE DOMAIN d AS T …` is `CreateType { d, T, if_not_exists: false, def: domain { default, not_null, checks }
+   }` ([DDL] §2.8 rule 8). The clauses come in any order: `DEFAULT e` at most once (twice is `Q8013`), typed as a
+   default of a column of type `T` (§3.4); `NOT NULL` sets `not_null`, `NULL` leaves it clear, and both is
+   `Q8013`; each `CHECK (e)` is a check, in the order written. A check is named as written, else `d_check`,
+   then `d_check1`, `d_check2`, … past the names already taken (§3.5's rule for a table's constraints). A
+   `COLLATE` clause, and a `CONSTRAINT n` naming `NOT NULL` or `NULL`, are `Q8005`.
+2. **`VALUE`.** Inside a domain's check the unqualified name `value` (written `VALUE` or `value`; a quoted
+   `"value"` too, since nothing else is in scope) reads the value being checked: it translates to `Row("value")`,
+   the binder [DDL] §2.8 rule 8 gives the check, and has the domain's type `T`. Nothing else is in scope: any
+   other column name is `Q2003`.
+3. `ALTER DOMAIN d` is `AlterType { d, change }`, one change per statement:
+
+   | SQL | change |
+   |---|---|
+   | `SET DEFAULT e`, `DROP DEFAULT` | `domain_set_default { e }`, `domain_set_default { absent }` |
+   | `SET NOT NULL`, `DROP NOT NULL` | `domain_set_not_null { true }`, `domain_set_not_null { false }` |
+   | `ADD [CONSTRAINT n] CHECK (e)` | `domain_add_check { n, e }`; without a name, `n` is `d_check` |
+   | `DROP CONSTRAINT n [RESTRICT]` | `domain_drop_check { n }` |
+   | `RENAME CONSTRAINT a TO b` | `rename_member { a, b }` |
+   | `RENAME TO n` | `rename { n }` |
+
+   `e` is typed as in rule 1, against the domain's type where the resolver or an earlier statement of the script
+   knows it. An unnamed `ADD CHECK` is named `d_check` whatever checks the domain has, since the front end does
+   not see them; a domain that already has a check by that name refuses it (`Q6002`), and the check needs a
+   name. `ADD … NOT VALID` (the job validates every added check, [DDL] §8.7), `VALIDATE CONSTRAINT`, `DROP
+   CONSTRAINT IF EXISTS` (the tree has no flag for it), `DROP CONSTRAINT … CASCADE`, `OWNER TO` and `SET SCHEMA`
+   are `Q8005`.
+4. `DROP DOMAIN [IF EXISTS] d` is `DropType { d, if_exists }`, as `DROP TYPE` is; `CASCADE` is `Q8005`. The tree
+   does not say what kind of type it drops, so `DROP DOMAIN` of a named type that is not a domain drops it, as
+   `DROP TYPE` of a domain does.
+5. A domain a script creates, renames or drops is known to the statements after it as a type is (§3.8 rule 4).
+6. *Required by:* ISO/IEC 9075-2:2023 `<domain definition>` (feature F251); PostgreSQL 17 `CREATE DOMAIN`.
 
 ## 4. Types
 
@@ -578,10 +627,10 @@ From lowest to highest; all binary operators are left-associative except the com
 | 4 | `IS [NOT] NULL` | `is_null`, `is_not_null` |
 | 5 | `= <> < <= > >=` | `eq ne lt le gt ge` |
 | 6 | `[NOT] BETWEEN a AND b`, `[NOT] IN (…)`, `[NOT] LIKE p [ESCAPE e]` | see below |
-| 7 | `\|\|`, `@>`, `<@`, `&&` | `concat`, `contains_all`, `contained_by`, `overlaps` |
+| 7 | `\|\|`, `@>`, `<@`, `<<`, `<<=`, `>>`, `>>=`, `&&`, `&`, `\|` | `concat`, `contains_all`, `contained_by`; the others by operand type (rule 10) |
 | 8 | `+ -` | `add sub` |
 | 9 | `* / %` | `mul div mod` |
-| 10 | unary `-`, `+` | `neg` (a negated number is a constant, §2.6) ; `+` is nothing |
+| 10 | unary `-`, `+`, `~` | `neg` (a negated number is a constant, §2.6) ; `+` is nothing; `~` is `bitnot` |
 | 11 | `::`, `a[i]`, `a[i:j]` | `Cast`, `element`, `slice` (rule 9) |
 
 1. `x BETWEEN a AND b` is `and(ge(x, a), le(x, b))`; `NOT BETWEEN` is `not` of that.
@@ -636,6 +685,27 @@ From lowest to highest; all binary operators are left-associative except the com
 9. **Subscripts.** `a[i]` is `element(a, i)` ([QT] §2.13 rule 6: 1-based, `R0011` outside the bounds, not
    PostgreSQL's null, which `try_element(a, i)` gives); `a[i:j]` is `slice(a, i, j)`, clamped, `i` left out being
    `1::int64` and `j` left out `2147483647::int64`. Subscripts follow a primary, any number of them, as `::` does.
+10. **An operator token can name several functions; its operands' types pick one**, as PostgreSQL picks an
+   operator by its operands' types. After the constants are typed (§5.9 rule 2, so `c >>= '10.1.2.3'` reads the
+   string as `c`'s type), with each operand's type known as in rule 7.1:
+   1. Beside an `inet` or `cidr` operand (and, for `&`, `|` and `~`, a `macaddr` or `macaddr8` one) the tokens
+      are the network functions of [QT] §2.18: `a << b` is `strictly_contained_by(a, b)`, `<<=`
+      `contained_by`, `>>` `strictly_contains`, `>>=` `contains`, `&&` `overlaps`, `&` `bitand`, `|` `bitor`,
+      and prefix `~x` is `bitnot(x)`. The call is the tree's to check, so `inet << macaddr` or `inet << 1` is
+      `Q3002`.
+   2. `&&` beside anything else is `overlaps` too, the tree's overlap of arrays (and of ranges when they have
+      values). `@>` and `<@` are always `contains_all` and `contained_by`; the tree's `contained_by` is an
+      array function when an argument is an array and the network one otherwise, so `inet <@ cidr` is `<<=`.
+   3. With neither operand's type known, the reading is the network one, and validation decides.
+   4. Otherwise (both types known, neither a network type) the token has no reading and the statement is
+      refused with `Q3002`, at the operator. PostgreSQL reads `<<` and `>>` on integers and bit strings as
+      shifts, `&` and `|` as bitwise and/or and `<<`, `>>` on ranges as strictly left/right; the tree has no
+      such functions, so `1 << 2` and `1 & 3` are `Q3002`.
+   5. `~x` is `bitnot(x)` whatever `x` is; the tree refuses a `bitnot` it has no overload for (`Q3002`).
+   The binary tokens are one precedence level with `||` (level 7), left-associative, so `a & b << c` is
+   `(a & b) << c` and `a + 1 << c` is `(a + 1) << c`; prefix `~` binds as unary minus (level 10). The printer
+   writes each of these functions with two arguments as its operator (`contained_by` as `<<=` beside an operand
+   it knows to be a network value, else `<@`), and `bitnot(x)` as `~x`.
 
 ### 5.9 Constants take their type from context
 
@@ -645,7 +715,12 @@ it is written as a value of `T` rather than of its own type (§2.6):
 1. **Assignment**: an `INSERT` value, an `UPDATE`/`ON CONFLICT` `SET` value, a `DEFAULT`, a `VALUES` value (its
    column's type), a cast. A number that is not a value of a numeric `T` (out of range, or written with a point or
    an exponent into an integer type, so `2.0` too) is `Q8004`; a decimal with more digits after the point than `T`'s scale is rounded half away from zero, as a
-   cast is ([QT] §7.6). A string is read from `T`'s text form, `Q8004` when it is not one.
+   cast is ([QT] §7.6). A string is read from `T`'s text form, `Q8004` when it is not one. Where `T` is a
+   domain, the constant is written as a value of the type the domain is over (through a domain over a domain, of
+   the innermost's), so `'sad'` assigned to a domain over an enum is that enum's label; the domain's constraints
+   are met where the value is assigned ([QT] §2.20 rule 2). A cast of a constant to a domain `d` stays a `Cast` to `d`, and
+   `CAST(NULL AS d)` is `Cast(Null(T), d?)`, so it meets `d`'s `NOT NULL` and checks; a parameter is of type `d`
+   itself (§2.7), and meets `d` where it is bound.
 2. **Comparison**: a constant compared with, `BETWEEN`, `IN` or `LIKE` beside, `||`-joined to, or combined
    arithmetically with a column reference (or a cast or typed constant) takes that operand's type without
    nullability, when it is exactly a value of it; otherwise it keeps its own type. The same holds among

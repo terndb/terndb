@@ -518,7 +518,11 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    form (`Cast` from `text`: the tree has no array literal, §7.3).
 3. **Assignment and casts.** Storing an array of more than `m` elements is `R0012` (SQLSTATE 2202F, *array data,
    right truncation*), and so is a `Cast` to `array<T, m>`. Casts are elementwise (`array<T> → array<U>` when
-   `T` casts to `U`), `array<T> ↔ list<T>` (order kept), and to and from `text`.
+   `T` casts to `U`), `array<T> ↔ list<T>` (order kept), and to and from `text`. The bound is checked before
+   any element converts, at every level: an array both longer than `m` and holding an element that does not
+   convert (or a nested array that does not fit its own bound) is `R0012`, from an array, a `list` or the text
+   form alike; within the bound, the first element that does not convert gives its own error. Text that does
+   not spell an array at all is `R0006`, whatever the bound.
 4. **Text form.** PostgreSQL's: `{`, the elements' text forms separated by `,`, `}`; null is `NULL`; an element
    is double-quoted, with `\` before `"` and `\`, when it is empty, equals `NULL` in any case, or contains
    `{`, `}`, `,`, `"`, `\` or white space. A nested array is a nested `{…}` (`{{1,2},{3}}`; nested arrays need
@@ -663,10 +667,49 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    Operators: `<<`, `<<=`, `>>`, `>>=`, `&&`, `~`, `&`, `|`, `add`/`sub` of an `int64`, `sub(inet, inet) → int64`,
    `host`, `hostmask`, `masklen`, `netmask`, `network`, `broadcast`, `family`, `set_masklen`, `abbrev`,
    `inet_same_family`, `inet_merge` (PostgreSQL 17 §9.12).
+   1. **Text in.** An IPv4 address is four decimal octets of one to three digits each (leading zeros allowed,
+      `010.1.2.3` is `10.1.2.3`), each 0–255; a prefix length is one to three decimal digits. An IPv6 address
+      is eight groups of one to four hex digits in either case, one run of one or more groups written `::`,
+      and its last two groups optionally a dotted quad (`::ffff:1.2.3.4`). An abbreviated `cidr` has one to
+      three octets, the rest zero; written without a prefix it takes PostgreSQL's classful length, by its first
+      octet `a`: 8 for `a < 128`, 16 for `a < 192`, 24 for `a < 224`, 8 for `a < 240` (4 when the text is
+      `224` alone), 32 otherwise, widened to cover the octets written (`10` is `10.0.0.0/8`, `10.1` is
+      `10.1.0.0/16`, `192.168` is `192.168.0.0/24`). An `inet` is never abbreviated. A zone (`%eth0`) is
+      refused.
+   2. **Text out.** The IPv6 form is RFC 5952's: lower-case groups without leading zeros, the longest run of
+      two or more zero groups (the first of equal runs) written `::`. As PostgreSQL does, an address whose
+      first six groups are zero, or whose first five are zero and sixth `ffff`, ends in a dotted quad
+      (`::1.2.3.4`, `::ffff:1.2.3.4`), but `::` and `::1`-like runs of seven never do (`::100`).
+   3. **Tree names.** The operators are the functions `strictly_contained_by` (`<<`), `contained_by` (`<<=`),
+      `strictly_contains` (`>>`), `contains` (`>>=`), `overlaps` (`&&`), `bitnot` (`~`), `bitand` (`&`) and
+      `bitor` (`|`), all strict. The containment five take two `inet`s (a `cidr` coerces) and are `bool`;
+      across families they are `false`. `a << b` is `masklen(a) > masklen(b)` with `a`'s address agreeing
+      with `b`'s on `b`'s prefix, `<<=` the same with `≥`, `>>` and `>>=` the converse, and `a && b` that
+      the addresses agree on the shorter prefix.
+   4. **Typing.** `bitnot(inet) → inet` keeps the prefix length; `bitand` and `bitor` of two `inet`s are
+      `inet` with the longer of the two prefixes, two families being `R0006`. `add(inet, n)`, `add(n, inet)`
+      and `sub(inet, n)`, for an integer `n` that coerces to `int64`, are `inet` with the prefix kept, `R0001`
+      when the address passes either end of its family's; `sub(inet, inet) → int64` is the difference of the
+      addresses, `R0001` outside `int64` and `R0006` across families. `host(inet) → text` is the address
+      without its prefix; `hostmask`, `netmask(inet) → inet` have the full prefix; `broadcast(inet) → inet`
+      sets the host bits; `network(inet) → cidr` clears them; `masklen`, `family(inet) → int32`;
+      `set_masklen(inet, int32) → inet` and `set_masklen(cidr, int32) → cidr` (which clears the host bits)
+      take 0 to the family's length, or −1 for the whole length, anything else being `R0006`;
+      `abbrev(inet) → text` is the text form and `abbrev(cidr) → text` writes an IPv4 network as only the
+      octets its prefix reaches, at least one (`10.1/16`, `0/0`) and an IPv6 one in its text form;
+      `inet_same_family(inet, inet) → bool`; `inet_merge(inet, inet) → cidr` is the least network holding
+      both, `R0006` across families.
 2. **`macaddr`** (6 octets) and **`macaddr8`** (8 octets, EUI-64): text is lower-case hex pairs separated by `:`;
    input also takes PostgreSQL's other separators. Ordered by octets. `macaddr → macaddr8` is implicit (FF:FE
    inserted); `Cast(macaddr8 → macaddr)` needs octets 4–5 to be FF:FE (else `R0006`). Operators `~`, `&`, `|`,
    `trunc`, `macaddr8_set7bit`.
+   1. **Text in.** Every octet is two hex digits in either case. A `macaddr` is PostgreSQL's seven forms: six
+      pairs separated by `:` or by `-`, two runs of three pairs separated by `:` or `-`, three runs of two
+      separated by `.` or `-`, or twelve digits. A `macaddr8` is eight pairs, or six (widened with FF:FE),
+      with one separator — `:`, `-` or `.`, the same throughout — between any two pairs or none.
+   2. **Typing.** `bitnot`, `bitand` and `bitor` (the tree names of `~`, `&` and `|`) act octet by octet on
+      two values of one MAC type (a `macaddr` beside a `macaddr8` widens); `trunc` zeroes every octet after
+      the third; `macaddr8_set7bit(macaddr8)` sets bit `0x02` of the first octet. All are strict.
 3. **`bit(n)`** holds exactly `n` bits and **`varbit(n)`** at most `n` (`1 ≤ n ≤ 2³¹ − 1`; `varbit` without a
    length is unbounded). Storing a `bit(n)` value of another length is `R0010` (SQLSTATE 22026, *string data,
    length mismatch*), and a `varbit(n)` value longer than `n` is `R0009`; a `Cast` truncates or zero-pads on the
@@ -728,8 +771,9 @@ These are named in the catalog (`ddl.md` §2.8).
    values are `T`'s and it is identical to `T`, but a reference to it (kind 32) is kept in the tree, and every
    value **assigned** to something declared with it — a column, a field, a parameter, a `Cast` target — must
    pass its constraints (`T3004`, `T3002`), checked after the value is stored into `T` (§4.1 rule 15) or cast
-   to it (§7.6), so a domain over `varchar(n)` checks the value as cut. `T` may be any type, another domain
-   included.
+   to it (§7.6), so a domain over `varchar(n)` checks the value as cut. A null is checked against the domain's
+   checks too, each passing when it is true or null (ISO's rule; [DDL] §2.8 rule 8). `T` may be any type,
+   another domain included.
 3. **Distinct type.** ISO's `CREATE TYPE d AS T FINAL`, `T` a predefined type: **nominal** (§2.6), referenced by
    kind 33. Its values and every encoding are `T`'s, and a result column of type `d` is sent as `T`. No implicit
    coercion joins `d` and `T` (§4.1), nor `d` and another distinct type over `T`: comparing or unifying them is
@@ -1568,7 +1612,8 @@ be evaluated, so their runtime errors do not occur.
 `strict` raises `R0006` on a value that does not convert; `try` yields null. Permitted casts: between
 any two numeric types (range-checked; rounding half away from zero into decimal and integer targets);
 between `text` and every scalar (parsing and printing the forms of §3.5); `bytes` ↔ `uuid` (16 octets); records, unions and relations
-componentwise where shapes match; `list<E> → bag<E>`; and the casts each section of §2.8–§2.21
+componentwise where shapes match (field and tag names equal in position), a record target also holding **nullable fields
+appended after the source's**, which the value reads as null, at any depth; `list<E> → bag<E>`; and the casts each section of §2.8–§2.21
 lists under **Casts** (lengths truncate, precisions round, `date ↔ timestamp`, intervals, arrays,
 `jsonb`, `xml`, the network and bit types, enums from text, a distinct type and its source). Anything
 else, including `bag → list`, `timestamp ↔ timestamptz` and `T? → T`, is `Q3012`. Nullability is
