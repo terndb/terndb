@@ -111,10 +111,13 @@ sql_statement(text: string, schema: string = SqlDefaultSchema, tables: &SqlTable
 
 // -- the translator's state ------------------------------------------------------------------------
 
-/** A column of a source, its type known or not. */
+/** A column of a source, its type known or not: its SQL name, and the tree column it reads, the
+ * same but for an `UNNEST`'s scalar element, which SQL names and the tree calls `value`.
+ */
 struct SqlCol derives Eq
     name: string
     ty: Option[Type]
+    col: string
 
 /** A source in scope: its SQL name (an alias or table name; empty for none), the binder its columns
  * are read through, and its columns when known.
@@ -203,10 +206,23 @@ private sql_known(columns: Option[Buf[SqlCol]], name: string) -> Option[SqlCol]
             None
         None -> None
 
+/** The tree column SQL column `name` of `columns` reads: its `col`, or `name` itself when the columns
+ * are not known.
+ */
+private sql_col_name(columns: Option[Buf[SqlCol]], name: string) -> string = sql_known(columns, name) match
+    Some(c) -> c.col
+    None -> name
+
+/** `t` with every array bound in it dropped, at any depth of arrays. */
+private sql_unbounded(t: Type) -> Type = t match
+    Nullable(x) -> nullable(sql_unbounded(*x))
+    ArrayOf(e, _) -> ArrayOf(sql_unbounded(*e), 0)
+    _ -> t
+
 private sql_cols_of(fields: Buf[Field]) -> Buf[SqlCol]
     val out = buf[SqlCol]()
     for f in fields
-        out.push(SqlCol(f.name, Some(f.ty)))
+        out.push(SqlCol(f.name, Some(f.ty), f.name))
     out
 
 private sql_lit_text(s: string) -> Expr = Literal(Text, Text(s))
@@ -217,7 +233,7 @@ private sql_call2(f: string, a: Expr, b: Expr) -> Expr = Call(f, items_of([a, b]
 
 /** The core aggregate functions a call may name (`query-tree.md` §6.7 rule 4). */
 private[terndb] sql_is_aggregate(name: string) -> bool = name match
-    "count" | "sum" | "avg" | "min" | "max" | "bool_and" | "bool_or" | "string_agg" -> true
+    "count" | "sum" | "avg" | "min" | "max" | "bool_and" | "bool_or" | "string_agg" | "array_agg" -> true
     else false
 
 /** Whether `e` holds an aggregate call outside any subquery. */
@@ -258,16 +274,39 @@ private sql_has_agg(e: SqlExpr) -> bool = e match
             Some(o) -> sql_has_agg(*o)
             None -> false
     SqCast(a, _, _) -> sql_has_agg(*a)
-    SqRow(items, _) ->
+    SqRow(items, _) | SqArray(items, _) ->
         for i in items
             if sql_has_agg(i) then return true
         false
+    SqSubscript(a, lo, hi, _, _) ->
+        if sql_has_agg(*a) then return true
+        for b in [lo, hi]
+            b match
+                Some(x) -> if sql_has_agg(*x) then return true
+                None -> ()
+        false
+    SqQuantified(_, l, _, arr, _, _) ->
+        if sql_has_agg(*l) then return true
+        arr match
+            Some(x) -> sql_has_agg(*x)
+            None -> false
     _ -> false
 end sql_has_agg
 
 /** Whether `e` holds a subquery outside an aggregate's arguments. */
 private sql_has_query(e: SqlExpr) -> bool = e match
-    SqExists(_, _) | SqSubquery(_, _) | SqInQuery(_, _, _, _) -> true
+    SqExists(_, _) | SqSubquery(_, _) | SqInQuery(_, _, _, _) | SqArrayQuery(_, _) | SqQuantified(_, _, _, _, _, _) -> true
+    SqArray(items, _) ->
+        for i in items
+            if sql_has_query(i) then return true
+        false
+    SqSubscript(a, lo, hi, _, _) ->
+        if sql_has_query(*a) then return true
+        for b in [lo, hi]
+            b match
+                Some(x) -> if sql_has_query(*x) then return true
+                None -> ()
+        false
     SqCall(_, args, _, _, _, _, _) ->
         for a in args
             if sql_has_query(a) then return true
@@ -541,7 +580,7 @@ struct SqlTr
                             if src.columns.is_some() && sql_known(src.columns, name).is_none()
                                 return sql_fail("Q2003", s"column $q.$name does not exist", at)
                             val ty = sql_known(src.columns, name).map(c -> c.ty).unwrap_or(None)
-                            return self.grouped_ref(k, Col(src.binder, name), ty, name, at)
+                            return self.grouped_ref(k, Col(src.binder, sql_col_name(src.columns, name)), ty, name, at)
                 None ->
                     for m in lvl.merged
                         if m.name == name then return self.grouped_ref(k, m.expr, m.ty, name, at)
@@ -561,7 +600,7 @@ struct SqlTr
                     found match
                         Some((src, c)) ->
                             if opaque > 0 then return sql_fail("Q8010", s"column reference $name is ambiguous: the columns of some tables in scope are not known; qualify it", at)
-                            return self.grouped_ref(k, Col(src.binder, name), c.ty, name, at)
+                            return self.grouped_ref(k, Col(src.binder, c.col), c.ty, name, at)
                         None ->
                             if opaque == 1 && lvl.sources.len() == 1 then return self.grouped_ref(k, Col(lvl.sources[0].binder, name), None, name, at)
                             if opaque > 0 then return sql_fail("Q8010", s"cannot resolve column $name: the columns of some tables in scope are not known; qualify it", at)
@@ -650,7 +689,13 @@ struct SqlTr
                     if a.name == n then return self.agg_type(a.call)
                 return None
             for src in lvl.sources
-                if src.binder == b then return sql_known(src.columns, n).map(c -> c.ty).unwrap_or(None).map(t -> t.base())
+                if src.binder == b
+                    src.columns match
+                        Some(cs) ->
+                            for c in cs
+                                if c.col == n then return c.ty.map(t -> t.base())
+                        None -> ()
+                    return None
         None
 
     /** The base type of a core aggregate's result (`query-tree.md` §6.7 rule 4), where it is known. */
@@ -759,6 +804,12 @@ struct SqlTr
                 // ([QT] §2.8 rules 2–4), never a cut made here.
                 if base == Text || is_char_string(base) then return Ok(sql_lit_text(s))
                 if self.enum_labels(base).is_some() then return self.named_constant(s, base, at)
+                // An array is no literal of the tree: its text form is a cast of the text, checked
+                // here ([QT] §2.13 rules 3–4).
+                if is_array_type(base)
+                    return from_text(base, s) match
+                        Ok(_) -> Ok(Cast(sql_lit_text(s), base, Strict))
+                        Err(_) -> sql_fail("Q8004", s"'$s' is not a value of type ${type_text(base)}", at)
                 if !sql_has_text_form(base) then return self.expr(e)
                 return from_text(base, s) match
                     Ok(v) -> Ok(Literal(base, v))
@@ -837,7 +888,7 @@ struct SqlTr
             SqBinary(op, l, r, at) ->
                 if op == "and" || op == "or" then return Ok(sql_call2(op, self.cond(*l)?, self.cond(*r)?))
                 val (a, b) = self.pair(*l, *r)?
-                if op == "||" then return Ok(sql_call2(sql_operator_function(op), a, b))
+                if op == "||" || op == "@>" || op == "<@" then return Ok(sql_call2(sql_operator_function(op), a, b))
                 if sql_is_typed_operator(op)
                     val ta = self.known(a)
                     val tb = self.known(b)
@@ -899,7 +950,85 @@ struct SqlTr
             SqExists(q, _) -> Ok(Exists(self.subquery(*q)?))
             SqSubquery(q, _) -> Ok(Scalar(self.subquery(*q)?))
             SqRow(_, at) -> sql_fail("Q8005", "a row constructor is allowed only before IN", at)
+            SqArray(items, _) ->
+                // The elements are typed as `CASE` results are (`sql.md` §2.5 rule 5).
+                var t = self.sibling(items)
+                if t.is_none()
+                    for i in items
+                        if sql_is_const(i)
+                            i match
+                                SqNull(_) | SqParam(_, _) -> ()
+                                _ ->
+                                    t = Some(sql_type_of(self.expr(i)?))
+                                    break
+                val xs = buf[Expr]()
+                for i in items
+                    xs.push(self.typed(i, t, false)?)
+                Ok(Call("array_of", xs))
+            SqArrayQuery(q, _) -> Ok(sql_call1("array_from", Relation(self.subquery(*q)?)))
+            SqSubscript(a, lower, upper, slice, at) ->
+                val x = self.expr(*a)?
+                if !slice
+                    return lower match
+                        Some(i) -> Ok(sql_call2("element", x, self.expr(*i)?))
+                        None -> sql_fail("Q8001", "a subscript needs an index", at)
+                val lo = lower match
+                    Some(i) -> self.expr(*i)?
+                    None -> Literal(Int64, Int(1))
+                val hi = upper match
+                    Some(j) -> self.expr(*j)?
+                    None -> Literal(Int64, Int(i128(MaxTypeLength)))
+                Ok(Call("slice", items_of([x, lo, hi])))
+            SqQuantified(op, left, all, array, query, at) -> self.quantified(op, *left, all, array, query, at)
     end expr_inner
+
+    /** `x op ANY (…)` or `x op ALL (…)` (`sql.md` §5.8 rule 8), over the rows of a query or the
+     * elements of an array. Each operand is written once in the tree: the comparison is projected
+     * as column `c` over the rows, and an `Aggregate` with no keys reads `bool_or(c)` (`bool_and`
+     * for `ALL`) and the count of null `c`. `ANY` is true when some `c` is, else null when some is
+     * null, else false; `ALL` is false when some `c` is, else null when some is null, else true. An
+     * array is first projected as column `array` of one row, so that a null array gives null:
+     *
+     * `Scalar(Project(Project(Values(one, [], [[]]), s, [array: a]), p, [any: If([is_null(s.array) → null], Scalar(rows)))`
+     */
+    quantified(*self, op: string, left: SqlExpr, all: bool, array: Option[&SqlExpr], query: Option[&SqlQuery], at: u64) -> Result[Expr, SqlError]
+        val x = self.expr(left)?
+        val kind = if all then "all" else "any"
+
+        array match
+            Some(a) ->
+                val v = self.expr(*a)?
+                val s = self.fresh("quantified")
+                val held = Project(Values(self.fresh("one"), buf[Field](), sql_one_empty_row()), s, items_of([Item("array", v)]))
+                val u = self.fresh("element")
+                val rows = Unnest(Values(self.fresh("one"), buf[Field](), sql_one_empty_row()), u, Col(s, "array"), false, None)
+                val test = self.quantified_rows(op, x, all, rows, Row(u))
+                val guarded = If(items_of([IfArm(sql_call1("is_null", Col(s, "array")), Null(Bool))]), Some(test))
+                Ok(Scalar(Project(held, self.fresh("quantified"), items_of([Item(kind, guarded)]))))
+            None ->
+                val r = self.query(*query.unwrap(), "subquery", buf[string]())?
+                val cs = r.columns match
+                    Some(c) -> c
+                    None -> return sql_fail("Q8010", "the columns of this subquery are not known: list them", at)
+                if r.binder.len == 0 then return sql_fail("Q8010", "the columns of this subquery are not known: list them", at)
+                if cs.len() != 1 then return sql_fail("Q5009", s"a quantified comparison's query has ${cs.len()} columns, not one", at)
+                Ok(self.quantified_rows(op, x, all, r.rel, Col(r.binder, cs[0].col)))
+
+    /** The test of `quantified` over `rows`, whose element each row is read as `elem`. */
+    quantified_rows(*self, op: string, x: Expr, all: bool, rows: Rel, elem: Expr) -> Expr
+        val q = self.fresh("compared")
+        val g = self.fresh("quantified")
+        val c = Col(q, "c")
+        val compared = Project(rows, q, items_of([Item("c", sql_call2(sql_operator_function(op), x, elem))]))
+        val aggs = buf[NamedAgg]()
+        aggs.push(NamedAgg("decided", AggCall(if all then "bool_and" else "bool_or", items_of([c]), false, None, buf[SortKey]())))
+        aggs.push(NamedAgg("nulls", AggCall("count", buf[Expr](), false, Some(sql_call1("is_null", c)), buf[SortKey]())))
+        val decided = if all then sql_call1("not", Col(g, "decided")) else Col(g, "decided")
+        val arms = buf[IfArm]()
+        arms.push(IfArm(decided, Literal(Bool, Value.Bool(!all))))
+        arms.push(IfArm(sql_call2("gt", Col(g, "nulls"), Literal(Int64, Int(0))), Null(Bool)))
+        val result = If(arms, Some(Literal(Bool, Value.Bool(all))))
+        Scalar(Project(Aggregate(compared, g, buf[Item](), aggs), self.fresh("quantified"), items_of([Item(if all then "all" else "any", result)])))
 
     /** `CASE`: a searched case is an `If`; a simple one compares its operand with each `WHEN` value.
      * A constant result takes the type of a result whose type is known; an `ELSE NULL` is no `else`.
@@ -1277,7 +1406,7 @@ struct SqlTr
         if !pass
             val cs = buf[SqlCol]()
             for o in outs
-                cs.push(SqlCol(o.name, o.ty))
+                cs.push(SqlCol(o.name, o.ty, o.name))
             columns = Some(cs)
 
         var binder = b
@@ -1420,7 +1549,7 @@ struct SqlTr
                             Some(c) -> c
                             None -> return sql_fail("Q8010", s"the columns of $name are not known, so $name.* cannot be expanded here", at)
                         for c in cs
-                            outs.push(SqlOut(c.name, self.grouped_col(Col(src.binder, c.name), c.ty, c.name, at)?, c.ty, false))
+                            outs.push(SqlOut(c.name, self.grouped_col(Col(src.binder, c.col), c.ty, c.name, at)?, c.ty, false))
                         return Ok(())
                 sql_fail("Q2002", s"there is no table or alias $name in scope", at)
             None ->
@@ -1432,7 +1561,7 @@ struct SqlTr
                         Some(c) -> c
                         None -> return sql_fail("Q8010", s"the columns of ${src.name} are not known, so * cannot be expanded here", at)
                     for c in cs
-                        val e = Col(src.binder, c.name)
+                        val e = Col(src.binder, c.col)
                         var merged = false
                         for m in lvl.merged
                             if m.left == e || m.right == e then merged = true
@@ -1450,11 +1579,74 @@ struct SqlTr
     from_list(*self, from: Buf[SqlFrom]) -> Result[Rel, SqlError]
         var rel: Option[Rel] = None
         for f in from
+            // An `UNNEST` reads the items before it (`sql.md` §5.1 rule 4): it is laid over them.
+            f match
+                FrUnnest(value, ordinality, alias, columns, at) ->
+                    rel = Some(self.unnest_item(rel, value, ordinality, alias, columns, false, at)?)
+                    continue
+                _ -> ()
             val r = self.from_item(f)?
             rel = Some(rel match
                 Some(l) -> Join(Inner, l, r, None, None, None)
                 None -> r)
         Ok(rel.unwrap())
+
+    /** `UNNEST(value) [WITH ORDINALITY] [AS alias [(columns)]]` laid over `input`, or over one empty
+     * row when there is none (`sql.md` §5.1 rule 4). A scalar element is one column named by the first
+     * column name, else the alias, else `unnest`; a record element's columns are its fields, renamed
+     * by the column names in order; the ordinality, after them, is named by the next column name, else
+     * `ordinality`. More names than columns is `Q8012`.
+     */
+    unnest_item(*self, input: Option[Rel], value: SqlExpr, ordinality: bool, alias: Option[string], columns: Buf[string], outer: bool, at: u64) -> Result[Rel, SqlError]
+        val v = self.expr(value)?
+        val shown = alias.unwrap_or("unnest")
+        val b = self.fresh(shown)
+        val cols = buf[SqlCol]()
+
+        val fields = self.array_element(v) match
+            Some(t) -> t.base() match
+                Record(fs) -> Some(fs)
+                _ -> None
+            None -> None
+
+        fields match
+            Some(fs) ->
+                for f in fs
+                    val k = cols.len()
+                    cols.push(SqlCol(if k < columns.len() then columns[k] else f.name, Some(if outer then nullable(f.ty) else f.ty), f.name))
+            None ->
+                val ty = self.array_element(v).map(t -> if outer then nullable(t) else t)
+                cols.push(SqlCol(if columns.len() > 0 then columns[0] else shown, ty, "value"))
+
+        var ord: Option[string] = None
+        if ordinality
+            val k = cols.len()
+            val n = if k < columns.len() then columns[k] else "ordinality"
+            cols.push(SqlCol(n, Some(if outer then nullable(Int64) else Int64), n))
+            ord = Some(n)
+
+        if columns.len() > cols.len() then return sql_fail("Q8012", s"UNNEST has ${cols.len()} columns and ${columns.len()} names", at)
+
+        val base = input.unwrap_or(Values(self.fresh("one"), buf[Field](), sql_one_empty_row()))
+        self.add_source(SqlSource(shown, b, Some(cols)), at)?
+        Ok(Unnest(base, b, v, outer, ord))
+
+    /** The element type of `x` where the front end knows `x` to be an array: a column's or a cast's
+     * array type, or an `array_of` of an element whose type it knows.
+     */
+    array_element(self, x: Expr) -> Option[Type]
+        val t = x match
+            Col(b, n) -> self.known_col(b, n)
+            Cast(_, t, _) -> Some(t.base())
+            Call(f, args) ->
+                if f == "array_of" && args.len() > 0 then return self.known(args[0])
+                None
+            _ -> None
+        t match
+            Some(a) -> a match
+                ArrayOf(e, _) -> Some(*e)
+                _ -> None
+            None -> None
 
     add_source(*self, src: SqlSource, at: u64) -> Result[unit, SqlError]
         val lvl = self.level()
@@ -1491,11 +1683,35 @@ struct SqlTr
                 if inner.binder.len == 0 then return sql_fail("Q8010", "the columns of this subquery are not known: list them", at)
                 self.add_source(SqlSource(alias.unwrap_or(""), inner.binder, inner.columns), at)?
                 Ok(inner.rel)
+            FrUnnest(value, ordinality, alias, columns, at) -> self.unnest_item(None, value, ordinality, alias, columns, false, at)
             FrJoin(kind, left, right, on, using, at) ->
                 val lvl = self.level()
                 val before = lvl.sources.len()
                 val l = self.from_item(*left)?
                 val middle = lvl.sources.len()
+
+                // `UNNEST` on a join's right reads the left: an inner or cross join lays it over the
+                // left, filtered by `ON`; a left join with `ON TRUE` is an outer `Unnest`.
+                *right match
+                    FrUnnest(value, ordinality, alias, columns, uat) ->
+                        if using.len() > 0 then return sql_fail("Q8005", "a join with UNNEST takes ON, not USING", at)
+                        val on_true = on match
+                            Some(e) -> e match
+                                SqBool(b, _) -> b
+                                _ -> false
+                            None -> true
+                        return kind match
+                            JnInner | JnCross ->
+                                val u = self.unnest_item(Some(l), value, ordinality, alias, columns, false, uat)?
+                                on match
+                                    Some(e) -> if on_true then Ok(u) else Ok(Filter(u, self.cond(e)?))
+                                    None -> Ok(u)
+                            JnLeft ->
+                                if !on_true then return sql_fail("Q8005", "LEFT JOIN UNNEST takes ON TRUE", at)
+                                self.unnest_item(Some(l), value, ordinality, alias, columns, true, uat)
+                            _ -> sql_fail("Q8005", "only an inner, cross or left join may take UNNEST on its right", at)
+                    _ -> ()
+
                 val r = self.from_item(*right)?
 
                 val jk = kind match
@@ -1540,7 +1756,7 @@ struct SqlTr
                 sql_known(src.columns, name) match
                     Some(c) ->
                         if found.is_some() then return sql_fail("Q8008", s"USING column $name is in more than one table of a side", at)
-                        found = Some((Col(src.binder, name), c.ty))
+                        found = Some((Col(src.binder, c.col), c.ty))
                     None -> ()
 
         found match
@@ -1622,10 +1838,14 @@ struct SqlTr
         val fields = buf[Field]()
         val tys = buf[Type]()
         for i in 0..<targets.len()
-            // A `varchar(n)` or `char(n)` column's strings are written as `text`, and the insert's
-            // store assignment cuts, pads or refuses them ([QT] §4.1 rule 15).
+            // A `varchar(n)` or `char(n)` column's strings are written as `text`, a `varbinary(n)` or
+            // `binary(n)` column's as `bytes`, and the insert's store assignment cuts, pads or refuses
+            // them ([QT] §4.1 rule 15).
+            // So is an array of a bounded type, without its bound ([QT] §2.13 rule 3, `R0012`).
             val col = types[i].unwrap()
-            val t = if is_bounded_string(col.base()) then (if col.is_nullable() then nullable(Text) else Text) else col
+            val t = if is_bounded_string(col.base()) then (if col.is_nullable() then nullable(Text) else Text)
+                elif is_bounded_binary(col.base()) then (if col.is_nullable() then nullable(Bytes) else Bytes)
+                else sql_unbounded(col)
             var holds_null = false
             for r in rows
                 r[i] match
@@ -2058,15 +2278,18 @@ private sql_operator_function(op: string) -> string = op match
     "/" -> "div"
     "%" -> "mod"
     "||" -> "concat"
+    "@>" -> "contains_all"
+    "<@" -> "contained_by"
+    "&&" -> "overlaps"
     else op
 
-/** Whether `op` is a binary operator whose function depends on its operands' types (`sql.md` §5.8 rule 8). */
+/** Whether `op` is a binary operator whose function depends on its operands' types (`sql.md` §5.8 rule 10). */
 private sql_is_typed_operator(op: string) -> bool = op match
     "<<" | "<<=" | ">>" | ">>=" | "&&" | "&" | "|" -> true
     else false
 
 /** The function binary operator `op` is for operands of base types `a` and `b` where known, as
- * PostgreSQL picks an operator by its operands' types (`sql.md` §5.8 rule 8): beside a network
+ * PostgreSQL picks an operator by its operands' types (`sql.md` §5.8 rule 10): beside a network
  * value, the network function of `query-tree.md` §2.18; `&&` beside anything else, `overlaps`; with
  * neither type known, the network function, the tree checking the call. `None` when the known
  * types have no reading: an integer's shifts and bitwise operators and a range's are not in the tree.
@@ -2096,6 +2319,8 @@ private sql_derived_name(e: SqlExpr, position: int) -> string = e match
     SqCast(x, _, _) -> *x match
         SqColumn(_, _, _) | SqCall(_, _, _, _, _, _, _) | SqCast(_, _, _) -> sql_derived_name(*x, position)
         _ -> s"column$position"
+    SqArray(_, _) | SqArrayQuery(_, _) -> "array"
+    SqSubscript(x, _, _, _, _) -> sql_derived_name(*x, position)
     _ -> s"column$position"
 
 private sql_is_bool(e: SqlExpr) -> bool = e match

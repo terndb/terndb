@@ -99,8 +99,9 @@ in the same statement, in dependency order (§2.11).
 
 1. The primary key is a non-empty list of distinct columns of the table. Each MUST have a non-null type that may be
    a key component ([DISK] §4.6 rule 4): a scalar other than `json`, or an enum (§2.8). Anything else is `Q6005`.
-2. Primary-key columns are stored in the key only ([DISK] §4). Changing the primary key, or the type of a key
-   column, rebuilds the table (§8.11).
+2. Primary-key columns are stored in the key, and a key column whose key can lose part of a value (a `numeric`'s
+   display scale, a float's negative zero) also has a copy in the row, so that it reads back exactly as stored
+   ([DISK] §4, §4.2). Changing the primary key, or the type of a key column, rebuilds the table (§8.11).
 3. The primary key is also a constraint named `<table>_pkey`, listed in `catalog.constraints`, and it is the
    table's conflict target for an upsert ([QT] §9.3) like any unique constraint.
 
@@ -1210,7 +1211,8 @@ its old type and at its new one (`Q6022`, nothing recorded), whether the retype 
 6. **The types of [QT] §2.7.** Which retypes are metadata-only (rule 1) follows from §5.3 rule 3 and the key
    encodings of [DISK] §4.6:
    - **Metadata-only even when indexed** (the key encoding is unchanged): `varchar(n)` to a longer `varchar` or
-     `text`; `varbinary(n)` to a longer one or `bytes`; `varbit(n)` to a longer one; a larger precision of
+     `text`; `varbinary(n)` to a longer one or `bytes`; `binary(n)` to a `varbinary(m)` with `m ≥ n` or `bytes`
+     (its padding stays in the value); `varbit(n)` to a longer one; a larger precision of
      `time`, `timestamp`, `timestamptz` or `timetz`; a `decimal(p > 38)` to a wider one or to `numeric` (the key
      is the value's, whatever its scale); an interval qualifier widening within a family; a larger or no array
      bound; `cidr → inet`; a domain to its base; and a type to a distinct type over it, or back (the
@@ -1219,7 +1221,8 @@ its old type and at its new one (`Q6022`, nothing recorded), whether the retype 
      `varchar` or to `text` (the key pads to the length); an integer or `decimal(p ≤ 38)` to `numeric` or a
      `decimal(p > 38)`; the `decfloat` widenings; `macaddr → macaddr8`; an interval family to `interval`.
    - **Rule 2, a `convert_column` job**: every narrowing — a shorter `varchar(n)`, `char(n)`, `varbinary(n)`,
-     `binary(n)` or `varbit(n)`, or a smaller array bound, whose guard is the store assignment of [QT] §4.1 rule
+     `binary(n)` or `varbit(n)`, or a smaller array bound — and every retype to `binary(n)` from another type
+     (a longer `binary` included, which pads each value with X'00'), whose guard is the store assignment of [QT] §4.1 rule
      15 and fails with `R0009`, `R0010` or `R0012`; a smaller datetime precision (the guard always passes, the
      values round); a type to a domain over it, or to another domain (the guard is the target domain's
      constraints, `T3002`/`T3004`); and every retype with a `using`.

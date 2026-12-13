@@ -1,0 +1,570 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.rand.{Rng, rng}
+import sysl.text.char_from_u32
+
+// Keys under a collation (`on-disk-format.md` §4.6 rule 4, `query-tree.md` §2.21, `ddl.md` §2.3 rule 4):
+// a collated key component is its UCA sort key, then the string itself, so `memcmp` of two keys is the
+// collation's deterministic order and the string reads back; a primary key and a secondary index order
+// by their columns' collations, an index key by its own; and a scan is narrowed through a collated key
+// only by an equality, or by an ordering under that key's own collation.
+
+// -- fixtures ----------------------------------------------------------------------------------------
+
+private ck_u(cp: u32) -> string = string(char_from_u32(cp).unwrap())
+
+private ck_lit(s: string) -> Expr = Literal(Text, Text(s))
+
+/** The key of the one string `s` under a component of type `t` ordering by `coll`. */
+private ck_key(t: Type, coll: Option[string], s: string, desc: bool = false) -> Buf[u8]
+    val cols = [KeyColumn(t, desc, coll)]
+    val vals = [Value.Text(s)]
+    encode_key(cols, vals).unwrap()
+
+/** −1, 0 or 1 as unsigned `memcmp` orders `a` and `b`. */
+private ck_memcmp(a: Buf[u8], b: Buf[u8]) -> int = if a.view() < b.view() then -1 elif a.view() == b.view() then 0 else 1
+
+/** Whether replies `ms` hold an error. */
+private ck_failed(ms: Buf[Message]) -> bool
+    for m in ms
+        m match
+            ErrorReply(_) -> return true
+            _ -> ()
+
+    false
+
+/** A session over a new engine with the schema `public`. */
+private ck_db() -> SqSession
+    val e = ew_engine()
+    var s = SqSession(e, ew_duo(e), 0)
+    s.ok("CREATE SCHEMA public")
+    s
+
+/** Runs tree statement `st`, which must succeed. */
+private ck_tree(s: *SqSession, st: Statement, file: string = __FILE__, line: long = __LINE__)
+    val r = s.d.seen(s.d.send(ew_exec(0, envelope([], st), [])))
+    if ck_failed(r) then println(s"\n  -> ${ew_kinds(r)} ${ew_error(r).entries[0].code}\n")
+    assert(!ck_failed(r), "the statement succeeds", file, line)
+
+/** The code tree statement `st` fails with, or "ok". */
+private ck_tree_code(s: *SqSession, st: Statement) -> string
+    val r = s.d.seen(s.d.send(ew_exec(0, envelope([], st), [])))
+    if ck_failed(r) then ew_error(r).entries[0].code else "ok"
+
+private ck_coldef(name: string, t: Type, coll: Option[string] = None) -> ColumnDef = ColumnDef(name, t, None, None, NoIdentity, None, coll)
+
+/** `CREATE TABLE public.<name> (id int64, s <t> COLLATE coll)` keyed by `key`. */
+private ck_table(s: *SqSession, name: string, t: Type, coll: Option[string], key: string = "id")
+    ck_tree(s, CreateTable(QualName("public", name), items_of([ck_coldef("id", Int64), ck_coldef("s", t, coll)]), items_of([key]), buf[ConstraintDef](), false))
+
+/** `CREATE [UNIQUE] INDEX <name> ON public.<table> (s COLLATE coll)`. */
+private ck_index(s: *SqSession, name: string, table: string, coll: Option[string], unique: bool = false)
+    ck_tree(s, CreateIndex(name, IndexDef(QualName("public", table), unique, items_of([IndexKey(KeyColumn("s"), false, coll)]), None), false))
+
+/** The rows of tree query `r`. */
+private ck_rows(s: *SqSession, r: Rel) -> Buf[Value]
+    val ms = s.d.seen(s.d.send(ew_exec(0, query([], r), [])))
+    if ck_failed(ms) then println(s"\n  -> ${ew_kinds(ms)} ${ew_error(ms).entries[0].code}\n")
+    assert(!ck_failed(ms), "the query runs")
+    ew_rows(ms)
+
+/** Field `j` of each of `rows`, as `[text]`, `[n]` or `[null]`. */
+private ck_texts(rows: Buf[Value], j: usize) -> string
+    var out = ""
+
+    for r in rows
+        out = out + (r match
+            Record(fs) -> fs[j] match
+                Text(x) -> s"[$x]"
+                Int(n) -> s"[$n]"
+                Null -> "[null]"
+                _ -> "[?]"
+            _ -> "[?]")
+
+    out
+
+/** Table `t`'s rows filtered by `p` over binder `t`: their `s`, in the order the scan reads them. */
+private ck_where(s: *SqSession, table: string, p: Expr) -> string = ck_texts(ck_rows(s, Filter(scan("public", table, "t"), p)), 1)
+
+/** The operators of tree query `r`'s plan and their details, `op(detail)` each. */
+private ck_plan(s: *SqSession, r: Rel) -> string
+    val ms = s.d.seen(s.d.send(ew_exec(0, envelope([], Explain(Query(r), false, false)), [])))
+    assert(!ck_failed(ms), "the explain runs")
+    var out = ""
+
+    for row in ew_rows(ms)
+        row match
+            Record(fs) -> fs[2] match
+                Relation(steps) ->
+                    for st in steps
+                        st match
+                            Record(xs) -> out = out + ((xs[3], xs[4]) match
+                                (Text(op), Text(d)) -> s"$op($d) "
+                                _ -> "? ")
+                            _ -> ()
+                _ -> ()
+            _ -> ()
+
+    out
+
+private ck_plan_where(s: *SqSession, table: string, p: Expr) -> string = ck_plan(s, Filter(scan("public", table, "t"), p))
+
+/** The access path a scan of `table` filtered by `p` takes: `full`, `key`, `key_range` or `none` for a
+ * table scan, `index` for an index scan.
+ */
+private ck_access(s: *SqSession, table: string, p: Expr) -> string
+    val plan = ck_plan_where(s, table, p)
+    if plan.contains("IndexScan") then return "index"
+    for w in ["key_range", "key", "full", "none"]
+        if plan.contains(s"access=$w") then return w
+    plan
+
+private ck_cmp(f: string, x: string, coll: Option[string]) -> Expr = coll match
+    Some(c) -> call(f, [col("t", "s"), ck_lit(x), ck_lit(c)])
+    None -> call(f, [col("t", "s"), ck_lit(x)])
+
+/** A table `t` whose key column `s` (text) orders by `coll`, holding `xs` (ids 1, 2, …), and an index
+ * `t_s` on it where `index` is set and `s` is not the key.
+ */
+private ck_filled(coll: Option[string], keyed: bool, xs: []const string, index: bool = false) -> SqSession
+    var s = ck_db()
+    ck_table(&s, "t", if keyed then Text else nullable(Text), coll, if keyed then "s" else "id")
+    if index then ck_index(&s, "t_s", "t", None)
+
+    for i in 0..<xs.len
+        s.ok(s"INSERT INTO t VALUES (${i + 1}, '${xs[i]}')")
+
+    s
+
+private ck_oid(s: *SqSession, name: string) -> u64
+    val c = s.e.store.latest_catalog()
+    c.tables[c.table_at(QualName("public", name)).unwrap()].oid
+
+/** The `s` of each entry of table `name`'s first secondary index, in the index's order. */
+private ck_entries(s: *SqSession, name: string) -> string
+    val d = s.e.store.table_data(ck_oid(s, name)).unwrap()
+    s.e.store.sync_indexes(d).unwrap()
+    var out = ""
+
+    for e in d.indexes[0].entries
+        out = out + (e.value match
+            Record(fs) -> fs[0] match
+                Text(x) -> s"[$x]"
+                Null -> "[null]"
+                _ -> "[?]"
+            _ -> "[?]")
+
+    out
+
+// -- the key encoding ----------------------------------------------------------------------------------
+
+@test
+a_collated_key_orders_by_the_collation()
+    val xs = ["b", "a", "\u{E4}", "z", "A"]
+    val ks = buf[Buf[u8]]()
+
+    for x in xs
+        ks.push(ck_key(Text, Some("de"), x))
+
+    // de: a < A < ä < b < z; binary: A < a < b < z < ä.
+    assert_eq(ck_memcmp(ck_key(Text, Some("de"), "a"), ck_key(Text, Some("de"), "A")), -1)
+    assert_eq(ck_memcmp(ck_key(Text, Some("de"), "A"), ck_key(Text, Some("de"), "\u{E4}")), -1)
+    assert_eq(ck_memcmp(ck_key(Text, Some("de"), "\u{E4}"), ck_key(Text, Some("de"), "b")), -1)
+    assert_eq(ck_memcmp(ck_key(Text, Some("sv"), "z"), ck_key(Text, Some("sv"), "\u{E4}")), -1)
+    assert_eq(ck_memcmp(ck_key(Text, None, "z"), ck_key(Text, None, "\u{E4}")), -1)
+    assert_eq(ck_memcmp(ck_key(Text, None, "A"), ck_key(Text, None, "a")), -1)
+
+@test
+a_collated_key_is_the_sort_key_then_the_string()
+    val k = ck_key(Text, Some("unicode"), "ab")
+    val want = buf[u8]()
+    val sk = collated_key("unicode", "ab")
+
+    for b in sk
+        want.push(b)
+        if b == 0 then want.push(0xFF)
+
+    for b in [u8(0), 0, u8('a'), u8('b'), 0, 0]
+        want.push(b)
+    assert(k.view() == want.view(), "the escaped sort key, then the escaped string")
+
+@test
+the_binary_collation_keys_as_no_collation()
+    assert(ck_key(Text, Some("ucs_basic"), "x\u{E4}").view() == ck_key(Text, None, "x\u{E4}").view(), "ucs_basic")
+    assert(ck_key(Text, Some("UCS_BASIC"), "x").view() == ck_key(Text, None, "x").view(), "in any case")
+
+@test
+strings_the_collation_weighs_alike_key_apart_by_code_point()
+    // Under a case-insensitive collation `A` and `a` weigh alike: the keys differ, `A` first.
+    val a = ck_key(Text, Some("und-u-ks-level2"), "a")
+    val b = ck_key(Text, Some("und-u-ks-level2"), "A")
+    assert_eq(ck_memcmp(b, a), -1)
+    assert(collated_key("und-u-ks-level2", "a").view() == collated_key("und-u-ks-level2", "A").view(), "one sort key")
+
+@test
+canonically_equivalent_strings_key_apart_by_code_point()
+    val composed = "\u{E9}"
+    val decomposed = "e\u{301}"
+    assert(collated_key("unicode", composed).view() == collated_key("unicode", decomposed).view(), "one sort key")
+    // U+0065 sorts below U+00E9 by code point.
+    assert_eq(ck_memcmp(ck_key(Text, Some("unicode"), decomposed), ck_key(Text, Some("unicode"), composed)), -1)
+    assert_eq(cmp(Text, Text(decomposed), Text(composed), Some("unicode")), -1)
+
+@test
+the_empty_string_keys_first_under_a_collation()
+    for c in ["unicode", "de", "und-u-ks-level1"]
+        assert_eq(ck_memcmp(ck_key(Text, Some(c), ""), ck_key(Text, Some(c), " ")), -1)
+        assert_eq(ck_memcmp(ck_key(Text, Some(c), ""), ck_key(Text, Some(c), "\u{0}")), -1)
+
+@test
+a_string_holding_nul_keys_and_reads_back_under_a_collation()
+    val x = "a\u{0}b"
+    val k = ck_key(Text, Some("unicode"), x)
+    assert_eq(decode_key([KeyColumn(Text, false, Some("unicode"))], k.view()).unwrap()[0], Text(x))
+    assert_eq(ck_memcmp(ck_key(Text, Some("unicode"), "a"), k), -1)
+
+@test
+a_collated_key_reads_back_its_string()
+    for t in [Text, Varchar(9)]
+        for x in ["", "a", "Stra\u{DF}e", "e\u{301}", "\u{1F600}x"]
+            val k = ck_key(t, Some("de-u-co-phonebk"), x)
+            assert_eq(decode_key([KeyColumn(t, false, Some("de-u-co-phonebk"))], k.view()).unwrap()[0], Text(x))
+            val kd = ck_key(t, Some("de"), x, true)
+            assert_eq(decode_key([KeyColumn(t, true, Some("de"))], kd.view()).unwrap()[0], Text(x))
+
+@test
+a_collated_char_key_holds_the_padded_value()
+    val k = ck_key(Char(4), Some("unicode"), "ab")
+    assert_eq(decode_key([KeyColumn(Char(4), false, Some("unicode"))], k.view()).unwrap()[0], Text("ab  "))
+    assert(k.view() == ck_key(Char(4), Some("unicode"), "ab  ").view(), "a value and its padding key alike")
+    assert(k.view() != ck_key(Text, Some("unicode"), "ab").view(), "a text key does not pad")
+
+@test
+a_descending_collated_key_reverses_the_order()
+    assert_eq(ck_memcmp(ck_key(Text, Some("de"), "\u{E4}", true), ck_key(Text, Some("de"), "a", true)), -1)
+    assert_eq(ck_memcmp(ck_key(Text, Some("de"), "b", true), ck_key(Text, Some("de"), "\u{E4}", true)), -1)
+
+@test
+a_nullable_collated_component_keys_null_first()
+    val cols = [KeyColumn(nullable(Text), false, Some("de"))]
+    val n = encode_key(cols, [Value.Null]).unwrap()
+    val e = encode_key(cols, [Value.Text("")]).unwrap()
+    assert_eq(ck_memcmp(n, e), -1)
+    assert_eq(decode_key(cols, n.view()).unwrap()[0], Null)
+
+@test
+an_array_of_strings_keys_each_element_under_the_collation()
+    val t = ArrayOf(nullable(Text), 0)
+    val cols = [KeyColumn(t, false, Some("de"))]
+    val a = encode_key(cols, [Relation(items_of([Text("\u{E4}"), Null]))]).unwrap()
+    val b = encode_key(cols, [Relation(items_of([Text("b")]))]).unwrap()
+    assert_eq(ck_memcmp(a, b), -1)
+    assert_eq(decode_key(cols, a.view()).unwrap()[0], Relation(items_of([Text("\u{E4}"), Null])))
+    // Binary order puts ä after b.
+    val bin = [KeyColumn(t, false)]
+    assert_eq(ck_memcmp(encode_key(bin, [Relation(items_of([Text("\u{E4}")]))]).unwrap(), encode_key(bin, [Relation(items_of([Text("b")]))]).unwrap()), 1)
+
+@test
+a_sort_key_that_is_not_its_strings_is_data_corrupted()
+    // The key of `a` with the sort key of `b` in front of it.
+    val k = buf[u8]()
+
+    for b in collated_key("unicode", "b")
+        k.push(b)
+        if b == 0 then k.push(0xFF)
+
+    for b in [u8(0), 0, u8('a'), 0, 0]
+        k.push(b)
+
+    decode_key([KeyColumn(Text, false, Some("unicode"))], k.view()) match
+        Ok(_) -> assert(false, "decodes")
+        Err(e) -> assert_eq(e.code, "D1001")
+
+@test
+a_long_string_keys_longer_under_a_collation()
+    var x = ""
+    var hundred = ""
+
+    for i in 0..<300
+        x = x + "a"
+        if i < 100 then hundred = hundred + "a"
+
+    // 302 octets in binary order; the sort key's three levels make it too long for a key.
+    assert(encode_key([KeyColumn(Text, false)], [Value.Text(x)]).is_ok(), "binary")
+
+    encode_key([KeyColumn(Text, false, Some("unicode"))], [Value.Text(x)]) match
+        Ok(_) -> assert(false, "a collated key of 300 letters fits")
+        Err(e) -> assert_eq(e.code, "D2001")
+
+    // A long string under a component still orders by the collation within the limit.
+    val y = "b" + hundred
+    val z = "\u{E4}" + hundred
+    assert_eq(ck_memcmp(ck_key(Text, Some("de"), z), ck_key(Text, Some("de"), y)), -1)
+
+// -- property: key order is the collated order ----------------------------------------------------------
+
+private ck_alphabet() -> [14]string = ["a", "A", "b", "z", "\u{E4}", "\u{C4}", "e", "\u{E9}", "e\u{301}", " ", "1", "-", "\u{DF}", "\u{0}"]
+
+private ck_random(g: *Rng) -> string
+    val n = g.below(6)
+    var out = ""
+
+    for _ in 0..<n
+        out = out + ck_alphabet()[usize(g.below(14))]
+
+    out
+
+@test
+key_order_agrees_with_the_collated_order()
+    var g = rng(20261213, 3)
+    val colls = ["unicode", "de", "sv", "de-u-co-phonebk", "und-u-ks-level1", "und-u-ks-level2", "en-u-kn", "fr-u-kb"]
+
+    for c in colls
+        for _ in 0..<150
+            val a = ck_random(&g)
+            val b = ck_random(&g)
+            val want = cmp(Text, Text(a), Text(b), Some(c))
+            assert_eq(ck_memcmp(ck_key(Text, Some(c), a), ck_key(Text, Some(c), b)), want, s"$c: '$a' against '$b'")
+            assert_eq(ck_memcmp(ck_key(Text, Some(c), a, true), ck_key(Text, Some(c), b, true)), -want, s"$c descending")
+            // Keys tie exactly where the strings are one.
+            assert_eq(want == 0, a == b)
+
+@test
+char_key_order_agrees_with_the_collated_order_of_padded_values()
+    var g = rng(7, 5)
+
+    for c in ["unicode", "de", "und-u-ks-level2"]
+        for _ in 0..<150
+            val a = ck_random(&g)
+            val b = ck_random(&g)
+            val (pa, pb) = (pad_string(a, 6), pad_string(b, 6))
+            val want = cmp(Char(6), Text(pa), Text(pb), Some(c))
+            assert_eq(ck_memcmp(ck_key(Char(6), Some(c), a), ck_key(Char(6), Some(c), b)), want, s"$c: '$a' against '$b'")
+
+// -- the primary key -----------------------------------------------------------------------------------
+
+private ck_words() -> [5]string = ["b", "a", "\u{E4}", "z", "A"]
+
+@test
+a_collated_primary_key_orders_the_table_by_its_collation()
+    var s = ck_filled(Some("de"), true, ck_words())
+    assert_eq(ck_texts(ck_rows(&s, scan("public", "t", "t")), 1), "[a][A][\u{E4}][b][z]")
+    var u = ck_filled(Some("sv"), true, ck_words())
+    assert_eq(ck_texts(ck_rows(&u, scan("public", "t", "t")), 1), "[a][A][b][z][\u{E4}]")
+    var b = ck_filled(None, true, ck_words())
+    assert_eq(ck_texts(ck_rows(&b, scan("public", "t", "t")), 1), "[A][a][b][z][\u{E4}]")
+
+@test
+a_collated_primary_key_is_looked_up_by_equality()
+    var s = ck_filled(Some("de"), true, ck_words())
+    assert_eq(ck_where(&s, "t", ck_cmp("eq", "\u{E4}", None)), "[\u{E4}]")
+    assert_eq(ck_access(&s, "t", ck_cmp("eq", "\u{E4}", None)), "key")
+    // Equality is the same under every collation, so a lookup serves it under another one too.
+    assert_eq(ck_where(&s, "t", ck_cmp("eq", "A", Some("sv"))), "[A]")
+    assert_eq(ck_access(&s, "t", ck_cmp("eq", "A", Some("sv"))), "key")
+    assert_eq(ck_where(&s, "t", ck_cmp("eq", "q", None)), "")
+
+@test
+a_range_under_the_keys_collation_narrows_the_scan()
+    var s = ck_filled(Some("de"), true, ck_words())
+    assert_eq(ck_where(&s, "t", ck_cmp("lt", "b", Some("de"))), "[a][A][\u{E4}]")
+    assert_eq(ck_access(&s, "t", ck_cmp("lt", "b", Some("de"))), "key_range")
+    assert_eq(ck_where(&s, "t", ck_cmp("ge", "\u{E4}", Some("DE"))), "[\u{E4}][b][z]")
+    assert_eq(ck_access(&s, "t", ck_cmp("ge", "\u{E4}", Some("DE"))), "key_range")
+
+@test
+a_range_under_another_collation_reads_every_row()
+    var s = ck_filled(Some("de"), true, ck_words())
+    // Binary: only `A` and `a` are below `b`; `ä` is above `z`.
+    assert_eq(ck_where(&s, "t", ck_cmp("lt", "b", None)), "[a][A]")
+    assert_eq(ck_access(&s, "t", ck_cmp("lt", "b", None)), "full")
+    assert_eq(ck_access(&s, "t", ck_cmp("gt", "z", Some("sv"))), "full")
+    // Swedish: `ä` after `z`.
+    assert_eq(ck_where(&s, "t", ck_cmp("gt", "z", Some("sv"))), "[\u{E4}]")
+    assert_eq(ck_where(&s, "t", ck_cmp("le", "a", Some("und-u-ks-level1"))), "[a][A]")
+
+@test
+a_binary_range_on_a_binary_key_still_narrows()
+    var s = ck_filled(None, true, ck_words())
+    assert_eq(ck_where(&s, "t", ck_cmp("lt", "b", None)), "[A][a]")
+    assert_eq(ck_access(&s, "t", ck_cmp("lt", "b", None)), "key_range")
+    assert_eq(ck_access(&s, "t", ck_cmp("lt", "b", Some("ucs_basic"))), "key_range")
+    assert_eq(ck_where(&s, "t", ck_cmp("lt", "b", Some("de"))), "[A][a][\u{E4}]")
+    assert_eq(ck_access(&s, "t", ck_cmp("lt", "b", Some("de"))), "full")
+
+@test
+a_collated_char_key_is_looked_up_and_never_ranged()
+    var s = ck_db()
+    ck_table(&s, "t", Char(3), Some("unicode"), "s")
+    s.ok("INSERT INTO t VALUES (1, 'b'), (2, 'a'), (3, 'B')")
+    assert_eq(ck_texts(ck_rows(&s, scan("public", "t", "t")), 1), "[a  ][b  ][B  ]")
+    val eq = call("eq", [col("t", "s"), Literal(Char(3), Text("b  "))])
+    assert_eq(ck_where(&s, "t", eq), "[b  ]")
+    assert_eq(ck_access(&s, "t", eq), "key")
+    val lt = call("lt", [col("t", "s"), Literal(Char(3), Text("b  ")), ck_lit("unicode")])
+    assert_eq(ck_where(&s, "t", lt), "[a  ]")
+    assert_eq(ck_access(&s, "t", lt), "full")
+
+@test
+a_duplicate_collated_primary_key_conflicts_only_when_the_strings_are_one()
+    var s = ck_filled(Some("und-u-ks-level2"), true, ["a"])
+    // `A` weighs as `a` and is still another key: the collation is deterministic.
+    s.ok("INSERT INTO t VALUES (2, 'A')")
+    assert(s.code("INSERT INTO t VALUES (3, 'a')") != "ok", "the same string again conflicts")
+    assert_eq(ck_texts(ck_rows(&s, scan("public", "t", "t")), 1), "[A][a]")
+
+@test
+rows_of_a_collated_primary_key_update_and_delete()
+    var s = ck_filled(Some("de"), true, ck_words())
+    s.ok("UPDATE t SET id = 10 WHERE s = 'z'")
+    s.ok("DELETE FROM t WHERE s = 'a'")
+    assert_eq(ck_texts(ck_rows(&s, scan("public", "t", "t")), 1), "[A][\u{E4}][b][z]")
+    assert_eq(ck_texts(ck_rows(&s, Filter(scan("public", "t", "t"), ck_cmp("eq", "z", None))), 0), "[10]")
+
+@test
+an_empty_collated_table_reads_nothing()
+    var s = ck_filled(Some("de"), true, [])
+    assert_eq(ck_where(&s, "t", ck_cmp("lt", "b", Some("de"))), "")
+    assert_eq(ck_where(&s, "t", ck_cmp("eq", "b", None)), "")
+
+// -- secondary indexes ----------------------------------------------------------------------------------
+
+@test
+an_index_on_a_collated_column_orders_by_its_collation()
+    var s = ck_filled(Some("de"), false, ck_words(), true)
+    assert_eq(ck_entries(&s, "t"), "[a][A][\u{E4}][b][z]")
+    var b = ck_filled(None, false, ck_words(), true)
+    assert_eq(ck_entries(&b, "t"), "[A][a][b][z][\u{E4}]")
+
+@test
+an_index_key_collation_overrides_its_columns()
+    var s = ck_db()
+    ck_table(&s, "t", nullable(Text), Some("de"))
+    ck_index(&s, "t_s", "t", Some("sv"))
+
+    for i in 0..<5
+        s.ok(s"INSERT INTO t VALUES (${i + 1}, '${ck_words()[i]}')")
+
+    assert_eq(ck_entries(&s, "t"), "[a][A][b][z][\u{E4}]")
+    assert(ck_plan_where(&s, "t", ck_cmp("gt", "z", Some("sv"))).contains("IndexScan"), "the index serves sv")
+    assert_eq(ck_where(&s, "t", ck_cmp("gt", "z", Some("sv"))), "[\u{E4}]")
+    assert(!ck_plan_where(&s, "t", ck_cmp("gt", "z", Some("de"))).contains("IndexScan"), "and not de")
+    assert_eq(ck_where(&s, "t", ck_cmp("gt", "z", Some("de"))), "")
+
+@test
+an_index_on_a_binary_column_takes_a_collation_of_its_own()
+    var s = ck_db()
+    ck_table(&s, "t", nullable(Text), None)
+    ck_index(&s, "t_s", "t", Some("de"))
+
+    for i in 0..<5
+        s.ok(s"INSERT INTO t VALUES (${i + 1}, '${ck_words()[i]}')")
+
+    assert_eq(ck_entries(&s, "t"), "[a][A][\u{E4}][b][z]")
+    assert(ck_plan_where(&s, "t", ck_cmp("lt", "b", Some("de"))).contains("IndexScan"), "de")
+    assert_eq(ck_where(&s, "t", ck_cmp("lt", "b", Some("de"))), "[a][\u{E4}][A]")
+
+@test
+a_collated_index_range_serves_only_its_collation()
+    var s = ck_filled(Some("de"), false, ck_words(), true)
+    assert(ck_plan_where(&s, "t", ck_cmp("lt", "b", Some("de"))).contains("IndexScan"), "de")
+    assert_eq(ck_where(&s, "t", ck_cmp("lt", "b", Some("de"))), "[a][\u{E4}][A]")
+    assert(!ck_plan_where(&s, "t", ck_cmp("lt", "b", None)).contains("IndexScan"), "binary")
+    assert_eq(ck_where(&s, "t", ck_cmp("lt", "b", None)), "[a][A]")
+    assert(!ck_plan_where(&s, "t", ck_cmp("gt", "z", Some("sv"))).contains("IndexScan"), "sv")
+    assert_eq(ck_where(&s, "t", ck_cmp("gt", "z", Some("sv"))), "[\u{E4}]")
+
+@test
+a_collated_index_serves_an_equality_under_every_collation()
+    var s = ck_filled(Some("de"), false, ck_words(), true)
+
+    for c in [None, Some("de"), Some("sv"), Some("und-u-ks-level2")]
+        assert(ck_plan_where(&s, "t", ck_cmp("eq", "A", c)).contains("IndexScan"), "an index lookup")
+        assert_eq(ck_where(&s, "t", ck_cmp("eq", "A", c)), "[A]")
+
+@test
+two_bounds_under_the_collation_take_the_tighter_ones()
+    var s = ck_filled(Some("de"), false, ck_words(), true)
+    // Under de `ä` < `b`, so `> ä` is tighter than `> a`, though binary order says otherwise.
+    val p = call("and", [ck_cmp("gt", "a", Some("de")), call("and", [ck_cmp("gt", "\u{E4}", Some("de")), ck_cmp("le", "z", Some("de"))])])
+    assert_eq(ck_where(&s, "t", p), "[b][z]")
+    assert(ck_plan_where(&s, "t", p).contains("IndexScan"), "through the index")
+
+@test
+nulls_in_a_collated_index_are_left_out_of_a_range()
+    var s = ck_filled(Some("de"), false, ck_words(), true)
+    s.ok("INSERT INTO t VALUES (9, NULL)")
+    assert_eq(ck_entries(&s, "t"), "[null][a][A][\u{E4}][b][z]")
+    assert_eq(ck_where(&s, "t", ck_cmp("lt", "b", Some("de"))), "[a][\u{E4}][A]")
+    assert_eq(ck_where(&s, "t", ck_cmp("le", "z", Some("de"))), "[b][a][\u{E4}][z][A]")
+
+@test
+a_unique_collated_index_refuses_only_the_same_string()
+    var s = ck_db()
+    ck_table(&s, "t", nullable(Text), Some("und-u-ks-level2"))
+    ck_index(&s, "t_s", "t", None, true)
+    s.ok("INSERT INTO t VALUES (1, 'a'), (2, 'A'), (3, '\u{E9}'), (4, 'e\u{301}'), (5, NULL), (6, NULL)")
+    assert_eq(s.code("INSERT INTO t VALUES (7, 'a')"), "T3001")
+    assert_eq(s.code("INSERT INTO t VALUES (8, 'e\u{301}')"), "T3001")
+    assert_eq(s.code("UPDATE t SET s = 'A' WHERE id = 1"), "T3001")
+    s.ok("UPDATE t SET s = 'b' WHERE id = 1")
+    s.ok("INSERT INTO t VALUES (9, 'a')")
+
+@test
+an_expression_index_key_takes_its_collation()
+    var s = ck_db()
+    ck_table(&s, "t", nullable(Text), None)
+    val k = IndexKey(KeyExpr(call("lower", [col("row", "s")])), false, Some("de"))
+    ck_tree(&s, CreateIndex("t_l", IndexDef(QualName("public", "t"), false, items_of([k]), None), false))
+
+    for i in 0..<5
+        s.ok(s"INSERT INTO t VALUES (${i + 1}, '${ck_words()[i]}')")
+
+    assert_eq(ck_entries(&s, "t"), "[a][a][\u{E4}][b][z]")
+    val p = call("lt", [call("lower", [col("t", "s")]), ck_lit("b"), ck_lit("de")])
+    assert(ck_plan_where(&s, "t", p).contains("IndexScan"), "the expression index serves de")
+    assert_eq(ck_where(&s, "t", p), "[a][\u{E4}][A]")
+
+@test
+an_index_built_over_existing_rows_orders_by_its_collation()
+    var s = ck_filled(Some("de"), false, ck_words())
+    ck_index(&s, "t_s", "t", None)
+    assert_eq(ck_entries(&s, "t"), "[a][A][\u{E4}][b][z]")
+
+// -- retypes -----------------------------------------------------------------------------------------
+
+@test
+a_retype_to_another_string_type_keeps_the_collation()
+    var s = ck_filled(Some("de"), false, ck_words(), true)
+    s.ok("ALTER TABLE t ALTER COLUMN s TYPE varchar(10)")
+    assert_eq(ck_entries(&s, "t"), "[a][A][\u{E4}][b][z]")
+    assert_eq(ck_where(&s, "t", ck_cmp("lt", "b", Some("de"))), "[a][\u{E4}][A]")
+
+@test
+a_retype_that_drops_the_collation_rebuilds_the_index()
+    var s = ck_db()
+    ck_table(&s, "t", nullable(Text), Some("de"))
+    ck_index(&s, "t_s", "t", None)
+    s.ok("INSERT INTO t VALUES (1, '10'), (2, '9'), (3, '100')")
+    assert_eq(ck_entries(&s, "t"), "[10][100][9]")
+    s.ok("ALTER TABLE t ALTER COLUMN s TYPE int64 USING CAST(s AS int64)")
+    val d = s.e.store.table_data(ck_oid(&s, "t")).unwrap()
+    s.e.store.sync_indexes(d).unwrap()
+    assert_eq(d.indexes[0].colls.len(), 1)
+    assert(d.indexes[0].colls[0].is_none(), "no collation left")
+    assert_eq(ck_texts(ck_rows(&s, Filter(scan("public", "t", "t"), call("lt", [col("t", "s"), Literal(Int64, Int(50))]))), 1), "[10][9]")
+
+@test
+the_collations_of_an_index_follow_its_columns()
+    var s = ck_filled(Some("de"), false, ck_words(), true)
+    val c = s.e.store.latest_catalog()
+    val t = c.tables[c.table_at(QualName("public", "t")).unwrap()]
+    val ix = c.indexes[c.indexes.len() - 1]
+    val got = key_colls(c, t.oid, ix.keys)
+    assert_eq(got.len(), 1)
+    assert_eq(got[0], Some("de"))
+    assert(same_collation(Some("unicode"), Some("UND")), "unicode is und")
+    assert(same_collation(Some("ucs_basic"), None), "ucs_basic is binary")
+    assert(!same_collation(Some("de"), Some("sv")), "two locales")

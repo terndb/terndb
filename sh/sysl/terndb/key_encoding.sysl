@@ -14,11 +14,13 @@ import sysl.text.from_utf8
 // of the index key (§4.9 rule 3).
 
 /** One component of a key: its type, nullable where the component may be null (only in a secondary
- * index: a primary-key column is NOT NULL), and its direction.
+ * index: a primary-key column is NOT NULL), its direction, and the collation its character strings
+ * order by (none for binary order, §4.6 rule 4).
  */
 struct KeyColumn derives Eq
     ty: Type
     descending: bool
+    collation: Option[string] = None
 
 /** The longest encoded key, full and before prefix removal (§3.6). */
 const KeyLimit: usize = 1024
@@ -82,7 +84,7 @@ push_key_component(out: Buf[u8], col: KeyColumn, v: Value) -> Result[unit, Codec
     elif v.is_null()
         return wrong_value("a key component that is not nullable holds a null")
 
-    if !v.is_null() then put_key_value(out, t, v)?
+    if !v.is_null() then put_key_value(out, t, v, key_collation(col.collation))?
 
     if col.descending
         for i in start..<out.len()
@@ -106,7 +108,11 @@ private float32_key(x: real) -> u32
 
     if bits & sign != 0 then bits ^ 0xFFFFFFFF else bits ^ sign
 
-private put_key_value(out: Buf[u8], t: Type, v: Value) -> Result[unit, CodecError]
+// A character string under collation `coll` is its UCA sort key, then the string itself, each escaped
+// and terminated as `text` (§4.6 rule 4): keys order by the collation, strings it weighs alike by code
+// point, so `memcmp` is the collation's deterministic order (`query-tree.md` §2.21 rule 4), and the
+// string reads back from the key.
+private put_key_value(out: Buf[u8], t: Type, v: Value, coll: Option[string] = None) -> Result[unit, CodecError]
     val w = row_width(t)
 
     stored_datetime_fault(t, v) match
@@ -146,13 +152,27 @@ private put_key_value(out: Buf[u8], t: Type, v: Value) -> Result[unit, CodecErro
                     None -> push_network_key(out, t, b.view())
             _ -> return wrong_value("a network address's octets were expected")
         Text | Varchar(_) -> v match
-            Text(s) -> push_escaped(out, s.bytes)
+            Text(s) ->
+                coll match
+                    Some(name) -> push_escaped(out, collated_key(name, s).view())
+                    None -> ()
+
+                push_escaped(out, s.bytes)
             _ -> return wrong_value("text was expected")
         // Padded values of one length order by code point exactly as PAD SPACE compares them (§4.6).
         Char(n) -> v match
-            Text(s) -> push_escaped(out, pad_string(s, n).bytes)
+            Text(s) ->
+                val padded = pad_string(s, n)
+
+                coll match
+                    Some(name) -> push_escaped(out, collated_key(name, padded).view())
+                    None -> ()
+
+                push_escaped(out, padded.bytes)
             _ -> return wrong_value("text was expected")
-        Bytes -> v match
+        // Every binary string keys as its octets, unpadded: binary strings compare without padding
+        // (`query-tree.md` §2.9 rule 3), so `memcmp` of the escaped octets is their order.
+        Bytes | Varbinary(_) | Binary(_) -> v match
             Bytes(b) -> push_escaped(out, b.view())
             _ -> return wrong_value("bytes were expected")
         Union(vs) -> v match
@@ -180,7 +200,7 @@ private put_key_value(out: Buf[u8], t: Type, v: Value) -> Result[unit, CodecErro
                     elif x.is_null()
                         return wrong_value("a null element in an array whose element is not nullable")
 
-                    if !x.is_null() then put_key_value(out, e.base(), x)?
+                    if !x.is_null() then put_key_value(out, e.base(), x, coll)?
 
                 out.push(0)
             _ -> return wrong_value("an array was expected")
@@ -213,6 +233,52 @@ private push_escaped(out: Buf[u8], octets: []const u8)
 
     out.push(0)
     out.push(0)
+
+// -- what a key loses, §4.2 and §4.6 -------------------------------------------------------------
+
+/** Whether `t`'s key encoding can lose part of a value that equality ignores: a `numeric`'s display
+ * scale, a float's negative zero or NaN bits, a `decfloat`'s cohort, a `jsonb` number's display scale,
+ * or such a part of an array element or a range bound. A primary-key column of such a type has a copy
+ * in its row, which holds the value wherever the key alone would not give it back
+ * (`on-disk-format.md` §4.2).
+ */
+key_drops(t: Type) -> bool = t.base() match
+    UnboundedNumeric | Float32 | Float64 | DecFloat(_) | Jsonb -> true
+    ArrayOf(e, _) | RangeOf(e) | MultirangeOf(e) -> key_drops(*e)
+    _ -> false
+
+/** The value that the key of `v`, a non-null value of `t`, gives back alone. */
+key_round_trip(t: Type, v: Value) -> Result[Value, CodecError]
+    val out = buf[u8]()
+    push_key_component(out, KeyColumn(t.base(), false), v)?
+    var c = cursor(out.view())
+    read_key_value(&c, t.base())
+
+/** The copy of primary-key value `v`, of column type `t`, that a row stores: `v`'s row encoding (§4.4)
+ * when its key alone gives back a value encoded otherwise, and none when the key gives back `v`.
+ */
+key_copy(t: Type, v: Value) -> Result[Option[Buf[u8]], CodecError]
+    if !key_drops(t) then return Ok(None)
+
+    val mine = encode_value(t, v)?
+    if encode_value(t, key_round_trip(t, v)?)? == mine then Ok(None) else Ok(Some(mine))
+
+/** The value of primary-key component `v`, of column type `t`, in a row whose copy of the column is
+ * `copy`: the copy when the row has one, else the value the key gives back alone. A copy whose key is
+ * not `v`'s is `data_corrupted`.
+ */
+key_part_value(t: Type, v: Value, copy: Option[Value]) -> Result[Value, CodecError]
+    if !key_drops(t) then return Ok(v)
+
+    copy match
+        Some(x) ->
+            val mine = buf[u8]()
+            val theirs = buf[u8]()
+            push_key_component(mine, KeyColumn(t.base(), false), x)?
+            push_key_component(theirs, KeyColumn(t.base(), false), v)?
+            if mine != theirs then return corrupt("a primary-key column's copy in its row is not the row's key")
+            Ok(x)
+        None -> key_round_trip(t, v)
 
 // -- decoding -----------------------------------------------------------------------------------
 
@@ -258,12 +324,14 @@ private read_key_values_into(c: *ByteCursor, cols: []const KeyColumn, vals: Buf[
 
         if col.ty.is_nullable() then present = c.flag()?
 
-        vals.push(if present then read_key_value(c, t)? else Value.Null)
+        vals.push(if present then read_key_value(c, t, key_collation(col.collation))? else Value.Null)
 
     c.flip = 0
     Ok(())
 
-private read_key_value(c: *ByteCursor, t: Type) -> Result[Value, CodecError]
+// A character string under collation `coll` reads back from the string that follows its sort key,
+// which must be the string's own (`put_key_value`).
+private read_key_value(c: *ByteCursor, t: Type, coll: Option[string] = None) -> Result[Value, CodecError]
     val w = row_width(t)
 
     t match
@@ -293,12 +361,19 @@ private read_key_value(c: *ByteCursor, t: Type) -> Result[Value, CodecError]
         Uuid -> Ok(Value.Uuid(c.be(16)?))
         Inet | Cidr | MacAddr | MacAddr8 -> network_from_key(c, t)
         Text | Varchar(_) | Char(_) ->
+            val sk = if coll.is_some() then Some(read_escaped(c)?) else None
             val raw = read_escaped(c)?
 
-            from_utf8(raw.view()) match
-                Ok(s) -> Ok(Value.Text(s))
-                Err(_) -> corrupt("a text key component is not valid UTF-8")
-        Bytes -> Ok(Value.Bytes(read_escaped(c)?))
+            val s = from_utf8(raw.view()) match
+                Ok(s) -> s
+                Err(_) -> return corrupt("a text key component is not valid UTF-8")
+
+            sk match
+                Some(k) -> if k.view() != collated_key(coll.unwrap(), s).view() then return corrupt("a collated key component's sort key is not its string's")
+                None -> ()
+
+            Ok(Value.Text(s))
+        Bytes | Varbinary(_) | Binary(_) -> Ok(Value.Bytes(read_escaped(c)?))
         Union(vs) ->
             val tag = usize(c.be(2)?)
 
@@ -313,14 +388,15 @@ private read_key_value(c: *ByteCursor, t: Type) -> Result[Value, CodecError]
 
                 val present = if e.is_nullable() then c.flag()? else true
 
-                xs.push(if present then read_key_value(c, e.base())? else Value.Null)
+                xs.push(if present then read_key_value(c, e.base(), coll)? else Value.Null)
 
             Ok(Relation(xs))
         Decimal(p, _) ->
             val n = read_signed_key(c, w)?
             if within_precision(n, p) then Ok(Int(n)) else corrupt("a decimal key has more digits than its precision")
-        // A `numeric` key keeps no display scale: it reads back at the least scale that holds its
-        // digits, a `decimal(p > 38)` key at the type's scale (§4.6).
+        // A `numeric` key keeps no display scale: alone it reads back at the least scale that holds
+        // its digits, and a row keeps the value's own scale in its copy of the column (§4.2, §4.6). A
+        // `decimal(p > 38)` key reads at the type's scale, which every value of the type has.
         UnboundedNumeric -> Ok(numeric_value(read_numeric_key(c)?))
         WideDecimal(p, s) ->
             val x = read_numeric_key(c)?
