@@ -1,0 +1,709 @@
+module sh.sysl.terndb
+
+import sysl.buf.{Buf, buf}
+import sysl.text.str_builder
+
+// The qualified intervals of `query-tree.md` §2.12: `interval_ym(q, l)`, a signed whole number of
+// months, and `interval_dt(q, l, p)`, a signed whole number of microseconds, a day being exactly
+// 86,400 s. Each value is one integer, `Value.Int`, so the two families order, hash, encode and key as
+// integers do: the row and §12.6 forms are an `int32` and an `int64`, the key is the integer
+// big-endian with its sign bit inverted, and memcmp order on keys is numeric order. A key loses nothing.
+//
+// A qualifier names a run of fields, numbered here 0 `year`, 1 `month`, 2 `day`, 3 `hour`, 4 `minute`,
+// 5 `second`. A value is a multiple of its last field (of 10^(6 − p) µs when that is `second`), and its
+// leading field has at most `l` digits; the range is symmetric, so negation never overflows.
+
+private const YmCap: i128 = 2147483647
+private const DtCap: i128 = 9223372036854775807
+private const UsPerDay: i128 = 86400000000
+
+/** Whether `t` is `interval_ym` or `interval_dt`. */
+private[terndb] is_qualified_interval(t: Type) -> bool = t match
+    IntervalYm(_, _) | IntervalDt(_, _, _) -> true
+    _ -> false
+
+/** Whether `a` and `b` are qualified intervals of one family (§2.12 rule 2). */
+private[terndb] same_interval_family(a: Type, b: Type) -> bool = (a, b) match
+    (IntervalYm(_, _), IntervalYm(_, _)) | (IntervalDt(_, _, _), IntervalDt(_, _, _)) -> true
+    _ -> false
+
+/** The leading field of a qualified interval type. */
+private[terndb] interval_first(t: Type) -> u8 = t match
+    IntervalYm(q, _) -> if q == 1 then 1 else 0
+    IntervalDt(q, _, _) -> q match
+        0 | 4 | 5 | 6 -> 2
+        1 | 7 | 8 -> 3
+        2 | 9 -> 4
+        _ -> 5
+    _ -> 0
+
+/** The last field of a qualified interval type. */
+private[terndb] interval_last(t: Type) -> u8 = t match
+    IntervalYm(q, _) -> if q == 0 then 0 else 1
+    IntervalDt(q, _, _) -> q match
+        0 -> 2
+        1 | 4 -> 3
+        2 | 5 | 7 -> 4
+        _ -> 5
+    _ -> 0
+
+private interval_leading(t: Type) -> u8 = t match
+    IntervalYm(_, l) | IntervalDt(_, l, _) -> l
+    _ -> 9
+
+private interval_fraction(t: Type) -> u8 = t match
+    IntervalDt(q, _, p) -> if dt_ends_in_second(q) then p else 0
+    _ -> 0
+
+/** The qualified interval type of fields `first` to `last` with leading precision `l` and fractional
+ * precision `p` (0 unless the last field is `second`), or `None` where no qualifier spans them.
+ */
+private[terndb] interval_of_fields(first: u8, last: u8, l: u8, p: u8) -> Option[Type]
+    if first > last then return None
+    if last <= 1 then return Some(IntervalYm(if first == last then first else 2, l))
+    if first < 2 then return None
+
+    val q: u8 = (first, last) match
+        (2, 2) -> 0
+        (3, 3) -> 1
+        (4, 4) -> 2
+        (5, 5) -> 3
+        (2, 3) -> 4
+        (2, 4) -> 5
+        (2, 5) -> 6
+        (3, 4) -> 7
+        (3, 5) -> 8
+        _ -> 9
+
+    Some(IntervalDt(q, l, if last == 5 then p else 0))
+
+/** The months or microseconds of one unit of field `f`. */
+private field_unit(f: u8) -> i128 = f match
+    0 -> 12
+    1 -> 1
+    2 -> UsPerDay
+    3 -> 3600000000
+    4 -> 60000000
+    _ -> 1000000
+
+/** How many units of field `f` make one of the field before it: 12 months, 24 hours, 60 minutes or
+ * 60 seconds; 0 for a field that never follows another.
+ */
+private field_limit(f: u8) -> i128 = f match
+    1 -> 12
+    3 -> 24
+    4 | 5 -> 60
+    _ -> 0
+
+/** The number every value of the qualified interval type `t` is a multiple of. */
+private[terndb] interval_step(t: Type) -> i128 =
+    if interval_last(t) == 5 then precision_step(interval_fraction(t)) else field_unit(interval_last(t))
+
+/** The largest magnitude of `t`: its leading field below 10^l, within the `int32` or `int64` it is
+ * held in, a multiple of its step.
+ */
+private[terndb] interval_max(t: Type) -> i128
+    val step = interval_step(t)
+    val cap = t match
+        IntervalYm(_, _) -> YmCap
+        _ -> DtCap
+    val lead = pow10(int(interval_leading(t))) * field_unit(interval_first(t)) - step
+    val top = if lead < cap then lead else cap
+
+    top / step * step
+
+/** `None` where `v` is a value of the qualified interval type `t` (§2.12 rule 1), else what is wrong
+ * with it. Any other type answers `None`.
+ */
+private[terndb] interval_fault(t: Type, v: Value) -> Option[string]
+    if v.is_null() || !is_qualified_interval(t) then return None
+
+    val n = v match
+        Int(x) -> x
+        _ -> return Some("an interval value is an integer")
+
+    if n % interval_step(t) != 0 then return Some(s"a value of ${type_text(t)} is a whole number of its last field")
+    if n > interval_max(t) || n < -interval_max(t) then return Some(s"a value of ${type_text(t)} has more leading digits than its precision")
+
+    None
+
+/** `n` as a value of `t`, already a multiple of its step: `R0001` where the leading field overflows
+ * (SQLSTATE 22015, §2.12 rules 3 and 5).
+ */
+private[terndb] fit_interval(t: Type, n: i128) -> Result[i128, CodecError]
+    if n > interval_max(t) || n < -interval_max(t) then return fail("R0001", s"interval field overflow in ${type_text(t)}")
+
+    Ok(n)
+
+/** `n` truncated toward zero to a multiple of `t`'s step, then fitted (§2.12 rule 3). */
+private truncate_interval(t: Type, n: i128) -> Result[i128, CodecError]
+    val step = interval_step(t)
+
+    fit_interval(t, n / step * step)
+
+/** The qualifier spanning `a`'s and `b`'s, two intervals of one family, with the larger precisions
+ * (§4.2, §4.4 rule 8).
+ */
+private[terndb] interval_span(a: Type, b: Type) -> Type
+    val first = min_u8(interval_first(a), interval_first(b))
+    val last = max_u8(interval_last(a), interval_last(b))
+    val l = max_u8(interval_leading(a), interval_leading(b))
+    val p = max_u8(interval_fraction(a), interval_fraction(b))
+
+    interval_of_fields(first, last, l, p).unwrap()
+
+private min_u8(a: u8, b: u8) -> u8 = if a < b then a else b
+
+private max_u8(a: u8, b: u8) -> u8 = if a > b then a else b
+
+private number_of(v: Value) -> i128 = v match
+    Int(n) -> n
+    UInt(n) -> i128(n)
+    _ -> panic("an interval or exact value was expected")
+
+/** The `interval` (months, days, µs) of `v`, a value of the qualified interval type `t`: `interval_ym`
+ * as (months, 0, 0), `interval_dt` as (0, whole days, the remaining µs), both parts with its sign.
+ */
+private[terndb] as_pg_interval(t: Type, v: Value) -> Value
+    if v.is_null() then return v
+
+    val n = number_of(v)
+
+    t match
+        IntervalYm(_, _) -> Interval(i32(n), 0, 0)
+        _ -> Interval(0, i32(n / UsPerDay), i64(n % UsPerDay))
+
+/** `v`, a vector of a qualified interval, as a vector of `interval` (`to`). */
+private[terndb] pg_interval_vector(v: ColumnVector, to: Type) -> ColumnVector
+    val out = buf[Value]()
+
+    for i in 0..<v.len
+        out.push(as_pg_interval(v.ty.base(), value_at(v, i)))
+
+    vector_of(if v.ty.is_nullable() then nullable(to) else to, out.view())
+
+/** The `Ival` that `n`, a value of `t`, adds as the calendar `add` (§7.12 rule 4) does. */
+private[terndb] interval_ival(t: Type, n: i128) -> Ival = t match
+    IntervalYm(_, _) -> Ival(i32(n), 0, 0)
+    _ -> Ival(0, 0, i64(n))
+
+// -- text forms, §2.12 rule 4 and `sql.md` §2.5 rule 2 -------------------------------------------
+
+/** The text form of `n` under the qualified interval type `t` (§2.12 rule 4): ISO 8601's duration,
+ * which depends on the value alone, not on the qualifier (a value of 25 hours prints `P1DT1H`).
+ */
+private[terndb] qualified_interval_text(t: Type, n: i128) -> string
+    var sb = str_builder()
+    val mag = if n < 0 then -n else n
+
+    if n < 0 then sb.push("-")
+
+    t match
+        IntervalYm(_, _) ->
+            if n == 0 then return "P0M"
+
+            sb.push("P")
+            if mag / 12 != 0 then sb.push(s"${mag / 12}Y")
+            if mag % 12 != 0 then sb.push(s"${mag % 12}M")
+        _ ->
+            if n == 0 then return "PT0S"
+
+            val days = mag / UsPerDay
+            val rest = mag % UsPerDay
+            val hours = rest / 3600000000
+            val minutes = rest / 60000000 % 60
+            val micros = rest % 60000000
+
+            sb.push("P")
+            if days != 0 then sb.push(s"${days}D")
+
+            if rest != 0
+                sb.push("T")
+                if hours != 0 then sb.push(s"${hours}H")
+                if minutes != 0 then sb.push(s"${minutes}M")
+                if micros != 0 then sb.push(s"${micros / 1000000}" + fraction_text(u128(micros % 1000000)) + "S")
+
+    sb.finish()
+end qualified_interval_text
+
+/** The value of `t` that `text` spells in the form `qualified_interval_text` prints, and only that
+ * form (§3.5 rule 4); `None` for any other text or a value outside `t`.
+ */
+private[terndb] parse_qualified_interval(t: Type, text: string) -> Option[Value]
+    val b = text.bytes
+    var i: usize = 0
+    val negative = b.len > 0 && b[0] == u8('-')
+
+    if negative then i = 1
+    if i >= b.len || b[i] != u8('P') then return None
+
+    i += 1
+
+    var total: i128 = 0
+    var timed = false
+
+    while i < b.len
+        if b[i] == u8('T')
+            if timed then return None
+            timed = true
+            i += 1
+            continue
+
+        val start = i
+
+        while i < b.len && is_digit(b[i])
+            i += 1
+
+        if i == start || i - start > 20 then return None
+
+        var n = i128(whole_digits(b[start..<i]))
+        var frac: i128 = 0
+
+        if i < b.len && b[i] == u8('.')
+            val fs = i + 1
+            i = fs
+
+            while i < b.len && is_digit(b[i])
+                i += 1
+
+            if i == fs || i - fs > 6 then return None
+
+            frac = i128(whole_digits(b[fs..<i]))
+
+            for _ in (i - fs)..<6
+                frac *= 10
+
+        if i >= b.len then return None
+
+        val unit = designator_unit(t, b[i], timed)?
+
+        if frac != 0 && b[i] != u8('S') then return None
+        if n > i128(DtCap) then return None
+
+        total += n * unit + frac
+        i += 1
+
+    if total > i128(DtCap) then return None
+
+    val v = Int(if negative then -total else total)
+
+    if interval_fault(t, v) != None then return None
+    if qualified_interval_text(t, number_of(v)) != text then return None
+
+    Some(v)
+end parse_qualified_interval
+
+// The months or µs of one unit of ISO 8601 designator `c`, before (`timed` false) or after the `T`.
+private designator_unit(t: Type, c: u8, timed: bool) -> Option[i128]
+    if is_ym(t)
+        if timed then return None
+        if c == u8('Y') then return Some(12)
+        if c == u8('M') then return Some(1)
+        return None
+
+    if !timed then return if c == u8('D') then Some(UsPerDay) else None
+    if c == u8('H') then return Some(3600000000)
+    if c == u8('M') then return Some(60000000)
+    if c == u8('S') then return Some(1000000)
+    None
+
+private is_ym(t: Type) -> bool = t match
+    IntervalYm(_, _) -> true
+    _ -> false
+
+// The value of decimal digits known to be at most 20 long.
+private whole_digits(b: []const u8) -> u128
+    var n: u128 = 0
+
+    for c in b
+        n = n * 10 + u128(c - u8('0'))
+
+    n
+
+/** The ISO interval string of `n` under `t`, as an SQL constant writes it (`sql.md` §2.5 rule 2):
+ * `-1-2` for `YEAR TO MONTH`, `3 04:05:06.5` for `DAY TO SECOND`.
+ */
+private[terndb] interval_sql_string(t: Type, n: i128) -> string
+    var sb = str_builder()
+    var mag = if n < 0 then -n else n
+    val first = interval_first(t)
+    val last = interval_last(t)
+
+    if n < 0 then sb.push("-")
+
+    val lead = mag / field_unit(first)
+    sb.push(lead.to_string())
+    mag -= lead * field_unit(first)
+
+    var f = first + 1
+
+    while f <= last
+        val k = mag / field_unit(f)
+        mag -= k * field_unit(f)
+        sb.push(if f == 1 then "-" elif f == 3 then " " else ":")
+        sb.push(if f == 1 then k.to_string() else padded_two(k))
+        f += 1
+
+    if last == 5 then sb.push(fraction_text(u128(mag)))
+
+    sb.finish()
+
+private padded_two(k: i128) -> string = if k < 10 then s"0$k" else k.to_string()
+
+/** The value of `t` that the ISO interval string `text` spells (`sql.md` §2.5 rule 2): an optional
+ * sign, then the fields the qualifier names, separated by `-` (year to month), a space (day to hour)
+ * or `:`, the leading one at most `l` digits' worth and each other below its limit (`12` months, `24`
+ * hours, `60` minutes or seconds), and a fraction of up to nine digits on a last `second`, rounded half
+ * away from zero to the precision. `None` for anything else.
+ */
+private[terndb] parse_interval_sql(t: Type, text: string) -> Option[i128]
+    val b = text.bytes
+    var i: usize = 0
+    var negative = false
+
+    if i < b.len && (b[i] == u8('-') || b[i] == u8('+'))
+        negative = b[i] == u8('-')
+        i = 1
+
+    val first = interval_first(t)
+    val last = interval_last(t)
+    var total: i128 = 0
+    var f = first
+
+    while f <= last
+        if f != first
+            val sep = if f == 1 then u8('-') elif f == 3 then u8(' ') else u8(':')
+            if i >= b.len || b[i] != sep then return None
+            i += 1
+
+        val start = i
+
+        while i < b.len && is_digit(b[i])
+            i += 1
+
+        val width = i - start
+
+        if width == 0 then return None
+        if f == first && width > 20 then return None
+        if f != first && width > 2 then return None
+
+        val k = i128(whole_digits(b[start..<i]))
+
+        if f == first && k >= pow10(int(interval_leading(t))) then return None
+        if f != first && k >= field_limit(f) then return None
+
+        total += k * field_unit(f)
+        f += 1
+
+    // A fraction is read in nanoseconds and rounded half away from zero to the precision's step.
+    if last == 5 && i < b.len && b[i] == u8('.')
+        val fs = i + 1
+        i = fs
+
+        while i < b.len && is_digit(b[i])
+            i += 1
+
+        if i == fs || i - fs > 9 then return None
+
+        var nanos = i128(whole_digits(b[fs..<i]))
+
+        for _ in (i - fs)..<9
+            nanos *= 10
+
+        val step = interval_step(t) * 1000
+        total += (nanos + step / 2) / step * interval_step(t)
+
+    if i != b.len then return None
+
+    val n = if negative then -total else total
+
+    if n > interval_max(t) || n < -interval_max(t) then return None
+
+    Some(n)
+end parse_interval_sql
+
+/** `interval year(9) to month`, `interval second(9, 6)`: the SQL spelling of a qualified interval type
+ * (`sql.md` §4), every precision written.
+ */
+private[terndb] interval_sql_type(t: Type) -> string = "interval " + interval_sql_qualifier(t)
+
+/** The qualifier of `interval_sql_type`: `year(9) to month`, `second(9, 6)`. */
+private[terndb] interval_sql_qualifier(t: Type) -> string
+    val first = interval_first(t)
+    val last = interval_last(t)
+    val l = interval_leading(t)
+    val p = interval_fraction(t)
+
+    if first == last
+        return if first == 5 then s"second($l, $p)" else field_name(first) + s"($l)"
+
+    field_name(first) + s"($l) to " + field_name(last) + (if last == 5 then s"($p)" else "")
+
+/** The SQL keyword of field `f`. */
+private[terndb] field_name(f: u8) -> string = f match
+    0 -> "year"
+    1 -> "month"
+    2 -> "day"
+    3 -> "hour"
+    4 -> "minute"
+    _ -> "second"
+
+/** Field `w`'s number, where `w` is the keyword of an interval field. */
+private[terndb] field_of_word(w: string) -> Option[u8] = w match
+    "year" -> Some(0)
+    "month" -> Some(1)
+    "day" -> Some(2)
+    "hour" -> Some(3)
+    "minute" -> Some(4)
+    "second" -> Some(5)
+    else None
+
+// -- casts, §2.12 rule 3 ------------------------------------------------------------------------
+
+private is_exact_integer(t: Type) -> bool = t match
+    Int8 | Int16 | Int32 | Int64 | Int128 | UInt8 | UInt16 | UInt32 | UInt64 -> true
+    _ -> false
+
+/** The scale of an integer type (0) or a `decimal(p ≤ 38, s)`, or `None` for any other type. */
+private exact_scale(t: Type) -> Option[int] = t match
+    Decimal(_, s) -> Some(int(s))
+    _ -> if is_exact_integer(t) then Some(0) else None
+
+private is_single_field(t: Type) -> bool = is_qualified_interval(t) && interval_first(t) == interval_last(t)
+
+/** Whether `Cast` takes `from` to `to` by §2.12 rule 3, beside the text casts: within a family, either
+ * family to and from `interval`, and an integer or `decimal(p ≤ 38)` to and from a single-field qualifier.
+ */
+private[terndb] interval_castable(from: Type, to: Type) -> bool
+    if same_interval_family(from, to) then return true
+    if is_qualified_interval(from) && to == Interval then return true
+    if from == Interval && is_qualified_interval(to) then return true
+
+    (exact_scale(from).is_some() && is_single_field(to)) || (is_single_field(from) && exact_scale(to).is_some())
+
+/** The §2.12 rule 3 cast of `v` from `from` to `to`, or `None` where the pair is not one of them. */
+private[terndb] interval_cast(v: Value, from: Type, to: Type) -> Option[Result[Value, CodecError]]
+    if same_interval_family(from, to) then return Some(truncate_interval(to, number_of(v)).map(n -> Int(n)))
+    if is_qualified_interval(from) && to == Interval then return Some(Ok(as_pg_interval(from, v)))
+
+    if from == Interval && is_qualified_interval(to)
+        val (months, days, micros) = v match
+            Interval(m, d, u) -> (m, d, u)
+            _ -> panic("interval_cast: an interval was expected")
+
+        if is_ym(to)
+            if days != 0 || micros != 0 then return Some(fail("R0006", "an interval with days or time is not a year-month interval"))
+            return Some(truncate_interval(to, i128(months)).map(n -> Int(n)))
+
+        if months != 0 then return Some(fail("R0006", "an interval with months is not a day-time interval"))
+        return Some(truncate_interval(to, i128(days) * UsPerDay + i128(micros)).map(n -> Int(n)))
+
+    // An exact number counts the single field's units; a decimal's fraction truncates toward zero.
+    exact_scale(from) match
+        Some(s) ->
+            if !is_single_field(to) then return None
+            val n = i512(number_of(v)) * i512(field_unit(interval_first(to))) / pow10_512(s)
+            if n > i512(DtCap) || n < -i512(DtCap) then return Some(fail("R0001", s"interval field overflow in ${type_text(to)}"))
+            return Some(truncate_interval(to, i128.wrap(n)).map(x -> Int(x)))
+        None -> ()
+
+    exact_scale(to) match
+        Some(s) ->
+            if !is_single_field(from) then return None
+            val q = i512(number_of(v)) * pow10_512(s) / i512(field_unit(interval_first(from)))
+            val (lo, hi) = exact_limits(to)
+            if q < lo || q > hi then return Some(fail("R0001", s"the interval is out of the range of ${type_text(to)}"))
+            Some(Ok(if is_unsigned_type(to) then UInt(u64.wrap(q)) else Int(i128.wrap(q))))
+        None -> None
+end interval_cast
+
+private is_unsigned_type(t: Type) -> bool = t match
+    UInt8 | UInt16 | UInt32 | UInt64 -> true
+    _ -> false
+
+// The least and greatest unscaled value of an integer type or a `decimal(p, s)`.
+private exact_limits(t: Type) -> (i512, i512) = t match
+    Decimal(p, _) -> (-pow10_512(int(p)) + 1, pow10_512(int(p)) - 1)
+    _ ->
+        val (lo, hi) = int_range(t)
+        (i512(lo), i512(hi))
+
+private pow10_512(k: int) -> i512
+    var p: i512 = 1
+
+    for _ in 0..<k
+        p *= 10
+
+    p
+
+// -- arithmetic, §4.4 rules 8 and 9 -------------------------------------------------------------
+
+private is_stamp_or_time(t: Type) -> bool = datetime_family(t) match
+    Timestamp | TimestampTz | Time -> true
+    _ -> false
+
+/** Whether `add`/`sub`/`mul`/`div` of operand types `x` and `y` is a qualified interval operation: an
+ * operand is a qualified interval, or both are timestamps, `timestamptz`s or times (their difference).
+ */
+private[terndb] is_interval_arith(x: Type, y: Type) -> bool =
+    is_qualified_interval(x) || is_qualified_interval(y) || (is_stamp_or_time(x) && is_stamp_or_time(y))
+
+private is_factor(t: Type) -> bool = exact_scale(t).is_some() || t == Float32 || t == Float64
+
+/** The result type of `f` over the non-null operand types `x` and `y` where `is_interval_arith` holds
+ * (§4.4 rules 8 and 9, §2.11 rule 7), or `Err` with what is wrong (`Q3002`).
+ */
+private[terndb] interval_arith_type(f: string, x: Type, y: Type) -> Result[Type, string]
+    val xq = is_qualified_interval(x)
+    val yq = is_qualified_interval(y)
+    val additive = f == "add" || f == "sub"
+
+    if xq && yq
+        if !additive then return Err(s"'$f' does not take two intervals")
+        if !same_interval_family(x, y) then return Err("a year-month interval and a day-time interval never meet")
+        return Ok(interval_span(x, y))
+
+    if xq && (f == "mul" || f == "div") && is_factor(y) then return Ok(x)
+    if yq && f == "mul" && is_factor(x) then return Ok(y)
+
+    // A datetime and an interval: `add` either way round, `sub` with the datetime first.
+    val (d, iv) = if yq then (x, y) else (y, x)
+
+    if (xq || yq) && (f == "add" || (f == "sub" && yq))
+        val ym = iv match
+            IntervalYm(_, _) -> true
+            _ -> false
+        val p = interval_fraction(iv)
+        val ip: u8 = if ym then 0 else (if interval_last(iv) == 5 then p else 0)
+
+        return datetime_family(d) match
+            Date -> Ok(if ym then Date else Timestamp)
+            Timestamp | TimestampTz -> Ok(with_precision(datetime_family(d), max_u8(datetime_precision(d).unwrap(), ip)))
+            Time | TimeTz(_) ->
+                if ym then return Err("a time takes only a day-time interval")
+                Ok(with_precision(datetime_family(d), max_u8(datetime_precision(d).unwrap(), ip)))
+            _ -> Err(s"'$f' takes a datetime and an interval")
+
+    if xq || yq then return Err(s"no overload of '$f' takes these operands")
+
+    // Two datetimes: their difference.
+    if f != "sub" || datetime_family(x) != datetime_family(y) then return Err(s"'$f' does not take two datetimes")
+
+    datetime_family(x) match
+        Time -> Ok(IntervalDt(8, 9, 6))
+        _ -> Ok(IntervalDt(6, 9, 6))
+
+/** `f` over two vectors where `is_interval_arith` holds, as `result` (`interval_arith_type`). */
+private[terndb] interval_arith(f: string, a: ColumnVector, b: ColumnVector, result: Type) -> Result[ColumnVector, CodecError]
+    val xt = a.ty.base()
+    val yt = b.ty.base()
+    val rt = result.base()
+    val out = buf[Value]()
+
+    for i in 0..<a.len
+        if !a.is_valid(i) || !b.is_valid(i)
+            out.push(Null)
+            continue
+
+        out.push(interval_op(f, xt, value_at(a, i), yt, value_at(b, i), rt)?)
+
+    val v = vector_of(nullable(rt), out.view())
+
+    Ok(ColumnVector(result, a.len, v.validity, v.lanes))
+
+private interval_op(f: string, xt: Type, x: Value, yt: Type, y: Value, rt: Type) -> Result[Value, CodecError]
+    val xq = is_qualified_interval(xt)
+    val yq = is_qualified_interval(yt)
+
+    if xq && yq
+        val n = if f == "add" then number_of(x) + number_of(y) else number_of(x) - number_of(y)
+        return Ok(Int(fit_interval(rt, n)?))
+
+    if xq && (f == "mul" || f == "div") then return Ok(Int(scale_interval(f == "div", number_of(x), yt, y, rt)?))
+    if yq && f == "mul" then return Ok(Int(scale_interval(false, number_of(y), xt, x, rt)?))
+    if yq then return shift_datetime(xt, number_of(x), yt, if f == "sub" then -number_of(y) else number_of(y))
+    if xq then return shift_datetime(yt, number_of(y), xt, number_of(x))
+
+    datetime_difference(xt, number_of(x), number_of(y), rt)
+
+/** `n`, a value of an interval type, times (or, `div`, divided by) `y` of type `yt`, rounded half away
+ * from zero to `rt`'s step (§2.12 rule 5). Division by zero is `R0002`; a NaN, an infinity or a result
+ * past `rt` is `R0001`.
+ */
+private scale_interval(div: bool, n: i128, yt: Type, y: Value, rt: Type) -> Result[i128, CodecError]
+    val step = interval_step(rt)
+
+    exact_scale(yt) match
+        Some(s) ->
+            val u = i512(number_of(y))
+
+            if div && u == 0 then return fail("R0002", "division of an interval by zero")
+
+            val num = if div then i512(n) * pow10_512(s) else i512(n) * u
+            val den = (if div then u else pow10_512(s)) * i512(step)
+            val q = round_half_away(num, den)
+
+            if q > i512(DtCap) || q < -i512(DtCap) then return fail("R0001", s"interval field overflow in ${type_text(rt)}")
+
+            fit_interval(rt, i128.wrap(q) * step)
+        None ->
+            val k = y match
+                Float(r) -> r
+                _ -> panic("scale_interval: a float was expected")
+
+            if div && k == 0.0 then return fail("R0002", "division of an interval by zero")
+
+            val r = (if div then real(n) / k else real(n) * k) / real(step)
+
+            if r.is_nan() || !r.is_finite() || r > 1.0e19 || r < -1.0e19 then
+                return fail("R0001", s"interval field overflow in ${type_text(rt)}")
+
+            fit_interval(rt, i128(r.round()) * step)
+
+// `num / den` rounded half away from zero, `den ≠ 0`.
+private round_half_away(num: i512, den: i512) -> i512
+    val q = num / den
+    val rem = num % den
+    val twice = if rem < 0 then -2 * rem else 2 * rem
+    val mag = if den < 0 then -den else den
+
+    if twice >= mag then (if (num < 0) != (den < 0) then q - 1 else q + 1) else q
+
+// `a` modulo `m > 0`, never negative.
+private modulo(a: i128, m: i128) -> i128 = if a % m < 0 then a % m + m else a % m
+
+/** `d`, a value of the datetime type `dt`, plus `n` of the qualified interval type `it` (§4.4 rule 9):
+ * a `date` and months stay a `date`, the day clamped to the month's end; a `date` and µs give its
+ * midnight's `timestamp`; a timestamp adds months as the calendar does, in UTC for a `timestamptz`, or
+ * exact µs; a time wraps modulo 24 hours. An infinity is itself; a finite result past the type's range
+ * is `R0001` (§2.11 rule 9).
+ */
+private shift_datetime(dt: Type, d: i128, it: Type, n: i128) -> Result[Value, CodecError]
+    datetime_family(dt) match
+        Date -> it match
+            IntervalYm(_, _) ->
+                if is_infinite_date(d) then return Ok(Int(d))
+
+                val (y, m, day) = civil_date(i64(d))
+                val months = y * 12 + (m - 1) + i64(n)
+                val y2 = if months < 0 && months % 12 != 0 then months / 12 - 1 else months / 12
+                val m2 = months - y2 * 12 + 1
+                val last = month_days(y2, m2)
+                val r = i128(civil_days(y2, m2, if day > last then last else day))
+
+                if r <= i128(DateNegInfinity) || r >= i128(DateInfinity) then return fail("R0001", "the date is out of range")
+
+                Ok(Int(r))
+            _ -> Ok(Int(i128(add_interval(date_micros(i32(d))?, interval_ival(it, n))?)))
+        Timestamp | TimestampTz -> Ok(Int(i128(add_interval(i64(d), interval_ival(it, n))?)))
+        Time -> Ok(Int(modulo(d + n, UsPerDay)))
+        _ -> Ok(Int(timetz_number(modulo(timetz_micros(d) + n, UsPerDay), timetz_offset(d))))
+
+/** `x − y` of two values of one timestamp, `timestamptz` or time family, as `rt` (§2.11 rule 7). A
+ * difference with an infinite timestamp, or past `rt`, is `R0001`.
+ */
+private datetime_difference(t: Type, x: i128, y: i128, rt: Type) -> Result[Value, CodecError]
+    if datetime_family(t) != Time && (is_infinite_stamp(x) || is_infinite_stamp(y)) then
+        return fail("R0001", "a difference with an infinite timestamp")
+
+    Ok(Int(fit_interval(rt, x - y)?))
