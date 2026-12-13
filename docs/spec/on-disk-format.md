@@ -619,7 +619,7 @@ Keys MUST compare correctly with `memcmp`, so that prefix compression, `head` an
 | `text`, `bytes` | the bytes with each 0x00 escaped as 0x00 0xFF, then the terminator 0x00 0x00 |
 | `varchar(n)`, `varbinary(n)`, `binary(n)` | as `text` and `bytes` |
 | `char(n)` | the value **padded** to `n` code points, as `text`: padded values of one length order by code points exactly as PAD SPACE compares them (`query-tree.md` §2.8 rule 4) |
-| `numeric`, `decimal` 39 ≤ p ≤ 1000, `decfloat` | a class byte: 0x00 −∞, 0x01 negative, 0x02 zero, 0x03 positive, 0x04 +∞, 0x05 NaN. A non-zero finite value, normalised to digits `d₁d₂…dₖ` (`d₁ ≠ 0`, no trailing zero) and exponent `E` with value `0.d₁…dₖ × 10^E`, follows with `E` as a big-endian `i32` with the sign bit inverted, then the digits in pairs, each pair `10a + b` (the last padded with 0) written as the byte `pair + 1`, then 0x00; for a negative value every byte after the class byte is inverted. Equal values of different scales or cohorts encode alike |
+| `numeric`, `decimal` 39 ≤ p ≤ 1000, `decfloat` | a class byte: 0x00 −∞, 0x01 negative, 0x02 zero, 0x03 positive, 0x04 +∞, 0x05 NaN. A non-zero finite value, normalised to digits `d₁d₂…dₖ` (`d₁ ≠ 0`, no trailing zero) and exponent `E` with value `0.d₁…dₖ × 10^E`, follows with `E` as a big-endian `i32` with the sign bit inverted, then the digits in pairs, each pair `10a + b` (the last padded with 0) written as the byte `pair + 1`, then 0x00; for a negative value every byte after the class byte is inverted. Equal values of different scales or cohorts encode alike, so a key holds no display scale: a `numeric` key reads back at the least scale that holds its digits, a `decimal` key at its type's scale |
 | `timetz` | the UTC time (µs minus offset × 10⁶) as a big-endian `i64`, then the offset as a big-endian `i32`, each with the sign bit inverted |
 | `inet`, `cidr` | the family byte, the address with the bits past the prefix zeroed (4 or 16 bytes), the prefix length, the whole address |
 | `macaddr`, `macaddr8` | the octets |
@@ -638,15 +638,17 @@ Keys MUST compare correctly with `memcmp`, so that prefix compression, `head` an
 4. A character string component compares by binary UTF-8 under `ucs_basic`, the default. A component under
    another collation (`query-tree.md` §2.21) stores its Unicode Collation Algorithm sort key (for `char(n)`, of
    the padded value) in the `text` encoding above and sets `key_spec` flag bit 2; the collation's name is in the
-   index's catalog row, and the sort key is computed by TernDB's own UCA implementation of the Unicode version
-   the format pins, so a key never changes under a host library upgrade. This format pins **Unicode 18.0.0**
+   index's catalog row, and the sort key is computed by the pure-sysl UCA implementation TernDB links (the `unicode` package,
+   github.com/sysl-lang/unicode, whose tables are generated from the versions below), so a key never changes under
+   a host library upgrade. This format pins **Unicode 18.0.0**
    (the Unicode Character Database used for normalization), the **UCA / DUCET 18.0.0** root table (UTS #10
    revision 55, `allkeys.txt` of `https://www.unicode.org/Public/18.0.0/uca/`) and **CLDR 49** (released
    2026-10-22, the CLDR release for Unicode 18, whose root collation orders every character as DUCET 18.0.0
    does) for the root order and the locale tailorings. Changing any of the three is a format change: every
    collated index is rebuilt.
    Relation values (`bag`, `list`, so multisets), `json`, `xml`, structured types, and unions other than enums
-   MUST NOT be key components; a record is one only when every field could be. A bad component is refused
+   MUST NOT be key components; a record is one only when every field could be, and an array only when its
+   element could be. A bad component is refused
    when the index is defined (`Q6005`).
 5. A key component that is an expression (`ddl.md` §2.5) is encoded by its result type, as a column of that type
    would be.

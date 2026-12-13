@@ -258,7 +258,10 @@ Every constraint has a name unique in the table's namespace, and is one of:
    client generator can emit one named class per catalog type. A column declared with the structure written out
    has no type name, even if a named type with that structure exists.
 4. A named type MAY contain references to other named types, but not to itself, directly or through others
-   (`Q6005`).
+   (`Q6005`). A value of a structured type holds the attributes of its supertypes, its own and its
+   subtypes' (rule 11), so an attribute, created with a subtype or appended, MUST NOT hold at any depth a
+   value of a type whose values hold that attribute: the type it belongs to, a supertype or a subtype of
+   it (`Q6005`).
 5. **Changing a named type** (`AlterType`, §3.2) changes every column declared with it. The permitted changes are
    the lossless ones of §5.3 rule 3 — append variants to a union, append nullable fields (or fields with a constant
    fill) to a record, rename a tag or field — and they run as a metadata-only retype (§8.5) of every such column, in
@@ -398,8 +401,12 @@ index component or a partial-index predicate.
 2. It MUST NOT contain `Param`, `Relation`, `Scalar`, `Exists`, `In` over a relation, `Action`, an aggregate or a
    window call (`Q6006`). Literals and named type references are allowed.
 3. **Deterministic** means calling only functions that the function catalog does not mark volatile; in [QT] §7.12,
-   `statement_timestamp` and `next_value` are the volatile ones. Checks, generated columns and index components
-   MUST be deterministic (`Q6006`).
+   `statement_timestamp`, the statement-time functions of [QT] §2.11 rule 7 and `next_value` are the volatile ones,
+   and so is `at_zone` of a `timetz`, which takes the zone's offset at the statement's timestamp ([QT] §2.11 rule 4;
+   `at_zone` of a `timestamptz` and `from_zone` are deterministic). Volatility is decided on the typed expression,
+   so a call whose volatility depends on its argument's type is judged by that type. Checks, generated columns,
+   index components and index predicates MUST be deterministic (`Q6006`); a default whose expression is volatile
+   is evaluated per row (§8.2).
 4. It is stored in the canonical encoding ([QT] §12) of the expression, with `row` as its binder, and reported in
    `catalog.*` in the text form ([QT] §15).
 5. A stored `next_value` names its sequence by two text `Literal`s, so that the dependency can be recorded
@@ -1223,8 +1230,9 @@ its old type and at its new one (`Q6022`, nothing recorded), whether the retype 
    encodings of [DISK] §4.6:
    - **Metadata-only even when indexed** (the key encoding is unchanged): `varchar(n)` to a longer `varchar` or
      `text`; `varbinary(n)` to a longer one or `bytes`; `varbit(n)` to a longer one; a larger precision of
-     `time`, `timestamp`, `timestamptz` or `timetz`; an interval qualifier widening within a family; a larger or
-     no array bound; `cidr → inet`; a domain to its base; and a type to a distinct type over it, or back (the
+     `time`, `timestamp`, `timestamptz` or `timetz`; a `decimal(p > 38)` to a wider one or to `numeric` (the key
+     is the value's, whatever its scale); an interval qualifier widening within a family; a larger or no array
+     bound; `cidr → inet`; a domain to its base; and a type to a distinct type over it, or back (the
      encodings are one).
    - **Metadata-only only when not indexed** (lossless, but the key changes): `char(n)` to a longer `char`, to
      `varchar` or to `text` (the key pads to the length); an integer or `decimal(p ≤ 38)` to `numeric` or a

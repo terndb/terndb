@@ -457,7 +457,7 @@ client that happens to share the address space.*
 8. **Types**: `terndb_type_kind` is the [QT] §12.3 kind of the type with any nullable wrapper removed (never 20,
    never 32–63, [QT] §12.3's closing rule); `terndb_type_nullable` says whether the wrapper was there.
    `terndb_type_member_count`, `terndb_type_member_name`, `terndb_type_member_type` walk a record's fields or a
-   union's variants; `terndb_type_element` is a `bag` or `list` element; `terndb_type_decimal` gives `p` and `s`;
+   union's variants; `terndb_type_element` is a `bag`, `list` or array element; `terndb_type_decimal` gives `p` and `s`;
    `terndb_type_bytes` gives the type's [QT] §12.3 encoding. A type reached from a batch is anchored by the batch;
    one reached from a result or statement by that handle.
 9. A library MUST NOT return a type kind that the tree version of the statement's envelope does not define.
