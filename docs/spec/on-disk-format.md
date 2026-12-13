@@ -640,7 +640,12 @@ Keys MUST compare correctly with `memcmp`, so that prefix compression, `head` an
    the padded value) in the `text` encoding above, then the string itself (padded for `char(n)`) as the type's
    encoding above, and sets `key_spec` flag bit 2. Keys so order by the collation and, where it weighs two
    strings alike, by code point, which is the collation's deterministic order (`query-tree.md` §2.21 rule 4),
-   and the string reads back from the key; a key whose sort key is not its string's is `data_corrupted`. The
+   and the string reads back from the key; a key whose sort key is not its string's is `data_corrupted`. Under
+   a nondeterministic collation (`query-tree.md` §2.21 rule 7) the key is laid out alike, and the string is
+   payload: order and uniqueness compare the sort key alone. A secondary index meets this by comparing its
+   entries as values under the collation (`ix_cmp`), which reads the sort key's order and ignores the string
+   where the keys tie, so no component boundary is needed in the stored bytes; the primary key, whose B+tree
+   compares whole key bytes, does not yet take a nondeterministic component's equality. The
    same holds of each character string inside an array component. The collation is the key column's
    declared one for a primary key, and the index key's own, else its column's, for an index (`ddl.md`
    §2.3 rule 4); the collation's name is in the catalog, and the sort key is computed by the pure-sysl UCA implementation TernDB links (the `unicode` package,

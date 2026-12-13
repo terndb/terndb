@@ -482,6 +482,21 @@ These settle what §2 leaves to the catalog; each is checked when the statement 
     A refused action leaves the catalog unchanged and the statement's other actions unapplied. A column that is
     `filling` takes `drop_column`, `rename_column` and `set_default` as a `ready` one does.
 
+### 2.14 Collations
+
+1. `CreateCollation` defines collation `name` over `locale`, a name of [QT] §2.21 rule 3 other than `ucs_basic`
+   (`Q3021`), read as a tag and never as another created collation's name, and `deterministic`. Collation names
+   are one namespace for the database, not in a schema; `name` taken by another created collation, or `ucs_basic`
+   or `unicode` in any case, is `Q6002` unless `if_not_exists`, which then changes nothing. Any role may create
+   one, and owns it.
+2. A name in a tree — a call's collation argument, a `SortKey`, a column or index key — resolves against the
+   created collations first, then as a name of [QT] §2.21 rule 3 (`Q3021` where neither matches). A created
+   collation with `deterministic` true behaves exactly as its locale does; one with `deterministic` false is
+   nondeterministic ([QT] §2.21 rule 7).
+3. `DropCollation` removes it; an unknown name is `Q6003` unless `if_exists`. Its owner or a superuser drops it
+   (`Q6015`). A collation a column or an index key declares is not dropped (`Q6007`).
+4. `catalog.collations` (§4.2) lists them.
+
 ## 3. DDL statement trees
 
 ### 3.1 Common rules
@@ -541,7 +556,9 @@ These settle what §2 leaves to the catalog; each is checked when the statement 
 | 51 | `Revoke` | `privileges: [Privilege], object: ObjectRef, grantee: str` |
 | 52 | `AwaitJobs` | `txid: uvar` |
 | 53 | `CancelJob` | `job: uvar` |
-| 54–63 | reserved | |
+| 54 | `CreateCollation` | `name: str, locale: str, deterministic: bool, if_not_exists: bool` |
+| 55 | `DropCollation` | `name: str, if_exists: bool` |
+| 56–63 | reserved | |
 
 1. `CreateIndex.name` is in the namespace of `def.table`. A `CreateTable` creates the table with every constraint
    validated (the table is empty) and every index ready.
@@ -848,6 +865,8 @@ uint32}?`. The current value is not reported, since it is not transactional.
 {}>`, `grantee: text`, `privilege: text`, `grantable: bool`.
 
 **`catalog.depends`** — `oid`, `ref_oid` (§2.11).
+
+**`catalog.collations`** — `oid`, `name`, `owner` (a role name), `locale`, `deterministic: bool` (§2.14).
 
 **`catalog.jobs`** — `job: uint64`, `txid: uint64` (the transaction whose DDL started it), `kind: text` (one of
 `build_index`, `validate_constraint`, `fill_column`, `convert_column`, `rebuild_table`), `object_oid`, `table_oid`,
