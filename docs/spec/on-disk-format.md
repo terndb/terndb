@@ -665,8 +665,21 @@ Keys MUST compare correctly with `memcmp`, so that prefix compression, `head` an
    the padded value) in the `text` encoding above, then the string itself (padded for `char(n)`) as the type's
    encoding above, and sets `key_spec` flag bit 2. Keys so order by the collation and, where it weighs two
    strings alike, by code point, which is the collation's deterministic order (`query-tree.md` §2.21 rule 4),
-   and the string reads back from the key; a key whose sort key is not its string's is `data_corrupted`. The
-   same holds of each character string inside an array component. The collation is the key column's
+   and the string reads back from the key; a key whose sort key is not its string's is `data_corrupted`. Under
+   a nondeterministic collation (`query-tree.md` §2.21 rule 7) the key is laid out alike, and the string is
+   payload: order and uniqueness compare the sort key alone. A secondary index meets this by comparing its
+   entries as values under the collation (`ix_cmp`), which reads the sort key's order and ignores the string
+   where the keys tie, so no component boundary is needed in the stored bytes. The primary key's B+tree
+   orders whole key bytes, which keep every equal key adjacent: two keys equal under the collation share
+   their **equality prefix** — the components before the first nondeterministic one, then that
+   component's escaped and terminated sort key — so a new key is unique when no row in the range of
+   keys beginning with that prefix has an equal key. Where the nondeterministic component is a lone or
+   last character string, every key in the range is equal and the range alone decides; otherwise each
+   key in it is compared by its **equality key** (the key with each such string encoded as its sort key
+   alone). The insert checks only that range, so the cost is one extra seek, and an equality or ordering
+   under the component's own collation narrows a scan by the same prefix, as an index key's would. The
+   same holds of each character string inside an array component, whose rows are compared by equality
+   key over the range of the components before it. The collation is the key column's
    declared one for a primary key, and the index key's own, else its column's, for an index (`ddl.md`
    §2.3 rule 4); the collation's name is in the catalog, and the sort key is computed by the pure-sysl UCA implementation TernDB links (the `unicode` package,
    github.com/sysl-lang/unicode, whose tables are generated from the versions below), so a key never changes under
