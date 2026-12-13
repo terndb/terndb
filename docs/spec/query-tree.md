@@ -898,10 +898,24 @@ Statement = Query | Insert | Update | Delete | Explain | DDL statement (ddl.md �
    every `Explain` is `bag` of the one record
    `{tree: text, digest: bytes, plan: list<{id: int32, parent: int32?, depth: int32, op: text,
    detail: text, est_rows: float64?, est_cost: float64?, confidence: text?, actual: {rows: int64,
-   batches: int64, loops: int64, time_us: int64?, q_error: float64, counters: list<{name: text, est:
-   float64, actual: int64}>}?}>, notes: list<text>}`: `tree` is `statement` in the §15 text form,
+   batches: int64, loops: int64, time_us: int64?, q_error: float64?, counters: list<{name: text, est:
+   float64?, actual: int64}>}?}>, notes: list<text>}`: `tree` is `statement` in the §15 text form,
    `digest` its shape digest (§10.2), `plan` its operators in pre-order. A server MAY leave the
    estimates and `actual` null where it has none.
+7. `actual` is what an `Explain` with `analyze` measured of the operator over the whole execution:
+   `rows` and `batches` it handed up (for the root of a DML statement, the rows it wrote and the batches
+   of its `returning` result), and `loops`, the times it was opened — once per plan of it, so the
+   operators of a correlated input planned per outer row are opened once per such row, and an operator
+   never pulled has 0. `q_error` is null where `est_rows` is. `counters` lists each engine counter the
+   operator's cost predicted or that grew while the operator itself ran, the latter attributed
+   *exclusively*: the growth while the operator ran less the growth while the operators it pulled ran,
+   so the figures of every operator sum to the statement's. `est` is null where nothing predicted the
+   counter. The counters are `pairs`, `built`, `probed` and `compared` (the joins'), `slots_read`,
+   `entries_read`, `rows_fetched`, `copied`, `images`, `stored_rows` (the `StoredRow`s a read built),
+   `values`, `columns` and `skipped` (the store's reads'). An operator that only reshapes its input's
+   batches one for one (`Flatten`) has its input's `rows`, `batches` and `loops` and no counters; an
+   operator of a view's stored query has a null `actual`, its work counted to the `ViewScan`; and a
+   subquery expression's operators, which the plan does not list, count to the operator evaluating it.
 
 ## 6. Relational nodes
 
@@ -1932,9 +1946,10 @@ a line break and has no trailing blanks:
    `rows=n` (`est_rows` rounded half away from zero, digits grouped by threes with commas: `9,980`),
    `cost=c` (`est_cost` in thousands with at most three significant figures — two decimals under 1, one
    under 100, none above — suffixed `k`, and `M`, `G`, `T` past each thousand: `0.31k`, `41.2k`, `1.5M`);
-   then, from `actual`, `actual=n` (its `rows`, grouped), `q=x` (`q_error` to two decimals) and `time=nus`
-   (`time_us`, grouped). Under `VERBOSE` these are followed by `confidence=c` and `counters=[name=est/actual,
-   …]` (each counter's estimate as a row count, its actual grouped). The figures of every line that has any
+   then, from `actual`, `actual=n` (its `rows`, grouped), `batches=n` and `loops=n` (grouped), `q=x`
+   (`q_error` to two decimals) and `time=nus` (`time_us`, grouped). Under `VERBOSE` these are followed by
+   `confidence=c` and `counters=[name=est/actual, …]` (each counter's estimate as a row count, its actual
+   grouped; `name=actual` alone when its estimate is null). The figures of every line that has any
    start in one column: two spaces past the widest such line's operator and detail, measured in terminal
    columns. A line without figures ends at its detail.
 4. A plain `EXPLAIN` renders the plan lines, then one `note: text` line per note. Under `VERBOSE` a line

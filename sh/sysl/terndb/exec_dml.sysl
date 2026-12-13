@@ -62,7 +62,7 @@ private plan_statement(env: Envelope, typing: Typing, s: &Store, t: &Txn, ctx: C
 
         var u = no_uses()
         u.add_rel(r, true)
-        var p = Planner(plan.typing.nodes, 0, ctx, buf[MemTable](), buf[Binder](), buf[CteFrame](), Some(u.db(s, t)), None)
+        var p = Planner(plan.typing.nodes, 0, ctx, buf[MemTable](), buf[Binder](), buf[CteFrame](), Some(u.db(s, t)), None, true)
         Ok(QueryPlan(flat_input(p.rel(r)), plan.typing.result, plan.env.statement != env.statement))
     Insert(table, _, _, _, source, on_conflict, returning) -> Ok(InsertPlan(plan_insert(s, t, ctx, typing, table, source, on_conflict, returning)?))
     Update(table, binder, old, from, filter, set, returning) ->
@@ -121,17 +121,28 @@ private dml_items_text(items: Buf[Item], xs: Buf[TExpr]) -> Buf[string]
 /** `Explain` of `inner`, the statement of envelope `env`, run in `t` (`docs/design/optimizer.md`
  * §13): its tree, shape digest and plan, as the one row of the result. With `analyze` the statement
  * runs as well: its rows are discarded and its writes take effect in `t`; a statement that must wait
- * for a row lock waits as itself. The node of a runtime error counts from `inner`'s root.
+ * for a row lock waits as itself, and its operators are measured (`exec_actuals.sysl`), what each did
+ * reported as its plan row's `actual`. The node of a runtime error counts from `inner`'s root.
  */
 private run_explain(env: Envelope, inner: Statement, analyze: bool, s: &Store, t: &Txn, ctx: Ctx) -> Result[Executed, CodecError]
+    val saved = ctx.work.ops
+    ctx.work.ops = if analyze then Some(op_stats(Some(s))) else None
+    val r = explain_in(env, inner, analyze, s, t, ctx)
+    ctx.work.ops = saved
+    r
+
+private explain_in(env: Envelope, inner: Statement, analyze: bool, s: &Store, t: &Txn, ctx: Ctx) -> Result[Executed, CodecError]
     val typing = type_envelope(env, s.catalog)?
     val p = plan_statement(env, typing, s, t, ctx)?
-    val step = explain_planned(inner, p)
+    var root: Option[&OpActual] = None
 
     if analyze
-        run_planned(inner, p, typing, s, t)? match
-            Blocked(h) -> return Ok(Blocked(h))
-            Ran(_, _, _) -> ()
+        root = analyzed(inner, p, typing, s, t, ctx.work)? match
+            Ok(a) -> a
+            Err(h) -> return Ok(Blocked(h))
+
+    val planned = explain_planned(inner, p)
+    val step = if root.is_some() then PlanStep(planned.op, planned.detail, planned.inputs, root) else planned
 
     val digest = shape_digest(env)?
     val octets = buf[u8]()
@@ -141,6 +152,43 @@ private run_explain(env: Envelope, inner: Statement, analyze: bool, s: &Store, t
 
     val row = rec([Text(statement_text(inner)), Bytes(octets), Relation(plan_rows(step)), Relation(buf[Value]())])
     ran(Some(explain_type()), batches_of(vector_of(explain_row_type(), [row])))
+
+/** Plan `p` of statement `st` run in `t` with its operators measured into `work`'s `OpStats`: the
+ * figures of a DML statement's root, or none for a query, or `Err` with the holder of the row lock the
+ * statement must wait for. The root is node `FirstNode`: it is opened once, its `rows` are the rows
+ * the statement wrote, its `batches` those of its `returning` result, and every counter's growth while
+ * it ran is its own but for what its measured operators did.
+ */
+private analyzed(st: Statement, p: Planned, typing: Typing, s: &Store, t: &Txn, work: &Work) -> Result[Result[Option[&OpActual], u64], CodecError]
+    val stats = work.ops.unwrap()
+
+    val root: Option[&OpActual] = p match
+        QueryPlan(_, _, _) -> None
+        _ -> Some(stats.of(FirstNode))
+
+    stats.current = root
+    val before = counters_now(work, stats.store)
+    val o = run_planned(st, p, typing, s, t)
+    stats.current = None
+
+    root match
+        Some(a) ->
+            a.loops = 1
+
+            for i in 0..<CounterCount
+                a.incl[i] += counter_now(work, stats.store, i) - before[i]
+        None -> ()
+
+    o? match
+        Blocked(h) -> Ok(Err(h))
+        Ran(n, _, bs) ->
+            root match
+                Some(a) ->
+                    a.rows = n
+                    a.batches = u64(bs.len())
+                None -> ()
+
+            Ok(Ok(root))
 
 /** A statement that ran and returned `rows` as its result of type `result`, or nothing. */
 private ran(result: Option[Type], rows: Buf[ColumnVector]) -> Result[Executed, CodecError]
@@ -283,7 +331,7 @@ private eval_defs(s: &Store, ctx: Ctx, rows: ColumnVector, exprs: Buf[Expr]) -> 
 
     val env = envelope([ParamDecl(None, bag(rows.ty))], Query(Project(ParamScan("row", 0), "d", items)))
     val typing = type_envelope(env, s.catalog)?
-    val plan = plan_query(env, typing, Ctx(items_of([rel(values_of(rows).view())]), ctx.now, as_definer(ctx.draws), ctx.work), buf[MemTable]())
+    val plan = plan_query(env, typing, Ctx(items_of([rel(values_of(rows).view())]), ctx.now, as_definer(ctx.draws), ctx.work), buf[MemTable](), false)
     val r = drain_rows(plan.op, plan.elem)?
 
     for j in 0..<exprs.len()
@@ -876,7 +924,7 @@ private plan_insert(s: &Store, t: &Txn, ctx: Ctx, typing: Typing, table: QualNam
 
     // The planner takes the types in the checker's order: the source, the conflict action's `set`
     // and `where`, then `returning`.
-    var p = Planner(typing.nodes, 0, ctx, buf[MemTable](), buf[Binder](), buf[CteFrame](), Some(u.db(s, t)), None)
+    var p = Planner(typing.nodes, 0, ctx, buf[MemTable](), buf[Binder](), buf[CteFrame](), Some(u.db(s, t)), None, true)
     val src = p.rel(source)
     val values = buf[TExpr]()
 
@@ -1075,7 +1123,7 @@ private plan_update(s: &Store, t: &Txn, ctx: Ctx, typing: Typing, table: QualNam
     val db = u.db(s, t)
 
     // The checker's order: `from`, `filter`, `set`, `returning`.
-    var p = Planner(typing.nodes, 0, ctx, buf[MemTable](), buf[Binder](), buf[CteFrame](), Some(db), None)
+    var p = Planner(typing.nodes, 0, ctx, buf[MemTable](), buf[Binder](), buf[CteFrame](), Some(db), None, true)
 
     val joined = from match
         Some(f) -> Some(p.rel(f))
@@ -1107,13 +1155,15 @@ private plan_update(s: &Store, t: &Txn, ctx: Ctx, typing: Typing, table: QualNam
     // comparisons of the target's primary key allow (`exec_access.sysl`).
     // Every column is decoded: an updated row is written back whole.
     val scan = store_scan(db, tg.oid, tg.row, read_pred(db, tg.table, binders, tg.row, logged, c), access_of(db, tg.table, binder, f, c), None)
-    val target = Lowered(scan, binder, tg.row, none)
+    val target = Lowered(p.measure(TargetScanSlot, scan), binder, tg.row, none)
 
-    val input = joined match
+    val over = joined match
         Some(r) -> plan_join(Inner, target, r, f, None, None, c, true)
         None -> f match
             Some(x) -> Lowered(FilterOp(target.op, binder, x, c), binder, tg.row, none)
             None -> target
+
+    val input = if joined.is_none() && f.is_none() then over else Lowered(p.measure(TargetInputSlot, over.op), over.binder, over.elem, over.keys)
 
     Ok(DmlPlan(tg, input, joined.is_some(), set, values, None, rets, p.action, c))
 end plan_update

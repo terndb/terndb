@@ -1,0 +1,195 @@
+module sh.sysl.terndb
+
+import sysl.buf.{Buf, buf}
+
+// What each operator of a measured execution did (`docs/design/optimizer.md` §13.2, §14.1): the rows
+// and batches it handed up, the times it was opened, and the engine's counters attributed to it
+// exclusively. An execution is measured when its `Work` holds an `OpStats`, which `EXPLAIN ANALYZE`
+// sets for the statement it runs; the planner then puts a `MeasuredOp` over every operator it plans for
+// a relation node, and an unmeasured execution has no such operator and pays nothing.
+//
+// Each `MeasuredOp` reads the counters before and after each `next_batch` of the operator under it and
+// adds the difference to that node's inclusive figures, and to the inclusive figures of its children
+// of the operator that pulled it (the measured operator whose `next_batch` was running). An operator's
+// exclusive figure is its inclusive one less its children's, so the exclusive figures of every node
+// sum to what the whole execution did. A node's figures are kept by its pre-order index in the planned
+// tree, so a correlated subtree planned again for every outer row (`exec_nest.sysl`) adds to the same
+// node's figures each time, and is opened once per plan.
+
+/** The slots of the operators an `Update` or `Delete` plans for its target (`exec_dml.sysl`), which
+ * stand for no relation node of the tree: the scan of the target table, and the filter or join over
+ * it. A tree's node indexes never reach them.
+ */
+const TargetScanSlot: u64 = 0xFFFFFFFFFFFFFF00
+const TargetInputSlot: u64 = 0xFFFFFFFFFFFFFF01
+
+/** The number of engine counters an operator's work is attributed by. */
+const CounterCount: usize = 13
+
+/** The name counter `i` is reported under: `Work`'s join counters, then the store's (`Store`'s
+ * `slots_read`, `entries_read` and `rows_fetched`; `ReadWork`'s `copied`, `images`, `rows` as
+ * `stored_rows`, `values`, `columns` and `skipped`).
+ */
+counter_name(i: usize) -> string = i match
+    0 -> "pairs"
+    1 -> "built"
+    2 -> "probed"
+    3 -> "compared"
+    4 -> "slots_read"
+    5 -> "entries_read"
+    6 -> "rows_fetched"
+    7 -> "copied"
+    8 -> "images"
+    9 -> "stored_rows"
+    10 -> "values"
+    11 -> "columns"
+    _ -> "skipped"
+
+/** Counter `i` as `work` and `store` hold it now; a store's counter is 0 without a store. */
+counter_now(work: &Work, store: Option[&Store], i: usize) -> u64
+    if i == 0 then return work.pairs
+    if i == 1 then return work.built
+    if i == 2 then return work.probed
+    if i == 3 then return work.compared
+
+    val s = store match
+        Some(x) -> x
+        None -> return 0
+
+    i match
+        4 -> s.slots_read
+        5 -> s.entries_read
+        6 -> s.rows_fetched
+        7 -> s.reads.copied
+        8 -> s.reads.images
+        9 -> s.reads.rows
+        10 -> s.reads.values
+        11 -> s.reads.columns
+        _ -> s.reads.skipped
+
+/** Every counter as `work` and `store` hold it now. */
+counters_now(work: &Work, store: Option[&Store]) -> Buf[u64]
+    val out = buf[u64]()
+
+    for i in 0..<CounterCount
+        out.push(counter_now(work, store, i))
+
+    out
+
+private zero_counters() -> Buf[u64]
+    val out = buf[u64]()
+
+    for _ in 0..<CounterCount
+        out.push(0)
+
+    out
+
+/** What the operator of relation node `node` did, over every plan of it: the rows and batches it
+ * handed up, the times it was opened (`loops`), and the counters' growth while it ran, its own and its
+ * children's (`incl`), and its children's alone (`kids`).
+ */
+struct OpActual
+    node: u64
+    rows: u64
+    batches: u64
+    loops: u64
+    incl: Buf[u64]
+    kids: Buf[u64]
+
+    /** Counter `i` attributed to this operator alone. */
+    exclusive(self, i: usize) -> u64 = self.incl[i] - self.kids[i]
+
+/** The figures of a measured execution, one per relation node in the order first planned, the store
+ * whose counters are attributed (none for an execution over in-memory tables), and the operator whose
+ * `next_batch` is running, which a child's work is attributed to as its children's.
+ */
+struct OpStats
+    ops: Buf[&OpActual]
+    store: Option[&Store]
+    current: Option[&OpActual]
+
+    /** The figures of node `node`, made at zero the first time it is planned. */
+    of(*self, node: u64) -> &OpActual
+        for a in self.ops
+            if a.node == node then return a
+
+        val a: &OpActual = OpActual(node, 0, 0, 0, zero_counters(), zero_counters())
+        self.ops.push(a)
+        a
+
+    /** Counter `i` summed over every node's exclusive figure: what the measured operators did in all. */
+    exclusive_total(self, i: usize) -> u64
+        var n: u64 = 0
+
+        for a in self.ops
+            n += a.exclusive(i)
+
+        n
+
+/** A new measurement of an execution reading `store`'s counters. */
+op_stats(store: Option[&Store]) -> &OpStats = OpStats(buf[&OpActual](), store, None)
+
+/** `op` measured as relation node `node` of the execution `work` counts, when that execution is
+ * measured; otherwise `op` itself.
+ */
+measured(work: &Work, node: u64, op: &Operator) -> &Operator = work.ops match
+    Some(st) -> MeasuredOp(op, st.of(node), st, work, false)
+    None -> op
+
+/** An operator whose batches and work are counted into `slot`. */
+struct MeasuredOp
+    input: &Operator
+    slot: &OpActual
+    stats: &OpStats
+    work: &Work
+    opened: bool
+
+impl Operator for MeasuredOp
+    next_batch(*self) -> Result[Option[ColumnVector], CodecError]
+        if !self.opened
+            self.opened = true
+            self.slot.loops += 1
+
+        val parent = self.stats.current
+        self.stats.current = Some(self.slot)
+        val before = counters_now(self.work, self.stats.store)
+        val r = self.input.next_batch()
+        self.stats.current = parent
+
+        for i in 0..<CounterCount
+            val d = counter_now(self.work, self.stats.store, i) - before[i]
+            self.slot.incl[i] += d
+
+            parent match
+                Some(p) -> p.kids[i] += d
+                None -> ()
+
+        r match
+            Ok(Some(b)) ->
+                self.slot.rows += u64(b.len)
+                self.slot.batches += 1
+            _ -> ()
+
+        r
+
+    explain(self) -> PlanStep
+        val s = self.input.explain()
+        PlanStep(s.op, s.detail, s.inputs, Some(self.slot))
+
+/** The figures of an operator that hands up exactly its input's batches and does no counted work of
+ * its own (`Flatten`): its input's rows, batches and loops, and nothing exclusive.
+ */
+passed_through(a: &OpActual) -> &OpActual = OpActual(a.node, a.rows, a.batches, a.loops, a.incl, a.incl)
+
+/** The `actual` field of a plan row (§13.2) for `a`: its rows, batches and loops, no timing, no
+ * q-error (the planner makes no estimate), and each counter with a non-zero exclusive figure, in
+ * counter order, with no estimate.
+ */
+actual_value(a: &OpActual) -> Value
+    val cs = buf[Value]()
+
+    for i in 0..<CounterCount
+        val n = a.exclusive(i)
+        if n > 0 then cs.push(rec([Text(counter_name(i)), Null, Int(i128(n))]))
+
+    rec([Int(i128(a.rows)), Int(i128(a.batches)), Int(i128(a.loops)), Null, Null, Relation(cs)])
