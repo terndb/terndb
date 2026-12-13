@@ -657,7 +657,12 @@ it is written as a value of `T` rather than of its own type (§2.6):
 1. **Assignment**: an `INSERT` value, an `UPDATE`/`ON CONFLICT` `SET` value, a `DEFAULT`, a `VALUES` value (its
    column's type), a cast. A number that is not a value of a numeric `T` (out of range, or written with a point or
    an exponent into an integer type, so `2.0` too) is `Q8004`; a decimal with more digits after the point than `T`'s scale is rounded half away from zero, as a
-   cast is ([QT] §7.6). A string is read from `T`'s text form, `Q8004` when it is not one.
+   cast is ([QT] §7.6). A string is read from `T`'s text form, `Q8004` when it is not one. Where `T` is a
+   domain, the constant is written as a value of the type the domain is over (through a domain over a domain, of
+   the innermost's), so `'sad'` assigned to a domain over an enum is that enum's label; the domain's constraints
+   are met where the value is assigned ([QT] §2.20 rule 2). A cast of a constant to a domain `d` stays a `Cast` to `d`, and
+   `CAST(NULL AS d)` is `Cast(Null(T), d?)`, so it meets `d`'s `NOT NULL` and checks; a parameter is of type `d`
+   itself (§2.7), and meets `d` where it is bound.
 2. **Comparison**: a constant compared with, `BETWEEN`, `IN` or `LIKE` beside, `||`-joined to, or combined
    arithmetically with a column reference (or a cast or typed constant) takes that operand's type without
    nullability, when it is exactly a value of it; otherwise it keeps its own type. The same holds among

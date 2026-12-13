@@ -33,6 +33,11 @@ trait SqlTables
      */
     sql_type(self, name: QualName) -> Option[Type] = None
 
+    /** Whether catalog type `name` is known to be a domain, whose structure `sql_type` gives as the
+     * type the domain is over (`sql.md` §5.9 rule 1).
+     */
+    sql_is_domain(self, name: QualName) -> bool = false
+
 /** The resolver that knows no table: every table is opaque. */
 struct SqlNoTables
 end SqlNoTables
@@ -58,6 +63,12 @@ impl SqlTables for MemCatalog
         Some(SqlTable(columns, key))
 
     override sql_type(self, name: QualName) -> Option[Type] = self.named_type(name)
+
+    override sql_is_domain(self, name: QualName) -> bool = self.type_at(name) match
+        Some(i) -> self.types[i].def match
+            DomainType(_, _, _) -> true
+            _ -> false
+        None -> false
 
 /** What a statement asks of the database: a tree to execute, or a transaction request. */
 enum SqlAction derives Eq
@@ -169,6 +180,8 @@ struct SqlOverlay
 struct SqlTypeOverlay
     name: QualName
     ty: Option[Type]
+    /** Whether the type is a domain, `ty` then the type it is over. */
+    domain: bool = false
 
 /** A translated query: its relation, the one binder its columns are read through (empty when it
  * exposes several), and its output columns when known.
@@ -423,6 +436,36 @@ struct SqlTr
             k -= 1
             if self.type_overlay[k].name == name then return self.type_overlay[k].ty
         self.tables.sql_type(name)
+
+    /** Whether catalog type `name` is a domain: as a script statement left it, else as the resolver knows. */
+    is_domain(self, name: QualName) -> bool
+        var k = self.type_overlay.len()
+        while k > 0
+            k -= 1
+            if self.type_overlay[k].name == name then return self.type_overlay[k].ty.is_some() && self.type_overlay[k].domain
+        self.tables.sql_is_domain(name)
+
+    /** Whether `ty`, its nullability aside, names a domain. */
+    names_a_domain(self, ty: Type) -> bool = ty.base() match
+        Named(s, n) -> self.is_domain(QualName(s, n))
+        _ -> false
+
+    /** `ty` without nullability, resolved through every domain it names at its top to the type the
+     * innermost is over (`sql.md` §5.9 rule 1): a constant assigned through a domain is a value of
+     * that type, and the domain's constraints are met where it is assigned.
+     */
+    domain_base(self, ty: Type) -> Type
+        var t = ty.base()
+        var depth = 0
+        while depth < 64 && self.names_a_domain(t)
+            val q = t match
+                Named(s, n) -> QualName(s, n)
+                _ -> return t
+            t = self.type_of(q) match
+                Some(u) -> u.base()
+                None -> return t
+            depth += 1
+        t
 
     /** The labels of `ty` when it is a catalog enum, else `None`. */
     enum_labels(self, ty: Type) -> Option[Buf[string]]
@@ -744,11 +787,13 @@ struct SqlTr
 
     /** Constant `e` as a value of `ty`. */
     constant_as(*self, e: SqlExpr, ty: Type, strict: bool) -> Result[Expr, SqlError]
-        val base = ty.base()
+        val base = self.domain_base(ty)
 
         e match
             SqNull(_) -> return Ok(Null(base))
-            SqParam(n, at) -> return self.declare(n, if strict then ty else base, at)
+            // A parameter takes the type as written, a domain included (§2.7): its value meets the
+            // domain where it is bound ([QT] §2.20 rule 2).
+            SqParam(n, at) -> return self.declare(n, if strict then ty else ty.base(), at)
             SqString(s, at) ->
                 // A string meeting `varchar(n)` or `char(n)` stays `text`: the store assignment, the
                 // cast or the PAD SPACE comparison it meets decides what its length does
@@ -878,9 +923,16 @@ struct SqlTr
             SqCast(x, ty, at) ->
                 if sql_is_const(*x)
                     val c = self.constant_as(*x, ty, false)?
+                    // A cast to a domain stays a `Cast`, which meets the domain's constraints
+                    // (`query-tree.md` §2.20 rule 2), a null's included; a null's cast is to the
+                    // domain made nullable, as `T? → T` is no cast. A parameter is of the type cast
+                    // to (§2.7), and meets a domain where it is bound.
                     c match
                         Literal(t, _) | Cast(_, t, _) -> if t == ty then return Ok(c)
-                        Null(_) | Param(_) -> return Ok(c)
+                        Null(_) ->
+                            if !self.names_a_domain(ty) then return Ok(c)
+                            return Ok(Cast(c, nullable(ty), Strict))
+                        Param(_) -> return Ok(c)
                         _ -> ()
                     return Ok(Cast(c, ty, Strict))
                 // The operand's nullability is not known here, so the target admits null (`sql.md` §5.8).
@@ -1613,9 +1665,10 @@ struct SqlTr
         val tys = buf[Type]()
         for i in 0..<targets.len()
             // A `varchar(n)` or `char(n)` column's strings are written as `text`, and the insert's
-            // store assignment cuts, pads or refuses them ([QT] §4.1 rule 15).
+            // store assignment cuts, pads or refuses them ([QT] §4.1 rule 15); so are those of a
+            // column whose domain is over one.
             val col = types[i].unwrap()
-            val t = if is_bounded_string(col.base()) then (if col.is_nullable() then nullable(Text) else Text) else col
+            val t = if is_bounded_string(self.domain_base(col)) then (if col.is_nullable() then nullable(Text) else Text) else col
             var holds_null = false
             for r in rows
                 r[i] match
@@ -1797,7 +1850,7 @@ struct SqlTr
         for k in checks
             val n = self.constraint_name(k.name, q.name, buf[string](), "check", taken)
             out.push(DomainCheck(n, self.domain_check(k.expr, ty)?))
-        self.type_overlay.push(SqlTypeOverlay(q, Some(ty)))
+        self.type_overlay.push(SqlTypeOverlay(q, Some(ty), true))
         Ok(CreateType(q, ty, false, DomainType(d, not_null, out)))
 
     /** `ALTER DOMAIN` (`sql.md` §3.9): `SET`/`DROP DEFAULT` is `domain_set_default`, `SET`/`DROP NOT
@@ -1818,8 +1871,9 @@ struct SqlTr
             DcDropConstraint(n, _) -> Ok(AlterType(q, DomainDropCheck(n)))
             DcRename(to, _) ->
                 val now = self.type_of(q)
+                val domain = self.is_domain(q)
                 self.type_overlay.push(SqlTypeOverlay(q, None))
-                self.type_overlay.push(SqlTypeOverlay(QualName(q.schema, to), now))
+                self.type_overlay.push(SqlTypeOverlay(QualName(q.schema, to), now, domain))
                 Ok(AlterType(q, RenameType(to)))
             DcRenameConstraint(a, b, _) -> Ok(AlterType(q, RenameMember(a, b)))
 

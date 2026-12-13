@@ -283,10 +283,15 @@ Every constraint has a name unique in the table's namespace, and is one of:
    PostgreSQL check a domain: `CHECK (value > 0)` lets a null through, and `CHECK (value IS NOT NULL)` refuses
    it as `not_null` would, but as `T3002`. A domain over a domain meets both domains' constraints, and
    takes the inner domain's default when it has none. A check is typed as a condition over `value` of type
-   `T?` (`Q3004` when it is not `bool`), and a default as a default of a column of type `T` (`Q3001`). A
+   `T?` (`Q3004` when it is not `bool`) and MUST be deterministic (§2.12 rule 3, judged on the typed check:
+   `statement_timestamp`, `next_value` or `at_zone` of a `timetz` is `Q6006`, at `CreateType` and at
+   `domain_add_check`), and a default as a default of a column of type `T` (`Q3001`); a volatile default is
+   allowed and evaluated per row. A
    column added to a table (§8.1) whose type names a domain has its fill — its own default, else the domain's,
    else null — assigned to the domain when it is added, as every existing row will read it: a fill the domain
-   refuses is `T3004` or `T3002` and the column is not added, whether or not the table has rows. A domain's
+   refuses is `T3004` or `T3002` and the column is not added, whether or not the table has rows. A column whose
+   default is volatile is added `filling` (§8.2), and every value computed for it — by a writer of the new version
+   or by the `fill_column` job — is assigned to the domain as a written value is (`T3004`, `T3002`). A domain's
    checks are its members: `rename_member` renames one (`Q6003` when it has none by the old name, `Q6002` when
    it has one by the new), which is metadata-only and leaves a pending validation (below) pending under the
    new name. `AlterType` may add a
