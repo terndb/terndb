@@ -300,8 +300,11 @@ Every constraint has a name unique in the table's namespace, and is one of:
     has is `Q3015`. A new subtype appends a variant, with the hierarchy's attributes, to the structure of every
     column declared with the supertype or one of its supertypes: a metadata-only retype (§8.5 rule 1) of each,
     in the `CreateType`'s transaction. `AlterType` may append an attribute (`add_attribute`, nullable or with a
-    constant fill), appended to every payload, and may set the type's ordering (`set_ordering`; `CREATE ORDERING
-    FOR t EQUALS ONLY BY STATE`). Methods, reference types (`REF`) and typed tables are **deferred**, not
+    constant fill), appended to every payload of the type and its subtypes, so that an older value reads the
+    fill (or null) for it: a metadata-only retype of every column declared with the type, a supertype or a
+    subtype of it. A name that a supertype or a subtype already has is `Q3015`; one of the type's own, `Q6002`. `set_ordering`
+    (`CREATE ORDERING FOR t EQUALS ONLY BY STATE`) sets the hierarchy's one ordering, on its maximal
+    supertype; on a type with a supertype it is `Q6018`. Methods, reference types (`REF`) and typed tables are **deferred**, not
     refused for good (`docs/decisions.md` Q95); until they land their SQL is `Q8005`.
 
 ### 2.9 Views
