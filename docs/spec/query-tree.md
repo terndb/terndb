@@ -561,8 +561,9 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
 
 1. **Values.** `xml` holds a well-formed XML 1.0 document or content (ISO's `XML(CONTENT(ANY))`, PostgreSQL's
    `xml`), as the text it was given, UTF-8; an encoding declaration naming another encoding is `R0006`.
-2. **Comparison.** None: `eq`/`ne` on `xml` is `Q3018`, ordering `Q3007`, and so is grouping, `Distinct`, a
-   set operation's comparison or a key on it (`Q6005`), as in ISO and PostgreSQL. `same` is octet equality.
+2. **Comparison.** None: `eq`, `ne` and the orderings on `xml` are `Q3018` (§3.2 rule 5), and so are
+   grouping, `Distinct`, a window partition and a set operation's comparison on it (§2.20 rule 4
+   names them), and a key on it is `Q6005`, as in ISO and PostgreSQL. `same` is octet equality.
 3. **Casts.** `text`, `varchar`, `char → xml` parse as `xmlparse(content …)`: text that is not well-formed is
    `R0014` (SQLSTATE 2200N, *invalid XML content*), and a document form that is not a document `R0013` (2200M).
    `xml → text` serialises.
@@ -697,8 +698,17 @@ These are named in the catalog (`ddl.md` §2.8).
    supertype only (`Q3012`); `treat` goes down. Comparison: none (`Q3018`) unless an ordering is defined;
    `CREATE ORDERING FOR t EQUALS ONLY BY STATE`, on the hierarchy's maximal supertype, gives `eq` and `ne` as
    the same most specific type with `eq` attributes (§3.2 rule 3 on the union), and still no ordering
-   (`Q3018`), `min` and `max` included. `same` is always structural. A structured type is no key component
-   ([DISK] §4.6). Methods, `REF` types and typed tables are deferred (decision Q95).
+   (`Q3018`), `min` and `max` included. The refusal is by type, at any depth (§3.2 rule 5): a record,
+   union or element holding several structured types needs the comparison of each, and the equality
+   of `EQUALS ONLY BY STATE` compares attributes by `eq`, so each attribute of each type of the
+   hierarchy needs equality too. Grouping (`Aggregate` keys, §6.7 rule 1), an aggregate call's
+   `distinct` (rule 6), a `Window` partition (§6.8 rule 1), `Distinct` (§6.11) and every set operation
+   but `union all` (§6.12) judge values equal, so each needs the type's equality (`Q3018` without
+   it), though they compare by `same`; `Sort` and a window's `order` need nothing, ordering by the
+   stored octets (§3.3 rule 9). `same` is always structural. A structured type is no key component
+   ([DISK] §4.6, `Q6005`), decided by the type, not its structure: one of no attributes is a union
+   of empty payloads, an enum's shape, and is still no enum, so it is no key and has no enum text
+   cast, `enum_first` or `enum_last`. Methods, `REF` types and typed tables are deferred (decision Q95).
 5. *Required by:* ISO/IEC 9075-2:2023 `<domain definition>` (feature F251), `<user-defined type
    definition>` (features S011 distinct types, S023 and S024 structured types), `<user-defined ordering
    definition>`; PostgreSQL 17 §8.7 (enums), §8.18 (domains).
