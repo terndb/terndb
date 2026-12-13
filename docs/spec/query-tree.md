@@ -664,6 +664,40 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    (`&`, `<`, `>` in character data; `&`, `<`, `"`, tab, line feed and carriage return in attribute values),
    a childless element is written `<a/>`, attribute order is kept, and the namespace declarations a name needs
    are written where it is; `INDENT` puts the children of elements without text on their own lines.
+   In the tree (decision Q120):
+   - `xmlparse(kind: text, x: text) → xml`, `kind` `'document'` or `'content'` in any case (else `R0006`):
+     the value is `x` itself once it parses as that kind; the XML 1.0 it reads includes Namespaces in XML 1.0,
+     so an unbound prefix is not well-formed. SQL's `PRESERVE`/`STRIP WHITESPACE` change nothing, since the
+     value is the text as given.
+   - `xmlserialize(kind: text, x: xml, indent: bool) → text`: without `indent`, `x`'s text unchanged (for
+     `'document'`, after `R0018` where it is not a document); with it, `x` written again by the rules above,
+     its XML declaration kept where it has one. `Cast(xml → text)` is `x`'s text.
+   - `is_document(xml) → bool`: at the top level one element and otherwise only comments, processing
+     instructions and whitespace. `xml_is_well_formed(text) → bool` reads content.
+   - `xmlelement(name: text, attributes: record, content…) → xml`: `name` is `text`, never nullable
+     (`Q3002`); `attributes` a `Record` whose field names name the attributes, in order; each content
+     argument `xml` or a scalar with a text form (an enum by its label), never a record, union, relation,
+     array or range (`Q3002`). A null attribute or content value is left out, so the result is never null.
+     An attribute named `xmlns` or `xmlns:p` declares a namespace, which the element's prefix and the other
+     attributes' are resolved against (the `xml` prefix is always bound); a prefix nothing binds, or a name
+     with an empty part, is `R0014`. Two attributes of one name are `Q2005` (decision Q122). A childless
+     element is written `<a/>`: an empty text adds no node.
+   - **Names.** The names of `xmlelement`, its attributes, `xmlforest`'s elements and `xmlpi`'s target are
+     SQL identifiers, mapped to XML names when the operator runs by ISO/IEC 9075-14's mapping (decision
+     Q123): a character that cannot stand where it is in an XML 1.0 name (`NameStartChar` first, `NameChar`
+     after) is written `_xHHHH_`, its code point in upper-case hex, eight digits above U+FFFF; a leading `:`
+     is `_x003A_`; the `_` of a `_x` already in the name is `_x005F_`; a leading `xml`, in any case, is kept.
+   - `xmlforest(items: record) → xml`: an element for each non-null field, named by it; null where every
+     field is (`xml?` when every field is nullable). Two fields of one name are `Q2005`.
+   - A bare `NULL` or parameter as a constructor's content, attribute or item has no type to take, so it
+     is `Q8007` (decision Q121).
+   - `xmlconcat(xml…) → xml`, null where every argument is; the aggregate `xmlagg(xml) → xml?`, which honours
+     `order`, null over no non-null values. `xmlcomment(text)`, `xmltext(text)` and `xmlpi(target: text
+     [, data: text]) → xml` are strict in their text, `target` never nullable; `xmlpi` drops the
+     whitespace that starts its data.
+   - A constructor's content of type `xml` contributes its nodes, its XML declaration and DOCTYPE left out
+     and entities expanded; any other value its text form (§3.5), a binary string in base64. Every
+     constructor's result is the serializer's text, so it parses and serialises back to itself.
 5. **Encoding.** Its text everywhere.
 6. *Required by:* ISO/IEC 9075-14:2023 (SQL/XML) `<XML type>` (features X010 onward); PostgreSQL 17 §8.13.
 
