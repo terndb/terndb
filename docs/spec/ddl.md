@@ -378,7 +378,8 @@ index component or a partial-index predicate.
    `catalog.*` in the text form ([QT] §15).
 5. A stored `next_value` names its sequence by two text `Literal`s, so that the dependency can be recorded
    (§2.11); any other argument is `Q6006`, and a sequence that does not exist is `Q6003`.
-6. It is typed as [QT] types an expression: a default against its column's type, a generated column or a `using`
+6. It is typed as [QT] types an expression: a default against its column's type, which its type must reach by
+   coercion or by store assignment ([QT] §4.1 rule 15, the value checked at each write; `Q3001`), a generated column or a `using`
    coercing to its column's type (`Q3001`), a check or predicate as a condition (`Q3004`), naming only the ready
    columns of the table through `row` (`Q2003` for any other).
 

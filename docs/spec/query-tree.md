@@ -798,8 +798,10 @@ argument, a `SetOp` column, an insert or update target, an `If` arm, a `Values` 
     `varchar(n)` or `char(n)` (§2.8 rule 2, `R0009`); any binary string type to `varbinary(n)` or
     `binary(n)` (§2.9 rule 2); `bit` and `varbit` to `bit(n)` (`R0010`) or `varbit(n)` (`R0009`); an
     array to `array<T, m>` (`R0012`); and a datetime type to the same type of smaller precision,
-    rounded (§2.11 rule 2). These checks run on the value at the write; they are the store
-    assignment of ISO/IEC 9075-2 §9.2.
+    rounded (§2.11 rule 2). A field is one at any depth: of a record, of a union's payload or of
+    a relation's element, the other components coercing by rules 1–14. These checks run on the
+    value at the write, the default and generated values included; they are the store assignment
+    of ISO/IEC 9075-2 §9.2.
 16. **Subtype to supertype**: a structured type to each of its supertypes (§2.20 rule 4).
 
 Everything else MUST be refused with `Q3001`, in particular: integer or decimal to float and back,
