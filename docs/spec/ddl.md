@@ -276,9 +276,16 @@ Every constraint has a name unique in the table's namespace, and is one of:
    expression (§2.12) over the one binder `value` of type `T`. A column declared with the domain and no default
    of its own takes the domain's. Every value assigned to something declared with the domain ([QT] §2.20 rule 2)
    is checked: null against `not_null` (`T3004`), a non-null value against each check (`T3002`, which, as for a
-   table's check, passes when the check is null). `AlterType` may add a check (`domain_add_check`), which is
-   validated over every column declared with the domain by one `validate_constraint` job per table, as §8.7 adds
-   a check; drop a check; set or drop the default; and set `not_null` (validated the same way) or drop it.
+   table's check, passes when the check is null). A domain over a domain meets both domains' constraints, and
+   takes the inner domain's default when it has none. A check is typed as a condition over `value` (`Q3004`
+   when it is not `bool`), and a default as a default of a column of type `T` (`Q3001`). `AlterType` may add a
+   check (`domain_add_check`), which is validated over every column declared with the domain — directly, through
+   a domain over it, or in a field or element — by one `validate_constraint` job per table, as §8.7 adds a check;
+   drop a check; set or drop the default (metadata-only, as §8.6); and set `not_null` (validated the same way) or
+   drop it. The added check or `not_null` is enforced on every write from the statement's commit; when a job
+   fails, with the failing row's key in its details, the check is dropped again or `not_null` cleared, as a
+   failed `set_nullable` false drops its check (§8.6), and the stored values are unchanged. A transaction that
+   wrote such a column and commits after the change is reconciled as for an added check (§6.4).
    Adding a check by a name the domain already has is `Q6002`, and dropping one it does not have `Q6003`.
 9. **Ranges.** `CREATE TYPE r AS RANGE (SUBTYPE = T)` names `range<T>` and, with it, `r`'s multirange name
    (`multirange_name`, else PostgreSQL's default: `r` with `range` replaced by `multirange`, or `r_multirange`)
@@ -293,8 +300,11 @@ Every constraint has a name unique in the table's namespace, and is one of:
     has is `Q3015`. A new subtype appends a variant, with the hierarchy's attributes, to the structure of every
     column declared with the supertype or one of its supertypes: a metadata-only retype (§8.5 rule 1) of each,
     in the `CreateType`'s transaction. `AlterType` may append an attribute (`add_attribute`, nullable or with a
-    constant fill), appended to every payload, and may set the type's ordering (`set_ordering`; `CREATE ORDERING
-    FOR t EQUALS ONLY BY STATE`). Methods, reference types (`REF`) and typed tables are **deferred**, not
+    constant fill), appended to every payload of the type and its subtypes, so that an older value reads the
+    fill (or null) for it: a metadata-only retype of every column declared with the type, a supertype or a
+    subtype of it. A name that a supertype or a subtype already has is `Q3015`; one of the type's own, `Q6002`. `set_ordering`
+    (`CREATE ORDERING FOR t EQUALS ONLY BY STATE`) sets the hierarchy's one ordering, on its maximal
+    supertype; on a type with a supertype it is `Q6018`. Methods, reference types (`REF`) and typed tables are **deferred**, not
     refused for good (`docs/decisions.md` Q95); until they land their SQL is `Q8005`.
 
 ### 2.9 Views

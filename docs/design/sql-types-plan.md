@@ -86,20 +86,20 @@ arithmetic with round-half-even, `quantize`, `normalize`, `totalorder`, to-scien
 `decfloat_tests.sysl`, including the General Decimal Arithmetic test vectors (`dectest`) for the operations
 implemented.
 
-**L3. Unicode Collation Algorithm, in sysl** (decision Q92: no ICU, no FFI). `collation.sysl`, plus data modules
-generated from the DUCET `allkeys.txt` and from the CLDR root collation and locale tailorings (the CLDR `collation/`
-rule files, parsed at generation time into the tailored element tables): sort keys at strengths 1–4 with the
-`ks`, `ka` (alternate shifted), `kc`, `kf` and `kn` keywords, comparison, BCP 47 tag parsing and locale fallback.
-The Unicode and CLDR versions are pinned by the on-disk format (`on-disk-format.md` §4.6 rule 4), so a version
-change is a format change with an index rebuild. It is cut into three items, in order: **L3a** the DUCET root
-with conformance tests (`CollationTest_NON_IGNORABLE.txt`, `CollationTest_SHIFTED.txt`); **L3b** the CLDR root
-order and the tailoring engine (CLDR rule syntax: resets, `<`, `<<`, `<<<`, `=`, expansions, contractions),
-tested against CLDR's tailoring examples; **L3c** the generated tailorings for every CLDR locale and the BCP 47
-`-u-` keywords, tested per locale against CLDR's published sort examples. Tests: `collation_tests.sysl`,
-`collation_tailoring_tests.sysl`, `collation_locale_tests.sysl`.
+**L3. Unicode Collation Algorithm, in sysl** (decision Q92: no ICU, no FFI): the `unicode` package
+(`sh.sysl.unicode.collation`, github.com/sysl-lang/unicode, 0.1.0) holds the UCA over the DUCET and the CLDR root,
+sort keys and comparison at strengths 1–4 and identical with the `ks`, `ka` (alternate shifted), `kc`, `kf`, `kn`
+and `kr` keywords, the CLDR tailoring engine, every CLDR 49 locale's tailorings through `collator(<BCP 47 tag>)`
+with locale fallback. All three parts are done there: the DUCET root (`CollationTest_NON_IGNORABLE.txt`,
+`CollationTest_SHIFTED.txt`), the CLDR root order and tailoring engine (CLDR's root conformance files), and the
+per-locale tailorings with the `-u-` keywords (ICU's `collationtest.txt`); its own suite runs them. The Unicode and
+CLDR versions are pinned by the on-disk format (`on-disk-format.md` §4.6 rule 4), so a version change, which a
+dependency upgrade can bring, is a format change with an index rebuild. Tests: `unicode_versions_tests.sysl`
+holds the package's table versions to the format's.
 
-**L4. Unicode normalization** (`unicode_norm.sysl`): NFC, NFD, NFKC, NFKD and the quick checks, from
-`UnicodeData.txt`/`DerivedNormalizationProps.txt`. Tests: `NormalizationTest.txt`.
+**L4. Unicode normalization**: the `unicode` package (`sh.sysl.unicode.normalization`) holds NFC, NFD, NFKC, NFKD,
+the quick checks, `is_normalized` and `normalize_utf8`, which refuses malformed UTF-8 with the offset of the first
+bad byte; its own suite runs the whole of `NormalizationTest.txt`.
 
 **L5. Regular expressions**: the `regex` package (`sh.sysl.regex`, github.com/sysl-lang/regex) is the linear-time
 matcher, with PostgreSQL's advanced-regex syntax as `compile_are` and ISO's `SIMILAR TO` translation in
@@ -166,7 +166,7 @@ the shared-files note above.
 | N4 | Distinct types: nominal identity, casts both ways, comparison only within the type, results sent as the source | `qtree_check.sysl` | `distinct_type_tests.sysl` | N1 |
 | N5 | Structured types: hierarchy unions, constructors, observers, mutators, `treat`, `is_of`, `specifictype`, subtype coercion, appending a subtype or attribute as a metadata-only retype, `EQUALS ONLY BY STATE` | `catalog_alter.sysl`, `qtree_check.sysl` | `structured_type_tests.sysl` | N1 |
 | N6 | Named range types (`CREATE TYPE … AS RANGE`) and their multirange names | `catalog_objects.sysl` | `range_ddl_tests.sysl` | N1, F19 |
-| C1 | Collations in the tree: the optional `collation` arguments and fields (tree 1.1), `Q3021`, deterministic comparison and sort under a collation (`unicode` first; locale names as L3c lands) | `qtree_check.sysl`, `exec_ops.sysl` | `collation_tree_tests.sysl` | A2, F1, L3a |
+| C1 | Collations in the tree: the optional `collation` arguments and fields (tree 1.1), `Q3021`, deterministic comparison and sort under a collation (`unicode` and every CLDR locale name, through the `unicode` package's `collator`) | `qtree_check.sysl`, `exec_ops.sysl` | `collation_tree_tests.sysl` | A2, F1, L3 |
 | C2 | Collated keys and nondeterministic collations: sort-key index components (`key_spec` bit 2), unique indexes under a collation, `same`/hash by sort key, index range scans under a collation | `store_index.sysl`, `exec_access.sysl` (**contended: `secidx`**), `exec_join.sysl` (**contended: `hashjoin`**) | `collation_index_tests.sysl` | C1, N1 |
 | C3 | SQL collation derivation (`sql.md` §4.2, `Q8014`), `COLLATE` clauses, column collations through the resolver | `sql_parser.sysl`, `sql_translate.sysl` | `sql_collation_tests.sysl` | C1, N1 |
 
@@ -186,6 +186,6 @@ the shared-files note above.
    `rowscan`, `hashjoin` and `secidx`; F12 also waits for `predpush`, F13 for `secidx`.
 3. **After A3:** F1, F2, F9, F10, N3.
 4. **Chains:** L1 → F5 → F6, F7, F14 → F15; F3 → F4; F10 → F11; F18 → F19 → N6; L6 → F16 → F17 (with L7);
-   N1 → N2, N4, N5; L3a → L3b → L3c; L3a + F1 → C1 → C2, C3; F1 + L4 + L5 → F20. A0 runs beside A1; F3 builds on both.
+   N1 → N2, N4, N5; L3 (done, in the `unicode` package) + F1 → C1 → C2, C3; F1 + L4 + L5 → F20. A0 runs beside A1; F3 builds on both.
 5. **Contended items** (F11, F12, F13, F19, C2, and every value item through `exec_scan.sysl`, `key_encoding.sysl`
    and `value_hash.sysl`) start only once the branch they name has landed on `dev`.

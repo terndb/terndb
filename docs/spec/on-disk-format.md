@@ -638,15 +638,17 @@ Keys MUST compare correctly with `memcmp`, so that prefix compression, `head` an
 4. A character string component compares by binary UTF-8 under `ucs_basic`, the default. A component under
    another collation (`query-tree.md` §2.21) stores its Unicode Collation Algorithm sort key (for `char(n)`, of
    the padded value) in the `text` encoding above and sets `key_spec` flag bit 2; the collation's name is in the
-   index's catalog row, and the sort key is computed by TernDB's own UCA implementation of the Unicode version
-   the format pins, so a key never changes under a host library upgrade. This format pins **Unicode 18.0.0**
+   index's catalog row, and the sort key is computed by the pure-sysl UCA implementation TernDB links (the `unicode` package,
+   github.com/sysl-lang/unicode, whose tables are generated from the versions below), so a key never changes under
+   a host library upgrade. This format pins **Unicode 18.0.0**
    (the Unicode Character Database used for normalization), the **UCA / DUCET 18.0.0** root table (UTS #10
    revision 55, `allkeys.txt` of `https://www.unicode.org/Public/18.0.0/uca/`) and **CLDR 49** (released
    2026-10-22, the CLDR release for Unicode 18, whose root collation orders every character as DUCET 18.0.0
    does) for the root order and the locale tailorings. Changing any of the three is a format change: every
    collated index is rebuilt.
    Relation values (`bag`, `list`, so multisets), `json`, `xml`, structured types, and unions other than enums
-   MUST NOT be key components; a record is one only when every field could be. A bad component is refused
+   MUST NOT be key components; a record is one only when every field could be, and an array only when its
+   element could be. A bad component is refused
    when the index is defined (`Q6005`).
 5. A key component that is an expression (`ddl.md` §2.5) is encoded by its result type, as a column of that type
    would be.
