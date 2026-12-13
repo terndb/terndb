@@ -1193,8 +1193,9 @@ its old type and at its new one (`Q6022`, nothing recorded), whether the retype 
    encodings of [DISK] §4.6:
    - **Metadata-only even when indexed** (the key encoding is unchanged): `varchar(n)` to a longer `varchar` or
      `text`; `varbinary(n)` to a longer one or `bytes`; `varbit(n)` to a longer one; a larger precision of
-     `time`, `timestamp`, `timestamptz` or `timetz`; an interval qualifier widening within a family; a larger or
-     no array bound; `cidr → inet`; a domain to its base; and a type to a distinct type over it, or back (the
+     `time`, `timestamp`, `timestamptz` or `timetz`; a `decimal(p > 38)` to a wider one or to `numeric` (the key
+     is the value's, whatever its scale); an interval qualifier widening within a family; a larger or no array
+     bound; `cidr → inet`; a domain to its base; and a type to a distinct type over it, or back (the
      encodings are one).
    - **Metadata-only only when not indexed** (lossless, but the key changes): `char(n)` to a longer `char`, to
      `varchar` or to `text` (the key pads to the length); an integer or `decimal(p ≤ 38)` to `numeric` or a

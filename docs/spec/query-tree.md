@@ -252,7 +252,8 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    one of the three special values `NaN`, `Infinity` and `-Infinity`. A finite value also carries its **display
    scale**, the number of digits after the point it was written or computed with: `1.50` prints `1.50`.
    Equality, order and hashing ignore the display scale (`same(1.5, 1.50)` is true); which of two `same` values
-   with different display scales a `Distinct` or grouping keeps is unspecified.
+   with different display scales a `Distinct` or grouping keeps is unspecified, and a key holds none, so a
+   `numeric` value read from a key reads at the least scale that holds its digits (`on-disk-format.md` §4.6).
 2. **`decimal(p, s)` with `39 ≤ p ≤ 1000`** holds what its `p, s` allow, as `numeric` holds it (no special
    values, display scale `s`). `p ≤ 38` keeps its fixed-width `int128` form.
 3. **`decfloat(p)`**, `p` 16 or 34: an IEEE 754-2008 decimal64 (`p = 16`) or decimal128 (`p = 34`) value: a
@@ -1885,7 +1886,7 @@ A parameter value is encoded by its declared type, with no tags (the type is kno
 | `uuid` | 16 octets, RFC 9562 order |
 | `varchar`, `char`, `xml` | as `text` (`char(n)` padded to `n` code points) |
 | `varbinary`, `binary` | as `bytes` |
-| `numeric`, `decimal(p > 38)` | `uvar` length, then the value's text form (§3.5), ASCII |
+| `numeric`, `decimal(p > 38)` | `uvar` length, then the value's text form (§3.5), ASCII; any form §3.5 reads is accepted (a decimal's rounded half away from zero to its scale), text it does not read and a special value for a decimal are outside the domain (§2.7 rule 2), and a decimal with more digits than its precision is `Q3011` |
 | `jsonb` | `uvar` length, then its text form (§2.16 rule 2) |
 | `decfloat(16)`, `decfloat(34)` | 8 or 16 octets, IEEE 754-2008 BID encoding, LE |
 | `money` | `int64` LE hundredths |
