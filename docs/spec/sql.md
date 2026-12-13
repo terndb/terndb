@@ -67,9 +67,10 @@ says so.
 2. A quoted identifier is `"…"`, with `""` standing for one `"`. It is kept exactly, may hold any character, and is
    never a keyword. An empty one is `Q8003`; an unterminated one is `Q8002`, at its opening quote.
 3. A **keyword** is an unquoted identifier spelled as one. **Reserved** words are identifiers only when quoted:
-   `all and any as asc between both case cast check collate constraint create cross current_timestamp default desc
-   distinct do else end except exists false fetch for foreign from full group having ilike in inner intersect into
-   is join lateral left like limit natural not null offset on only or order outer over primary references returning
+   `all and any as asc between both case cast check collate constraint create cross current_date current_time
+   current_timestamp default desc distinct do else end except exists false fetch for foreign from full group having
+   ilike in inner intersect into is join lateral left like limit localtime localtimestamp natural not null offset on
+   only or order outer over primary references returning
    right select similar some table then true union unique using values when where window with`. Every other
    keyword (`key`, `set`, `index`, `first`, `date`, …) is also a name wherever a name is expected. A reserved word
    where a name is expected is `Q8001`.
@@ -636,9 +637,15 @@ aggregate are `Q8001`. A schema-qualified function name, `OVER` (window function
 The datetime keywords of ISO/IEC 9075-2 read the front end's **session time zone** (`UTC` unless the caller sets
 one) and pass it as the zone argument ([QT] §2.11 rule 7), so the tree stays free of session state:
 `current_date`, `current_time[(p)]`, `localtime[(p)]` and `localtimestamp[(p)]` are `current_date(zone)`,
-`current_time(p, zone)`, `localtime(p, zone)`, `localtimestamp(p, zone)`; `current_timestamp(p)` is
-`current_timestamp(p)`. `x AT TIME ZONE z` is `at_zone(x, z)` for a `timestamptz` or `timetz` `x` and
-`from_zone(x, z)` for a `timestamp`; `x AT LOCAL` uses the session zone. The ISO forms `EXTRACT(f FROM x)`,
+`current_time(p, zone)`, `localtime(p, zone)`, `localtimestamp(p, zone)`, `p` being 6 when not written;
+`current_timestamp(p)` is `current_timestamp(p)`, and `current_timestamp` without `(p)` is
+`statement_timestamp()`. `x AT TIME ZONE z` is `at_zone(x, z)` for a `timestamptz` or `timetz` `x` and
+`from_zone(x, z)` for a `timestamp`; `x AT LOCAL` uses the session zone. `AT` binds tighter than `*` and looser
+than unary minus, left to right; the front end decides by the type it knows `x` to have (§5.8 rule 7), taking a
+constant `x` as a `timestamptz` and an `x` of unknown type as `at_zone`'s. `(s1, e1) OVERLAPS (s2, e2)` is
+`overlaps(s1, e1, s2, e2)`; anything but two values on either side is `Q8001`. A constant argument of
+`date_part`, `date_trunc` (the unit and zone) and `make_*` takes the parameter's type: `text`, `int32`, and
+`float64` for the seconds. The ISO forms `EXTRACT(f FROM x)`,
 `POSITION(s IN t)`, `SUBSTRING(s FROM i FOR n)`, `OVERLAY(s PLACING r FROM i FOR n)`, `TRIM([LEADING | TRAILING |
 BOTH] [c] FROM s)`, `x IS [NOT] DOCUMENT`, `x IS [NOT] JSON …`, `x MEMBER OF m`, `m SUBMULTISET OF n`, `m IS A SET`,
 `CARDINALITY(a)`, `UNNEST(a)`, `TREAT(x AS t)`, `x IS OF (t)` and `NEW t(…)` are the [QT] §2.8–§2.20 functions of

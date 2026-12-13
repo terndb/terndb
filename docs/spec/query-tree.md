@@ -336,6 +336,70 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    timetz(p)`, `current_timestamp(p) → timestamptz(p)`, `localtime(p, zone) → time(p)`,
    `localtimestamp(p, zone) → timestamp(p)`, all stable within a statement and computed from
    `statement_timestamp()`; the SQL front end supplies the zone from its session (`sql.md` §5.10).
+   The functions behave as follows (§2.7 rule 3); each is strict unless it says otherwise, a `timestamptz`
+   is read in UTC unless a zone is named, and a zone is as §7.6 defines it (`R0006` otherwise):
+   - **Fields.** `extract(field, x)` and `date_part(field, x)` take the field as `text`, matched against
+     the names above in any case; another name is `R0006`. A `date` has the calendar fields (`year` to
+     `millennium`, `dow` to `isoyear`), `epoch` and `julian`; a `time(p)` has `hour`, `minute`, `second`,
+     `milliseconds`, `microseconds` and `epoch`; a `timetz(p)` those and the three `timezone` fields; a
+     `timestamp(p)` every field but the `timezone` ones; a `timestamptz(p)` every field, its `timezone`
+     fields 0. A field the type lacks is `R0006`. The values are PostgreSQL's: `year` of a BCE date is
+     negative and has no 0 (1 BCE is −1); with `y` the astronomical year (1 BCE is 0), `decade` is `y ÷ 10`
+     for `y ≥ 0` and `−((8 − (y − 1)) ÷ 10)` below, `century` `(y + 99) ÷ 100` for `y > 0` and
+     `−((99 − (y − 1)) ÷ 100)` from 1 BCE down, `millennium` likewise with 999 and 1000; `dow` is 0–6 from
+     Sunday, `isodow` 1–7 from Monday, `week` and `isoyear` ISO 8601's (2021-01-03 is week 53 of 2020; a
+     BCE `isoyear` is negative with no 0); `doy` 1–366; `quarter` 1–4; `second` carries the fraction
+     (scale 6), `milliseconds` and `microseconds` count the minute's current second with its fraction (scale
+     3 and 0: `1.25` s is `1250.000` and `1250000`); `epoch` is seconds since 1970-01-01T00:00Z (scale 6,
+     0 for a `date`; a `timetz`'s is its UTC time of day's, which may be negative); `julian` is the Julian
+     day, 0 at 4714-11-24 BCE, plus a timestamp's fraction of its day; `timezone` is the offset in seconds
+     east and `timezone_hour` and `timezone_minute` its parts, each with its sign. `extract` is `numeric`;
+     `date_part` is PostgreSQL's `float64`, the nearest `float64` to the same value, and reads a `date` as
+     its midnight (so its `hour` is 0). Both are nullable for a `date` or a timestamp, whose infinities
+     give null in most fields (rule 9).
+   - **`date_trunc(unit, x[, zone])`** of a `timestamp(p)` or `timestamptz(p)` is the same type; the zone
+     is for a `timestamptz` only. `unit` is one of `microseconds`, `milliseconds`, `second`, `minute`,
+     `hour`, `day`, `week` (its Monday), `month`, `quarter`, `year`, `decade`, `century` or `millennium`, in
+     any case (`R0006` otherwise); `decade`, `century` and `millennium` start, for astronomical year `y`,
+     at `y ÷ 10 × 10`, `(y + 99) ÷ 100 × 100 − 99` and `(y + 999) ÷ 1000 × 1000 − 999` for `y > 0`, and at
+     `−((8 − (y − 1)) ÷ 10) × 10`, `−((99 − (y − 1)) ÷ 100) × 100 + 1` and
+     `−((999 − (y − 1)) ÷ 1000) × 1000 + 1` below (PostgreSQL's). With a zone, `x` is truncated on that
+     zone's wall clock: below a day the result keeps the offset in force at `x`; from a day up the
+     truncated reading is found again as `from_zone` finds it (§7.6). A start of a unit outside the
+     finite range is `R0001`.
+   - **`date_bin(stride, x, origin)`**, an `interval` and two timestamps of one family (any precisions),
+     is that family's precision-6 type: the latest `origin + k × stride`, `k` an integer, not after `x`, so
+     an origin after `x` works backwards. A stride holding months, or not greater than zero, is `R0006`;
+     an infinite origin, or a result outside the finite range, is `R0001`.
+   - **`make_date(year, month, day)`** (`int32`s) is a `date`: a negative year is BCE (−1 is 1 BCE) and
+     year 0, a month outside 1–12 or a day the month lacks is `R0006`; a date outside `date`'s finite
+     range is `R0001`. **`make_time(hour, minute, second)`** (`int32`, `int32`, `float64`) is a `time`:
+     an hour outside 0–23, a minute outside 0–59 or a second that is not in `[0, 60)` is `R0006`; the
+     second rounds half up to a microsecond, and a time that rounds to 24:00:00 is `R0001`.
+     **`make_timestamp(year, month, day, hour, minute, second)`** is a `timestamp`, rolling into the next
+     day where the second rounds up to it; **`make_timestamptz(…, zone)`** reads that reading in `zone`
+     as `from_zone` does.
+   - **`age(a, b)`**, two timestamps of one family, is an `interval`: PostgreSQL's symbolic difference.
+     The later minus the earlier part by part (years, months, days, time of day); a negative time borrows
+     a day, a negative day count borrows the length of the earlier operand's month, a negative month
+     count a year; then the sign of `a − b`. An infinite operand is `R0001` (rule 9).
+   - **`overlaps(s1, e1, s2, e2)`** is `bool`, `bool?` where an argument is nullable, and not strict:
+     ISO/IEC 9075-2 §8.14 as PostgreSQL reads it, over four values of one family among `date`, `time`,
+     `timetz`, `timestamp` and `timestamptz`, or for the timestamps with `e1` or `e2` an `interval` added to
+     its start (calendar `add`, §7.12). A period's ends are put in order; a period with one null end is its
+     other end alone; with `s1 < s2` the answer is `s2 < e1`, with `s1 > s2` it is `s1 < e2`, with
+     `s1 = s2` true; null where a null end would have decided it, and null where both ends of a period are.
+     Touching periods do not overlap. `timetz` compares in its order of rule 5.
+   - **`isfinite(x)`** of a `date`, a timestamp or an `interval` is `bool`: false for the infinities.
+   - **The statement-time functions.** `p` is an integer literal 0–6 (`Q3019` outside it, `Q3002` for
+     anything else). Each rounds the statement's timestamp half up to `p` (rule 2), then:
+     `current_timestamp(p)` is it; `localtimestamp(p, zone)` is its reading on the zone's wall clock,
+     `localtime(p, zone)` that reading's time of day, and `current_time(p, zone)` that time with the
+     offset in force; `current_date(zone)` is the date of the unrounded reading. Every call in one
+     statement reads the same timestamp. They are volatile in a definition (`Q6006`).
+   - **`at_zone(timetz(p), zone) → timetz(p)`** keeps the UTC time and takes the offset the zone has at
+     the statement's timestamp; `at_zone(timestamptz(p), zone) → timestamp(p)` and
+     `from_zone(timestamp(p), zone) → timestamptz(p)` keep their operand's precision.
 8. **Nulls and edges.** Strict. A result outside the type's range is `R0001`. A zone that is not one is `R0006`.
 9. **Infinity.** `date`, `timestamp` and `timestamptz` (at every precision) also hold `-infinity` and
    `infinity`, PostgreSQL's special values, held as the least and greatest values of their integer: `date`'s
