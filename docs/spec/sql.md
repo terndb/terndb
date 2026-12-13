@@ -80,8 +80,9 @@ says so.
 
 ### 2.3 Operators and punctuation
 
-The tokens are `( ) , ; . + - * / % = < > <= >= <> != || ::`, each taking its longest spelling; `!=` is `<>`. Any
-other character outside a string, identifier or comment (`^ & | ! ? [ ] { } : @ # ~` and the like) is `Q8003`.
+The tokens are `( ) , ; . + - * / % = < > <= >= <> != || :: << <<= >> >>= && & | ~`, each taking its longest
+spelling (`a<<<b` is `a << < b`); `!=` is `<>`. Any other character outside a string, identifier or comment (`^ ! ?
+[ ] { } : @ #` and the like) is `Q8003`.
 
 ### 2.4 String constants
 
@@ -127,8 +128,10 @@ PostgreSQL's: an unqualified interval is written `P1D`, not `1 day`. It is
    - a number with a point and no exponent is `decimal(p, s)`, `s` the digits after the point and `p` the
      significant digits (leading zeros dropped), at least `s` and at least 1: `1.50` is `decimal(3, 2)`, `.5` is
      `decimal(1, 1)`, `1.` is `decimal(1, 0)`;
-   - a number with an exponent is `float64`.
-   More than 38 digits, and a `float64` out of range, are `Q8004`. A negated number (`-5`) is one constant, so
+   - a number with an exponent is `float64`;
+   - a number without an exponent and with more than 38 digits is `numeric`, its display scale the digits after
+     the point it writes ([QT] §2.10 rule 1): `0.000000000000000000000000000000000000001` is a `numeric` of scale 39.
+   A number past `numeric`'s digit limits, and a `float64` out of range, are `Q8004`. A negated number (`-5`) is one constant, so
    `-2147483648` is an `int32`.
    *Rationale: TernDB has exact decimals, so a point means exact, as standard SQL's exact numeric literal; only
    an exponent makes an approximate one.*
@@ -554,10 +557,10 @@ From lowest to highest; all binary operators are left-associative except the com
 | 4 | `IS [NOT] NULL` | `is_null`, `is_not_null` |
 | 5 | `= <> < <= > >=` | `eq ne lt le gt ge` |
 | 6 | `[NOT] BETWEEN a AND b`, `[NOT] IN (…)`, `[NOT] LIKE p [ESCAPE e]` | see below |
-| 7 | `\|\|` | `concat` |
+| 7 | `\|\|`, `<<`, `<<=`, `>>`, `>>=`, `&&`, `&`, `\|` | `concat`; the others by operand type (rule 8) |
 | 8 | `+ -` | `add sub` |
 | 9 | `* / %` | `mul div mod` |
-| 10 | unary `-`, `+` | `neg` (a negated number is a constant, §2.6) ; `+` is nothing |
+| 10 | unary `-`, `+`, `~` | `neg` (a negated number is a constant, §2.6) ; `+` is nothing; `~` is `bitnot` |
 | 11 | `::` | `Cast` |
 
 1. `x BETWEEN a AND b` is `and(ge(x, a), le(x, b))`; `NOT BETWEEN` is `not` of that.
@@ -597,6 +600,24 @@ From lowest to highest; all binary operators are left-associative except the com
    3. Nothing else widens: every other mix the tree refuses (`text`, `bool` or a temporal type beside a float)
       stays `Q3002`; `||` is not arithmetic.
    *Rationale: the user chose PostgreSQL's reading on 2026-11-19 (Q73).*
+8. **An operator token can name several functions; its operands' types pick one**, as PostgreSQL picks an
+   operator by its operands' types. After the constants are typed (§5.9 rule 2, so `c >>= '10.1.2.3'` reads the
+   string as `c`'s type), with each operand's type known as in rule 7.1:
+   1. Beside an `inet` or `cidr` operand (and, for `&`, `|` and `~`, a `macaddr` or `macaddr8` one) the tokens
+      are the network functions of [QT] §2.18: `a << b` is `strictly_contained_by(a, b)`, `<<=`
+      `contained_by`, `>>` `strictly_contains`, `>>=` `contains`, `&&` `overlaps`, `&` `bitand`, `|` `bitor`,
+      and prefix `~x` is `bitnot(x)`. The call is the tree's to check, so `inet << macaddr` or `inet << 1` is
+      `Q3002`.
+   2. `&&` beside anything else is `overlaps` too, the tree's overlap of arrays and ranges.
+   3. With neither operand's type known, the reading is the network one, and validation decides.
+   4. Otherwise (both types known, neither a network type) the token has no reading and the statement is
+      refused with `Q3002`, at the operator. PostgreSQL reads `<<` and `>>` on integers and bit strings as
+      shifts, `&` and `|` as bitwise and/or and `<<`, `>>` on ranges as strictly left/right; the tree has no
+      such functions, so `1 << 2` and `1 & 3` are `Q3002`.
+   5. `~x` is `bitnot(x)` whatever `x` is; the tree refuses a `bitnot` it has no overload for (`Q3002`).
+   The binary tokens are one precedence level with `||` (level 7), left-associative, so `a & b << c` is
+   `(a & b) << c` and `a + 1 << c` is `(a + 1) << c`; prefix `~` binds as unary minus (level 10). The printer
+   writes each of the seven functions with two arguments as its operator, and `bitnot(x)` as `~x`.
 
 ### 5.9 Constants take their type from context
 
@@ -643,9 +664,10 @@ one) and pass it as the zone argument ([QT] §2.11 rule 7), so the tree stays fr
 `from_zone(x, z)` for a `timestamp`; `x AT LOCAL` uses the session zone. `AT` binds tighter than `*` and looser
 than unary minus, left to right; the front end decides by the type it knows `x` to have (§5.8 rule 7), taking a
 constant `x` as a `timestamptz` and an `x` of unknown type as `at_zone`'s. `(s1, e1) OVERLAPS (s2, e2)` is
-`overlaps(s1, e1, s2, e2)`; anything but two values on either side is `Q8001`. A constant argument of
-`date_part`, `date_trunc` (the unit and zone) and `make_*` takes the parameter's type: `text`, `int32`, and
-`float64` for the seconds. The ISO forms `EXTRACT(f FROM x)`,
+`overlaps(s1, e1, s2, e2)`; anything but two values on either side is `Q8001`. `EXTRACT(f FROM x)` is
+`extract('f', x)`, a `numeric`, `f` a field name or a string (anything else `Q8001`). A constant argument of
+`extract`, `date_part`, `date_trunc` (the unit and zone) and `make_*` takes the parameter's type: `text`, `int32`,
+and `float64` for the seconds. The ISO forms
 `POSITION(s IN t)`, `SUBSTRING(s FROM i FOR n)`, `OVERLAY(s PLACING r FROM i FOR n)`, `TRIM([LEADING | TRAILING |
 BOTH] [c] FROM s)`, `x IS [NOT] DOCUMENT`, `x IS [NOT] JSON …`, `x MEMBER OF m`, `m SUBMULTISET OF n`, `m IS A SET`,
 `CARDINALITY(a)`, `UNNEST(a)`, `TREAT(x AS t)`, `x IS OF (t)` and `NEW t(…)` are the [QT] §2.8–§2.20 functions of
@@ -719,7 +741,7 @@ Each of these is refused with `Q8005` (or `Q8006` for a type), so a script that 
 - `WITH RECURSIVE`, `MATERIALIZED`, `LATERAL`, `NATURAL JOIN`, aliases on a parenthesised join, column aliases on a
   table, `ONLY`, table functions, `TABLE t`;
 - `SELECT DISTINCT ON`, `SELECT INTO`, `ANY`/`SOME`/`ALL` comparisons, `IS [NOT] DISTINCT FROM`, `IS TRUE` and
-  kin, `ILIKE`, `SIMILAR TO`, `BETWEEN SYMMETRIC`, `ORDER BY … USING`, `NULLIF`, the special syntax of `EXTRACT`,
+  kin, `ILIKE`, `SIMILAR TO`, `BETWEEN SYMMETRIC`, `ORDER BY … USING`, `NULLIF`, the special syntax of
   `POSITION`, `SUBSTRING` and `TRIM`;
 - `DEFAULT` as a `VALUES` or `SET` value, row assignments in `SET`, data-modifying CTEs, `RETURNING` with `old`;
 - `CREATE TABLE AS`, `LIKE`/`EXCLUDE` in `CREATE TABLE`, identity options, `CREATE INDEX CONCURRENTLY`, index

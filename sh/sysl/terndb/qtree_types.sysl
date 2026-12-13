@@ -458,7 +458,7 @@ private is_float(t: Type) -> bool = t match
     Float32 | Float64 -> true
     _ -> false
 
-private is_numeric(t: Type) -> bool = is_float(t) || exact_shape(t).is_some()
+private is_numeric(t: Type) -> bool = is_float(t) || exact_shape(t).is_some() || t == UnboundedNumeric
 
 /** `t`, made nullable when `null` is. */
 private null_if(nulls: bool, t: Type) -> Type = if nulls then nullable(t) else t
@@ -1251,7 +1251,19 @@ private struct Typer
         if c.order.len() > 0 && f != "collect" && f != "string_agg" then
             return self.refuse("Q3002", s"'$f' does not honour an order")
 
-        self.aggregate(f, args?, c.order.len() > 0)
+        self.collated_aggregate(f, args?, c.args, c.order.len() > 0)
+
+    /** `aggregate` of a call whose arguments are `exprs`, of types `args`, `min` and `max` taking a
+     * trailing collation argument (§2.21 rule 2).
+     */
+    collated_aggregate(*self, f: string, args: Buf[Type], exprs: Buf[Expr], ordered: bool) -> Option[Type]
+        if !has_collation_arg(f, exprs.len()) then return self.aggregate(f, args, ordered)
+
+        val n = exprs.len() - 1
+        val ts = args.view()[0..<n]
+        val t = self.aggregate(f, items_of(ts), ordered)?
+
+        if self.collation_arg(f, exprs[n], ts) then Some(t) else None
 
     /** A function name used where another kind of function is needed: `Q3002` for a function of the
      * catalog, `Q2007` for no function at all.
@@ -1287,6 +1299,8 @@ private struct Typer
 
                 b match
                     Decimal(_, s) -> Some(nullable(Decimal(38, s)))
+                    WideDecimal(_, s) -> Some(nullable(WideDecimal(1000, s)))
+                    UnboundedNumeric -> Some(nullable(UnboundedNumeric))
                     _ -> self.refuse("Q3002", "sum takes a number")
             "avg" ->
                 if is_integer(b) then return Some(nullable(Decimal(38, 6)))
@@ -1294,6 +1308,8 @@ private struct Typer
 
                 b match
                     Decimal(_, s) -> Some(nullable(Decimal(38, if s > 6 then s else 6)))
+                    WideDecimal(_, s) -> Some(nullable(WideDecimal(1000, if s > 6 then s else 6)))
+                    UnboundedNumeric -> Some(nullable(UnboundedNumeric))
                     _ -> self.refuse("Q3002", "avg takes a number")
             "min" | "max" ->
                 check_comparable(self.catalog, x, true) match
@@ -1325,7 +1341,7 @@ private struct Typer
 
         val f = w.function
 
-        if is_aggregate(f) then return self.aggregate(f, args?, false)
+        if is_aggregate(f) then return self.collated_aggregate(f, args?, w.args, false)
         if !is_window_only(f) then return self.not_this_kind(f, "a window function")
 
         val a = args?
@@ -1411,7 +1427,15 @@ private struct Typer
         val out = buf[Option[Type]]()
 
         for k in keys
-            out.push(self.expr(k.expr, sees))
+            val t = self.expr(k.expr, sees)
+            out.push(t)
+
+            // A collation orders character strings (§2.21 rule 2): a key that holds none is `Q3002`.
+            (k.collation, t) match
+                (Some(_), Some(x)) ->
+                    if !holds_character_string(structural_type(self.catalog, x)) then
+                        self.report("Q3002", "a sort key is given a collation and holds no character string")
+                _ -> ()
 
         out
 
@@ -1732,7 +1756,46 @@ private struct Typer
 
     // -- calls, §4.3, §4.4 and §7.12 --------------------------------------------------------------
 
+    /** The trailing collation argument `e` of a call of `f` (§2.21 rule 2) over operands of types
+     * `operands`: a non-null `text` literal (`Q3002`) naming a collation (`Q3021`), on operands that
+     * compare character strings (`Q3002`). Whether it passed.
+     */
+    collation_arg(*self, f: string, e: Expr, operands: []const Type) -> bool
+        val name = e match
+            Literal(ty, Text(s)) if ty == Text -> s
+            _ ->
+                self.report("Q3002", s"the collation of '$f' is not a text literal")
+                return false
+
+        check_collation(name) match
+            Err(err) ->
+                self.report_on(err.code, err.message, [Detail("collation", name)])
+                return false
+            Ok(()) -> ()
+
+        // The operands' common type for a comparison, the one argument of `min` and `max`; `like`
+        // and `position` take only `text`.
+        val compared = if operands.len == 2 then common_in(self.catalog, operands[0], operands[1]).ok() else Some(operands[0])
+        val strings = compared match
+            Some(c) -> holds_character_string(structural_type(self.catalog, c))
+            None -> false
+
+        if !strings
+            self.report("Q3002", s"'$f' is given a collation and compares no character string")
+            return false
+
+        true
+
     call(*self, f: string, args: Buf[Type], exprs: Buf[Expr]) -> Option[Type]
+        if has_collation_arg(f, exprs.len())
+            val n = exprs.len() - 1
+            val (ts, es) = (args.view()[0..<n], exprs.view()[0..<n])
+            val t = self.call(f, items_of(ts), items_of(es))?
+
+            if !self.collation_arg(f, exprs[n], ts) then return None
+
+            return Some(t)
+
         // `concat` of arrays, rather than of character strings, when either argument is an array.
         var arrays = is_array_function(f)
 
@@ -1863,26 +1926,31 @@ private struct Typer
                 Ok(t) -> return Some(t)
                 Err(e) -> return self.refuse(e.code, s"the operands of '$f' have no common type")
 
+        // Beside a `numeric`, an integer or a decimal widens to it (§4.4 rule 5).
+        if x == UnboundedNumeric || y == UnboundedNumeric then return Some(UnboundedNumeric)
+
         // A decimal and an integer or a decimal: the integer is the `decimal(p, 0)` of §4.1 rule 2.
+        // `P` is 38 while both operands are fixed-width, 1000 once either is wider (§4.4 rule 2).
         val (w1, s1) = exact_shape(x).unwrap()
         val (w2, s2) = exact_shape(y).unwrap()
         val p1 = w1 + s1
         val p2 = w2 + s2
+        val big = if p1 > 38 || p2 > 38 then 1000 else 38
 
         f match
             "add" | "sub" ->
                 val s = max_int(s1, s2)
-                Some(Decimal(u8(min_int(38, max_int(w1, w2) + s + 1)), u8(s)))
+                Some(decimal_type(u16(min_int(big, max_int(w1, w2) + s + 1)), u16(s)))
             "mul" ->
                 val s = s1 + s2
 
-                if s > 38 then return self.refuse("Q3011", "the product's scale is beyond 38")
+                if s > big then return self.refuse("Q3011", s"the product's scale is beyond $big")
 
-                Some(Decimal(u8(min_int(38, p1 + p2)), u8(s)))
-            "div" -> Some(Decimal(38, u8(max_int(6, max_int(s1, s2)))))
+                Some(decimal_type(u16(min_int(big, p1 + p2)), u16(s)))
+            "div" -> Some(decimal_type(u16(big), u16(max_int(6, max_int(s1, s2)))))
             _ ->
                 val s = max_int(s1, s2)
-                Some(Decimal(u8(min_int(38, w2 + s)), u8(s)))
+                Some(decimal_type(u16(min_int(big, w2 + s)), u16(s)))
     end arithmetic
 
     /** A function typed by its overloads (§4.3): the core catalog's, else the catalog's (`Q2007` where

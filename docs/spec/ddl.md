@@ -92,7 +92,8 @@ in the same statement, in dependency order (§2.11).
    metadata-only change unless an index or constraint uses it, when it rebuilds those (§8.9). A collation
    declared on a column whose type holds no character string, or on an index key component that is none, is
    `Q6005`; a retype (§8.5) to a type that holds none drops the column's collation and that of every index key
-   on the column. Whether the name names a collation (`Q3021`) is checked where collations are resolved.
+   on the column. A name that names no collation ([QT] §2.21 rule 3) is `Q3021`, found with the tree's checks, before the
+   statement reaches the catalog; a name out of a name's length is `Q6019` alone.
 
 ### 2.4 The primary key
 
@@ -1210,8 +1211,9 @@ its old type and at its new one (`Q6022`, nothing recorded), whether the retype 
    encodings of [DISK] §4.6:
    - **Metadata-only even when indexed** (the key encoding is unchanged): `varchar(n)` to a longer `varchar` or
      `text`; `varbinary(n)` to a longer one or `bytes`; `varbit(n)` to a longer one; a larger precision of
-     `time`, `timestamp`, `timestamptz` or `timetz`; an interval qualifier widening within a family; a larger or
-     no array bound; `cidr → inet`; a domain to its base; and a type to a distinct type over it, or back (the
+     `time`, `timestamp`, `timestamptz` or `timetz`; a `decimal(p > 38)` to a wider one or to `numeric` (the key
+     is the value's, whatever its scale); an interval qualifier widening within a family; a larger or no array
+     bound; `cidr → inet`; a domain to its base; and a type to a distinct type over it, or back (the
      encodings are one).
    - **Metadata-only only when not indexed** (lossless, but the key changes): `char(n)` to a longer `char`, to
      `varchar` or to `text` (the key pads to the length); an integer or `decimal(p ≤ 38)` to `numeric` or a
