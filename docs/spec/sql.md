@@ -260,7 +260,7 @@ action       = NO ACTION | RESTRICT | CASCADE | SET NULL | SET DEFAULT
 
 ```
 drop          = DROP ( TABLE | VIEW | SCHEMA ) [IF EXISTS] qname [CASCADE | RESTRICT]
-              | DROP ( INDEX | TYPE ) [IF EXISTS] qname [RESTRICT]
+              | DROP ( INDEX | TYPE | DOMAIN ) [IF EXISTS] qname [RESTRICT]
 create_index  = CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON qname "(" key {"," key} ")" [WHERE expr]
 key           = ( name | "(" expr ")" ) [ASC | DESC]
 create_schema = CREATE SCHEMA [IF NOT EXISTS] name
@@ -268,8 +268,9 @@ create_view   = CREATE [OR REPLACE] VIEW qname AS query
 ```
 
 1. `DropTable { table, if_exists, cascade }`, `DropView`, `DropNamespace { name, … }`, `DropIndex { index,
-   if_exists }` and `DropType { type_name, if_exists }` ([DDL] §3.2). A list of names is `Q8005`; `DROP INDEX …
-   CASCADE` and `DROP TYPE … CASCADE` are `Q8005`.
+   if_exists }` and `DropType { type_name, if_exists }` ([DDL] §3.2), which `DROP DOMAIN` is too (§3.9 rule 4). A
+   list of names is `Q8005`; `DROP INDEX … CASCADE`, `DROP TYPE … CASCADE` and `DROP DOMAIN … CASCADE` are
+   `Q8005`.
 2. `CreateIndex { name, def: { table, unique, keys, predicate }, if_not_exists }`: a column key is `column`, a
    parenthesised one `expr` (§3.4 rule 7); `NULLS FIRST`/`LAST` is `Q8005` (an index orders nulls itself, [DDL]
    §2.5 rule 1), and so is `CONCURRENTLY`. An index needs a name.
@@ -343,6 +344,54 @@ alter_type  = ALTER TYPE qname ( ADD VALUE [IF NOT EXISTS] string [(BEFORE | AFT
 4. A type a script creates, changes or drops is known as it then is to the statements after it, as a table is
    (§1 rule 5): its name, its labels after `ADD VALUE` and `RENAME VALUE`, and, after `RENAME TO` or `DROP TYPE`,
    no longer under the old name.
+
+### 3.9 CREATE DOMAIN, ALTER DOMAIN and DROP DOMAIN
+
+```
+create_domain = CREATE DOMAIN qname [AS] type { domain_clause }
+domain_clause = DEFAULT bexpr | NOT NULL | NULL | domain_check
+domain_check  = [CONSTRAINT name] CHECK "(" expr ")"
+alter_domain  = ALTER DOMAIN qname ( SET DEFAULT bexpr | DROP DEFAULT | SET NOT NULL | DROP NOT NULL
+                                   | ADD domain_check | DROP CONSTRAINT name [RESTRICT]
+                                   | RENAME TO name | RENAME CONSTRAINT name TO name )
+drop          = DROP DOMAIN [IF EXISTS] qname [RESTRICT]
+```
+
+The surface is ISO/IEC 9075-2 §11.24–§11.30 (`<domain definition>`, `<alter domain statement>`, `<drop domain
+statement>`) and PostgreSQL 17's `CREATE DOMAIN`, `ALTER DOMAIN` and `DROP DOMAIN`.
+
+1. `CREATE DOMAIN d AS T …` is `CreateType { d, T, if_not_exists: false, def: domain { default, not_null, checks }
+   }` ([DDL] §2.8 rule 8). The clauses come in any order: `DEFAULT e` at most once (twice is `Q8013`), typed as a
+   default of a column of type `T` (§3.4); `NOT NULL` sets `not_null`, `NULL` leaves it clear, and both is
+   `Q8013`; each `CHECK (e)` is a check, in the order written. A check is named as written, else `d_check`,
+   then `d_check1`, `d_check2`, … past the names already taken (§3.5's rule for a table's constraints). A
+   `COLLATE` clause, and a `CONSTRAINT n` naming `NOT NULL` or `NULL`, are `Q8005`.
+2. **`VALUE`.** Inside a domain's check the unqualified name `value` (written `VALUE` or `value`; a quoted
+   `"value"` too, since nothing else is in scope) reads the value being checked: it translates to `Row("value")`,
+   the binder [DDL] §2.8 rule 8 gives the check, and has the domain's type `T`. Nothing else is in scope: any
+   other column name is `Q2003`.
+3. `ALTER DOMAIN d` is `AlterType { d, change }`, one change per statement:
+
+   | SQL | change |
+   |---|---|
+   | `SET DEFAULT e`, `DROP DEFAULT` | `domain_set_default { e }`, `domain_set_default { absent }` |
+   | `SET NOT NULL`, `DROP NOT NULL` | `domain_set_not_null { true }`, `domain_set_not_null { false }` |
+   | `ADD [CONSTRAINT n] CHECK (e)` | `domain_add_check { n, e }`; without a name, `n` is `d_check` |
+   | `DROP CONSTRAINT n [RESTRICT]` | `domain_drop_check { n }` |
+   | `RENAME CONSTRAINT a TO b` | `rename_member { a, b }` |
+   | `RENAME TO n` | `rename { n }` |
+
+   `e` is typed as in rule 1, against the domain's type where the resolver or an earlier statement of the script
+   knows it. An unnamed `ADD CHECK` is named `d_check` whatever checks the domain has, since the front end does
+   not see them; a domain that already has a check by that name refuses it (`Q6002`), and the check needs a
+   name. `ADD … NOT VALID` (the job validates every added check, [DDL] §8.7), `VALIDATE CONSTRAINT`, `DROP
+   CONSTRAINT IF EXISTS` (the tree has no flag for it), `DROP CONSTRAINT … CASCADE`, `OWNER TO` and `SET SCHEMA`
+   are `Q8005`.
+4. `DROP DOMAIN [IF EXISTS] d` is `DropType { d, if_exists }`, as `DROP TYPE` is; `CASCADE` is `Q8005`. The tree
+   does not say what kind of type it drops, so `DROP DOMAIN` of a named type that is not a domain drops it, as
+   `DROP TYPE` of a domain does.
+5. A domain a script creates, renames or drops is known to the statements after it as a type is (§3.8 rule 4).
+6. *Required by:* ISO/IEC 9075-2:2023 `<domain definition>` (feature F251); PostgreSQL 17 `CREATE DOMAIN`.
 
 ## 4. Types
 
