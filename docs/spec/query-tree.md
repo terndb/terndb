@@ -973,7 +973,10 @@ Operators are functions with stable names (§7.12). A call `f(a₁…aₙ)` reso
 8. Intervals: `add`, `sub`, `neg`, `abs` within `interval_ym` or within `interval_dt` (the result
    qualifier spans both operands', the precisions are the larger); `mul` and `div` of an interval by an
    exact number or a float (§2.12 rule 5). `interval` keeps its existing calendar rules (§7.12).
-9. Datetimes: `add`/`sub` of `date` and an `int32` of days → `date`; `date` and `interval_ym` →
+9. Datetimes: `add`/`sub` of `date` and an `int32` of days → `date` (any integer type that coerces to
+   `int32` counts days; `add` takes the operands either way round, `sub` only with the date first; a
+   wider integer is `Q3002`; an infinite date is itself and a finite result reaching a reserved integer
+   is `R0001`, §2.11 rule 9); `date` and `interval_ym` →
    `date` (day clamped, §7.12 rule 4); `date` and `interval_dt` or `interval` → `timestamp`;
    `timestamp(p)` or `timestamptz(p)` and any interval → the same type, with precision `max(p,
    interval p)`; `time(p)` or `timetz(p)` and `interval_dt` → the same type, wrapping modulo 24 hours;
