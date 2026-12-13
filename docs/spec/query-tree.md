@@ -798,7 +798,10 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
 2. **`multirange<T>`**: a set of non-empty ranges that neither overlap nor touch, held in order.
 3. **Text forms.** PostgreSQL's: `empty`, or `[` or `(`, the lower bound (nothing when infinite), `,`, the upper
    bound, `]` or `)`, bounds quoted as array elements are (§2.13 rule 4); a multirange is `{`, its ranges
-   separated by `,`, `}`.
+   separated by `,`, `}`. **Casts:** `range<T> ↔ text` through this form; text read as a range is made
+   canonical, so `CAST('[1,5]' AS int4range)` is `[1,6)`. Text that is no range form, or a bound that is no `T`, is
+   `R0006`; a lower bound above the upper is `R0015`, and a discrete bound that leaves `T` when made canonical
+   `R0001`. A constant text the translator reads beside a range type that is no such range is `Q8004` (`sql.md`).
 4. **Comparison.** `eq` and `same` on the canonical form. Order: empty first, then by lower bound (−∞ first; at
    one value an inclusive bound before an exclusive one), then by upper bound (at one value exclusive before
    inclusive; +∞ last). Multiranges compare range by range, a proper prefix first.
@@ -1742,7 +1745,7 @@ any two numeric types (range-checked; rounding half away from zero into decimal 
 between `text` and every scalar (parsing and printing the forms of §3.5); `bytes` ↔ `uuid` (16 octets); records, unions and relations
 componentwise where shapes match (field and tag names equal in position), a record target also holding **nullable fields
 appended after the source's**, which the value reads as null, at any depth; `list<E> → bag<E>`; and the casts each section of §2.8–§2.21
-lists under **Casts** (lengths truncate, precisions round, `date ↔ timestamp`, intervals, arrays,
+lists under **Casts** (lengths truncate, precisions round, `date ↔ timestamp`, intervals, arrays, ranges,
 `jsonb`, `xml`, the network and bit types, enums from text, a distinct type and its source). Anything
 else, including `bag → list`, `timestamp ↔ timestamptz` and `T? → T`, is `Q3012`. Nullability is
 judged at every level: a nullable

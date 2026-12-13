@@ -1,0 +1,294 @@
+module sh.sysl.terndb
+
+import sysl.buf.{Buf, buf}
+
+// The constructors and operators of ranges (`query-tree.md` §2.19 rule 5), as PostgreSQL 17 §9.20
+// defines them. Each is null where an argument is, but for a constructor's bound, which is then
+// infinite.
+
+/** The subtype a named range constructor makes ranges of. */
+range_constructor_subtype(f: string) -> Option[Type] = f match
+    "int4range" -> Some(Int32)
+    "int8range" -> Some(Int64)
+    "numrange" -> Some(UnboundedNumeric)
+    "tsrange" -> Some(Timestamp)
+    "tstzrange" -> Some(TimestampTz)
+    "daterange" -> Some(Date)
+    _ -> None
+
+private is_range_constructor(f: string) -> bool = f == "range" || range_constructor_subtype(f).is_some()
+
+private is_range_predicate(f: string) -> bool = f match
+    "contains" | "contained_by" | "overlaps" | "strictly_left" | "strictly_right" | "not_extends_right" | "not_extends_left" | "adjacent" -> true
+    _ -> false
+
+private is_range_accessor(f: string) -> bool = f match
+    "lower" | "upper" | "isempty" | "lower_inc" | "upper_inc" | "lower_inf" | "upper_inf" -> true
+    _ -> false
+
+private is_range_set_function(f: string) -> bool = f match
+    "add" | "mul" | "sub" | "range_merge" -> true
+    _ -> false
+
+private any_range(args: []const Type) -> bool
+    for a in args
+        if range_subtype(a).is_some() then return true
+
+    false
+
+/** The type of a call of a range function, or `None` when `f` on `args` is none: a constructor of any
+ * arguments, any other range function when an argument is a range. A wrong argument is `Q3002`, a
+ * subtype that is no range's `Q3014`.
+ */
+range_call_type(f: string, args: Buf[Type]) -> Option[Result[Type, CodecError]]
+    if is_range_constructor(f) then return Some(constructor_type(f, args))
+    if !any_range(args.view()) then return None
+    if !is_range_predicate(f) && !is_range_accessor(f) && !is_range_set_function(f) then return None
+
+    var nulls = false
+
+    for a in args
+        if a.is_nullable() then nulls = true
+
+    val result: Result[Type, CodecError] =
+        if is_range_accessor(f)
+            if args.len() != 1 then return Some(fail("Q3002", s"'$f' takes one range"))
+
+            val sub = range_subtype(args[0]).unwrap()
+
+            if f == "lower" || f == "upper" then return Some(Ok(nullable(sub)))
+
+            Ok(Bool)
+        elif args.len() != 2
+            return Some(fail("Q3002", s"'$f' takes two arguments"))
+        else
+            val a = args[0].base()
+            val b = args[1].base()
+            val ra = range_subtype(a)
+            val rb = range_subtype(b)
+
+            if ra.is_some() && rb.is_some()
+                if a != b then return Some(fail("Q3002", s"'$f' of ${type_text(a)} and ${type_text(b)}: the ranges are of different types"))
+
+                if is_range_set_function(f) then Ok(a) else Ok(Bool)
+            elif f == "contains" && ra.is_some() && coerces(b, ra.unwrap())
+                Ok(Bool)
+            elif f == "contained_by" && rb.is_some() && coerces(a, rb.unwrap())
+                Ok(Bool)
+            else
+                return Some(fail("Q3002", s"'$f' takes two ranges of one type"))
+
+    Some(result.map(t -> if nulls then nullable(t) else t))
+end range_call_type
+
+private constructor_type(f: string, args: Buf[Type]) -> Result[Type, CodecError]
+    if args.len() != 2 && args.len() != 3 then return fail("Q3002", s"'$f' takes a lower bound, an upper bound and optionally the bounds' text")
+
+    val sub = range_constructor_subtype(f) match
+        Some(t) -> t
+        None ->
+            val t = common_type(args[0].base(), args[1].base()) match
+                Ok(t) -> t
+                Err(_) -> return fail("Q3002", s"the bounds of '$f' have no common type")
+
+            if !is_range_subtype(t) then return fail("Q3014", s"a range's subtype ${type_text(t)} is not an ordered scalar")
+
+            t
+
+    for k in 0..<2
+        if !coerces(args[k].base(), sub) then return fail("Q3002", s"a bound of '$f' is not a ${type_text(sub)}")
+
+    if args.len() == 3 && !is_char_string(args[2].base()) then return fail("Q3002", s"the bounds of '$f' are given as text")
+
+    Ok(RangeOf(sub))
+
+/** Whether the call of `f` on `args` runs here: `range_call_type`'s calls. */
+is_range_call(f: string, args: []const ColumnVector) -> bool
+    if is_range_constructor(f) then return true
+
+    var any = false
+
+    for a in args
+        if range_subtype(a.ty).is_some() then any = true
+
+    any && (is_range_predicate(f) || is_range_accessor(f) || is_range_set_function(f))
+
+/** The range function `f` over `args`, typed `result`, slot by slot. */
+range_function(f: string, args: []const ColumnVector, result: Type) -> Result[ColumnVector, CodecError]
+    val n = if args.len > 0 then args[0].len else 0
+    val out = vector_builder(result)
+    val ctor = is_range_constructor(f)
+
+    for i in 0..<n
+        val vals = buf[Value]()
+        var null_arg = false
+
+        for a in args
+            val v = if a.is_valid(i) then value_at(a, i) else Value.Null
+            if v.is_null() then null_arg = true
+            vals.push(v)
+
+        if ctor
+            out.push_value(construct(args, vals.view(), result)?)
+        elif null_arg
+            out.push_null()
+        else
+            out.push_value(range_call(f, args, vals.view())?)
+
+    Ok(out.finish())
+end range_function
+
+// A constructor's range: a null bound is infinite; a null bounds text, or one that is not one of
+// `[)`, `[]`, `(]` and `()`, is `R0006`.
+private construct(args: []const ColumnVector, vals: []const Value, result: Type) -> Result[Value, CodecError]
+    val sub = range_subtype(result).unwrap()
+    var lo_inc = true
+    var hi_inc = false
+
+    if vals.len == 3
+        val text = vals[2] match
+            Text(s) -> s
+            Null -> return fail("R0006", "a range constructor's bounds text is null")
+            _ -> panic("construct: the bounds are text")
+
+        text match
+            "[)" -> ()
+            "[]" -> hi_inc = true
+            "(]" ->
+                lo_inc = false
+                hi_inc = true
+            "()" -> lo_inc = false
+            _ -> return fail("R0006", s"'$text' is not a range's bounds: one of [), [], (] and ()")
+
+    val lo = if vals[0].is_null() then Value.Null else coerce(vals[0], args[0].ty.base(), sub)?
+    val hi = if vals[1].is_null() then Value.Null else coerce(vals[1], args[1].ty.base(), sub)?
+
+    make_range(sub, lo, hi, lo_inc, hi_inc)
+
+// `f` of non-null arguments.
+private range_call(f: string, args: []const ColumnVector, vals: []const Value) -> Result[Value, CodecError]
+    if is_range_accessor(f)
+        val (fl, lo, hi) = range_parts(vals[0])
+        val empty = fl & RangeEmpty != 0
+
+        return Ok(f match
+            "lower" -> if empty || lo.inf then Null else lo.v
+            "upper" -> if empty || hi.inf then Null else hi.v
+            "isempty" -> Bool(empty)
+            "lower_inc" -> Bool(!empty && lo.inc)
+            "upper_inc" -> Bool(!empty && hi.inc)
+            "lower_inf" -> Bool(!empty && lo.inf)
+            _ -> Bool(!empty && hi.inf))
+
+    val ra = range_subtype(args[0].ty)
+    val rb = range_subtype(args[1].ty)
+
+    // A range and an element (`@>` and `<@` of an element).
+    if ra.is_none() || rb.is_none()
+        val (r, sub, x, from) = if ra.is_some() then (vals[0], ra.unwrap(), vals[1], args[1].ty.base()) else (vals[1], rb.unwrap(), vals[0], args[0].ty.base())
+        return Ok(Bool(contains_element(sub, r, coerce(x, from, sub)?)))
+
+    val sub = ra.unwrap()
+    val a = vals[0]
+    val b = vals[1]
+
+    f match
+        "add" -> range_union(sub, a, b, true)
+        "range_merge" -> range_union(sub, a, b, false)
+        "mul" -> range_intersection(sub, a, b)
+        "sub" -> range_difference(sub, a, b)
+        _ -> Ok(Bool(range_predicate(f, sub, a, b)))
+
+/** Whether range `r` of `sub` holds the element `x`. */
+contains_element(sub: Type, r: Value, x: Value) -> bool
+    val (f, lo, hi) = range_parts(r)
+
+    if f & RangeEmpty != 0 then return false
+
+    if !lo.inf
+        val c = cmp(sub, lo.v, x)
+        if c > 0 || (c == 0 && !lo.inc) then return false
+
+    if !hi.inf
+        val c = cmp(sub, hi.v, x)
+        if c < 0 || (c == 0 && !hi.inc) then return false
+
+    true
+
+/** The predicate `f` of two ranges of `sub`, as PostgreSQL 17 §9.20 defines it: an empty operand makes
+ * every one false but `contains` of an empty range, `contained_by` by any range, and `contains` and
+ * `contained_by` of two empty ranges.
+ */
+range_predicate(f: string, sub: Type, a: Value, b: Value) -> bool
+    val (fa, la, ua) = range_parts(a)
+    val (fb, lb, ub) = range_parts(b)
+    val ea = fa & RangeEmpty != 0
+    val eb = fb & RangeEmpty != 0
+
+    f match
+        "contains" -> if eb then true elif ea then false else bound_order(sub, la, lb) <= 0 && bound_order(sub, ua, ub) >= 0
+        "contained_by" -> range_predicate("contains", sub, b, a)
+        _ ->
+            if ea || eb then return false
+
+            f match
+                "overlaps" -> ranges_overlap(sub, la, ua, lb, ub)
+                "strictly_left" -> bound_order(sub, ua, lb) < 0
+                "strictly_right" -> bound_order(sub, la, ub) > 0
+                "not_extends_right" -> bound_order(sub, ua, ub) <= 0
+                "not_extends_left" -> bound_order(sub, la, lb) >= 0
+                _ -> bounds_adjacent(sub, ua, lb) || bounds_adjacent(sub, ub, la)
+
+private ranges_overlap(sub: Type, la: RangeBound, ua: RangeBound, lb: RangeBound, ub: RangeBound) -> bool =
+    (bound_order(sub, la, lb) >= 0 && bound_order(sub, la, ub) <= 0) || (bound_order(sub, lb, la) >= 0 && bound_order(sub, lb, ua) <= 0)
+
+// Upper bound `u` and lower bound `l` meet with nothing between them: one value, exactly one of the
+// two inclusive. A discrete range is canonical, so this is its adjacency too.
+private bounds_adjacent(sub: Type, u: RangeBound, l: RangeBound) -> bool =
+    !u.inf && !l.inf && cmp(sub, u.v, l.v) == 0 && u.inc != l.inc
+
+private range_of(sub: Type, lo: RangeBound, hi: RangeBound) -> Result[Value, CodecError] =
+    make_range(sub, if lo.inf then Null else lo.v, if hi.inf then Null else hi.v, lo.inc, hi.inc)
+
+/** `add` (`contiguous`) and `range_merge`: the least range holding both; for `add`, ranges that
+ * neither overlap nor touch are `R0016`. An empty range adds nothing.
+ */
+private[terndb] range_union(sub: Type, a: Value, b: Value, contiguous: bool) -> Result[Value, CodecError]
+    val (fa, la, ua) = range_parts(a)
+    val (fb, lb, ub) = range_parts(b)
+
+    if fa & RangeEmpty != 0 then return Ok(b)
+    if fb & RangeEmpty != 0 then return Ok(a)
+
+    if contiguous && !ranges_overlap(sub, la, ua, lb, ub) && !bounds_adjacent(sub, ua, lb) && !bounds_adjacent(sub, ub, la) then
+        return fail("R0016", "the union of two ranges that neither overlap nor touch is not one range")
+
+    range_of(sub, if bound_order(sub, la, lb) <= 0 then la else lb, if bound_order(sub, ua, ub) >= 0 then ua else ub)
+
+/** `mul`: the values both ranges hold, the empty range when none. */
+private[terndb] range_intersection(sub: Type, a: Value, b: Value) -> Result[Value, CodecError]
+    val (fa, la, ua) = range_parts(a)
+    val (fb, lb, ub) = range_parts(b)
+
+    if fa & RangeEmpty != 0 || fb & RangeEmpty != 0 || !ranges_overlap(sub, la, ua, lb, ub) then return Ok(empty_range())
+
+    range_of(sub, if bound_order(sub, la, lb) >= 0 then la else lb, if bound_order(sub, ua, ub) <= 0 then ua else ub)
+
+/** `sub`: the values of `a` that `b` does not hold; `R0016` when they are two pieces. */
+private[terndb] range_difference(sub: Type, a: Value, b: Value) -> Result[Value, CodecError]
+    val (fa, la, ua) = range_parts(a)
+    val (fb, lb, ub) = range_parts(b)
+
+    if fa & RangeEmpty != 0 || fb & RangeEmpty != 0 || !ranges_overlap(sub, la, ua, lb, ub) then return Ok(a)
+
+    val l1l2 = bound_order(sub, la, lb)
+    val u1u2 = bound_order(sub, ua, ub)
+
+    if l1l2 < 0 && u1u2 > 0 then return fail("R0016", "the difference of the ranges is two pieces")
+    if l1l2 >= 0 && u1u2 <= 0 then return Ok(empty_range())
+
+    // `b` cuts off `a`'s top: `a` ends where `b` begins, the bound's inclusivity flipped.
+    if l1l2 < 0 then return range_of(sub, la, RangeBound(lb.v, lb.inf, !lb.inc, false))
+
+    // `b` cuts off `a`'s bottom.
+    range_of(sub, RangeBound(ub.v, ub.inf, !ub.inc, true), ua)

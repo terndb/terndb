@@ -634,7 +634,7 @@ From lowest to highest; all binary operators are left-associative except the com
 | 4 | `IS [NOT] NULL`, `IS [NOT] DISTINCT FROM` | `is_null`, `is_not_null` (rule 12); `not(same)`, `same` |
 | 5 | `= <> < <= > >=` | `eq ne lt le gt ge` |
 | 6 | `[NOT] BETWEEN a AND b`, `[NOT] IN (…)`, `[NOT] LIKE p [ESCAPE e]` | see below |
-| 7 | `\|\|`, `@>`, `<@`, `<<`, `<<=`, `>>`, `>>=`, `&&`, `&`, `\|`, `#` | `concat`, `contains_all`, `contained_by`; the others by operand type (rule 10) |
+| 7 | `\|\|`, `@>`, `<@`, `<<`, `<<=`, `>>`, `>>=`, `&&`, `&`, `\|`, `#`, `&<`, `&>`, `-\|-` | `concat`, `contained_by`; the others by operand type (rule 10) |
 | 8 | `+ -` | `add sub` |
 | 9 | `* / %` | `mul div mod` |
 | 10 | unary `-`, `+`, `~` | `neg` (a negated number is a constant, §2.6) ; `+` is nothing; `~` is `bitnot` |
@@ -698,35 +698,48 @@ From lowest to highest; all binary operators are left-associative except the com
    string as `c`'s type, and `b << 1` with `b` a bit string reads `1` as `int32`), with each operand's type known
    as in rule 7.1, the first column of the table that applies gives the function:
 
-   | Token | A network operand | Else a bit string or integer operand | Neither type known | Otherwise |
-   |---|---|---|---|---|
-   | `a << b` | `strictly_contained_by` | `shiftleft` | `strictly_contained_by` | `Q3002` |
-   | `a >> b` | `strictly_contains` | `shiftright` | `strictly_contains` | `Q3002` |
-   | `a <<= b` | `contained_by` | `Q3002` | `contained_by` | `Q3002` |
-   | `a >>= b` | `contains` | `Q3002` | `contains` | `Q3002` |
-   | `a && b` | `overlaps` | `overlaps` | `overlaps` | `overlaps` |
-   | `a & b` | `bitand` | `bitand` | `bitand` | `Q3002` |
-   | `a \| b` | `bitor` | `bitor` | `bitor` | `Q3002` |
-   | `a # b` | `Q3002` | `bitxor` | `bitxor` | `Q3002` |
-   | `~a` | `bitnot` | `bitnot` | `bitnot` | `bitnot` |
+   | Token | A network operand | Else a range operand | Else a bit string or integer operand | Neither type known | Otherwise |
+   |---|---|---|---|---|---|
+   | `a << b` | `strictly_contained_by` | `strictly_left` | `shiftleft` | `strictly_contained_by` | `Q3002` |
+   | `a >> b` | `strictly_contains` | `strictly_right` | `shiftright` | `strictly_contains` | `Q3002` |
+   | `a <<= b` | `contained_by` | `Q3002` | `Q3002` | `contained_by` | `Q3002` |
+   | `a >>= b` | `contains` | `Q3002` | `Q3002` | `contains` | `Q3002` |
+   | `a @> b` | `contains_all` | `contains` | `contains_all` | `contains_all` | `contains_all` |
+   | `a <@ b` | `contained_by` | `contained_by` | `contained_by` | `contained_by` | `contained_by` |
+   | `a && b` | `overlaps` | `overlaps` | `overlaps` | `overlaps` | `overlaps` |
+   | `a &< b` | `Q3002` | `not_extends_right` | `Q3002` | `not_extends_right` | `Q3002` |
+   | `a &> b` | `Q3002` | `not_extends_left` | `Q3002` | `not_extends_left` | `Q3002` |
+   | `a -\|- b` | `Q3002` | `adjacent` | `Q3002` | `adjacent` | `Q3002` |
+   | `a & b` | `bitand` | `Q3002` | `bitand` | `bitand` | `Q3002` |
+   | `a \| b` | `bitor` | `Q3002` | `bitor` | `bitor` | `Q3002` |
+   | `a # b` | `Q3002` | `Q3002` | `bitxor` | `bitxor` | `Q3002` |
+   | `~a` | `bitnot` | `bitnot` | `bitnot` | `bitnot` | `bitnot` |
 
    1. A **network operand** is one of type `inet`, `cidr`, `macaddr` or `macaddr8`; the network functions are
       [QT] §2.18's, the bit string ones [QT] §2.18 rule 3's, and the integer ones [QT] §7.12's integer bitwise
       functions. The call is the tree's to check, so `inet << macaddr`, `inet << 1`, `B'1' & 1` and
       `macaddr << 1` are `Q3002`; a `Q3002` in the table is the front end's, at the operator.
    2. `&&` is always `overlaps`: the tree's overlap of addresses, of arrays, and of ranges when they have values.
-      `@>` and `<@` are always `contains_all` and `contained_by`; the tree's `contained_by` is an array function
-      when an argument is an array and the network one otherwise, so `inet <@ cidr` is `<<=`.
+      `<@` is always `contained_by`; the tree's `contained_by` is the range function when an argument is a range,
+      an array function when one is an array, and the network one otherwise, so `inet <@ cidr` is `<<=`. `@>` is
+      `contains` beside a range and `contains_all` otherwise. A **range operand** is one of a type `range<T>`
+      ([QT] §2.19); a range constructor call (`int4range(…)`, and `range(lo, hi)` with a bound of known type)
+      and `+`, `-`, `*` and `range_merge` of ranges of one known type are known to be ranges, as rule 7.1 knows
+      other types. Beside a range, a number constant on the other side of `@>` or `<@` is an element of the
+      range's subtype (`r @> 3`, `3 <@ r`) and any other constant a range of the range's type (`r @> '[2,3)'`),
+      as PostgreSQL reads them.
    3. Nothing is widened (rule 7): `bitand`, `bitor` and `bitxor` of two integers of different widths give their
       common type in the tree, as PostgreSQL's implicit casts do (`int16 & int64` is `int64`), and a shift count
       is an `int32` (an `int64` count is `Q3002`, as PostgreSQL's `integer << bigint`).
-   4. PostgreSQL also reads `<<` and `>>` on ranges as strictly left/right; the tree has no such functions, so
-      they are `Q3002`.
+   4. On ranges `<<` and `>>` are `strictly_left` and `strictly_right` ([QT] §2.19 rule 5), as in PostgreSQL;
+      `&<`, `&>` and `-|-` are tokens of their own, which have only the range readings.
    The binary tokens are one precedence level with `||` (level 7), left-associative, so `a & b << c` is
    `(a & b) << c` and `a + 1 << c` is `(a + 1) << c`; prefix `~` binds as unary minus (level 10), tighter than
    PostgreSQL's. The printer writes each of these functions with two arguments as its operator (`contained_by`
-   as `<<=` beside an operand it knows to be a network value, else `<@`), and `bitnot(x)` as `~x`; each tree
-   name has one token, so every reading prints back as itself. A row is an operand of a known type that is no
+   as `<<=` beside an operand it knows to be a network value, else `<@`; `contains` as `@>` beside a range and
+   `>>=` beside a network value), and `bitnot(x)` as `~x`; `strictly_left` and `strictly_right` are written as
+   operators only beside an operand it knows to be a range, and `contains` beside neither a range nor a network
+   value, as calls (`strictly_left(a, b)`), so every reading prints back as itself. A row is an operand of a known type that is no
    network, bit string or integer type, so `(a, b) && x` reads `&&` as `overlaps`, which the tree refuses on a record, and
    `(a, b) << x` is refused at the operator (both `Q3002`).
 11. **Rows** ([QT] §2.15). `ROW(e, …)`, with any number of items, and `(e₁, e₂, …)`, with two or more, are
