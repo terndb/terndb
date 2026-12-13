@@ -637,8 +637,13 @@ Keys MUST compare correctly with `memcmp`, so that prefix compression, `head` an
 3. A composite key is the concatenation of its components.
 4. A character string component compares by binary UTF-8 under `ucs_basic`, the default. A component under
    another collation (`query-tree.md` §2.21) stores its Unicode Collation Algorithm sort key (for `char(n)`, of
-   the padded value) in the `text` encoding above and sets `key_spec` flag bit 2; the collation's name is in the
-   index's catalog row, and the sort key is computed by the pure-sysl UCA implementation TernDB links (the `unicode` package,
+   the padded value) in the `text` encoding above, then the string itself (padded for `char(n)`) as the type's
+   encoding above, and sets `key_spec` flag bit 2. Keys so order by the collation and, where it weighs two
+   strings alike, by code point, which is the collation's deterministic order (`query-tree.md` §2.21 rule 4),
+   and the string reads back from the key; a key whose sort key is not its string's is `data_corrupted`. The
+   same holds of each character string inside an array component. The collation is the key column's
+   declared one for a primary key, and the index key's own, else its column's, for an index (`ddl.md`
+   §2.3 rule 4); the collation's name is in the catalog, and the sort key is computed by the pure-sysl UCA implementation TernDB links (the `unicode` package,
    github.com/sysl-lang/unicode, whose tables are generated from the versions below), so a key never changes under
    a host library upgrade. This format pins **Unicode 18.0.0**
    (the Unicode Character Database used for normalization), the **UCA / DUCET 18.0.0** root table (UTS #10

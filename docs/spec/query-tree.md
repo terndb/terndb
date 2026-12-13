@@ -765,7 +765,16 @@ These are named in the catalog (`ddl.md` §2.8).
    is `false`. A `like` or `position` under a collation matches as without one.
 5. **Compilation.** A server compiles a locale's collation once and keeps it for later statements: no row and
    no comparison compiles one.
-6. *Required by:* ISO/IEC 9075-2:2023 `<collate clause>`, `<collation definition>`; PostgreSQL 17
+6. **Keys.** A primary key orders by its columns' declared collations, and an index by each key's own, else
+   its column's (`ddl.md` §2.3 rule 4); the key holds the sort key, then the string (DISK §4.6 rule 4). A
+   unique key under a deterministic collation is unique by `same`, as under none. A scan is narrowed through
+   a collated key by an `eq` under any collation, binary order included, since every collation of rule 3
+   has the same equality, and by `lt`, `le`, `gt` or `ge` only under that key's own collation (names of one
+   locale in any case, `unicode` and `und` alike); any other ordering reads the key's rows unnarrowed, and
+   the filter decides. An ordering never narrows a primary key's `char(n)` column under a collation: its key
+   holds the sort key of the value padded to `n`, which the pairwise padding of rule 4 may order otherwise
+   where a character weighs below U+0020.
+7. *Required by:* ISO/IEC 9075-2:2023 `<collate clause>`, `<collation definition>`; PostgreSQL 17
    §24.2.
 
 ## 3. Value semantics: equality, ordering, hashing
@@ -786,7 +795,7 @@ constraints and hash indexes.
    applies in version 1.0: `text` orders by binary UTF-8. *Reserved hook:* collations, when added, are a
    property of the **comparison**, never of the type: a later minor (§13.2) appends an optional
    `collation` field to `SortKey` and to the comparison calls, whose absence means binary order, and an
-   index on a collated key stores ICU sort keys (`on-disk-format.md` §4.6).
+   index on a collated key stores UCA sort keys (§2.21 rule 6, `on-disk-format.md` §4.6).
 5. `interval` compares **componentwise**: `same('1 month', '30 days')` is `false`.
    *Rationale: Postgres's normalisation makes equal intervals produce different dates.*
 6. Records: fieldwise `same`, all fields.
