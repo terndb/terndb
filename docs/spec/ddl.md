@@ -390,8 +390,12 @@ index component or a partial-index predicate.
 2. It MUST NOT contain `Param`, `Relation`, `Scalar`, `Exists`, `In` over a relation, `Action`, an aggregate or a
    window call (`Q6006`). Literals and named type references are allowed.
 3. **Deterministic** means calling only functions that the function catalog does not mark volatile; in [QT] §7.12,
-   `statement_timestamp` and `next_value` are the volatile ones. Checks, generated columns and index components
-   MUST be deterministic (`Q6006`).
+   `statement_timestamp`, the statement-time functions of [QT] §2.11 rule 7 and `next_value` are the volatile ones,
+   and so is `at_zone` of a `timetz`, which takes the zone's offset at the statement's timestamp ([QT] §2.11 rule 4;
+   `at_zone` of a `timestamptz` and `from_zone` are deterministic). Volatility is decided on the typed expression,
+   so a call whose volatility depends on its argument's type is judged by that type. Checks, generated columns,
+   index components and index predicates MUST be deterministic (`Q6006`); a default whose expression is volatile
+   is evaluated per row (§8.2).
 4. It is stored in the canonical encoding ([QT] §12) of the expression, with `row` as its binder, and reported in
    `catalog.*` in the text form ([QT] §15).
 5. A stored `next_value` names its sequence by two text `Literal`s, so that the dependency can be recorded
