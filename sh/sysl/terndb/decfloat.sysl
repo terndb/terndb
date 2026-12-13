@@ -1,0 +1,1139 @@
+module sh.sysl.terndb
+
+import sysl.math.Bits
+import sysl.text.str_builder
+
+// `decfloat` arithmetic (`query-tree.md` §2.10 rule 3): IEEE 754-2008 decimal64 and decimal128, held in
+// the binary integer decimal (BID) encoding the row format and the wire carry (`on-disk-format.md`
+// §4, `wire-protocol.md` §6). Every operation is the exact result rounded once, in the rounding
+// direction its `DecContext` names (half to even unless told otherwise), and it raises the IEEE 754
+// status flags into that context rather than failing: an overflow is ±∞ or the largest finite value as
+// the direction says, an invalid operation a quiet NaN. The behaviour follows the General Decimal
+// Arithmetic specification, whose `dectest` vectors the tests run.
+//
+// Inside, a value is a `DecNum`: a sign, a kind, a coefficient (or a NaN's payload) and the exponent of
+// its units digit. Both formats share one implementation, parameterised by a `DecFormat`; a
+// coefficient fits a `u128` in both, and every intermediate result fits a `u256`.
+
+// -- rounding and status ----------------------------------------------------------------------------
+
+/** A rounding direction: the five of IEEE 754-2008 §4.3 and the General Decimal Arithmetic's
+ * `half_down` and `05up`.
+ */
+enum DecRounding
+    /** To nearest, a tie to the even coefficient (roundTiesToEven): the default. */
+    RoundHalfEven
+    /** To nearest, a tie away from zero (roundTiesToAway). */
+    RoundHalfUp
+    /** To nearest, a tie toward zero. */
+    RoundHalfDown
+    /** Away from zero. */
+    RoundUp
+    /** Toward zero (roundTowardZero). */
+    RoundDown
+    /** Toward +∞ (roundTowardPositive). */
+    RoundCeiling
+    /** Toward −∞ (roundTowardNegative). */
+    RoundFloor
+    /** Toward zero, unless that leaves a last digit of 0 or 5, which goes away from zero. */
+    RoundUp05
+
+/** An invalid operation: the result is a quiet NaN. */
+const DecFlagInvalid: u32 = 1
+/** A finite non-zero value divided by zero: the result is an infinity. */
+const DecFlagDivByZero: u32 = 2
+/** The rounded result's exponent was past the format's largest. */
+const DecFlagOverflow: u32 = 4
+/** The result is subnormal and inexact. */
+const DecFlagUnderflow: u32 = 8
+/** A non-zero digit was discarded. */
+const DecFlagInexact: u32 = 16
+/** A digit was discarded, zero or not. */
+const DecFlagRounded: u32 = 32
+/** The result's adjusted exponent is below the format's smallest normal exponent. */
+const DecFlagSubnormal: u32 = 64
+/** The exponent was changed to fit the format, the value kept where it could be. */
+const DecFlagClamped: u32 = 128
+
+/** The rounding direction an operation rounds in, and the status flags operations have raised. */
+struct DecContext
+    rounding: DecRounding
+    flags: u32
+
+/** A context that rounds half to even, with no flag raised. */
+dec_context() -> DecContext = DecContext(RoundHalfEven, 0)
+
+// -- the formats -------------------------------------------------------------------------------------
+
+/** One interchange format: its width in bits, its precision in digits, its largest exponent (of
+ * the form `d.ddd × 10^emax`), and the width of its exponent field.
+ */
+private struct DecFormat
+    width: long
+    digits: long
+    emax: long
+    ebits: long
+
+private dec64_format() -> DecFormat = DecFormat(64, 16, 384, 10)
+private dec128_format() -> DecFormat = DecFormat(128, 34, 6144, 14)
+
+/** The smallest normal adjusted exponent. */
+private dec_emin(f: DecFormat) -> long = 1 - f.emax
+/** The smallest exponent a coefficient's units digit may have. */
+private dec_etiny(f: DecFormat) -> long = 2 - f.emax - f.digits
+/** The largest exponent a coefficient's units digit may have. */
+private dec_qmax(f: DecFormat) -> long = f.emax - f.digits + 1
+/** The encoding's exponent bias. */
+private dec_bias(f: DecFormat) -> long = f.emax + f.digits - 2
+/** The width of a coefficient held whole in the encoding. */
+private dec_cbits(f: DecFormat) -> long = f.width - 1 - f.ebits
+/** The largest coefficient: `p` nines. */
+private dec_max_coeff(f: DecFormat) -> u128 = DecPow10[usize(f.digits)] - 1
+
+/** `10^k` for `0 ≤ k ≤ 38`. */
+private val DecPow10: []const u128 = [
+    1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000,
+    10000000000, 100000000000, 1000000000000, 10000000000000, 100000000000000,
+    1000000000000000, 10000000000000000, 100000000000000000, 1000000000000000000,
+    10000000000000000000, 100000000000000000000, 1000000000000000000000,
+    10000000000000000000000, 100000000000000000000000, 1000000000000000000000000,
+    10000000000000000000000000, 100000000000000000000000000, 1000000000000000000000000000,
+    10000000000000000000000000000, 100000000000000000000000000000,
+    1000000000000000000000000000000, 10000000000000000000000000000000,
+    100000000000000000000000000000000, 1000000000000000000000000000000000,
+    10000000000000000000000000000000000, 100000000000000000000000000000000000,
+    1000000000000000000000000000000000000, 10000000000000000000000000000000000000,
+    100000000000000000000000000000000000000]
+
+/** `10^k` for `0 ≤ k ≤ 77`, the largest power of ten a `u256` holds. */
+private dec_pow10(k: long) -> u256
+    if k <= 38 then return u256(DecPow10[usize(k)])
+
+    val top = u256(DecPow10[38])
+
+    if k <= 76 then return top * u256(DecPow10[usize(k - 38)])
+
+    top * top * 10
+
+/** How many decimal digits `x` has; 1 for zero. */
+private dec_digits(x: u256) -> long
+    if x == 0 then return 1
+
+    val bits = 256 - long(x.leading_zeros())
+    val d = (bits * 1233) >> 12
+
+    if x >= dec_pow10(d) then d + 1 else d
+
+// -- the unpacked value ------------------------------------------------------------------------------
+
+private const DecFinite: u8 = 0
+private const DecInf: u8 = 1
+private const DecQNaN: u8 = 2
+private const DecSNaN: u8 = 3
+
+/** A value taken apart: its sign, its kind (`DecFinite`, `DecInf`, `DecQNaN` or `DecSNaN`), its
+ * coefficient (a NaN's payload; zero for an infinity) and the exponent of its units digit (zero for
+ * a special value).
+ */
+private struct DecNum
+    sign: bool
+    kind: u8
+    coeff: u128
+    exp: long
+
+private dec_nan_of(sign: bool, payload: u128) -> DecNum = DecNum(sign, DecQNaN, payload, 0)
+private dec_inf(sign: bool) -> DecNum = DecNum(sign, DecInf, 0, 0)
+
+/** The quiet NaN an invalid operation answers, with `DecFlagInvalid` raised. */
+private dec_invalid(ctx: *DecContext) -> DecNum
+    ctx.flags |= DecFlagInvalid
+    dec_nan_of(false, 0)
+
+/** The NaN an operation with a NaN operand answers: the first signalling NaN quieted, raising
+ * `DecFlagInvalid`, or else the first quiet NaN; `None` where neither operand is a NaN.
+ */
+private dec_nan2(a: DecNum, b: DecNum, ctx: *DecContext) -> Option[DecNum]
+    if a.kind == DecSNaN
+        ctx.flags |= DecFlagInvalid
+        return Some(dec_nan_of(a.sign, a.coeff))
+
+    if b.kind == DecSNaN
+        ctx.flags |= DecFlagInvalid
+        return Some(dec_nan_of(b.sign, b.coeff))
+
+    if a.kind == DecQNaN then return Some(a)
+    if b.kind == DecQNaN then return Some(b)
+
+    None
+
+// -- BID encoding ------------------------------------------------------------------------------------
+
+/** The value `bits` encodes in `f`, the low `f.width` bits of `bits`. A non-canonical encoding reads
+ * as IEEE 754 §3.5.2 says: a coefficient past `p` nines is zero, a NaN payload of `p` or more digits is
+ * zero, and the bits an infinity does not use are ignored.
+ */
+private dec_decode(f: DecFormat, bits: u128) -> DecNum
+    val w = f.width
+    val sign = ((bits >> (w - 1)) & 1) == 1
+    val g = (bits >> (w - 6)) & 0x1f
+    val cb = dec_cbits(f)
+
+    if g == 0x1e then return dec_inf(sign)
+
+    if g == 0x1f
+        val payload = bits & ((u128(1) << (cb - 3)) - 1)
+        val kind = if ((bits >> (w - 7)) & 1) == 1 then DecSNaN else DecQNaN
+        val canonical = if payload < DecPow10[usize(f.digits - 1)] then payload else 0
+
+        return DecNum(sign, kind, canonical, 0)
+
+    val emask = (u128(1) << f.ebits) - 1
+    var e: u128 = 0
+    var c: u128 = 0
+
+    if ((bits >> (w - 3)) & 3) == 3
+        e = (bits >> (cb - 2)) & emask
+        c = (u128(1) << cb) | (bits & ((u128(1) << (cb - 2)) - 1))
+    else
+        e = (bits >> cb) & emask
+        c = bits & ((u128(1) << cb) - 1)
+
+    if c > dec_max_coeff(f) then c = 0
+
+    DecNum(sign, DecFinite, c, long(e) - dec_bias(f))
+
+/** The canonical encoding of `d` in `f`, in the low `f.width` bits. A finite `d` has a coefficient of
+ * at most `p` digits and an exponent in `[etiny, qmax]`; a NaN's payload has fewer than `p` digits.
+ */
+private dec_encode(f: DecFormat, d: DecNum) -> u128
+    val w = f.width
+    val s: u128 = if d.sign then u128(1) << (w - 1) else 0
+
+    if d.kind == DecInf then return s | (u128(0x1e) << (w - 6))
+    if d.kind == DecQNaN then return s | (u128(0x1f) << (w - 6)) | d.coeff
+    if d.kind == DecSNaN then return s | (u128(0x3f) << (w - 7)) | d.coeff
+
+    val be = u128(d.exp + dec_bias(f))
+    val cb = dec_cbits(f)
+
+    if d.coeff < (u128(1) << cb) then return s | (be << cb) | d.coeff
+
+    s | (u128(3) << (w - 3)) | (be << (cb - 2)) | (d.coeff & ((u128(1) << (cb - 2)) - 1))
+
+// -- rounding ----------------------------------------------------------------------------------------
+
+/** A coefficient with digits dropped, and whether any dropped digit was non-zero. */
+private struct DecShifted
+    coeff: u256
+    inexact: bool
+
+/** `c` with its `n` lowest digits dropped, rounded in direction `mode` for a value of sign `neg`. */
+private dec_round_shift(c: u256, n: long, neg: bool, mode: DecRounding) -> DecShifted
+    if n <= 0 then return DecShifted(c, false)
+
+    var q: u256 = 0
+    var exact = false
+    var half = -1
+
+    if n > 77
+        exact = c == 0
+    else
+        val p = dec_pow10(n)
+        val r = c % p
+        val h = p / 2
+
+        q = c / p
+        exact = r == 0
+        half = if r < h then -1 else if r == h then 0 else 1
+
+    if exact then return DecShifted(q, false)
+
+    val last = q % 10
+    val up = mode match
+        RoundHalfEven -> half > 0 || (half == 0 && (q & 1) == 1)
+        RoundHalfUp -> half >= 0
+        RoundHalfDown -> half > 0
+        RoundUp -> true
+        RoundDown -> false
+        RoundCeiling -> !neg
+        RoundFloor -> neg
+        RoundUp05 -> last == 0 || last == 5
+
+    DecShifted(if up then q + 1 else q, true)
+
+/** What an overflow of sign `neg` rounds to in direction `mode`: an infinity, or the largest finite
+ * value.
+ */
+private dec_overflow(f: DecFormat, neg: bool, mode: DecRounding) -> DecNum
+    val to_inf = mode match
+        RoundHalfEven | RoundHalfUp | RoundHalfDown | RoundUp -> true
+        RoundDown | RoundUp05 -> false
+        RoundCeiling -> !neg
+        RoundFloor -> neg
+
+    if to_inf then dec_inf(neg) else DecNum(neg, DecFinite, dec_max_coeff(f), dec_qmax(f))
+
+/** The value `(−1)^neg × c × 10^e` rounded once to `f`: to `p` digits, and to no exponent below
+ * `etiny`, in `ctx`'s direction; past the largest finite value an overflow; an exponent past `qmax`
+ * folded down by padding the coefficient with zeros. It raises the flags each step calls for.
+ *
+ * `c`'s lowest digit may be a sticky digit standing for discarded digits: callers that cannot hold an
+ * exact intermediate keep at least two digits more than `p` and make the last digit odd where
+ * anything non-zero was discarded, which rounds as the exact value would in every direction.
+ */
+private dec_finish(f: DecFormat, neg: bool, c0: u256, e0: long, ctx: *DecContext) -> DecNum
+    val p = f.digits
+    val etiny = dec_etiny(f)
+    val qmax = dec_qmax(f)
+    var c = c0
+    var e = e0
+
+    if c == 0
+        if e < etiny
+            e = etiny
+            ctx.flags |= DecFlagClamped
+        else if e > qmax
+            e = qmax
+            ctx.flags |= DecFlagClamped
+
+        return DecNum(neg, DecFinite, 0, e)
+
+    val nd = dec_digits(c)
+    val subnormal = e + nd - 1 < dec_emin(f)
+    val drop = if nd - p > etiny - e then nd - p else etiny - e
+    var inexact = false
+
+    if drop > 0
+        val s = dec_round_shift(c, drop, neg, ctx.rounding)
+
+        c = s.coeff
+        e += drop
+        inexact = s.inexact
+        ctx.flags |= DecFlagRounded
+
+        if inexact then ctx.flags |= DecFlagInexact
+
+        if c == dec_pow10(p)
+            c = c / 10
+            e += 1
+
+    if subnormal
+        ctx.flags |= DecFlagSubnormal
+
+        if inexact then ctx.flags |= DecFlagUnderflow
+        if c == 0 then ctx.flags |= DecFlagClamped
+
+        return DecNum(neg, DecFinite, u128(c), e)
+
+    if e + dec_digits(c) - 1 > f.emax
+        ctx.flags |= DecFlagOverflow | DecFlagInexact | DecFlagRounded
+
+        return dec_overflow(f, neg, ctx.rounding)
+
+    if e > qmax
+        c = c * dec_pow10(e - qmax)
+        e = qmax
+        ctx.flags |= DecFlagClamped
+
+    DecNum(neg, DecFinite, u128(c), e)
+
+// -- arithmetic --------------------------------------------------------------------------------------
+
+/** The coefficient of `c × 10^d` brought down to at most 76 digits, and the exponent offset that
+ * keeps its value: only zeros are lost, and only where more than 76 digits would be needed.
+ */
+private struct DecScaled
+    coeff: u256
+    exp: long
+
+private dec_scale_up(c: u256, e: long, d: long) -> DecScaled
+    val room = 76 - dec_digits(c)
+
+    if d <= room then DecScaled(c * dec_pow10(d), e - d) else DecScaled(c * dec_pow10(room), e - room)
+
+/** `(−1)^sa × ca × 10^ea + (−1)^sb × cb × 10^eb`, rounded to `f`. Each coefficient has at most 69
+ * digits. An exact zero is positive unless both terms are negative, or the direction is toward −∞
+ * and the signs differ.
+ */
+private dec_add_core(f: DecFormat, sa: bool, ca: u256, ea: long, sb: bool, cb: u256, eb: long, ctx: *DecContext) -> DecNum
+    val emin_ab = if ea < eb then ea else eb
+
+    if ca == 0 && cb == 0
+        val neg = if sa == sb then sa else ctx.rounding == RoundFloor
+
+        return dec_finish(f, neg, 0, emin_ab, ctx)
+
+    if ca == 0
+        if eb <= ea then return dec_finish(f, sb, cb, eb, ctx)
+
+        val s = dec_scale_up(cb, eb, eb - ea)
+
+        return dec_finish(f, sb, s.coeff, s.exp, ctx)
+
+    if cb == 0
+        if ea <= eb then return dec_finish(f, sa, ca, ea, ctx)
+
+        val s = dec_scale_up(ca, ea, ea - eb)
+
+        return dec_finish(f, sa, s.coeff, s.exp, ctx)
+
+    // x is the term with the larger exponent.
+    val swap = ea < eb
+    val sx = if swap then sb else sa
+    val cx = if swap then cb else ca
+    val ex = if swap then eb else ea
+    val sy = if swap then sa else sb
+    val cy = if swap then ca else cb
+    val ey = if swap then ea else eb
+    val d = ex - ey
+    val dx = dec_digits(cx)
+    var x: u256 = 0
+    var y: u256 = 0
+    var e: long = 0
+
+    if dx + d <= 75
+        x = cx * dec_pow10(d)
+        y = cy
+        e = ey
+    else
+        // y is far below x's lowest digit that matters: x is widened to 75 digits, so its last six or
+        // more are zero, and y is cut to that scale with an odd last digit standing for what was cut.
+        val s = 75 - dx
+        val k = d - s
+
+        x = cx * dec_pow10(s)
+        e = ex - s
+
+        if k > 77
+            y = 1
+        else
+            val pk = dec_pow10(k)
+
+            y = cy / pk
+
+            if cy % pk != 0 then y = y | 1
+
+    if sx == sy then return dec_finish(f, sx, x + y, e, ctx)
+    if x == y then return dec_finish(f, ctx.rounding == RoundFloor, 0, e, ctx)
+    if x > y then return dec_finish(f, sx, x - y, e, ctx)
+
+    dec_finish(f, sy, y - x, e, ctx)
+
+/** `a + b`, or `a − b` where `negate_b`. */
+private dec_add(f: DecFormat, a: DecNum, b0: DecNum, negate_b: bool, ctx: *DecContext) -> DecNum
+    dec_nan2(a, b0, ctx) match
+        Some(n) -> return n
+        None -> ()
+
+    val b = DecNum(b0.sign != negate_b, b0.kind, b0.coeff, b0.exp)
+
+    if a.kind == DecInf
+        if b.kind == DecInf && a.sign != b.sign then return dec_invalid(ctx)
+
+        return a
+
+    if b.kind == DecInf then return b
+
+    dec_add_core(f, a.sign, u256(a.coeff), a.exp, b.sign, u256(b.coeff), b.exp, ctx)
+
+/** `a × b`. */
+private dec_mul(f: DecFormat, a: DecNum, b: DecNum, ctx: *DecContext) -> DecNum
+    dec_nan2(a, b, ctx) match
+        Some(n) -> return n
+        None -> ()
+
+    val neg = a.sign != b.sign
+
+    if a.kind == DecInf || b.kind == DecInf
+        if (a.kind == DecFinite && a.coeff == 0) || (b.kind == DecFinite && b.coeff == 0) then return dec_invalid(ctx)
+
+        return dec_inf(neg)
+
+    dec_finish(f, neg, u256(a.coeff) * u256(b.coeff), a.exp + b.exp, ctx)
+
+/** `a ÷ b`. An exact quotient takes the exponent nearest `a`'s less `b`'s that holds it. */
+private dec_div(f: DecFormat, a: DecNum, b: DecNum, ctx: *DecContext) -> DecNum
+    dec_nan2(a, b, ctx) match
+        Some(n) -> return n
+        None -> ()
+
+    val neg = a.sign != b.sign
+
+    if a.kind == DecInf
+        if b.kind == DecInf then return dec_invalid(ctx)
+
+        return dec_inf(neg)
+
+    if b.kind == DecInf then return dec_finish(f, neg, 0, dec_etiny(f) - 1, ctx)
+
+    if b.coeff == 0
+        if a.coeff == 0 then return dec_invalid(ctx)
+
+        ctx.flags |= DecFlagDivByZero
+
+        return dec_inf(neg)
+
+    val ideal = a.exp - b.exp
+
+    if a.coeff == 0 then return dec_finish(f, neg, 0, ideal, ctx)
+
+    val ca = u256(a.coeff)
+    val cb = u256(b.coeff)
+    var k = f.digits + 1 + dec_digits(cb) - dec_digits(ca)
+
+    if k < 0 then k = 0
+
+    val num = ca * dec_pow10(k)
+    var q = num / cb
+    var e = ideal - k
+
+    if num % cb != 0 then return dec_finish(f, neg, q * 10 + 1, e - 1, ctx)
+
+    while e < ideal && q % 10 == 0
+        q = q / 10
+        e += 1
+
+    dec_finish(f, neg, q, e, ctx)
+
+/** `a × b + c`, rounded once. */
+// A signalling NaN in any operand comes first, then a quiet NaN in `a` or `b`, then an infinity times
+// zero, which is invalid even where `c` is a quiet NaN.
+private dec_fma(f: DecFormat, a: DecNum, b: DecNum, c: DecNum, ctx: *DecContext) -> DecNum
+    if a.kind != DecSNaN && b.kind != DecSNaN && c.kind == DecSNaN
+        ctx.flags |= DecFlagInvalid
+
+        return dec_nan_of(c.sign, c.coeff)
+
+    dec_nan2(a, b, ctx) match
+        Some(n) -> return n
+        None -> ()
+
+    val neg = a.sign != b.sign
+
+    if a.kind == DecInf || b.kind == DecInf
+        if (a.kind == DecFinite && a.coeff == 0) || (b.kind == DecFinite && b.coeff == 0) then return dec_invalid(ctx)
+        if c.kind == DecQNaN then return c
+        if c.kind == DecInf && c.sign != neg then return dec_invalid(ctx)
+
+        return dec_inf(neg)
+
+    if c.kind == DecQNaN || c.kind == DecInf then return c
+
+    dec_add_core(f, neg, u256(a.coeff) * u256(b.coeff), a.exp + b.exp, c.sign, u256(c.coeff), c.exp, ctx)
+
+/** `a` with `b`'s exponent, rounded in `ctx`'s direction; invalid where the coefficient would need
+ * more than `p` digits, or one operand is infinite and the other not.
+ */
+private dec_quantize(f: DecFormat, a: DecNum, b: DecNum, ctx: *DecContext) -> DecNum
+    dec_nan2(a, b, ctx) match
+        Some(n) -> return n
+        None -> ()
+
+    if a.kind == DecInf || b.kind == DecInf
+        if a.kind == DecInf && b.kind == DecInf then return a
+
+        return dec_invalid(ctx)
+
+    val e = b.exp
+
+    if a.coeff == 0 then return DecNum(a.sign, DecFinite, 0, e)
+
+    var c: u256 = 0
+
+    if a.exp >= e
+        if dec_digits(u256(a.coeff)) + (a.exp - e) > f.digits then return dec_invalid(ctx)
+
+        c = u256(a.coeff) * dec_pow10(a.exp - e)
+    else
+        val s = dec_round_shift(u256(a.coeff), e - a.exp, a.sign, ctx.rounding)
+
+        if dec_digits(s.coeff) > f.digits then return dec_invalid(ctx)
+
+        c = s.coeff
+        ctx.flags |= DecFlagRounded
+
+        if s.inexact then ctx.flags |= DecFlagInexact
+
+    if c != 0 && e + dec_digits(c) - 1 < dec_emin(f) then ctx.flags |= DecFlagSubnormal
+
+    DecNum(a.sign, DecFinite, u128(c), e)
+
+/** `a` with its trailing zeros removed, as far as the format's exponent range allows; a zero is `0E0`
+ * of its sign.
+ */
+private dec_reduce(f: DecFormat, a: DecNum, ctx: *DecContext) -> DecNum
+    if a.kind == DecSNaN
+        ctx.flags |= DecFlagInvalid
+
+        return dec_nan_of(a.sign, a.coeff)
+
+    if a.kind != DecFinite then return a
+    if a.coeff == 0 then return DecNum(a.sign, DecFinite, 0, 0)
+
+    var c = a.coeff
+    var e = a.exp
+
+    while c % 10 == 0
+        c = c / 10
+        e += 1
+
+    // Padding back the zeros the format's range needs restores the operand's own digits, so it does
+    // not raise `DecFlagClamped`.
+    val before = ctx.flags
+    val r = dec_finish(f, a.sign, u256(c), e, ctx)
+
+    ctx.flags = (ctx.flags & ~DecFlagClamped) | (before & DecFlagClamped)
+
+    r
+
+/** −1, 0 or 1 as finite or infinite `a` is below, equal to or above `b` in value. */
+private dec_cmp_value(a: DecNum, b: DecNum) -> int
+    if a.kind == DecInf && b.kind == DecInf
+        if a.sign == b.sign then return 0
+
+        return if a.sign then -1 else 1
+
+    if a.kind == DecInf then return if a.sign then -1 else 1
+    if b.kind == DecInf then return if b.sign then 1 else -1
+
+    val za = a.coeff == 0
+    val zb = b.coeff == 0
+
+    if za && zb then return 0
+    if za then return if b.sign then 1 else -1
+    if zb then return if a.sign then -1 else 1
+    if a.sign != b.sign then return if a.sign then -1 else 1
+
+    val m = dec_cmp_magnitude(u256(a.coeff), a.exp, u256(b.coeff), b.exp)
+
+    if a.sign then -m else m
+
+/** −1, 0 or 1 as the non-zero `ca × 10^ea` is below, equal to or above the non-zero `cb × 10^eb`. */
+private dec_cmp_magnitude(ca: u256, ea: long, cb: u256, eb: long) -> int
+    val da = dec_digits(ca)
+    val db = dec_digits(cb)
+    val adja = ea + da - 1
+    val adjb = eb + db - 1
+
+    if adja != adjb then return if adja < adjb then -1 else 1
+
+    // Equal adjusted exponents: the exponents differ by fewer than 35, so both fit one scale.
+    val x = if ea > eb then ca * dec_pow10(ea - eb) else ca
+    val y = if eb > ea then cb * dec_pow10(eb - ea) else cb
+
+    if x < y then -1 else if x == y then 0 else 1
+
+/** The General Decimal Arithmetic's `compare`: −1, 0 or 1 by value, as a decimal, or the NaN an
+ * operation with a NaN operand answers.
+ */
+private dec_compare(a: DecNum, b: DecNum, ctx: *DecContext) -> DecNum
+    dec_nan2(a, b, ctx) match
+        Some(n) -> return n
+        None -> ()
+
+    val r = dec_cmp_value(a, b)
+
+    DecNum(r < 0, DecFinite, if r == 0 then 0 else 1, 0)
+
+/** −1, 0 or 1 as `a` is below, equal to or above `b` in IEEE 754 §5.10's total order: −NaN, −sNaN,
+ * −∞, negative values, −0, +0, positive values, +∞, +sNaN, +NaN; members of a cohort by exponent,
+ * the smaller first for a positive value; NaNs of one sign and kind by payload.
+ */
+private dec_total_cmp(a: DecNum, b: DecNum) -> int
+    if a.sign != b.sign then return if a.sign then -1 else 1
+
+    val m = dec_total_magnitude(a, b)
+
+    if a.sign then -m else m
+
+private dec_kind_rank(k: u8) -> int = if k == DecFinite then 0 else if k == DecInf then 1 else if k == DecSNaN then 2 else 3
+
+private dec_total_magnitude(a: DecNum, b: DecNum) -> int
+    val ra = dec_kind_rank(a.kind)
+    val rb = dec_kind_rank(b.kind)
+
+    if ra != rb then return if ra < rb then -1 else 1
+    if a.kind == DecInf then return 0
+
+    if a.kind != DecFinite
+        if a.coeff == b.coeff then return 0
+
+        return if a.coeff < b.coeff then -1 else 1
+
+    val za = a.coeff == 0
+    val zb = b.coeff == 0
+    val v = if za && zb then 0 else if za then -1 else if zb then 1 else dec_cmp_magnitude(u256(a.coeff), a.exp, u256(b.coeff), b.exp)
+
+    if v != 0 then return v
+    if a.exp == b.exp then return 0
+
+    if a.exp < b.exp then -1 else 1
+
+// -- text --------------------------------------------------------------------------------------------
+
+/** `d` as the General Decimal Arithmetic's to-scientific-string writes it: plain notation where the
+ * exponent is at most zero and the adjusted exponent at least −6, otherwise one digit, the rest after
+ * a point, and `E` with a signed adjusted exponent; `Infinity`, `NaN` and `sNaN` with any payload; a
+ * leading `-` for a negative sign.
+ */
+private dec_to_string(d: DecNum) -> string
+    var sb = str_builder()
+
+    if d.sign then sb.push("-")
+
+    if d.kind == DecInf
+        sb.push("Infinity")
+
+        return sb.finish()
+
+    if d.kind != DecFinite
+        sb.push(if d.kind == DecSNaN then "sNaN" else "NaN")
+
+        if d.coeff != 0 then sb.push(d.coeff.to_string())
+
+        return sb.finish()
+
+    val digits = d.coeff.to_string()
+    val n = long(digits.len)
+    val adj = d.exp + n - 1
+
+    if d.exp <= 0 && adj >= -6
+        if d.exp == 0
+            sb.push(digits)
+        else if n > -d.exp
+            val point = usize(n + d.exp)
+
+            sb.push(digits[0..<point])
+            sb.push(".")
+            sb.push(digits[point..<digits.len])
+        else
+            sb.push("0.")
+
+            for _ in 0..<(-d.exp - n)
+                sb.push("0")
+
+            sb.push(digits)
+
+        return sb.finish()
+
+    sb.push(digits[0..<1])
+
+    if n > 1
+        sb.push(".")
+        sb.push(digits[1..<digits.len])
+
+    sb.push(if adj >= 0 then "E+" else "E-")
+    sb.push_int(if adj >= 0 then adj else -adj)
+
+    sb.finish()
+
+/** Whether `s[at..]` is `word`, ignoring ASCII case; `word` is lower case. */
+private dec_word_is(s: []const u8, at: usize, word: string) -> bool
+    if s.len - at != word.len then return false
+
+    for i in 0..<word.len
+        var c = s[at + i]
+
+        if c >= u8('A') && c <= u8('Z') then c = c + 32
+        if c != word.bytes[i] then return false
+
+    true
+
+private dec_is_digit(c: u8) -> bool = c >= u8('0') && c <= u8('9')
+
+/** The digits after `NaN` or `sNaN` read as a payload of fewer than `p` digits; `None` where they are
+ * not all digits or there are too many.
+ */
+private dec_payload(f: DecFormat, s: []const u8, at: usize) -> Option[u128]
+    var v: u128 = 0
+    var sig: long = 0
+
+    for i in at..<s.len
+        val c = s[i]
+
+        if !dec_is_digit(c) then return None
+
+        if sig > 0 || c != u8('0')
+            sig += 1
+
+            if sig >= f.digits then return None
+
+            v = v * 10 + u128(c - u8('0'))
+
+    Some(v)
+
+/** At most this many significant digits are read exactly; past them a sticky digit stands for the
+ * rest.
+ */
+private const DecParseDigits: long = 70
+
+/** An exponent written past this magnitude reads as this magnitude: it overflows or underflows
+ * every format either way.
+ */
+private const DecParseExpLimit: long = 1000000000000
+
+/** `s` read as the General Decimal Arithmetic's to-number reads it, rounded to `f` in `ctx`'s
+ * direction: an optional sign, then digits with at most one point and an optional exponent, or
+ * `Inf`, `Infinity`, `NaN` or `sNaN` with an optional payload, in any case. Anything else is a
+ * quiet NaN with `DecFlagInvalid` raised. A signalling NaN reads as itself, raising nothing.
+ */
+private dec_parse(f: DecFormat, s: []const u8, ctx: *DecContext) -> DecNum
+    var i: usize = 0
+    var neg = false
+
+    if i < s.len && (s[i] == u8('+') || s[i] == u8('-'))
+        neg = s[i] == u8('-')
+        i += 1
+
+    if dec_word_is(s, i, "inf") || dec_word_is(s, i, "infinity") then return dec_inf(neg)
+
+    if s.len - i >= 3 && dec_word_is(s[i..<i + 3], 0, "nan")
+        return dec_payload(f, s, i + 3) match
+            Some(p) -> DecNum(neg, DecQNaN, p, 0)
+            None -> dec_invalid(ctx)
+
+    if s.len - i >= 4 && dec_word_is(s[i..<i + 4], 0, "snan")
+        return dec_payload(f, s, i + 4) match
+            Some(p) -> DecNum(neg, DecSNaN, p, 0)
+            None -> dec_invalid(ctx)
+
+    var c: u256 = 0
+    var sig: long = 0
+    var extra: long = 0
+    var frac: long = 0
+    var cut_nonzero = false
+    var any_digit = false
+    var seen_point = false
+
+    while i < s.len
+        val ch = s[i]
+
+        if ch == u8('.')
+            if seen_point then return dec_invalid(ctx)
+
+            seen_point = true
+        else if dec_is_digit(ch)
+            val dv = ch - u8('0')
+
+            any_digit = true
+
+            if seen_point then frac += 1
+
+            if sig == 0 && dv == 0
+                ()
+            else if sig < DecParseDigits
+                c = c * 10 + u256(dv)
+                sig += 1
+            else
+                extra += 1
+
+                if dv != 0 then cut_nonzero = true
+        else
+            break
+
+        i += 1
+
+    if !any_digit then return dec_invalid(ctx)
+
+    var exp: long = 0
+
+    if i < s.len && (s[i] == u8('e') || s[i] == u8('E'))
+        i += 1
+
+        var exp_neg = false
+
+        if i < s.len && (s[i] == u8('+') || s[i] == u8('-'))
+            exp_neg = s[i] == u8('-')
+            i += 1
+
+        if i >= s.len then return dec_invalid(ctx)
+
+        while i < s.len
+            if !dec_is_digit(s[i]) then return dec_invalid(ctx)
+
+            exp = exp * 10 + long(s[i] - u8('0'))
+
+            if exp > DecParseExpLimit then exp = DecParseExpLimit
+
+            i += 1
+
+        if exp_neg then exp = -exp
+
+    if i != s.len then return dec_invalid(ctx)
+
+    var e = exp - frac + extra
+
+    if cut_nonzero
+        c = c * 10 + 1
+        e -= 1
+
+    dec_finish(f, neg, c, e, ctx)
+
+// -- decimal64 ---------------------------------------------------------------------------------------
+
+/** An IEEE 754-2008 decimal64 value: 16 digits, exponents −383 to 384, in its BID encoding. */
+struct Decimal64
+    bits: u64
+
+    private un(self) -> DecNum = dec_decode(dec64_format(), u128(self.bits))
+
+    /** `self + y`, rounded half to even. */
+    add(self, y: Decimal64) -> Decimal64
+        var ctx = dec_context()
+
+        self.add_in(y, &ctx)
+
+    /** `self + y`, rounded and flagged in `ctx`. */
+    add_in(self, y: Decimal64, ctx: *DecContext) -> Decimal64 = dec64_pack(dec_add(dec64_format(), self.un(), y.un(), false, ctx))
+
+    /** `self − y`, rounded half to even. */
+    sub(self, y: Decimal64) -> Decimal64
+        var ctx = dec_context()
+
+        self.sub_in(y, &ctx)
+
+    /** `self − y`, rounded and flagged in `ctx`. */
+    sub_in(self, y: Decimal64, ctx: *DecContext) -> Decimal64 = dec64_pack(dec_add(dec64_format(), self.un(), y.un(), true, ctx))
+
+    /** `self × y`, rounded half to even. */
+    mul(self, y: Decimal64) -> Decimal64
+        var ctx = dec_context()
+
+        self.mul_in(y, &ctx)
+
+    /** `self × y`, rounded and flagged in `ctx`. */
+    mul_in(self, y: Decimal64, ctx: *DecContext) -> Decimal64 = dec64_pack(dec_mul(dec64_format(), self.un(), y.un(), ctx))
+
+    /** `self ÷ y`, rounded half to even. */
+    div(self, y: Decimal64) -> Decimal64
+        var ctx = dec_context()
+
+        self.div_in(y, &ctx)
+
+    /** `self ÷ y`, rounded and flagged in `ctx`. */
+    div_in(self, y: Decimal64, ctx: *DecContext) -> Decimal64 = dec64_pack(dec_div(dec64_format(), self.un(), y.un(), ctx))
+
+    /** `self × y + z`, rounded once, half to even. */
+    fma(self, y: Decimal64, z: Decimal64) -> Decimal64
+        var ctx = dec_context()
+
+        self.fma_in(y, z, &ctx)
+
+    /** `self × y + z`, rounded once and flagged in `ctx`. */
+    fma_in(self, y: Decimal64, z: Decimal64, ctx: *DecContext) -> Decimal64 = dec64_pack(dec_fma(dec64_format(), self.un(), y.un(), z.un(), ctx))
+
+    /** `self` with `y`'s exponent (IEEE 754 §5.3.2), rounded half to even. */
+    quantize(self, y: Decimal64) -> Decimal64
+        var ctx = dec_context()
+
+        self.quantize_in(y, &ctx)
+
+    /** `self` with `y`'s exponent, rounded and flagged in `ctx`. */
+    quantize_in(self, y: Decimal64, ctx: *DecContext) -> Decimal64 = dec64_pack(dec_quantize(dec64_format(), self.un(), y.un(), ctx))
+
+    /** `self` with its trailing zeros removed: the cohort member with the largest exponent. */
+    normalize(self) -> Decimal64
+        var ctx = dec_context()
+
+        self.normalize_in(&ctx)
+
+    /** `self` with its trailing zeros removed, flagged in `ctx`. */
+    normalize_in(self, ctx: *DecContext) -> Decimal64 = dec64_pack(dec_reduce(dec64_format(), self.un(), ctx))
+
+    /** −1, 0 or 1 as `self` is below, equal to or above `y` in value; `None` where either is a NaN.
+     * −0 equals +0, and members of one cohort are equal.
+     */
+    compare(self, y: Decimal64) -> Option[int]
+        val a = self.un()
+        val b = y.un()
+
+        if a.kind >= DecQNaN || b.kind >= DecQNaN then None else Some(dec_cmp_value(a, b))
+
+    /** The General Decimal Arithmetic's `compare`: −1, 0 or 1 as a decimal, or a NaN operand's NaN. */
+    compare_in(self, y: Decimal64, ctx: *DecContext) -> Decimal64 = dec64_pack(dec_compare(self.un(), y.un(), ctx))
+
+    /** IEEE 754 §5.10 `totalOrder(self, y)`: whether `self` is at or before `y` in the total order. */
+    total_order(self, y: Decimal64) -> bool = dec_total_cmp(self.un(), y.un()) <= 0
+
+    /** −1, 0 or 1 as `self` is before, the same as, or after `y` in the total order. */
+    compare_total(self, y: Decimal64) -> int = dec_total_cmp(self.un(), y.un())
+
+    /** `self` with its sign flipped, NaNs included; no flag is raised. */
+    negate(self) -> Decimal64 = Decimal64(self.bits ^ (u64(1) << 63))
+
+    /** `self` with its sign cleared, NaNs included; no flag is raised. */
+    abs(self) -> Decimal64 = Decimal64(self.bits & ~(u64(1) << 63))
+
+    /** The canonical encoding of the value `self` encodes. */
+    canonical(self) -> Decimal64 = dec64_pack(self.un())
+
+    /** Whether `self` is its value's canonical encoding (IEEE 754 §3.5.2). */
+    is_canonical(self) -> bool = self.canonical().bits == self.bits
+
+    is_nan(self) -> bool = self.un().kind >= DecQNaN
+    is_signaling(self) -> bool = self.un().kind == DecSNaN
+    is_infinite(self) -> bool = self.un().kind == DecInf
+    is_finite(self) -> bool = self.un().kind == DecFinite
+    is_zero(self) -> bool = self.un().kind == DecFinite && self.un().coeff == 0
+    is_signed(self) -> bool = (self.bits >> 63) == 1
+
+    /** The same value as a decimal128; always exact. */
+    to_decimal128(self) -> Decimal128 = dec128_pack(self.un())
+
+    /** `self` as the General Decimal Arithmetic's to-scientific-string writes it: `1.50`, `1.5E+10`,
+     * `-0`, `Infinity`, `NaN`.
+     */
+    to_string(self) -> string = dec_to_string(self.un())
+
+private dec64_pack(d: DecNum) -> Decimal64 = Decimal64(u64(dec_encode(dec64_format(), d)))
+
+/** `text` as a decimal64, rounded half to even; a quiet NaN where it is not a number. */
+decimal64_parse(text: string) -> Decimal64
+    var ctx = dec_context()
+
+    decimal64_parse_in(text, &ctx)
+
+/** `text` as a decimal64, rounded and flagged in `ctx`. */
+decimal64_parse_in(text: string, ctx: *DecContext) -> Decimal64 = dec64_pack(dec_parse(dec64_format(), text.bytes, ctx))
+
+// -- decimal128 --------------------------------------------------------------------------------------
+
+/** An IEEE 754-2008 decimal128 value: 34 digits, exponents −6143 to 6144, in its BID encoding. */
+struct Decimal128
+    bits: u128
+
+    private un(self) -> DecNum = dec_decode(dec128_format(), self.bits)
+
+    /** `self + y`, rounded half to even. */
+    add(self, y: Decimal128) -> Decimal128
+        var ctx = dec_context()
+
+        self.add_in(y, &ctx)
+
+    /** `self + y`, rounded and flagged in `ctx`. */
+    add_in(self, y: Decimal128, ctx: *DecContext) -> Decimal128 = dec128_pack(dec_add(dec128_format(), self.un(), y.un(), false, ctx))
+
+    /** `self − y`, rounded half to even. */
+    sub(self, y: Decimal128) -> Decimal128
+        var ctx = dec_context()
+
+        self.sub_in(y, &ctx)
+
+    /** `self − y`, rounded and flagged in `ctx`. */
+    sub_in(self, y: Decimal128, ctx: *DecContext) -> Decimal128 = dec128_pack(dec_add(dec128_format(), self.un(), y.un(), true, ctx))
+
+    /** `self × y`, rounded half to even. */
+    mul(self, y: Decimal128) -> Decimal128
+        var ctx = dec_context()
+
+        self.mul_in(y, &ctx)
+
+    /** `self × y`, rounded and flagged in `ctx`. */
+    mul_in(self, y: Decimal128, ctx: *DecContext) -> Decimal128 = dec128_pack(dec_mul(dec128_format(), self.un(), y.un(), ctx))
+
+    /** `self ÷ y`, rounded half to even. */
+    div(self, y: Decimal128) -> Decimal128
+        var ctx = dec_context()
+
+        self.div_in(y, &ctx)
+
+    /** `self ÷ y`, rounded and flagged in `ctx`. */
+    div_in(self, y: Decimal128, ctx: *DecContext) -> Decimal128 = dec128_pack(dec_div(dec128_format(), self.un(), y.un(), ctx))
+
+    /** `self × y + z`, rounded once, half to even. */
+    fma(self, y: Decimal128, z: Decimal128) -> Decimal128
+        var ctx = dec_context()
+
+        self.fma_in(y, z, &ctx)
+
+    /** `self × y + z`, rounded once and flagged in `ctx`. */
+    fma_in(self, y: Decimal128, z: Decimal128, ctx: *DecContext) -> Decimal128 = dec128_pack(dec_fma(dec128_format(), self.un(), y.un(), z.un(), ctx))
+
+    /** `self` with `y`'s exponent (IEEE 754 §5.3.2), rounded half to even. */
+    quantize(self, y: Decimal128) -> Decimal128
+        var ctx = dec_context()
+
+        self.quantize_in(y, &ctx)
+
+    /** `self` with `y`'s exponent, rounded and flagged in `ctx`. */
+    quantize_in(self, y: Decimal128, ctx: *DecContext) -> Decimal128 = dec128_pack(dec_quantize(dec128_format(), self.un(), y.un(), ctx))
+
+    /** `self` with its trailing zeros removed: the cohort member with the largest exponent. */
+    normalize(self) -> Decimal128
+        var ctx = dec_context()
+
+        self.normalize_in(&ctx)
+
+    /** `self` with its trailing zeros removed, flagged in `ctx`. */
+    normalize_in(self, ctx: *DecContext) -> Decimal128 = dec128_pack(dec_reduce(dec128_format(), self.un(), ctx))
+
+    /** −1, 0 or 1 as `self` is below, equal to or above `y` in value; `None` where either is a NaN.
+     * −0 equals +0, and members of one cohort are equal.
+     */
+    compare(self, y: Decimal128) -> Option[int]
+        val a = self.un()
+        val b = y.un()
+
+        if a.kind >= DecQNaN || b.kind >= DecQNaN then None else Some(dec_cmp_value(a, b))
+
+    /** The General Decimal Arithmetic's `compare`: −1, 0 or 1 as a decimal, or a NaN operand's NaN. */
+    compare_in(self, y: Decimal128, ctx: *DecContext) -> Decimal128 = dec128_pack(dec_compare(self.un(), y.un(), ctx))
+
+    /** IEEE 754 §5.10 `totalOrder(self, y)`: whether `self` is at or before `y` in the total order. */
+    total_order(self, y: Decimal128) -> bool = dec_total_cmp(self.un(), y.un()) <= 0
+
+    /** −1, 0 or 1 as `self` is before, the same as, or after `y` in the total order. */
+    compare_total(self, y: Decimal128) -> int = dec_total_cmp(self.un(), y.un())
+
+    /** `self` with its sign flipped, NaNs included; no flag is raised. */
+    negate(self) -> Decimal128 = Decimal128(self.bits ^ (u128(1) << 127))
+
+    /** `self` with its sign cleared, NaNs included; no flag is raised. */
+    abs(self) -> Decimal128 = Decimal128(self.bits & ~(u128(1) << 127))
+
+    /** The canonical encoding of the value `self` encodes. */
+    canonical(self) -> Decimal128 = dec128_pack(self.un())
+
+    /** Whether `self` is its value's canonical encoding (IEEE 754 §3.5.2). */
+    is_canonical(self) -> bool = self.canonical().bits == self.bits
+
+    is_nan(self) -> bool = self.un().kind >= DecQNaN
+    is_signaling(self) -> bool = self.un().kind == DecSNaN
+    is_infinite(self) -> bool = self.un().kind == DecInf
+    is_finite(self) -> bool = self.un().kind == DecFinite
+    is_zero(self) -> bool = self.un().kind == DecFinite && self.un().coeff == 0
+    is_signed(self) -> bool = (self.bits >> 127) == 1
+
+    /** `self` rounded half to even to a decimal64. */
+    to_decimal64(self) -> Decimal64
+        var ctx = dec_context()
+
+        self.to_decimal64_in(&ctx)
+
+    /** `self` rounded to a decimal64 and flagged in `ctx`. A NaN keeps its payload where it fits. */
+    to_decimal64_in(self, ctx: *DecContext) -> Decimal64
+        val d = self.un()
+        val f = dec64_format()
+
+        if d.kind == DecFinite then return dec64_pack(dec_finish(f, d.sign, u256(d.coeff), d.exp, ctx))
+
+        if d.kind == DecSNaN then ctx.flags |= DecFlagInvalid
+
+        val kind = if d.kind == DecInf then DecInf else DecQNaN
+        val payload = if d.coeff < DecPow10[usize(f.digits - 1)] then d.coeff else 0
+
+        dec64_pack(DecNum(d.sign, kind, payload, 0))
+
+    /** `self` as the General Decimal Arithmetic's to-scientific-string writes it. */
+    to_string(self) -> string = dec_to_string(self.un())
+
+private dec128_pack(d: DecNum) -> Decimal128 = Decimal128(dec_encode(dec128_format(), d))
+
+/** `text` as a decimal128, rounded half to even; a quiet NaN where it is not a number. */
+decimal128_parse(text: string) -> Decimal128
+    var ctx = dec_context()
+
+    decimal128_parse_in(text, &ctx)
+
+/** `text` as a decimal128, rounded and flagged in `ctx`. */
+decimal128_parse_in(text: string, ctx: *DecContext) -> Decimal128 = dec128_pack(dec_parse(dec128_format(), text.bytes, ctx))
