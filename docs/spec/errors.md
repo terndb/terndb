@@ -157,6 +157,7 @@ Raised during evaluation. None is retryable or fatal.
 | `R0015` | `invalid_range_bounds` | A range whose lower bound is above its upper bound (`query-tree.md` §2.19 rule 1). SQLSTATE 22000. |
 | `R0016` | `range_not_contiguous` | A range union or difference whose result is not one range (`query-tree.md` §2.19 rule 5). SQLSTATE 22000. |
 | `R0017` | `invalid_regular_expression` | A `regexp_*` pattern, or the regular expression a `similar_to` pattern translates to, is not a valid one, uses a back reference or lookaround constraint, or would compile past the size limit; the `reason` detail names which (`query-tree.md` §2.8 rule 6). SQLSTATE 2201B. |
+| `R0018` | `not_an_xml_document` | `xmlserialize(document …)` of a value that is not a document (`query-tree.md` §2.17 rule 4). SQLSTATE 2200L. |
 
 ## 4. Transactions and isolation (`T`)
 
