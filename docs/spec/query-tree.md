@@ -196,6 +196,10 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    `replace`, `split_part`, `left`, `right`, `lpad`, `rpad`, `repeat`, `reverse`, `ltrim`, `rtrim`, `btrim`,
    `initcap`, `ascii`, `chr`, `strpos`, `starts_with`, `regexp_like`, `regexp_replace`, `regexp_substr`,
    `regexp_count`, `regexp_split_to_array` (PostgreSQL 17 §9.4, §9.7). Results are `text` unless stated.
+   A `regexp_*` pattern is a PostgreSQL advanced regular expression without back references and
+   lookaround constraints, matched by code point in time linear in the text; its flags are PostgreSQL's
+   but `b` and `e`. A bound counts to at most 255, and a pattern whose expansion passes 100 000 NFA
+   instructions is refused. An invalid pattern is `R0017`; an unknown flag is `R0006`.
 7. **Nulls and edges.** The empty string is a value, never null. `char(n)` of the empty string is `n` spaces.
    `position('', t)` is 1. `substring` with a start below 1 counts the missing positions against `for`
    (`substring('abc', 0, 2)` is `'a'`); a negative `for` is `R0006`. Every function is strict.
@@ -1000,7 +1004,15 @@ conceptually. Output columns follow §6.5 with `cross` as `inner` and `outer` as
 2. A conforming planner MUST remove every `Apply`, at every nesting depth, by general unnesting
    (Neumann–Kemper, "Unnesting Arbitrary Queries", BTW 2015) before execution. The executed plan
    MUST contain no operator that re-evaluates a subtree once per outer row, and `EXPLAIN` of the
-   physical plan MUST show no `Apply`. A per-level `Limit`, `Sort` or `Aggregate` inside the right side
+   physical plan MUST show no `Apply`. An **index nested-loop join** is not such an operator: for each
+   batch of outer rows it probes **one access path** of its inner table (the primary key or a `ready` index) at
+   the distinct probe keys, with the inner's remaining filters and the join's residual applied to the pairs, and
+   it evaluates no other subtree per outer row. A probe is permitted only where the inner is a bare `Scan` of
+   one table whose filters are safe (they follow §6.5 rules 8 and 9, so that evaluating them at the probe keys
+   alone raises no error and drops no row that evaluating them over the whole scan would keep), and each
+   probe key is logged as a read (`isolation.md` §4.4). A probed inner containing a `Limit`, `Sort`, `Aggregate`,
+   join, subquery expression or another `Apply` is not an index nested-loop join and is refused by this
+   rule. A per-level `Limit`, `Sort` or `Aggregate` inside the right side
    keeps its per-outer-row meaning through unnesting (it becomes a partitioned window or a grouped
    aggregate on the outer key).
 3. A client MAY send `Apply` directly. Its meaning is the per-row one, whatever the plan.

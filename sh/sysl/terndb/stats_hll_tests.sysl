@@ -1,0 +1,689 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.checksum.crc32c
+import sysl.encoding.{get_u32_le, put_u32_le}
+import sysl.rand.{Rng, rng}
+
+// The distinct-count sketch (`stats_hll.sysl`, `docs/design/optimizer.md` §6.3): its estimate within
+// three standard errors of an exact count at every cardinality and across the sparse-to-dense turn,
+// the classes of `same` counted once and nulls not at all, merge commutative, associative and
+// idempotent and equal to the sketch of the union, the serialised form round-tripped, and every way
+// a serialised sketch can be refused.
+
+/** Three standard errors of the precision-12 sketch: 3 * 1.04 / 64. */
+private const ShThreeSe: real = 0.04875
+
+/** An `int64` vector of `lo`, `lo + 1`, ..., `lo + n - 1`. */
+private sh_ints(lo: i64, n: usize) -> ColumnVector
+    val xs = buf[i64]()
+
+    for i in 0..<n
+        xs.push(lo + i64(i))
+
+    ColumnVector(Int64, n, buf[u8](), I64s(xs))
+
+/** The sketch of `n` distinct integers from `lo`, added a vector of at most 4,096 at a time. */
+private sh_distinct(lo: i64, n: usize) -> Hll
+    var s = hll()
+    var done: usize = 0
+
+    while done < n
+        val k = if n - done < 4096 then n - done else 4096
+        s.add_column(sh_ints(lo + i64(done), k))
+        done += k
+
+    s
+
+/** Asserts the estimate of `s` is within three standard errors of `exact` (and within one where
+ * `exact` is so small that one is more).
+ */
+private sh_near(s: Hll, exact: usize, what: string, file: string = __FILE__, line: long = __LINE__)
+    val e = s.estimate()
+    val bound = (ShThreeSe * real(exact)).max(1.0)
+    assert((e - real(exact)).abs() <= bound, s"$what: estimate $e of $exact is within $bound", file, line)
+
+/** The estimate of `s`, rounded. */
+private sh_count(s: Hll) -> i64 = i64(s.estimate().round())
+
+/** `b` with its checksum recomputed over what precedes it. */
+private sh_reseal(b: Buf[u8]) -> Buf[u8]
+    var out = b
+    val n = out.len()
+    val _ = put_u32_le(out.view_mut()[n - 4..<n], crc32c(out.view()[0..<n - 4]))
+    out
+
+private sh_refused(b: []const u8, code: string, what: string, file: string = __FILE__, line: long = __LINE__)
+    hll_deserialise(b) match
+        Ok(_) -> assert(false, s"$what: refused", file, line)
+        Err(e) -> assert_eq(e.code, code, s"$what: the code", file, line)
+
+private sh_round_trips(s: Hll, what: string, file: string = __FILE__, line: long = __LINE__)
+    hll_deserialise(s.serialise().view()) match
+        Ok(t) -> assert(t == s, s"$what: reads back equal", file, line)
+        Err(e) -> assert(false, s"$what: read back, not refused with ${e.code}: ${e.message}", file, line)
+
+/** A hash whose top 25 bits are `idx` and whose other bits are `low`. */
+private sh_hash(idx: u64, low: u64) -> u64 = (idx << 39) | (low & 0x7f_ffff_ffff)
+
+// -- small cardinalities ----------------------------------------------------------------------------
+
+@test
+an_empty_sketch_estimates_zero()
+    val s = hll()
+    assert_eq(s.estimate(), 0.0)
+    assert(!s.is_dense())
+
+@test
+one_value_estimates_one()
+    var s = hll()
+    s.add_column(sh_ints(42, 1))
+    assert_eq(sh_count(s), 1)
+
+@test
+two_values_estimate_two()
+    assert_eq(sh_count(sh_distinct(7, 2)), 2)
+
+@test
+one_value_added_many_times_counts_once()
+    var s = hll()
+
+    for _ in 0..<100
+        s.add_column(sh_ints(5, 1))
+
+    for _ in 0..<1000
+        s.add_value(Int64, Int(5))
+
+    assert_eq(sh_count(s), 1)
+    assert_eq(s.sparse.len(), 1)
+
+@test
+a_column_of_one_repeated_value_counts_once()
+    val xs = buf[i64]()
+
+    for _ in 0..<50000
+        xs.push(-3)
+
+    var s = hll()
+    s.add_column(ColumnVector(Int64, 50000, buf[u8](), I64s(xs)))
+    assert_eq(sh_count(s), 1)
+
+@test
+sparse_cardinalities_are_all_but_exact()
+    for n in [3usize, 10, 64, 100, 255, 256, 500, 700, 768]
+        val e = sh_distinct(1000, n).estimate()
+        assert((e - real(n)).abs() <= 1.0, s"$n distinct values estimate $e")
+
+// -- the sparse-to-dense turn ---------------------------------------------------------------------
+
+@test
+the_sketch_stays_sparse_through_768_entries()
+    var s = hll()
+
+    for k in 0..<768u64
+        s.add_hash(sh_hash(k * 3 + 1, k))
+
+    assert(!s.is_dense())
+    assert_eq(s.sparse.len(), 768)
+    assert_eq(s.registers.len(), 0)
+
+@test
+the_769th_entry_turns_the_sketch_dense()
+    var s = hll()
+
+    for k in 0..<769u64
+        s.add_hash(sh_hash(k * 3 + 1, k))
+
+    assert(s.is_dense())
+    assert_eq(s.sparse.len(), 0)
+    assert_eq(s.registers.len(), 4096)
+
+@test
+a_repeated_index_at_768_entries_stays_sparse()
+    var s = hll()
+
+    for k in 0..<768u64
+        s.add_hash(sh_hash(k * 3 + 1, k))
+
+    s.add_hash(sh_hash(1, 0x1234))
+    s.add_hash(sh_hash(4, 0))
+    assert(!s.is_dense())
+    assert_eq(s.sparse.len(), 768)
+
+@test
+turning_dense_keeps_each_registers_largest_rho()
+    var s = hll()
+    // Indexes 0 to 8,191 share register 0; 8,192 is register 1.
+    s.add_hash(sh_hash(0x1000, 0))
+    s.add_hash(sh_hash(0x0001, 0))
+    s.add_hash(sh_hash(0, 0))
+    s.add_hash(sh_hash(0x2000, 1u64 << 38))
+
+    for k in 0..<800u64
+        s.add_hash(sh_hash(0x10_0000 + k, 0x7f_ffff_ffff))
+
+    assert(s.is_dense())
+    assert_eq(s.registers[0], 53)
+    assert_eq(s.registers[1], 14)
+    // Index 0x10_0000's low 13 bits are zero and the bits below all ones: 13 + 1.
+    assert_eq(s.registers[usize(0x10_0000u64 >> 13)], 14)
+
+@test
+the_estimate_is_continuous_across_the_turn()
+    var s = hll()
+    var g = rng(0x4811_0001, 1)
+    var before = 0.0
+
+    while !s.is_dense()
+        before = s.estimate()
+        s.add_hash(g.next_u64())
+
+    val after = s.estimate()
+    assert(before >= 760.0 && before <= 776.0, s"just before the turn: $before")
+    assert((after - before).abs() <= ShThreeSe * before, s"$before before the turn, $after after it")
+
+@test
+values_across_the_turn_estimate_within_three_standard_errors()
+    for n in [760usize, 768, 769, 770, 800, 1000, 1500]
+        sh_near(sh_distinct(-50000, n), n, s"$n values")
+
+// -- large cardinalities ----------------------------------------------------------------------------
+
+@test
+the_cardinalities_of_the_design_estimate_within_three_standard_errors()
+    // §6.3: 1, 2^6, 2^16 and 2^20 distinct values.
+    for n in [1usize, 64, 65536, 1048576]
+        sh_near(sh_distinct(123456789, n), n, s"$n values")
+
+@test
+cardinalities_through_the_bias_corrected_range_estimate_within_three_standard_errors()
+    for n in [2000usize, 3000, 3100, 3101, 3500, 4096, 6000, 10000, 15000, 20480, 21000, 30000, 100000]
+        sh_near(sh_distinct(i64(n) * 1_000_003, n), n, s"$n values")
+
+@test
+the_bias_correction_leaves_the_mean_estimate_unbiased()
+    var g = rng(0x4811_0002, 2)
+
+    for n in [3200usize, 5000, 8000, 12000, 16000, 20000]
+        var sum = 0.0
+
+        for _ in 0..<40
+            var s = hll()
+
+            for _ in 0..<n
+                s.add_hash(g.next_u64())
+
+            sum += s.estimate()
+
+        val mean = sum / 40.0
+        assert((mean - real(n)).abs() <= 0.01 * real(n), s"$n values: the mean estimate $mean")
+
+@test
+random_columns_with_duplicates_estimate_their_exact_distinct_count()
+    var g = rng(0x4811_0003, 3)
+
+    for _ in 0..<24
+        val range = 1u64 << g.below(18)
+        val draws = usize(g.below(40000)) + 1
+        val seen = buf[bool]()
+
+        for _ in 0..<range
+            seen.push(false)
+
+        val xs = buf[i64]()
+        var exact: usize = 0
+
+        for _ in 0..<draws
+            val x = g.below(range)
+            if !seen[usize(x)]
+                seen[usize(x)] = true
+                exact += 1
+            xs.push(i64(x))
+
+        var s = hll()
+        s.add_column(ColumnVector(Int64, draws, buf[u8](), I64s(xs)))
+        sh_near(s, exact, s"$draws draws of $range values")
+
+@test
+every_register_raised_still_estimates()
+    // Past 2^16 values no register of 4,096 is left at zero, so linear counting cannot apply.
+    val s = sh_distinct(0, 200000)
+    var zeros: usize = 0
+
+    for r in s.registers
+        if r == 0 then zeros += 1
+
+    assert_eq(zeros, 0)
+    sh_near(s, 200000, "200000 values")
+
+// -- what counts as one value -------------------------------------------------------------------------
+
+@test
+every_integer_width_of_the_same_numbers_counts_once()
+    var s = hll()
+
+    for t in [Int8, Int16, Int32, Int64, Int128]
+        val vs = buf[Value]()
+
+        for x in 0..<100
+            vs.push(Int(i128(x)))
+
+        s.add_column(vector_of(t, vs.view()))
+
+    for t in [UInt8, UInt16, UInt32, UInt64]
+        val vs = buf[Value]()
+
+        for x in 0..<100
+            vs.push(UInt(u64(x)))
+
+        s.add_column(vector_of(t, vs.view()))
+
+    assert_eq(sh_count(s), 100)
+
+@test
+decimals_of_every_scale_count_as_their_value()
+    var s = hll()
+    s.add_value(Decimal(10, 2), Int(150))
+    s.add_value(Decimal(10, 1), Int(15))
+    s.add_value(Decimal(20, 6), Int(1500000))
+    s.add_value(Decimal(10, 0), Int(2))
+    s.add_value(Int64, Int(2))
+    assert_eq(sh_count(s), 2)
+
+@test
+minus_zero_and_plus_zero_count_once()
+    for t in [Float64, Float32]
+        var s = hll()
+        s.add_column(vector_of(t, [Float(0.0), Float(real.from_bits(0x8000_0000_0000_0000))]))
+        assert_eq(sh_count(s), 1)
+
+@test
+every_nan_counts_once()
+    var s = hll()
+
+    for bits in [0x7ff8_0000_0000_0000u64, 0x7ff8_0000_0000_0001, 0xfff8_0000_0000_0000, 0x7ff0_0000_0000_0001, 0xffff_ffff_ffff_ffff]
+        s.add_value(Float64, Float(real.from_bits(bits)))
+        s.add_value(Float32, Float(real.from_bits(bits)))
+
+    assert_eq(sh_count(s), 1)
+    s.add_value(Float64, Float(real.from_bits(0x7ff0_0000_0000_0000)))
+    assert_eq(sh_count(s), 2)
+
+@test
+nulls_are_not_counted()
+    var s = hll()
+    s.add_column(vector_of(nullable(Int64), [Null, Int(1), Null, Int(2), Int(1), Null]))
+    assert_eq(sh_count(s), 2)
+
+@test
+a_column_of_nulls_counts_nothing()
+    var s = hll()
+    s.add_column(vector_of(nullable(Int64), [Null, Null, Null]))
+    s.add_value(nullable(Text), Null)
+    assert_eq(s.estimate(), 0.0)
+    assert_eq(s.sparse.len(), 0)
+
+@test
+an_empty_column_counts_nothing()
+    var s = hll()
+    s.add_column(empty_vector(Int64))
+    assert_eq(s.estimate(), 0.0)
+
+@test
+a_record_with_a_null_field_is_a_value()
+    val t = record([Field("a", nullable(Int64))])
+    var s = hll()
+    s.add_value(t, rec([Null]))
+    s.add_value(t, rec([Null]))
+    s.add_value(t, rec([Int(1)]))
+    assert_eq(sh_count(s), 2)
+
+@test
+add_value_and_add_column_agree()
+    var a = hll()
+    var b = hll()
+
+    for x in 0..<300
+        a.add_value(Int64, Int(i128(x)))
+
+    b.add_column(sh_ints(0, 300))
+    assert(a == b)
+
+// -- the register value's bounds ------------------------------------------------------------------------
+
+@test
+a_hash_of_zeros_below_its_index_has_the_largest_rho()
+    var s = hll()
+    s.add_hash(0)
+    assert_eq(s.sparse[0], 53u32)
+    var d = sh_distinct(0, 5000)
+    d.add_hash(0)
+    assert_eq(d.registers[0], 53)
+
+@test
+a_hash_whose_bit_below_its_index_is_set_has_rho_one()
+    var s = hll()
+    s.add_hash(1u64 << 51)
+    s.add_hash(0xffff_ffff_ffff_ffff)
+    assert_eq(s.sparse[0], (u32(1) << 18) | 1)
+    assert_eq(s.sparse[1], (u32(0x1ff_ffff) << 6) | 1)
+
+@test
+an_index_whose_low_13_bits_are_zero_reads_rho_from_the_rest()
+    var s = hll()
+    s.add_hash(sh_hash(0x2000, 1u64 << 38))
+    s.add_hash(sh_hash(0x4000, 1))
+    assert_eq(s.sparse[0], (u32(0x2000) << 6) | 14)
+    assert_eq(s.sparse[1], (u32(0x4000) << 6) | 52)
+
+@test
+a_larger_rho_at_a_seen_index_replaces_the_smaller()
+    var s = hll()
+    s.add_hash(sh_hash(0x2000, 1u64 << 38))
+    s.add_hash(sh_hash(0x2000, 1u64 << 20))
+    s.add_hash(sh_hash(0x2000, 1u64 << 30))
+    assert_eq(s.sparse.len(), 1)
+    assert_eq(s.sparse[0], (u32(0x2000) << 6) | 32)
+
+// -- merge ----------------------------------------------------------------------------------------------
+
+/** A sparse sketch (`n` at most 768) or a dense one, of `n` random hashes. */
+private sh_random(g: *Rng, n: usize) -> Hll
+    var s = hll()
+
+    for _ in 0..<n
+        s.add_hash(g.next_u64())
+
+    s
+
+private sh_merged(a: Hll, b: Hll) -> Hll
+    var m = a.copy()
+    m.merge(b)
+    m
+
+@test
+merge_is_commutative()
+    var g = rng(0x4811_0004, 4)
+
+    for (x, y) in [(0usize, 0usize), (0, 10), (10, 300), (500, 500), (700, 300), (10, 5000), (5000, 20000), (769, 0)]
+        val a = sh_random(&g, x)
+        val b = sh_random(&g, y)
+        assert(sh_merged(a, b) == sh_merged(b, a), s"$x and $y hashes")
+
+@test
+merge_is_associative()
+    var g = rng(0x4811_0005, 5)
+
+    for (x, y, z) in [(0usize, 0usize, 0usize), (1, 2, 3), (300, 300, 300), (400, 400, 0), (10, 2000, 10), (5000, 6000, 7000)]
+        val a = sh_random(&g, x)
+        val b = sh_random(&g, y)
+        val c = sh_random(&g, z)
+        assert(sh_merged(sh_merged(a, b), c) == sh_merged(a, sh_merged(b, c)), s"$x, $y and $z hashes")
+
+@test
+merge_is_idempotent()
+    var g = rng(0x4811_0006, 6)
+
+    for n in [0usize, 1, 500, 768, 769, 10000]
+        val a = sh_random(&g, n)
+        assert(sh_merged(a, a) == a, s"$n hashes with a copy of itself")
+        var m = a.copy()
+        m.merge(m)
+        assert(m == a, s"$n hashes with itself")
+
+@test
+merging_with_an_empty_sketch_changes_nothing()
+    var g = rng(0x4811_0007, 7)
+
+    for n in [0usize, 1, 768, 5000]
+        val a = sh_random(&g, n)
+        assert(sh_merged(a, hll()) == a, s"$n hashes, then the empty one")
+        assert(sh_merged(hll(), a) == a, s"the empty one, then $n hashes")
+
+@test
+a_merge_is_the_sketch_of_the_union()
+    for (x, y, overlap) in [(100usize, 100usize, 0usize), (100, 100, 100), (500, 400, 200), (700, 700, 0), (3000, 200, 100), (20000, 30000, 10000)]
+        val a = sh_distinct(0, x)
+        val b = sh_distinct(i64(x - overlap), y)
+        val u = sh_distinct(0, x + y - overlap)
+        assert(sh_merged(a, b) == u, s"$x and $y values overlapping in $overlap")
+
+@test
+two_sparse_sketches_whose_union_passes_768_entries_merge_dense()
+    var a = hll()
+    var b = hll()
+    var u = hll()
+
+    for k in 0..<500u64
+        a.add_hash(sh_hash(k * 2 + 1, k))
+        b.add_hash(sh_hash(k * 2 + 2, k))
+        u.add_hash(sh_hash(k * 2 + 1, k))
+        u.add_hash(sh_hash(k * 2 + 2, k))
+
+    assert(!a.is_dense() && !b.is_dense())
+    val m = sh_merged(a, b)
+    assert(m.is_dense())
+    assert(m == u)
+
+@test
+two_sparse_sketches_whose_union_is_768_entries_merge_sparse()
+    var a = hll()
+    var b = hll()
+
+    for k in 0..<384u64
+        a.add_hash(sh_hash(k * 2 + 1, k))
+        b.add_hash(sh_hash(k * 2 + 2, k))
+
+    val m = sh_merged(a, b)
+    assert(!m.is_dense())
+    assert_eq(m.sparse.len(), 768)
+
+@test
+merging_leaves_the_merged_in_sketch_alone()
+    var g = rng(0x4811_0008, 8)
+    val a = sh_random(&g, 300)
+    val b = sh_random(&g, 6000)
+    val b0 = b.copy()
+    val a0 = a.copy()
+    val _ = sh_merged(a, b)
+    val _ = sh_merged(b, a)
+    assert(a == a0)
+    assert(b == b0)
+
+// -- the serialised form --------------------------------------------------------------------------------
+
+@test
+an_empty_sketch_round_trips()
+    sh_round_trips(hll(), "the empty sketch")
+    assert_eq(hll().serialise().len(), 12)
+
+@test
+sparse_sketches_round_trip()
+    var g = rng(0x4811_0009, 9)
+
+    for n in [1usize, 2, 100, 767, 768]
+        val s = sh_random(&g, n)
+        sh_round_trips(s, s"$n hashes")
+        assert_eq(s.serialise().len(), 12 + 4 * s.sparse.len())
+
+@test
+dense_sketches_round_trip()
+    var g = rng(0x4811_000a, 10)
+
+    for n in [769usize, 5000, 100000]
+        val s = sh_random(&g, n)
+        sh_round_trips(s, s"$n hashes")
+        assert_eq(s.serialise().len(), 3080)
+
+@test
+a_dense_sketch_with_the_largest_register_round_trips()
+    var s = sh_distinct(0, 5000)
+    s.add_hash(0)
+    s.add_hash(0xffc0_0000_0000_0000)
+    sh_round_trips(s, "registers of 53")
+
+@test
+the_header_names_version_precision_and_representation()
+    val sp = hll().serialise()
+    assert_eq(sp[0], 1)
+    assert_eq(sp[1], 12)
+    assert_eq(sp[2], 1)
+    assert_eq(sp[3], 0)
+    val dn = sh_distinct(0, 5000).serialise()
+    assert_eq(dn[2], 2)
+    assert_eq(get_u32_le(dn.view()[3076..<3080]).unwrap(), crc32c(dn.view()[0..<3076]))
+
+@test
+dense_registers_pack_four_to_three_octets()
+    var s = sh_distinct(0, 5000)
+
+    for i in 0..<4
+        s.registers[i] = u8(i) * 17 + 1
+
+    val b = s.serialise()
+    val w = u32(b[4]) | (u32(b[5]) << 8) | (u32(b[6]) << 16)
+    assert_eq(w, 1u32 | (18u32 << 6) | (35u32 << 12) | (52u32 << 18))
+
+// -- refusals -------------------------------------------------------------------------------------------
+
+@test
+an_empty_input_is_refused()
+    sh_refused(buf[u8]().view(), "D1001", "no octets")
+
+@test
+an_input_shorter_than_its_header_and_checksum_is_refused()
+    val b = hll().serialise()
+    sh_refused(b.view()[0..<7], "D1001", "seven octets")
+    sh_refused(b.view()[0..<4], "D1001", "the header alone")
+
+@test
+a_later_version_is_refused_as_unsupported()
+    val b = hll().serialise()
+    b[0] = 2
+    sh_refused(sh_reseal(b).view(), "D3001", "version 2")
+    b[0] = 0
+    sh_refused(sh_reseal(b).view(), "D3001", "version 0")
+
+@test
+another_precision_is_refused_as_unsupported()
+    val b = sh_distinct(0, 5000).serialise()
+    b[1] = 14
+    sh_refused(sh_reseal(b).view(), "D3001", "precision 14")
+
+@test
+a_flipped_bit_fails_the_checksum()
+    for n in [0usize, 10, 5000]
+        val good = sh_distinct(0, n).serialise()
+
+        for at in [2usize, 3, good.len() / 2, good.len() - 5, good.len() - 1]
+            val b = good.copy()
+            b[at] = b[at] ^ 0x10
+            sh_refused(b.view(), "D1001", s"$n values, octet $at flipped")
+
+@test
+a_non_zero_reserved_octet_is_refused()
+    val b = hll().serialise()
+    b[3] = 1
+    sh_refused(sh_reseal(b).view(), "D1001", "reserved octet 1")
+
+@test
+an_unknown_representation_is_refused()
+    for mode in [0u8, 3, 255]
+        val b = hll().serialise()
+        b[2] = mode
+        sh_refused(sh_reseal(b).view(), "D1001", s"representation $mode")
+
+@test
+a_dense_sketch_of_the_wrong_size_is_refused()
+    val good = sh_distinct(0, 5000).serialise()
+    val short = buf[u8]()
+    short.extend(good.view()[0..<3079])
+    sh_refused(sh_reseal(short).view(), "D1001", "one octet short")
+    val long = good.copy()
+    long.push(0)
+    sh_refused(sh_reseal(long).view(), "D1001", "one octet long")
+    val bare = buf[u8]()
+    bare.extend([1u8, 12, 2, 0, 0, 0, 0, 0])
+    sh_refused(sh_reseal(bare).view(), "D1001", "no registers")
+
+@test
+a_dense_register_past_53_is_refused()
+    for r in [54u8, 63]
+        val b = sh_distinct(0, 5000).serialise()
+        // Register 4 is the low six bits of the octets after the first three.
+        b[7] = (b[7] & 0xc0) | r
+        sh_refused(sh_reseal(b).view(), "D1001", s"a register of $r")
+
+@test
+a_sparse_sketch_without_its_count_is_refused()
+    val b = buf[u8]()
+    b.extend([1u8, 12, 1, 0, 0, 0, 0, 0])
+    sh_refused(sh_reseal(b).view(), "D1001", "no entry count")
+
+@test
+a_sparse_count_past_768_is_refused()
+    var b = hll().serialise()
+    val _ = put_u32_le(b.view_mut()[4..<8], 769)
+    sh_refused(sh_reseal(b).view(), "D1001", "769 entries")
+
+@test
+a_sparse_count_its_length_contradicts_is_refused()
+    val s = sh_distinct(0, 10)
+    val n = u32(s.sparse.len())
+
+    for count in [n - 1, n + 1, 0]
+        var b = s.serialise()
+        val _ = put_u32_le(b.view_mut()[4..<8], count)
+        sh_refused(sh_reseal(b).view(), "D1001", s"a count of $count")
+
+/** A sparse serialised sketch of `entries`, sealed, whatever they are. */
+private sh_sparse_bytes(entries: []const u32) -> Buf[u8]
+    val b = buf[u8]()
+    b.extend([1u8, 12, 1, 0])
+    var w: [4]u8 = [0; 4]
+    val _ = put_u32_le(w[0..<4], u32(entries.len))
+    b.extend(w[0..<4])
+
+    for e in entries
+        val _ = put_u32_le(w[0..<4], e)
+        b.extend(w[0..<4])
+
+    b.extend([0u8, 0, 0, 0])
+    sh_reseal(b)
+
+@test
+well_formed_sparse_entries_are_read()
+    hll_deserialise(sh_sparse_bytes([(u32(1) << 6) | 13, (u32(0x2000) << 6) | 14, (u32(0x1ff_ffff) << 6) | 1]).view()) match
+        Ok(s) -> assert_eq(s.sparse.len(), 3)
+        Err(e) -> assert(false, e.message)
+
+@test
+sparse_entries_out_of_order_are_refused()
+    sh_refused(sh_sparse_bytes([(u32(2) << 6) | 12, (u32(1) << 6) | 13]).view(), "D1001", "descending")
+
+@test
+a_repeated_sparse_index_is_refused()
+    sh_refused(sh_sparse_bytes([(u32(1) << 6) | 13, (u32(1) << 6) | 13]).view(), "D1001", "the same entry twice")
+    sh_refused(sh_sparse_bytes([(u32(0x2000) << 6) | 14, (u32(0x2000) << 6) | 20]).view(), "D1001", "one index, two rhos")
+
+@test
+a_sparse_entry_past_31_bits_is_refused()
+    sh_refused(sh_sparse_bytes([(u32(1) << 31) | (u32(1) << 6) | 13]).view(), "D1001", "bit 31 set")
+
+@test
+a_sparse_rho_its_index_contradicts_is_refused()
+    // Index 1's low 13 bits have 12 leading zeros, so its rho is 13.
+    for r in [0u32, 1, 12, 14, 53, 63]
+        sh_refused(sh_sparse_bytes([(u32(1) << 6) | r]).view(), "D1001", s"index 1 with rho $r")
+
+    // Index 0x1000's top bit is set, so its rho is 1.
+    sh_refused(sh_sparse_bytes([(u32(0x1000) << 6) | 2]).view(), "D1001", "index 0x1000 with rho 2")
+
+@test
+a_sparse_rho_outside_14_to_53_at_a_zero_low_index_is_refused()
+    for r in [0u32, 1, 13, 54, 63]
+        sh_refused(sh_sparse_bytes([(u32(0x2000) << 6) | r]).view(), "D1001", s"index 0x2000 with rho $r")
+
+    for r in [14u32, 53]
+        assert(hll_deserialise(sh_sparse_bytes([(u32(0x2000) << 6) | r]).view()).is_ok(), s"index 0x2000 with rho $r is read")

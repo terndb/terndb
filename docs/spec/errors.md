@@ -145,7 +145,7 @@ Raised during evaluation. None is retryable or fatal.
 | `R0003` | `more_than_one_row` | More than one row for a scalar subquery or `single` join. |
 | `R0004` | `null_asserted` | `assert_not_null` on null. |
 | `R0005` | `recursion_limit` | Recursion bound exceeded. |
-| `R0006` | `invalid_value` | A value does not convert (cast failure), or is out of a node's domain (negative limit, a null or negative window frame offset, a negative `lag`/`lead` offset), or names no time zone (`at_zone`, `from_zone`, `query-tree.md` §7.6). |
+| `R0006` | `invalid_value` | A value does not convert (cast failure), or is out of a node's domain (negative limit, a null or negative window frame offset, a negative `lag`/`lead` offset, an unknown regular-expression flag, a `similar_to` escape of more than one character or ending its pattern), or names no time zone (`at_zone`, `from_zone`, `query-tree.md` §7.6). |
 | `R0007` | `row_affected_twice` | A target row affected twice by one statement. |
 | `R0008` | `sequence_exhausted` | `next_value` or an identity column would pass a non-cycling sequence's bound, or draws from one already exhausted (`ddl.md` §2.7 rules 4 and 6). |
 | `R0009` | `string_data_right_truncation` | A value stored into a `varchar(n)`, `char(n)`, `varbinary(n)`, `binary(n)` or `varbit(n)` is longer than `n` beyond trailing spaces (or X'00') (`query-tree.md` §2.8 rule 2, §2.9, §2.18). SQLSTATE 22001. |
@@ -156,6 +156,7 @@ Raised during evaluation. None is retryable or fatal.
 | `R0014` | `invalid_xml_content` | A text parsed as XML content is not well-formed (`query-tree.md` §2.17 rule 3). SQLSTATE 2200N. |
 | `R0015` | `invalid_range_bounds` | A range whose lower bound is above its upper bound (`query-tree.md` §2.19 rule 1). SQLSTATE 22000. |
 | `R0016` | `range_not_contiguous` | A range union or difference whose result is not one range (`query-tree.md` §2.19 rule 5). SQLSTATE 22000. |
+| `R0017` | `invalid_regular_expression` | A `regexp_*` pattern, or the regular expression a `similar_to` pattern translates to, is not a valid one, uses a back reference or lookaround constraint, or would compile past the size limit; the `reason` detail names which (`query-tree.md` §2.8 rule 6). SQLSTATE 2201B. |
 
 ## 4. Transactions and isolation (`T`)
 
