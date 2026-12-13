@@ -161,6 +161,15 @@ coerce_vector(v: ColumnVector, to: Type) -> Result[ColumnVector, CodecError]
     // A datetime widens its precision with its values unchanged (§4.1 rule 12).
     if datetime_precision(t).is_some() then return Ok(ColumnVector(to, v.len, v.validity, v.lanes))
 
+    // Into `numeric` or a `decimal(p > 38)`, slot by slot as `compare.coerce` converts a value.
+    if is_numeric_family(t)
+        val out = buf[Value]()
+
+        for i in 0..<v.len
+            out.push(if v.is_valid(i) then coerce(value_at(v, i), f, t)? else Null)
+
+        return Ok(ColumnVector(to, v.len, v.validity, vector_of(nullable(t), out.view()).lanes))
+
     val lanes = (f, t) match
         (_, Decimal(_, s)) ->
             val k = int(s) - exact_shape(f).unwrap().1
@@ -387,6 +396,38 @@ private decimal_binary(op: Arith, a: ColumnVector, b: ColumnVector, result: Type
     Ok(I128s(out))
 end decimal_binary
 
+// -- numeric and large decimal arithmetic, §4.4 rules 2 and 5 -----------------------------------
+
+/** `op` over two exact vectors as `result`, `numeric` or a `decimal(p > 38)`: each operand read as a
+ * `Numeric`, the operation exact but for `div`, and the result fitted to its type. A `numeric` result
+ * keeps PostgreSQL's display scales (§2.10 rule 8); a decimal's `div` rounds half away from zero to
+ * the result's scale, and a decimal result past its precision is `R0001`.
+ */
+private numeric_binary(op: Arith, a: ColumnVector, b: ColumnVector, result: Type, validity: Buf[u8]) -> Result[Lanes, CodecError]
+    val out = buf[Value]()
+
+    for i in 0..<a.len
+        if !bit(validity, i)
+            out.push(Null)
+            continue
+
+        val x = numeric_of_exact(a.ty, value_at(a, i))
+        val y = numeric_of_exact(b.ty, value_at(b, i))
+
+        val r = op match
+            Add -> x.add(y)?
+            Sub -> x.sub(y)?
+            Mul -> x.mul(y)?
+            Div -> exact_display_scale(result) match
+                Some(s) -> x.div_scaled(y, i32(s))?
+                None -> x.div(y)?
+            Mod -> x.mod(y)?
+
+        out.push(numeric_fit(r, result, "R0001")?)
+
+    Ok(vector_of(nullable(result), out.view()).lanes)
+end numeric_binary
+
 // -- float arithmetic, §4.4 rule 3 --------------------------------------------------------------
 
 private float_binary[T: Float](op: Arith, x: Buf[T], y: Buf[T]) -> Buf[T]
@@ -414,8 +455,13 @@ arith_vectors(f: string, a: ColumnVector, b: ColumnVector, result: Type) -> Resu
 
     if b.ty.base() == Interval then return calendar_add(a, if f == "sub" then negated_intervals(b, validity)? else b, result, validity)
     if f == "sub" && a.ty.base() == Date && b.ty.base() == Date then return date_difference(a, b, result, validity)
+    if a.ty.base() == Date then return date_add_days(a, coerce_vector(b, Int32)?, f == "sub", result, validity)
+    if b.ty.base() == Date then return date_add_days(b, coerce_vector(a, Int32)?, false, result, validity)
+
+    val wide = is_numeric_family(t) || is_numeric_family(a.ty) || is_numeric_family(b.ty)
 
     val lanes = t match
+        _ if wide -> numeric_binary(op, a, b, t, validity)?
         Decimal(_, _) -> decimal_binary(op, a, b, t, validity)?
         Float32 | Float64 ->
             val x = coerce_vector(a, t)?
@@ -433,6 +479,20 @@ end arith_vectors
 /** `neg` or `abs` of `a`, whose type is the result's (§7.12). */
 unary_vector(f: string, a: ColumnVector) -> Result[ColumnVector, CodecError]
     val neg = f == "neg"
+
+    // `numeric` has no −0, so `neg` of 0 is 0 (§2.10 rule 10); a decimal keeps its scale.
+    if is_numeric_family(a.ty)
+        val out = buf[Value]()
+
+        for i in 0..<a.len
+            if !a.is_valid(i)
+                out.push(Null)
+                continue
+
+            val x = numeric_of_value(value_at(a, i))
+            out.push(numeric_value(if neg then x.neg() else x.abs()))
+
+        return Ok(ColumnVector(a.ty, a.len, a.validity, vector_of(nullable(a.ty), out.view()).lanes))
 
     val lanes = a.lanes match
         F32s(x) ->
@@ -531,11 +591,12 @@ private cmp_lanes(x: ColumnVector, y: ColumnVector, pad: bool) -> Buf[i8] = (x.l
         out
     (Bins(oa, da), Bins(ob, db)) ->
         val out = buf[i8]()
+        val num = is_numeric_family(x.ty)
 
         for i in 0..<x.len
             val p = da.view()[usize(oa[i])..<usize(oa[i + 1])]
             val q = db.view()[usize(ob[i])..<usize(ob[i + 1])]
-            out.push(if pad then pad_order(p, q) else octet_order(p, q))
+            out.push(if num then numeric_octets_order(p, q) elif pad then pad_order(p, q) else octet_order(p, q))
 
         out
     _ -> panic("cmp_scalars: two scalar lanes of one type were expected")
@@ -544,15 +605,23 @@ end cmp_lanes
 /** The comparison `f` (`eq ne lt le gt ge same`, §7.12) of `a` and `b`, of types that meet at a
  * common type (§4.2). The orderings and `eq`/`ne` are null where an operand is; `same` is never null.
  * Scalars are compared by kernel; records, unions and relations by `compare.sysl`, slot by slot. A
- * `char(n)` operand makes the comparison PAD SPACE whatever the common type (§4.2).
+ * `char(n)` operand, or a `char(n)` field of one, makes the comparison of that value or field PAD
+ * SPACE whatever the common type (§4.2). An ordering compares character strings, at any depth,
+ * under collation `coll` where there is one (§2.21), a padded field padded first; `eq`, `ne` and
+ * `same` are the same under every collation, which breaks its ties by code point.
  */
-compare_vectors(f: string, a: ColumnVector, b: ColumnVector) -> Result[ColumnVector, CodecError]
-    val t = common_type(a.ty, b.ty)?
-    val x = coerce_vector(a, t)?
-    val y = coerce_vector(b, t)?
+compare_vectors(f: string, a: ColumnVector, b: ColumnVector, coll: Option[string] = None) -> Result[ColumnVector, CodecError]
+    val common = common_type(a.ty, b.ty)?
+    // A record, union or relation compares PAD SPACE field by field where either operand's field is
+    // `char(n)` (§2.8 rule 4): the comparison runs in `pad_type`.
+    val t = if is_scalar_type(common) then common else pad_type(common, a.ty, b.ty)
+    val x = coerce_vector(a, common)?.as_type(t)
+    val y = coerce_vector(b, common)?.as_type(t)
     val pad = pad_compared(a.ty, b.ty)
     val n = x.len
     val out = buf[bool]()
+    val ordering = f != "eq" && f != "ne" && f != "same"
+    val collated = if ordering then coll else None
 
     if f == "same"
         if is_scalar_type(t)
@@ -570,7 +639,13 @@ compare_vectors(f: string, a: ColumnVector, b: ColumnVector) -> Result[ColumnVec
     val validity = and_validity(x, y)
     val nulls = buf[bool]()
 
-    if is_scalar_type(t)
+    if collated.is_some() && is_char_string(t.base())
+        val name = collated.unwrap()
+
+        for i in 0..<n
+            val c = if x.is_valid(i) && y.is_valid(i) then collated_order(name, text_at(x, i), text_at(y, i), pad) else 0
+            out.push(holds(f, i8(c)))
+    elif is_scalar_type(t)
         val c = cmp_lanes(x, y, pad)
 
         for i in 0..<n
@@ -580,10 +655,10 @@ compare_vectors(f: string, a: ColumnVector, b: ColumnVector) -> Result[ColumnVec
             val r = f match
                 "eq" -> eq(t, value_at(x, i), value_at(y, i))?
                 "ne" -> ne(t, value_at(x, i), value_at(y, i))?
-                "lt" -> lt(t, value_at(x, i), value_at(y, i))?
-                "le" -> le(t, value_at(x, i), value_at(y, i))?
-                "gt" -> gt(t, value_at(x, i), value_at(y, i))?
-                _ -> ge(t, value_at(x, i), value_at(y, i))?
+                "lt" -> lt(t, value_at(x, i), value_at(y, i), collated)?
+                "le" -> le(t, value_at(x, i), value_at(y, i), collated)?
+                "gt" -> gt(t, value_at(x, i), value_at(y, i), collated)?
+                _ -> ge(t, value_at(x, i), value_at(y, i), collated)?
 
             out.push(r == Some(true))
             nulls.push(r.is_some())
@@ -594,6 +669,11 @@ compare_vectors(f: string, a: ColumnVector, b: ColumnVector) -> Result[ColumnVec
 
     Ok(ColumnVector(ty, n, v, Bools(out)))
 end compare_vectors
+
+/** The string in slot `i` of a character string vector, which is valid there. */
+private[terndb] text_at(v: ColumnVector, i: usize) -> string = value_at(v, i) match
+    Text(s) -> s
+    _ -> panic("text_at: a character string was expected")
 
 private holds(f: string, c: i8) -> bool = f match
     "eq" -> c == 0
