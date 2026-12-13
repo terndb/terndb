@@ -1,0 +1,141 @@
+module sh.sysl.terndb
+
+import sysl.buf.{Buf, buf}
+
+// The statistical aggregates `var_samp`, `var_pop`, `stddev_samp` and `stddev_pop` (`query-tree.md`
+// §6.7 rules 4 and 7), over a group (`exec_agg.sysl`) or a window frame (`exec_window.sysl`). An
+// exact argument keeps its count, sum and sum of squares exactly, so the result never depends on the
+// order of the rows and is PostgreSQL 17's to the digit; a float argument keeps the Youngs-Cramer
+// running sums PostgreSQL's `float8_accum` keeps, which do not cancel where the naive sums would.
+
+/** Whether `f` is one of the statistical aggregates. */
+private[terndb] is_stat_aggregate(f: string) -> bool = f match
+    "var_samp" | "var_pop" | "stddev_samp" | "stddev_pop" -> true
+    _ -> false
+
+/** Whether statistical aggregate `f` divides by `n − 1` (and is null over one value). */
+private stat_is_sample(f: string) -> bool = f == "var_samp" || f == "stddev_samp"
+
+/** Whether statistical aggregate `f` is a standard deviation. */
+private stat_is_stddev(f: string) -> bool = f == "stddev_samp" || f == "stddev_pop"
+
+/** What an exact statistical aggregate keeps of its values: how many there are, how many of them are
+ * NaN or an infinity, the exact sum and sum of squares of the finite ones, and the largest display
+ * scale among those.
+ */
+private[terndb] struct ExactMoments
+    vals: i64
+    specials: i64
+    sum: Numeric
+    squares: Numeric
+    scale: i32
+
+private[terndb] no_exact_moments() -> ExactMoments = ExactMoments(0, 0, numeric_zero(), numeric_zero(), 0)
+
+/** `m` with value `x` entering. */
+private[terndb] exact_moments_with(m: ExactMoments, x: Numeric) -> ExactMoments
+    if !x.is_finite() then return ExactMoments(m.vals + 1, m.specials + 1, m.sum, m.squares, m.scale)
+
+    val s = if x.dscale > m.scale then x.dscale else m.scale
+
+    ExactMoments(m.vals + 1, m.specials, m.sum.add_unbounded(x), m.squares.add_unbounded(x.mul_unbounded(x)), s)
+
+/** Statistical aggregate `f` over the values `m` stands for, as a `numeric`: null over no values, and
+ * over one for a sample; NaN where a value is NaN or an infinity; else, as PostgreSQL's
+ * `numeric_stddev_internal`, `(n·Σx² − (Σx)²) / (n·(n − 1))` (or `/ n²`) at `div`'s display scale,
+ * rounded half away from zero, and a deviation its square root at that scale; a numerator of 0 is
+ * 0 at scale 0. `R0001` past `numeric`'s digit limits.
+ */
+private[terndb] exact_moments_value(m: ExactMoments, f: string) -> Result[Value, CodecError]
+    val sample = stat_is_sample(f)
+
+    if m.vals == 0 || (sample && m.vals == 1) then return Ok(Null)
+    if m.specials > 0 then return Ok(numeric_value(numeric_nan()))
+
+    val n = numeric_from_long(long(m.vals))
+    val sum = m.sum.with_display_scale(m.scale)
+    val squares = m.squares.with_display_scale(2 * m.scale)
+    val num = n.mul_unbounded(squares).add_unbounded(sum.mul_unbounded(sum).neg())
+
+    if num.is_zero() || num.negative then return Ok(numeric_value(numeric_zero()))
+
+    val den = n.mul_unbounded(if sample then numeric_from_long(long(m.vals - 1)) else n)
+    val scale = num.div_scale(den)
+    val v = num.div_scaled(den, scale)?
+
+    Ok(numeric_value(if stat_is_stddev(f) then v.sqrt_scaled(scale)? else v.checked()?))
+
+/** What a float statistical aggregate keeps: the count, the sum, and the sum of squared deviations
+ * from the running mean, updated as PostgreSQL's `float8_accum` updates them.
+ */
+private[terndb] struct FloatMoments
+    vals: i64
+    sum: real
+    squares: real
+
+private[terndb] no_float_moments() -> FloatMoments = FloatMoments(0, 0.0, 0.0)
+
+/** `m` with value `y` entering, by the Youngs-Cramer update. A NaN or infinite value, or sums that
+ * overflow, make the squares NaN, where PostgreSQL raises an overflow for finite values: float
+ * arithmetic never raises (§4.4 rule 3).
+ */
+private[terndb] float_moments_with(m: FloatMoments, y: real) -> FloatMoments
+    val n = m.vals + 1
+    val sum = m.sum + y
+
+    if n == 1
+        return FloatMoments(n, sum, if y.is_nan() || y.is_infinite() then real.nan() else 0.0)
+
+    val t = y * real(n) - sum
+    var squares = m.squares + t * t / (real(n) * real(n - 1))
+
+    if sum.is_infinite() || squares.is_infinite() then squares = real.nan()
+
+    FloatMoments(n, sum, squares)
+
+/** Statistical aggregate `f` over the values `m` stands for: null over no values, and over one for a
+ * sample; else the squares over `n − 1` (or `n`), and a deviation its square root.
+ */
+private[terndb] float_moments_value(m: FloatMoments, f: string) -> Option[real]
+    if m.vals == 0 || (stat_is_sample(f) && m.vals == 1) then return None
+
+    val v = m.squares / real(if stat_is_sample(f) then m.vals - 1 else m.vals)
+
+    Some(if stat_is_stddev(f) then v.sqrt() else v)
+
+/** Statistical aggregate `f` of each group's non-null values of `x`, as a column of `ty`: `float64`
+ * for a float `x`, else `numeric`.
+ */
+private[terndb] stat_column(f: string, x: ColumnVector, ty: Type, seen: Seen) -> Result[ColumnVector, CodecError]
+    if ty.base() == Float64
+        val v = reals_of(x.lanes)
+        val out = buf[real]()
+        val valid = buf[bool]()
+
+        for g in 0..<seen.groups()
+            var m = no_float_moments()
+
+            for p in seen.of(g)
+                if x.is_valid(p) then m = float_moments_with(m, v[p])
+
+            float_moments_value(m, f) match
+                Some(r) ->
+                    out.push(r)
+                    valid.push(true)
+                None ->
+                    out.push(0.0)
+                    valid.push(false)
+
+        return Ok(ColumnVector(ty, seen.groups(), bits_of(valid.view()), F64s(out)))
+
+    val out = buf[Value]()
+
+    for g in 0..<seen.groups()
+        var m = no_exact_moments()
+
+        for p in seen.of(g)
+            if x.is_valid(p) then m = exact_moments_with(m, numeric_of_exact(x.ty, value_at(x, p)))
+
+        out.push(exact_moments_value(m, f)?)
+
+    Ok(vector_of(ty, out.view()))
