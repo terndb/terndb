@@ -655,7 +655,9 @@ These are named in the catalog (`ddl.md` §2.8).
 2. **Domain.** ISO's `CREATE DOMAIN d AS T` names `T` with a default, `NOT NULL` and checks. It is an **alias**: its
    values are `T`'s and it is identical to `T`, but a reference to it (kind 32) is kept in the tree, and every
    value **assigned** to something declared with it — a column, a field, a parameter, a `Cast` target — must
-   pass its constraints (`T3004`, `T3002`). `T` may be any type, another domain included.
+   pass its constraints (`T3004`, `T3002`), checked after the value is stored into `T` (§4.1 rule 15) or cast
+   to it (§7.6), so a domain over `varchar(n)` checks the value as cut. `T` may be any type, another domain
+   included.
 3. **Distinct type.** ISO's `CREATE TYPE d AS T FINAL`, `T` a predefined type: **nominal** (§2.6), referenced by
    kind 33. Its values and every encoding are `T`'s, and a result column of type `d` is sent as `T`. No implicit
    coercion joins `d` and `T` (§4.1), nor `d` and another distinct type over `T`: comparing or unifying them is
@@ -671,13 +673,34 @@ These are named in the catalog (`ddl.md` §2.8).
    type**. Its structure — how it is stored and sent — is a union with one variant per instantiable type of the
    hierarchy rooted at `t`, in creation order, each payload the record of that type's attributes, inherited ones
    first; so a value of a subtype coerces implicitly to its supertype (§4.1 rule 16), the supertype's attributes
-   are the union's shared columns (§2.4 rule 4), and a new subtype appends a variant. Operations: the
-   constructor `t(a, …)` (SQL `NEW t(…)`, and `t()` with null attributes), observers (`Field`), mutators
-   (`with_field(x, name, value)`, SQL `SET x.a = v`), `treat(x, s)` (`R0006` when the most specific type is not
-   `s` or below it), `is_of(x, [types], only)`, `specifictype(x) → text`. Comparison: none (`Q3018`) unless an
-   ordering is defined; `CREATE ORDERING FOR t EQUALS ONLY BY STATE` gives `eq` as the same most specific type
-   with `eq` attributes. `same` is always structural. Methods, `REF` types and typed tables are deferred
-   (decision Q95).
+   are the union's shared columns (§2.4 rule 4), and a new subtype appends a variant. Each variant's tag is
+   its type's qualified name `schema.name`. A payload orders its attributes by when each came: those created
+   with a type at its creation, an attribute appended later (`ddl.md` §2.8 rule 11) at its appending, so
+   inherited ones come first and an attribute appended to a supertype comes after the own attributes of every
+   subtype that existed then. Operations, each a `Call`; a **type argument** is a `Null` of the structured
+   type (any other expression is `Q3002`):
+   - the constructor `Call("schema.t", [a, …])` (SQL `NEW t(…)`): one argument per attribute in payload order,
+     each coercing to it (`Q3001`), or none for all-null attributes (`Q3001` when one is not nullable); any
+     other count is `Q3002`, a `NOT INSTANTIABLE` type's is `Q3002`, and a name that is no structured type is
+     `Q2007`. Its type is `t`, not nullable;
+   - observers: `Field(x, a)` reads attribute `a`, own or inherited (`Q2011` for a name the type of `x` does
+     not have, a subtype's included), nullable when `x` is;
+   - the mutator `with_field(x, name, value)` (SQL `SET x.a = v`), `name` a text `Literal` (`Q3002`), the
+     attribute's (`Q2011`), `value` coercing to it (`Q3001`): a new value of the same most specific type with
+     the attribute replaced, `x` unchanged; null when `x` is;
+   - `treat(x, s)`: `s` is the type of `x` or one of its subtypes (`Q3001`); the value as an `s`, `R0006` when
+     its most specific type is not `s` or below it;
+   - `is_of(x, s₁, …, sₙ, only)`, `n ≥ 1`, each `sᵢ` of the hierarchy of `x`'s type (a supertype or a
+     subtype, `Q3001`), `only` a bool `Literal` (`Q3002`): whether the most specific type of `x` is one of
+     the `sᵢ` (`only`) or one of them or below it;
+   - `specifictype(x) → text`: the qualified name of the most specific type.
+
+   A structured type argument of any other function is `Q3002`. `Cast` goes to the same type or a
+   supertype only (`Q3012`); `treat` goes down. Comparison: none (`Q3018`) unless an ordering is defined;
+   `CREATE ORDERING FOR t EQUALS ONLY BY STATE`, on the hierarchy's maximal supertype, gives `eq` and `ne` as
+   the same most specific type with `eq` attributes (§3.2 rule 3 on the union), and still no ordering
+   (`Q3018`), `min` and `max` included. `same` is always structural. A structured type is no key component
+   ([DISK] §4.6). Methods, `REF` types and typed tables are deferred (decision Q95).
 5. *Required by:* ISO/IEC 9075-2:2023 `<domain definition>` (feature F251), `<user-defined type
    definition>` (features S011 distinct types, S023 and S024 structured types), `<user-defined ordering
    definition>`; PostgreSQL 17 §8.7 (enums), §8.18 (domains).
