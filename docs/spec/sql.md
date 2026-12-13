@@ -774,7 +774,9 @@ without `XMLATTRIBUTES`; `XMLFOREST(v [AS a], …)` is `xmlforest(Record(a: v, �
 named by its column, and any other `v` without one is `Q8001`, as is `XMLATTRIBUTES` anywhere else.
 `XMLPI(NAME t [, d])` is `xmlpi('t'[, d])`. `x IS [NOT] DOCUMENT` is `is_document(x)` (under `not`).
 `xmlconcat`, `xmlcomment`, `xmltext` and `xml_is_well_formed` are plain calls and `xmlagg` an aggregate
-taking `ORDER BY`. Names are identifiers, folded unless quoted.
+taking `ORDER BY`. Names are identifiers, folded unless quoted, and reach the tree as written; the operator
+maps them to XML names ([QT] §2.17 rule 4, decision Q123), so `NAME "a b"` writes `<a_x0020_b/>`. A
+`[NO] INDENT` before `AS t` is `Q8001`.
 
 ### 5.11 Set operations and WITH
 
