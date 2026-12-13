@@ -80,8 +80,9 @@ says so.
 
 ### 2.3 Operators and punctuation
 
-The tokens are `( ) , ; . + - * / % = < > <= >= <> != || ::`, each taking its longest spelling; `!=` is `<>`. Any
-other character outside a string, identifier or comment (`^ & | ! ? [ ] { } : @ # ~` and the like) is `Q8003`.
+The tokens are `( ) , ; . + - * / % = < > <= >= <> != || :: [ ] : @> <@ << <<= >> >>= && & | ~`, each taking its
+longest spelling (`a<<<b` is `a << < b`); `!=` is `<>`. Any other character outside a string, identifier or comment
+(`^ ! ? { } # ` and the like, and a lone `@`) is `Q8003`.
 
 ### 2.4 String constants
 
@@ -110,12 +111,18 @@ PostgreSQL's: an unqualified interval is written `P1D`, not `1 day`. It is
 2. `INTERVAL 'text' qualifier` reads ISO's interval string for the qualifier ([QT] §2.12): `'[-]Y-M'` for `YEAR
    TO MONTH`, `'[-]D H:M:S.F'` for `DAY TO SECOND`, the fields the qualifier names and no others, the leading one
    at most its precision's digits (`INTERVAL '100' DAY(3)`). The qualifier's leading precision defaults to 9.
-3. `X'…'` (an even number of hexadecimal digits, white space between pairs allowed) is a `bytes` constant, as ISO
-   reads it (PostgreSQL reads it as a bit string); `B'…'` (binary digits) is a `varbit` constant.
+3. `X'…'` (an even number of hexadecimal digits in either case, white space between pairs allowed) is a `bytes`
+   constant, as ISO reads it (PostgreSQL reads it as a bit string); an odd count, white space inside a pair or any
+   other character is `Q8003`. `B'…'` (binary digits) is a `varbit` constant.
 4. `N'…'` is a national character constant, the same as `'…'`. `U&'…'` reads `\XXXX` and `\+XXXXXX` escapes
    (Unicode scalar values) and `\\`; `UESCAPE 'c'` names another escape character. A bad escape is `Q8003`.
 5. `ARRAY[e, …]` is `array_of(e, …)`, its elements typed as `CASE` results are (§5.9 rule 2); `ARRAY[]` needs a
-   cast. `MULTISET[e, …]` is a `bag` built from `Values`. `ROW(e, …)` is a `Record` with fields `f1`, `f2`, ….
+   cast (`CAST(ARRAY[] AS int[])`, `ARRAY[]::int[]`; `Q3002` without one), and `ARRAY[NULL]` a typed `NULL`
+   (`Q8007`). An element written `[…]` is a nested `ARRAY[…]`, so `ARRAY[[1, 2], [3]]` is an array of arrays.
+   `ARRAY(query)` is `array_from(Relation(rel))` ([QT] §2.13 rule 2): the rows' one column, in the query's order;
+   a query of more than one column is `Q5009`. A string where an array type is the context (§5.9 rule 1), or cast
+   to one, is the array's text form ([QT] §2.13 rule 4), read as `Cast(text, T, strict)`, since the tree has no
+   array literal; a text that is not one is `Q8004`. `MULTISET[e, …]` is a `bag` built from `Values`. `ROW(e, …)` is a `Record` with fields `f1`, `f2`, ….
 
 ### 2.6 Numbers
 
@@ -262,7 +269,7 @@ action       = NO ACTION | RESTRICT | CASCADE | SET NULL | SET DEFAULT
 
 ```
 drop          = DROP ( TABLE | VIEW | SCHEMA ) [IF EXISTS] qname [CASCADE | RESTRICT]
-              | DROP ( INDEX | TYPE ) [IF EXISTS] qname [RESTRICT]
+              | DROP ( INDEX | TYPE | DOMAIN ) [IF EXISTS] qname [RESTRICT]
 create_index  = CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON qname "(" key {"," key} ")" [WHERE expr]
 key           = ( name | "(" expr ")" ) [ASC | DESC]
 create_schema = CREATE SCHEMA [IF NOT EXISTS] name
@@ -270,8 +277,9 @@ create_view   = CREATE [OR REPLACE] VIEW qname AS query
 ```
 
 1. `DropTable { table, if_exists, cascade }`, `DropView`, `DropNamespace { name, … }`, `DropIndex { index,
-   if_exists }` and `DropType { type_name, if_exists }` ([DDL] §3.2). A list of names is `Q8005`; `DROP INDEX …
-   CASCADE` and `DROP TYPE … CASCADE` are `Q8005`.
+   if_exists }` and `DropType { type_name, if_exists }` ([DDL] §3.2), which `DROP DOMAIN` is too (§3.9 rule 4). A
+   list of names is `Q8005`; `DROP INDEX … CASCADE`, `DROP TYPE … CASCADE` and `DROP DOMAIN … CASCADE` are
+   `Q8005`.
 2. `CreateIndex { name, def: { table, unique, keys, predicate }, if_not_exists }`: a column key is `column`, a
    parenthesised one `expr` (§3.4 rule 7); `NULLS FIRST`/`LAST` is `Q8005` (an index orders nulls itself, [DDL]
    §2.5 rule 1), and so is `CONCURRENTLY`. An index needs a name.
@@ -346,6 +354,54 @@ alter_type  = ALTER TYPE qname ( ADD VALUE [IF NOT EXISTS] string [(BEFORE | AFT
    (§1 rule 5): its name, its labels after `ADD VALUE` and `RENAME VALUE`, and, after `RENAME TO` or `DROP TYPE`,
    no longer under the old name.
 
+### 3.9 CREATE DOMAIN, ALTER DOMAIN and DROP DOMAIN
+
+```
+create_domain = CREATE DOMAIN qname [AS] type { domain_clause }
+domain_clause = DEFAULT bexpr | NOT NULL | NULL | domain_check
+domain_check  = [CONSTRAINT name] CHECK "(" expr ")"
+alter_domain  = ALTER DOMAIN qname ( SET DEFAULT bexpr | DROP DEFAULT | SET NOT NULL | DROP NOT NULL
+                                   | ADD domain_check | DROP CONSTRAINT name [RESTRICT]
+                                   | RENAME TO name | RENAME CONSTRAINT name TO name )
+drop          = DROP DOMAIN [IF EXISTS] qname [RESTRICT]
+```
+
+The surface is ISO/IEC 9075-2 §11.24–§11.30 (`<domain definition>`, `<alter domain statement>`, `<drop domain
+statement>`) and PostgreSQL 17's `CREATE DOMAIN`, `ALTER DOMAIN` and `DROP DOMAIN`.
+
+1. `CREATE DOMAIN d AS T …` is `CreateType { d, T, if_not_exists: false, def: domain { default, not_null, checks }
+   }` ([DDL] §2.8 rule 8). The clauses come in any order: `DEFAULT e` at most once (twice is `Q8013`), typed as a
+   default of a column of type `T` (§3.4); `NOT NULL` sets `not_null`, `NULL` leaves it clear, and both is
+   `Q8013`; each `CHECK (e)` is a check, in the order written. A check is named as written, else `d_check`,
+   then `d_check1`, `d_check2`, … past the names already taken (§3.5's rule for a table's constraints). A
+   `COLLATE` clause, and a `CONSTRAINT n` naming `NOT NULL` or `NULL`, are `Q8005`.
+2. **`VALUE`.** Inside a domain's check the unqualified name `value` (written `VALUE` or `value`; a quoted
+   `"value"` too, since nothing else is in scope) reads the value being checked: it translates to `Row("value")`,
+   the binder [DDL] §2.8 rule 8 gives the check, and has the domain's type `T`. Nothing else is in scope: any
+   other column name is `Q2003`.
+3. `ALTER DOMAIN d` is `AlterType { d, change }`, one change per statement:
+
+   | SQL | change |
+   |---|---|
+   | `SET DEFAULT e`, `DROP DEFAULT` | `domain_set_default { e }`, `domain_set_default { absent }` |
+   | `SET NOT NULL`, `DROP NOT NULL` | `domain_set_not_null { true }`, `domain_set_not_null { false }` |
+   | `ADD [CONSTRAINT n] CHECK (e)` | `domain_add_check { n, e }`; without a name, `n` is `d_check` |
+   | `DROP CONSTRAINT n [RESTRICT]` | `domain_drop_check { n }` |
+   | `RENAME CONSTRAINT a TO b` | `rename_member { a, b }` |
+   | `RENAME TO n` | `rename { n }` |
+
+   `e` is typed as in rule 1, against the domain's type where the resolver or an earlier statement of the script
+   knows it. An unnamed `ADD CHECK` is named `d_check` whatever checks the domain has, since the front end does
+   not see them; a domain that already has a check by that name refuses it (`Q6002`), and the check needs a
+   name. `ADD … NOT VALID` (the job validates every added check, [DDL] §8.7), `VALIDATE CONSTRAINT`, `DROP
+   CONSTRAINT IF EXISTS` (the tree has no flag for it), `DROP CONSTRAINT … CASCADE`, `OWNER TO` and `SET SCHEMA`
+   are `Q8005`.
+4. `DROP DOMAIN [IF EXISTS] d` is `DropType { d, if_exists }`, as `DROP TYPE` is; `CASCADE` is `Q8005`. The tree
+   does not say what kind of type it drops, so `DROP DOMAIN` of a named type that is not a domain drops it, as
+   `DROP TYPE` of a domain does.
+5. A domain a script creates, renames or drops is known to the statements after it as a type is (§3.8 rule 4).
+6. *Required by:* ISO/IEC 9075-2:2023 `<domain definition>` (feature F251); PostgreSQL 17 `CREATE DOMAIN`.
+
 ## 4. Types
 
 ### 4.1 Type names
@@ -369,8 +425,8 @@ alter_type  = ALTER TYPE qname ( ADD VALUE [IF NOT EXISTS] string [(BEFORE | AFT
 | `text`; `varchar`, `character varying`, `clob`, `character large object`, `nclob`, `national character large object` without a length | `text` |
 | `varchar(n)`, `character varying(n)`, `char varying(n)`, `nvarchar(n)`, `national character varying(n)`, `nchar varying(n)`, `clob(n)` and the other large-object spellings with a length | `varchar(n)` |
 | `char(n)`, `character(n)`, `nchar(n)`, `national character(n)`, `bpchar(n)`; without `(n)`, `n` is 1 | `char(n)` |
-| `bytes`, `bytea`, `blob`, `binary large object` without a length | `bytes` |
-| `varbinary(n)`, `binary varying(n)`, `blob(n)` | `varbinary(n)` |
+| `bytes`, `bytea`; `blob`, `binary large object`, `varbinary`, `binary varying` without a length | `bytes` |
+| `varbinary(n)`, `binary varying(n)`, `blob(n)`, `binary large object(n)` | `varbinary(n)` |
 | `binary(n)`; `binary` is `binary(1)` | `binary(n)` |
 | `json`, `jsonb`, `xml`, `uuid`, `inet`, `cidr`, `macaddr`, `macaddr8` | the type of that name |
 | `date` | `date` |
@@ -383,7 +439,7 @@ alter_type  = ALTER TYPE qname ( ADD VALUE [IF NOT EXISTS] string [(BEFORE | AFT
 | `bit(n)`; `bit` is `bit(1)` | `bit(n)` |
 | `bit varying(n)`, `varbit(n)`; without `(n)` | `varbit(n)`; unbounded |
 | `T array[m]`; `T array` | `array<T?, m>`; `array<T?>` |
-| `T[]`, `T[m]`, `T[][]` | `array<T?>`, as PostgreSQL ignores the size; `T[][]` is `array<array<T?>?>` |
+| `T[]`, `T[m]`, `T[][]` | `array<T?>`, as PostgreSQL ignores the size; `T[][]` is `array<array<T?>?>`; the suffixes mix (`int[] ARRAY[2]`), each taking the type so far as its element; a bound outside 1 to 2³¹ − 1 is `Q8006` |
 | `T multiset` | `bag<T?>` |
 | `row(f T, …)` | `{f: T?, …}` |
 | `int4range`, `int8range`, `numrange`, `tsrange`, `tstzrange`, `daterange`, and each with `multirange` in place of `range` | `range<int32>` … `range<date>`, `multirange<…>` |
@@ -456,6 +512,14 @@ A `SELECT` is the tree below, bottom to top; a part that is absent leaves its no
    and(eq(l.c, r.c), …)`, and makes `c` one column of the join: unqualified `c` reads `l.c` (`r.c` for `RIGHT`,
    `coalesce(l.c, r.c)` for `FULL`), and `*` lists it once, first. Without `FROM` the input is `Values(one, [], [[]])`,
    one row of no columns.
+   **`UNNEST(a) [WITH ORDINALITY] [[AS] alias [(names)]]`** is `Unnest(input, alias, a, false, ordinality)`
+   ([QT] §6.14) laid over the `FROM` items before it, so `a` may read them (`FROM t, UNNEST(t.a) AS x`); a first
+   item's input is `Values(one, [], [[]])`. `CROSS JOIN UNNEST(…)` and `JOIN UNNEST(…) ON c` are the same, the
+   latter under `Filter(…, c)`; `LEFT JOIN UNNEST(…) ON TRUE` is the outer `Unnest`. Any other join to an `UNNEST`,
+   `USING`, and more than one argument are `Q8005`. A scalar element is one column, named by the first of `names`,
+   else the alias, else `unnest` (the tree's column `value`); a record element's columns are its fields, renamed by
+   `names` in order. The ordinality follows, named by the next name, else `ordinality`. More names than columns is
+   `Q8012`. Without an alias the source is named `unnest`.
 2. `WHERE` is `Filter(input, predicate)`.
 3. **Grouping** (§5.5): `Aggregate(input, group, keys, aggs)`, then `HAVING` as a `Filter`.
 4. `ORDER BY` (§5.6) is a `Sort` here, **below** the select list, so it may read columns the list does not output.
@@ -556,11 +620,11 @@ From lowest to highest; all binary operators are left-associative except the com
 | 4 | `IS [NOT] NULL` | `is_null`, `is_not_null` |
 | 5 | `= <> < <= > >=` | `eq ne lt le gt ge` |
 | 6 | `[NOT] BETWEEN a AND b`, `[NOT] IN (…)`, `[NOT] LIKE p [ESCAPE e]` | see below |
-| 7 | `\|\|` | `concat` |
+| 7 | `\|\|`, `@>`, `<@`, `<<`, `<<=`, `>>`, `>>=`, `&&`, `&`, `\|` | `concat`, `contains_all`, `contained_by`; the others by operand type (rule 10) |
 | 8 | `+ -` | `add sub` |
 | 9 | `* / %` | `mul div mod` |
-| 10 | unary `-`, `+` | `neg` (a negated number is a constant, §2.6) ; `+` is nothing |
-| 11 | `::` | `Cast` |
+| 10 | unary `-`, `+`, `~` | `neg` (a negated number is a constant, §2.6) ; `+` is nothing; `~` is `bitnot` |
+| 11 | `::`, `a[i]`, `a[i:j]` | `Cast`, `element`, `slice` (rule 9) |
 
 1. `x BETWEEN a AND b` is `and(ge(x, a), le(x, b))`; `NOT BETWEEN` is `not` of that.
 2. `x IN (a, b, …)` is `or(or(eq(x, a), eq(x, b)), …)` (one item: `eq(x, a)`), which has SQL's three-valued
@@ -599,6 +663,42 @@ From lowest to highest; all binary operators are left-associative except the com
    3. Nothing else widens: every other mix the tree refuses (`text`, `bool` or a temporal type beside a float)
       stays `Q3002`; `||` is not arithmetic.
    *Rationale: the user chose PostgreSQL's reading on 2026-11-19 (Q73).*
+8. **Quantified comparisons.** `x op ANY (a)`, `x op SOME (a)` and `x op ALL (a)`, `op` one of `= <> < <= > >=`,
+   compare `x` with every element of the array `a`, or with every row of a one-column query when the parenthesis
+   opens one (`ANY (SELECT …)`; more than one column is `Q5009`). `ANY` is true when some comparison is true,
+   else null when some is null, else false (so false over no elements); `ALL` is false when some comparison is
+   false, else null when some is null, else true (so true over no elements); a null array gives null, as in
+   PostgreSQL. Each operand is written once in the tree: with `c` the comparison of `x` with a row's element,
+   `rows` the elements (`Unnest(Values(one, [], [[]]), u, Col(s, array))`, element `Row(u)`) or the query's rows,
+   the test is `Scalar(Project(Aggregate(Project(rows, q, [c: op(x, elem)]), g, [], [decided: bool_or(q.c)
+   (bool_and for ALL), nulls: count() FILTER is_null(q.c)]), p, [any: If([(g.decided, true), (gt(g.nulls, 0),
+   null)], false)]))`, the item `all` with `not(g.decided)`, `false` and `true` for `ALL`; an array is first held
+   as column `array` of one row: `Scalar(Project(Project(Values(one, [], [[]]), s, [array: a]), p,
+   [any: If([(is_null(s.array), null)], test)]))`.
+9. **Subscripts.** `a[i]` is `element(a, i)` ([QT] §2.13 rule 6: 1-based, `R0011` outside the bounds, not
+   PostgreSQL's null, which `try_element(a, i)` gives); `a[i:j]` is `slice(a, i, j)`, clamped, `i` left out being
+   `1::int64` and `j` left out `2147483647::int64`. Subscripts follow a primary, any number of them, as `::` does.
+10. **An operator token can name several functions; its operands' types pick one**, as PostgreSQL picks an
+   operator by its operands' types. After the constants are typed (§5.9 rule 2, so `c >>= '10.1.2.3'` reads the
+   string as `c`'s type), with each operand's type known as in rule 7.1:
+   1. Beside an `inet` or `cidr` operand (and, for `&`, `|` and `~`, a `macaddr` or `macaddr8` one) the tokens
+      are the network functions of [QT] §2.18: `a << b` is `strictly_contained_by(a, b)`, `<<=`
+      `contained_by`, `>>` `strictly_contains`, `>>=` `contains`, `&&` `overlaps`, `&` `bitand`, `|` `bitor`,
+      and prefix `~x` is `bitnot(x)`. The call is the tree's to check, so `inet << macaddr` or `inet << 1` is
+      `Q3002`.
+   2. `&&` beside anything else is `overlaps` too, the tree's overlap of arrays (and of ranges when they have
+      values). `@>` and `<@` are always `contains_all` and `contained_by`; the tree's `contained_by` is an
+      array function when an argument is an array and the network one otherwise, so `inet <@ cidr` is `<<=`.
+   3. With neither operand's type known, the reading is the network one, and validation decides.
+   4. Otherwise (both types known, neither a network type) the token has no reading and the statement is
+      refused with `Q3002`, at the operator. PostgreSQL reads `<<` and `>>` on integers and bit strings as
+      shifts, `&` and `|` as bitwise and/or and `<<`, `>>` on ranges as strictly left/right; the tree has no
+      such functions, so `1 << 2` and `1 & 3` are `Q3002`.
+   5. `~x` is `bitnot(x)` whatever `x` is; the tree refuses a `bitnot` it has no overload for (`Q3002`).
+   The binary tokens are one precedence level with `||` (level 7), left-associative, so `a & b << c` is
+   `(a & b) << c` and `a + 1 << c` is `(a + 1) << c`; prefix `~` binds as unary minus (level 10). The printer
+   writes each of these functions with two arguments as its operator (`contained_by` as `<<=` beside an operand
+   it knows to be a network value, else `<@`), and `bitnot(x)` as `~x`.
 
 ### 5.9 Constants take their type from context
 
@@ -608,7 +708,12 @@ it is written as a value of `T` rather than of its own type (§2.6):
 1. **Assignment**: an `INSERT` value, an `UPDATE`/`ON CONFLICT` `SET` value, a `DEFAULT`, a `VALUES` value (its
    column's type), a cast. A number that is not a value of a numeric `T` (out of range, or written with a point or
    an exponent into an integer type, so `2.0` too) is `Q8004`; a decimal with more digits after the point than `T`'s scale is rounded half away from zero, as a
-   cast is ([QT] §7.6). A string is read from `T`'s text form, `Q8004` when it is not one.
+   cast is ([QT] §7.6). A string is read from `T`'s text form, `Q8004` when it is not one. Where `T` is a
+   domain, the constant is written as a value of the type the domain is over (through a domain over a domain, of
+   the innermost's), so `'sad'` assigned to a domain over an enum is that enum's label; the domain's constraints
+   are met where the value is assigned ([QT] §2.20 rule 2). A cast of a constant to a domain `d` stays a `Cast` to `d`, and
+   `CAST(NULL AS d)` is `Cast(Null(T), d?)`, so it meets `d`'s `NOT NULL` and checks; a parameter is of type `d`
+   itself (§2.7), and meets `d` where it is bound.
 2. **Comparison**: a constant compared with, `BETWEEN`, `IN` or `LIKE` beside, `||`-joined to, or combined
    arithmetically with a column reference (or a cast or typed constant) takes that operand's type without
    nullability, when it is exactly a value of it; otherwise it keeps its own type. The same holds among
@@ -633,7 +738,9 @@ column.*
 
 A call `f(args)` is `Call(f, args)` with `f` as written (folded), checked by validation ([QT] §7.12, `Q2007`), except:
 the aggregates of §5.5; `now()` and `current_timestamp` (no parentheses), which are `statement_timestamp()`; and
-`coalesce`, whose constants are typed by §5.9. `DISTINCT`, `ORDER BY` and `FILTER` on a function that is not an
+`coalesce`, whose constants are typed by §5.9. The array functions of [QT] §2.13 rule 6 (`cardinality`,
+`array_append`, `array_to_string`, …) are plain calls, and `array_agg` is an aggregate of §5.5 taking `DISTINCT`,
+`ORDER BY` and `FILTER`; `UNNEST` is a `FROM` item (§5.1 rule 1), not a function. `DISTINCT`, `ORDER BY` and `FILTER` on a function that is not an
 aggregate are `Q8001`. A schema-qualified function name, `OVER` (window functions) and `WITHIN GROUP` are `Q8005`.
 
 The datetime keywords of ISO/IEC 9075-2 read the front end's **session time zone** (`UTC` unless the caller sets
@@ -651,7 +758,7 @@ constant `x` as a `timestamptz` and an `x` of unknown type as `at_zone`'s. `(s1,
 and `float64` for the seconds. The ISO forms
 `POSITION(s IN t)`, `SUBSTRING(s FROM i FOR n)`, `OVERLAY(s PLACING r FROM i FOR n)`, `TRIM([LEADING | TRAILING |
 BOTH] [c] FROM s)`, `x IS [NOT] DOCUMENT`, `x IS [NOT] JSON …`, `x MEMBER OF m`, `m SUBMULTISET OF n`, `m IS A SET`,
-`CARDINALITY(a)`, `UNNEST(a)`, `TREAT(x AS t)`, `x IS OF (t)` and `NEW t(…)` are the [QT] §2.8–§2.20 functions of
+`TREAT(x AS t)`, `x IS OF (t)` and `NEW t(…)` are the [QT] §2.8–§2.20 functions of
 those names; each is `Q8005` until its plan item (`docs/design/sql-types-plan.md`) lands. `POSITION(s IN t)` is
 `position(s, t)`, `SUBSTRING(s FROM i [FOR n])` is `substring(s, i[, n])`, `OVERLAY(s PLACING r FROM i [FOR n])`
 is `overlay(s, r, i[, n])`, and `TRIM([side] [c] FROM s)` and `TRIM(s)` are `trim(s, c, side)`, `c` a space
@@ -717,11 +824,10 @@ where none may be), `Q5002` (a statement `EXPLAIN` may not describe, §3.7), `Q6
 Each of these is refused with `Q8005` (or `Q8006` for a type), so a script that uses one fails before it runs:
 
 - window functions (`OVER`, `WINDOW`), `WITHIN GROUP`, grouping sets (`ROLLUP`, `CUBE`, `GROUPING SETS`);
-- nested-relation syntax: records, unions, relation-valued columns, `collect`, `Nest`/`Unnest`, array types and
-  constructors, `ROW(…)`;
+- nested-relation syntax: records, unions, relation-valued columns, `collect`, `Nest`, `ROW(…)`;
 - `WITH RECURSIVE`, `MATERIALIZED`, `LATERAL`, `NATURAL JOIN`, aliases on a parenthesised join, column aliases on a
-  table, `ONLY`, table functions, `TABLE t`;
-- `SELECT DISTINCT ON`, `SELECT INTO`, `ANY`/`SOME`/`ALL` comparisons, `IS [NOT] DISTINCT FROM`, `IS TRUE` and
+  table, `ONLY`, table functions other than `UNNEST`, `TABLE t`;
+- `SELECT DISTINCT ON`, `SELECT INTO`, `IS [NOT] DISTINCT FROM`, `IS TRUE` and
   kin, `ILIKE`, `SIMILAR TO`, `BETWEEN SYMMETRIC`, `ORDER BY … USING`, `NULLIF`, the special syntax of
   `POSITION`, `SUBSTRING` and `TRIM`;
 - `DEFAULT` as a `VALUES` or `SET` value, row assignments in `SET`, data-modifying CTEs, `RETURNING` with `old`;

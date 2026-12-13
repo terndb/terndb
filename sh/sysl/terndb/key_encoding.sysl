@@ -196,6 +196,12 @@ private put_key_value(out: Buf[u8], t: Type, v: Value, coll: Option[string] = No
         Uuid -> v match
             Uuid(bits) -> push_be(out, bits, 16)
             _ -> return wrong_value("a uuid was expected")
+        Inet | Cidr | MacAddr | MacAddr8 -> v match
+            Bytes(b) ->
+                network_fault(t, b.view()) match
+                    Some(why) -> return wrong_value(why)
+                    None -> push_network_key(out, t, b.view())
+            _ -> return wrong_value("a network address's octets were expected")
         Text | Varchar(_) -> v match
             Text(s) ->
                 coll match
@@ -215,7 +221,9 @@ private put_key_value(out: Buf[u8], t: Type, v: Value, coll: Option[string] = No
 
                 if !bare then push_escaped(out, padded.bytes)
             _ -> return wrong_value("text was expected")
-        Bytes -> v match
+        // Every binary string keys as its octets, unpadded: binary strings compare without padding
+        // (`query-tree.md` §2.9 rule 3), so `memcmp` of the escaped octets is their order.
+        Bytes | Varbinary(_) | Binary(_) -> v match
             Bytes(b) -> push_escaped(out, b.view())
             _ -> return wrong_value("bytes were expected")
         Union(vs) -> v match
@@ -276,6 +284,52 @@ private push_escaped(out: Buf[u8], octets: []const u8)
 
     out.push(0)
     out.push(0)
+
+// -- what a key loses, §4.2 and §4.6 -------------------------------------------------------------
+
+/** Whether `t`'s key encoding can lose part of a value that equality ignores: a `numeric`'s display
+ * scale, a float's negative zero or NaN bits, a `decfloat`'s cohort, a `jsonb` number's display scale,
+ * or such a part of an array element or a range bound. A primary-key column of such a type has a copy
+ * in its row, which holds the value wherever the key alone would not give it back
+ * (`on-disk-format.md` §4.2).
+ */
+key_drops(t: Type) -> bool = t.base() match
+    UnboundedNumeric | Float32 | Float64 | DecFloat(_) | Jsonb -> true
+    ArrayOf(e, _) | RangeOf(e) | MultirangeOf(e) -> key_drops(*e)
+    _ -> false
+
+/** The value that the key of `v`, a non-null value of `t`, gives back alone. */
+key_round_trip(t: Type, v: Value) -> Result[Value, CodecError]
+    val out = buf[u8]()
+    push_key_component(out, KeyColumn(t.base(), false), v)?
+    var c = cursor(out.view())
+    read_key_value(&c, t.base())
+
+/** The copy of primary-key value `v`, of column type `t`, that a row stores: `v`'s row encoding (§4.4)
+ * when its key alone gives back a value encoded otherwise, and none when the key gives back `v`.
+ */
+key_copy(t: Type, v: Value) -> Result[Option[Buf[u8]], CodecError]
+    if !key_drops(t) then return Ok(None)
+
+    val mine = encode_value(t, v)?
+    if encode_value(t, key_round_trip(t, v)?)? == mine then Ok(None) else Ok(Some(mine))
+
+/** The value of primary-key component `v`, of column type `t`, in a row whose copy of the column is
+ * `copy`: the copy when the row has one, else the value the key gives back alone. A copy whose key is
+ * not `v`'s is `data_corrupted`.
+ */
+key_part_value(t: Type, v: Value, copy: Option[Value]) -> Result[Value, CodecError]
+    if !key_drops(t) then return Ok(v)
+
+    copy match
+        Some(x) ->
+            val mine = buf[u8]()
+            val theirs = buf[u8]()
+            push_key_component(mine, KeyColumn(t.base(), false), x)?
+            push_key_component(theirs, KeyColumn(t.base(), false), v)?
+            if mine != theirs then return corrupt("a primary-key column's copy in its row is not the row's key")
+            Ok(x)
+        None -> key_round_trip(t, v)
 
 // -- decoding -----------------------------------------------------------------------------------
 
@@ -356,6 +410,7 @@ private read_key_value(c: *ByteCursor, t: Type, coll: Option[string] = None) -> 
             val micros = i64.wrap(u64(c.be(8)?) ^ 0x8000000000000000)
             Ok(Value.Interval(months, days, micros))
         Uuid -> Ok(Value.Uuid(c.be(16)?))
+        Inet | Cidr | MacAddr | MacAddr8 -> network_from_key(c, t)
         Text | Varchar(_) | Char(_) ->
             val sk = if coll.is_some() then Some(read_escaped(c)?) else None
             val raw = read_escaped(c)?
@@ -369,7 +424,7 @@ private read_key_value(c: *ByteCursor, t: Type, coll: Option[string] = None) -> 
                 None -> ()
 
             Ok(Value.Text(s))
-        Bytes -> Ok(Value.Bytes(read_escaped(c)?))
+        Bytes | Varbinary(_) | Binary(_) -> Ok(Value.Bytes(read_escaped(c)?))
         Union(vs) ->
             val tag = usize(c.be(2)?)
 
@@ -390,8 +445,9 @@ private read_key_value(c: *ByteCursor, t: Type, coll: Option[string] = None) -> 
         Decimal(p, _) ->
             val n = read_signed_key(c, w)?
             if within_precision(n, p) then Ok(Int(n)) else corrupt("a decimal key has more digits than its precision")
-        // A `numeric` key keeps no display scale: it reads back at the least scale that holds its
-        // digits, a `decimal(p > 38)` key at the type's scale (§4.6).
+        // A `numeric` key keeps no display scale: alone it reads back at the least scale that holds
+        // its digits, and a row keeps the value's own scale in its copy of the column (§4.2, §4.6). A
+        // `decimal(p > 38)` key reads at the type's scale, which every value of the type has.
         UnboundedNumeric -> Ok(numeric_value(read_numeric_key(c)?))
         WideDecimal(p, s) ->
             val x = read_numeric_key(c)?

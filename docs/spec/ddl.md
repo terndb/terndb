@@ -99,8 +99,9 @@ in the same statement, in dependency order (§2.11).
 
 1. The primary key is a non-empty list of distinct columns of the table. Each MUST have a non-null type that may be
    a key component ([DISK] §4.6 rule 4): a scalar other than `json`, or an enum (§2.8). Anything else is `Q6005`.
-2. Primary-key columns are stored in the key only ([DISK] §4). Changing the primary key, or the type of a key
-   column, rebuilds the table (§8.11).
+2. Primary-key columns are stored in the key, and a key column whose key can lose part of a value (a `numeric`'s
+   display scale, a float's negative zero) also has a copy in the row, so that it reads back exactly as stored
+   ([DISK] §4, §4.2). Changing the primary key, or the type of a key column, rebuilds the table (§8.11).
 3. The primary key is also a constraint named `<table>_pkey`, listed in `catalog.constraints`, and it is the
    table's conflict target for an upsert ([QT] §9.3) like any unique constraint.
 
@@ -277,12 +278,25 @@ Every constraint has a name unique in the table's namespace, and is one of:
    no table a new schema version. Every key over a column of the enum — a primary key or an index — keeps its
    entries: a stored discriminant still names the same label, and the new label's sorts after them all.
 8. **Domains.** A domain over `T` has an optional default, a `not_null` flag and named checks, each a definition
-   expression (§2.12) over the one binder `value` of type `T`. A column declared with the domain and no default
+   expression (§2.12) over the one binder `value` of type `T?`. A column declared with the domain and no default
    of its own takes the domain's. Every value assigned to something declared with the domain ([QT] §2.20 rule 2)
-   is checked: null against `not_null` (`T3004`), a non-null value against each check (`T3002`, which, as for a
-   table's check, passes when the check is null). A domain over a domain meets both domains' constraints, and
-   takes the inner domain's default when it has none. A check is typed as a condition over `value` (`Q3004`
-   when it is not `bool`), and a default as a default of a column of type `T` (`Q3001`). `AlterType` may add a
+   is checked: null against `not_null` (`T3004`), and every value, **a null included**, against each check
+   (`T3002`), which passes when it comes out true or null, as ISO/IEC 9075-2 §11.24 `<domain definition>` and
+   PostgreSQL check a domain: `CHECK (value > 0)` lets a null through, and `CHECK (value IS NOT NULL)` refuses
+   it as `not_null` would, but as `T3002`. A domain over a domain meets both domains' constraints, and
+   takes the inner domain's default when it has none. A check is typed as a condition over `value` of type
+   `T?` (`Q3004` when it is not `bool`) and MUST be deterministic (§2.12 rule 3, judged on the typed check:
+   `statement_timestamp`, `next_value` or `at_zone` of a `timetz` is `Q6006`, at `CreateType` and at
+   `domain_add_check`), and a default as a default of a column of type `T` (`Q3001`); a volatile default is
+   allowed and evaluated per row. A
+   column added to a table (§8.1) whose type names a domain has its fill — its own default, else the domain's,
+   else null — assigned to the domain when it is added, as every existing row will read it: a fill the domain
+   refuses is `T3004` or `T3002` and the column is not added, whether or not the table has rows. A column whose
+   default is volatile is added `filling` (§8.2), and every value computed for it — by a writer of the new version
+   or by the `fill_column` job — is assigned to the domain as a written value is (`T3004`, `T3002`). A domain's
+   checks are its members: `rename_member` renames one (`Q6003` when it has none by the old name, `Q6002` when
+   it has one by the new), which is metadata-only and leaves a pending validation (below) pending under the
+   new name. `AlterType` may add a
    check (`domain_add_check`), which is validated over every column declared with the domain — directly, through
    a domain over it, or in a field or element — by one `validate_constraint` job per table, as §8.7 adds a check;
    drop a check; set or drop the default (metadata-only, as §8.6); and set `not_null` (validated the same way) or
@@ -408,6 +422,17 @@ index component or a partial-index predicate.
    coercion or by store assignment ([QT] §4.1 rule 15, the value checked at each write; `Q3001`), a generated column or a `using`
    coercing to its column's type (`Q3001`), a check or predicate as a condition (`Q3004`), naming only the ready
    columns of the table through `row` (`Q2003` for any other).
+7. **A `Cast` to a domain** ([QT] §2.20 rule 2) in a definition expression checks the domain's constraints
+   wherever the expression is evaluated — a write, an index entry, a validation or conversion job, a domain's
+   own check — against the catalog that evaluation reads (`T3004`, `T3002`), and a value it refuses fails the
+   evaluation as any error of the expression does there: a write's check or a job fails with the code, and an
+   index entry the expression cannot be evaluated for is left out, its row kept among the index's `unindexed`
+   rows (§4.2), which every read through the index fetches. The cast's value is its operand's,
+   cut to the domain's type, so the domain's constraints change no stored result: adding a check to the domain
+   (§2.8 rule 8) validates the columns declared with it, not the definitions that cast to it, as in PostgreSQL.
+   *Rationale: refusing such a cast would make a domain unusable where its base type is usable; and a definition
+   that casts is still deterministic, since a domain's change is a catalog change that the next evaluation
+   reads.*
 
 ### 2.13 Rules the catalog applies
 
@@ -1204,7 +1229,8 @@ its old type and at its new one (`Q6022`, nothing recorded), whether the retype 
      (§6.4 rules 1–2). Step 2 conflicts with transactions that resolved the column, as rule 1. A query never sees a
      half-converted column: before step 2 every reader sees the old type, after it every reader sees the new type.
    - **Crash:** step 1 and every committed batch are durable; the job resumes. Step 2 is one transaction.
-   - **Failure:** a value the guard refuses fails the job with the conversion's code (`R0006`, or `R0001`), and
+   - **Failure:** a value the guard refuses fails the job with the conversion's code (`R0006`, or `R0001`; for a
+     new type that names a domain, the value stored into it and refused by the domain, `T3004` or `T3002`), and
      its details name the row's key. The guard and the replacement indexes are dropped; the column is `ready` in
      its old type again.
    - **Old rows:** after step 2, converted on read by `using`, which the job has proved succeeds on every row
@@ -1229,7 +1255,8 @@ its old type and at its new one (`Q6022`, nothing recorded), whether the retype 
 6. **The types of [QT] §2.7.** Which retypes are metadata-only (rule 1) follows from §5.3 rule 3 and the key
    encodings of [DISK] §4.6:
    - **Metadata-only even when indexed** (the key encoding is unchanged): `varchar(n)` to a longer `varchar` or
-     `text`; `varbinary(n)` to a longer one or `bytes`; `varbit(n)` to a longer one; a larger precision of
+     `text`; `varbinary(n)` to a longer one or `bytes`; `binary(n)` to a `varbinary(m)` with `m ≥ n` or `bytes`
+     (its padding stays in the value); `varbit(n)` to a longer one; a larger precision of
      `time`, `timestamp`, `timestamptz` or `timetz`; a `decimal(p > 38)` to a wider one or to `numeric` (the key
      is the value's, whatever its scale); an interval qualifier widening within a family; a larger or no array
      bound; `cidr → inet`; a domain to its base; and a type to a distinct type over it, or back (the
@@ -1238,8 +1265,12 @@ its old type and at its new one (`Q6022`, nothing recorded), whether the retype 
      `varchar` or to `text` (the key pads to the length); an integer or `decimal(p ≤ 38)` to `numeric` or a
      `decimal(p > 38)`; the `decfloat` widenings; `macaddr → macaddr8`; an interval family to `interval`.
    - **Rule 2, a `convert_column` job**: every narrowing — a shorter `varchar(n)`, `char(n)`, `varbinary(n)`,
-     `binary(n)` or `varbit(n)`, or a smaller array bound, whose guard is the store assignment of [QT] §4.1 rule
-     15 and fails with `R0009`, `R0010` or `R0012`; a smaller datetime precision (the guard always passes, the
+     `binary(n)` or `varbit(n)`, or a smaller array bound — and every retype to `binary(n)` from another type
+     (a longer `binary` included, which pads each value with X'00'), whose guard is the store assignment of [QT] §4.1 rule
+     15 and fails with `R0009`, `R0010` or `R0012` — a string narrowed as a field, variant payload or element of
+     a record, union, relation or array included, at any depth, so an element is refused, never cut, while the
+     rest of the value converts by the cast; the bound is checked before the elements ([QT] §2.13 rule 3); a
+     smaller datetime precision (the guard always passes, the
      values round); a type to a domain over it, or to another domain (the guard is the target domain's
      constraints, `T3002`/`T3004`); and every retype with a `using`.
    - `timestamp ↔ timestamptz` has no conversion ([QT] §7.6): `Q6008` unless `using` names the zone

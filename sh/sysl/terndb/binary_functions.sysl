@@ -1,0 +1,458 @@
+module sh.sysl.terndb
+
+import sysl.buf.{Buf, buf}
+import sysl.crypto.{md5, sha224, sha256, sha384, sha512}
+import sysl.text.{from_utf8, str_builder}
+
+// The binary string functions of `query-tree.md` §2.9 rule 5: `length`/`octet_length`, `position`,
+// `substring`, `overlay` and `trim` on octets, and PostgreSQL's `get_byte`, `set_byte`, `get_bit`,
+// `set_bit`, `encode`, `decode`, `md5` and the SHA-2 digests (PostgreSQL 17 §9.5). Positions and
+// lengths count octets; every function is strict.
+
+/** Whether `f` is a function only binary strings have (§2.9 rule 5). */
+is_binary_only_function(f: string) -> bool = f match
+    "get_byte" | "set_byte" | "get_bit" | "set_bit" | "encode" | "decode" -> true
+    "md5" | "sha224" | "sha256" | "sha384" | "sha512" -> true
+    _ -> false
+
+/** Whether the call of `f` on arguments whose first is of type `first` runs on binary strings: a
+ * function only they have, or one of the string functions they share with text applied to one.
+ */
+is_binary_call(f: string, first: Type) -> bool
+    if is_binary_only_function(f) then return true
+    if !is_binary_string(first.base()) then return false
+
+    f match
+        "length" | "octet_length" | "position" | "substring" | "overlay" | "trim" -> true
+        _ -> false
+
+/** The overloads of the binary string functions (§2.9 rule 5, §7.12), added to a name's text ones. */
+binary_overloads(f: string) -> Buf[Signature] = f match
+    "length" | "octet_length" -> sigs([sig([Bytes], Int64)])
+    "position" -> sigs([sig([Bytes, Bytes], Int64)])
+    "substring" -> sigs([sig([Bytes, Int64], Bytes), sig([Bytes, Int64, Int64], Bytes)])
+    "overlay" -> sigs([sig([Bytes, Bytes, Int64], Bytes), sig([Bytes, Bytes, Int64, Int64], Bytes)])
+    "trim" -> sigs([sig([Bytes, Text], Bytes), sig([Bytes, Bytes, Text], Bytes)])
+    "get_byte" -> sigs([sig([Bytes, Int32], Int32)])
+    "set_byte" -> sigs([sig([Bytes, Int32, Int32], Bytes)])
+    "get_bit" -> sigs([sig([Bytes, Int64], Int32)])
+    "set_bit" -> sigs([sig([Bytes, Int64, Int32], Bytes)])
+    "encode" -> sigs([sig([Bytes, Text], Text)])
+    "decode" -> sigs([sig([Text, Text], Bytes)])
+    "md5" -> sigs([sig([Bytes], Text)])
+    "sha224" | "sha256" | "sha384" | "sha512" -> sigs([sig([Bytes], Bytes)])
+    _ -> buf[Signature]()
+
+private sig(params: []const Type, result: Type) -> Signature = Signature(items_of(params), result, true)
+
+private sigs(xs: []const Signature) -> Buf[Signature] = items_of(xs)
+
+/** The largest length of a `varbinary(n)` or `binary(n)` (§2.9 rule 1). */
+const MaxBinaryLength: u64 = 2147483647
+
+/** The type of `concat` of two binary strings (§2.9 rule 5): `varbinary(n + m)` of two `varbinary`s,
+ * `binary(n + m)` of two `binary`s, each `bytes` when the sum passes 2³¹ − 1; `bytes` for any other
+ * pair.
+ */
+binary_concat_type(a: Type, b: Type) -> Type = (a, b) match
+    (Varbinary(n), Varbinary(m)) -> if u64(n) + u64(m) <= MaxBinaryLength then Varbinary(n + m) else Bytes
+    (Binary(n), Binary(m)) -> if u64(n) + u64(m) <= MaxBinaryLength then Binary(n + m) else Bytes
+    _ -> Bytes
+
+/** The binary string function `f` over `args`, typed `result`: a slot is null where an argument is. */
+binary_function(f: string, args: []const ColumnVector, result: Type) -> Result[ColumnVector, CodecError]
+    val n = args[0].len
+    val ints = buf[Buf[i128]]()
+
+    for a in args
+        ints.push(a.lanes match
+            Bins(_, _) -> buf[i128]()
+            _ -> wide_of(a.lanes))
+
+    val out = vector_builder(result)
+
+    for i in 0..<n
+        var valid = true
+
+        for a in args
+            if !a.is_valid(i) then valid = false
+
+        if !valid
+            out.push_null()
+            continue
+
+        val s = buf[[]const u8]()
+        val k = buf[i128]()
+
+        for j in 0..<args.len
+            args[j].lanes match
+                Bins(o, d) ->
+                    s.push(d.view()[usize(o[i])..<usize(o[i + 1])])
+                    k.push(0)
+                _ ->
+                    s.push([])
+                    k.push(ints[j][i])
+
+        out.push_value(binary_call(f, s, k)?)
+
+    Ok(out.finish())
+end binary_function
+
+private octets_value(b: []const u8) -> Value = bytes_value(b)
+
+// A text argument's octets, as text: they are valid UTF-8, since every text value is.
+private text_of(b: []const u8) -> string = from_utf8(b).unwrap()
+
+/** One call of `binary_function`'s `f` on non-null arguments: each argument's octets in `s` (empty for
+ * a number) and its number in `k` (0 for a string).
+ */
+private binary_call(f: string, s: Buf[[]const u8], k: Buf[i128]) -> Result[Value, CodecError]
+    val count = s.len()
+
+    f match
+        "length" | "octet_length" -> Ok(Int(i128(s[0].len)))
+        "position" -> Ok(Int(octet_position(s[1], s[0])))
+        "substring" -> Ok(octets_value(octet_substring(s[0], k[1], if count == 3 then Some(k[2]) else None)?.view()))
+        "overlay" ->
+            val len = if count == 4 then k[3] else i128(s[1].len)
+            val out = octet_substring(s[0], 1, Some(k[2] - 1))?
+            out.extend(s[1])
+            out.extend(octet_substring(s[0], k[2] + len, None)?.view())
+            Ok(octets_value(out.view()))
+        "trim" ->
+            val zero: [1]u8 = [0]
+            val set: []const u8 = if count == 3 then s[1] else zero[0..<1]
+            val side = side_text(s[count - 1])
+            val (lead, trail) = side match
+                "both" -> (true, true)
+                "leading" -> (true, false)
+                "trailing" -> (false, true)
+                else return fail("R0006", s"'$side' is not a trim side: both, leading or trailing")
+            Ok(octets_value(octets_trimmed(s[0], set, lead, trail)))
+        "get_byte" ->
+            check_index(k[1], i128(s[0].len), "byte")?
+            Ok(Int(i128(s[0][usize(k[1])])))
+        "set_byte" ->
+            check_index(k[1], i128(s[0].len), "byte")?
+            val out = buf[u8]()
+            out.extend(s[0])
+            out[usize(k[1])] = u8.wrap(k[2])
+            Ok(octets_value(out.view()))
+        "get_bit" ->
+            check_index(k[1], 8 * i128(s[0].len), "bit")?
+            val octet = s[0][usize(k[1] / 8)]
+            Ok(Int(i128((octet >> u8(k[1] % 8)) & 1)))
+        "set_bit" ->
+            check_index(k[1], 8 * i128(s[0].len), "bit")?
+            if k[2] != 0 && k[2] != 1 then return fail("R0006", s"a new bit must be 0 or 1, not ${k[2]}")
+
+            val out = buf[u8]()
+            out.extend(s[0])
+            val at = usize(k[1] / 8)
+            val mask = u8(1) << u8(k[1] % 8)
+            out[at] = if k[2] == 1 then out[at] | mask else out[at] & ~mask
+            Ok(octets_value(out.view()))
+        "encode" -> Ok(Text(encoded(s[0], format_of(s[1])?)))
+        "decode" -> Ok(octets_value(decoded(s[0], format_of(s[1])?)?.view()))
+        "md5" ->
+            val d = md5(s[0])
+            Ok(Text(hex_text(d[0..<16])))
+        "sha224" ->
+            val d = sha224(s[0])
+            Ok(octets_value(d[0..<28]))
+        "sha256" ->
+            val d = sha256(s[0])
+            Ok(octets_value(d[0..<32]))
+        "sha384" ->
+            val d = sha384(s[0])
+            Ok(octets_value(d[0..<48]))
+        "sha512" ->
+            val d = sha512(s[0])
+            Ok(octets_value(d[0..<64]))
+        _ -> panic(s"binary_call: the executor does not run '$f'")
+end binary_call
+
+private side_text(b: []const u8) -> string = text_of(b)
+
+/** `R0006` unless `0 ≤ i < len`: a byte or bit index of `get_byte`, `set_byte`, `get_bit` or
+ * `set_bit` (PostgreSQL 17 §9.5, which numbers both from 0, a byte's bits from its least significant).
+ */
+private check_index(i: i128, len: i128, what: string) -> Result[unit, CodecError] =
+    if i < 0 || i >= len then fail("R0006", s"$what index $i is outside 0 to ${len - 1}") else Ok(())
+
+/** `position(s, t)` on octets: where `s` first occurs in `t`, from 1; 0 when it does not, 1 for the
+ * empty `s`.
+ */
+private octet_position(t: []const u8, s: []const u8) -> i128
+    if s.len > t.len then return 0
+
+    var at: usize = 0
+
+    while at + s.len <= t.len
+        var hit = true
+
+        for j in 0..<s.len
+            if t[at + j] != s[j]
+                hit = false
+                break
+
+        if hit then return i128(at) + 1
+
+        at += 1
+
+    0
+
+/** ISO's `substring` on octets: positions `start` up to, not including, `start + count` (to the end
+ * when `count` is absent), cut to the string. A negative count is `R0006`; a start below 1 counts the
+ * positions before 1 against it.
+ */
+private octet_substring(b: []const u8, start: i128, count: Option[i128]) -> Result[Buf[u8], CodecError]
+    val l = i128(b.len)
+    var end = l + 1
+
+    count match
+        Some(c) ->
+            if c < 0 then return fail("R0006", "a negative substring length")
+            end = start + c
+        None -> ()
+
+    val lo = if start > 1 then start else 1
+    val hi = if end < l + 1 then end else l + 1
+    val out = buf[u8]()
+
+    if hi > lo then out.extend(b[usize(lo - 1)..<usize(hi - 1)])
+
+    Ok(out)
+
+/** `b` without the octets of `set` at its start (`lead`) and its end (`trail`). */
+private octets_trimmed(b: []const u8, set: []const u8, lead: bool, trail: bool) -> []const u8
+    var a: usize = 0
+    var z = b.len
+
+    if lead
+        while a < z && holds_octet(set, b[a])
+            a += 1
+
+    if trail
+        while z > a && holds_octet(set, b[z - 1])
+            z -= 1
+
+    b[a..<z]
+
+private holds_octet(set: []const u8, x: u8) -> bool
+    for c in set
+        if c == x then return true
+
+    false
+
+// -- encode and decode --------------------------------------------------------------------------
+
+/** A format of `encode` and `decode`: `hex`, `base64` or `escape`, named in any case. */
+private enum Format
+    Hex
+    Base64
+    Escape
+
+private format_of(name: []const u8) -> Result[Format, CodecError]
+    var sb = str_builder()
+
+    for c in name
+        sb.push_char(char(u32(if c >= u8('A') && c <= u8('Z') then c + 32 else c)))
+
+    val folded = sb.finish()
+
+    folded match
+        "hex" -> Ok(Format.Hex)
+        "base64" -> Ok(Format.Base64)
+        "escape" -> Ok(Format.Escape)
+        else fail("R0006", s"'${text_of(name)}' is not an encoding: hex, base64 or escape")
+
+private encoded(b: []const u8, f: Format) -> string = f match
+    Hex -> hex_text(b)
+    Base64 -> base64_text(b)
+    Escape -> escape_text(b)
+
+private decoded(t: []const u8, f: Format) -> Result[Buf[u8], CodecError] = f match
+    Hex -> hex_octets(t)
+    Base64 -> base64_octets(t)
+    Escape -> escape_octets(t)
+
+const HexDigits: string = "0123456789abcdef"
+
+/** Two lowercase hexadecimal digits per octet. */
+private hex_text(b: []const u8) -> string
+    val out = buf[u8]()
+
+    for x in b
+        out.push(HexDigits.bytes[usize(x >> 4)])
+        out.push(HexDigits.bytes[usize(x & 15)])
+
+    ascii_string(out.view())
+
+private ascii_string(b: []const u8) -> string
+    var sb = str_builder()
+
+    for c in b
+        sb.push_char(char(u32(c)))
+
+    sb.finish()
+
+private hex_digit(c: u8) -> Option[u8]
+    if c >= u8('0') && c <= u8('9') then return Some(c - u8('0'))
+    if c >= u8('a') && c <= u8('f') then return Some(c - u8('a') + 10)
+    if c >= u8('A') && c <= u8('F') then return Some(c - u8('A') + 10)
+
+    None
+
+private is_blank(c: u8) -> bool = c == u8(' ') || c == u8('\n') || c == u8('\t') || c == u8('\r')
+
+/** `decode(t, 'hex')`: pairs of hexadecimal digits in either case, white space allowed between
+ * pairs; any other character, or a digit left without its pair, is `R0006`.
+ */
+private hex_octets(t: []const u8) -> Result[Buf[u8], CodecError]
+    val out = buf[u8]()
+    var i: usize = 0
+
+    while i < t.len
+        if is_blank(t[i])
+            i += 1
+            continue
+
+        val hi = hex_digit(t[i])
+        if hi.is_none() then return fail("R0006", s"'${ascii_string(t[i..<i + 1])}' is not a hexadecimal digit")
+        if i + 1 >= t.len then return fail("R0006", "hexadecimal data has an odd number of digits")
+
+        val lo = hex_digit(t[i + 1])
+        if lo.is_none() then return fail("R0006", s"'${ascii_string(t[i + 1..<i + 2])}' is not a hexadecimal digit")
+
+        out.push(hi.unwrap() << 4 | lo.unwrap())
+        i += 2
+
+    Ok(out)
+
+const Base64Digits: string = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+/** `encode(b, 'base64')`: RFC 2045's base64 with `=` padding and a line feed after each whole group
+ * that completes 76 characters, the last one included, as PostgreSQL writes it.
+ */
+private[terndb] base64_text(b: []const u8) -> string
+    val out = buf[u8]()
+    val digits = Base64Digits.bytes
+    var line: usize = 0
+    var i: usize = 0
+
+    while i < b.len
+        val rest = b.len - i
+        val x0 = u32(b[i])
+        val x1: u32 = if rest > 1 then u32(b[i + 1]) else 0
+        val x2: u32 = if rest > 2 then u32(b[i + 2]) else 0
+        val w = x0 << 16 | x1 << 8 | x2
+
+        out.push(digits[usize(w >> 18 & 63)])
+        out.push(digits[usize(w >> 12 & 63)])
+        out.push(if rest > 1 then digits[usize(w >> 6 & 63)] else u8('='))
+        out.push(if rest > 2 then digits[usize(w & 63)] else u8('='))
+        line += 4
+        i += 3
+
+        if rest >= 3 && line >= 76
+            out.push(u8('\n'))
+            line = 0
+
+    ascii_string(out.view())
+
+private base64_value(c: u8) -> int
+    val digits = Base64Digits.bytes
+
+    for j in 0..<digits.len
+        if digits[j] == c then return int(j)
+
+    -1
+
+/** `decode(t, 'base64')` as PostgreSQL reads it: white space is skipped; the first `=` may stand only
+ * for the third or fourth character of a group, and from it on each group yields only the octets that
+ * group did (every later `=` reads as `A`); a group left unfinished, or any other character, is
+ * `R0006`.
+ */
+private[terndb] base64_octets(t: []const u8) -> Result[Buf[u8], CodecError]
+    val out = buf[u8]()
+    var acc: u32 = 0
+    var pos = 0
+    var end = 0
+
+    for c in t
+        if is_blank(c) then continue
+
+        var v: u32 = 0
+
+        if c == u8('=')
+            if end == 0
+                if pos == 2
+                    end = 1
+                elif pos == 3
+                    end = 2
+                else
+                    return fail("R0006", "an unexpected '=' in base64 data")
+        else
+            val x = base64_value(c)
+            if x < 0 then return fail("R0006", s"'${ascii_string([c])}' is not a base64 character")
+
+            v = u32(x)
+
+        acc = acc << 6 | v
+        pos += 1
+
+        if pos == 4
+            out.push(u8.wrap(acc >> 16))
+            if end == 0 || end > 1 then out.push(u8.wrap(acc >> 8))
+            if end == 0 then out.push(u8.wrap(acc))
+            acc = 0
+            pos = 0
+
+    if pos != 0 then return fail("R0006", "base64 data ends inside a group")
+
+    Ok(out)
+
+/** `encode(b, 'escape')`: X'00', each octet from X'80' and the backslash escaped, as PostgreSQL
+ * writes them (`\ooo` octal, `\\`); every other octet as itself.
+ */
+private escape_text(b: []const u8) -> string
+    val out = buf[u8]()
+
+    for x in b
+        if x == 0 || x >= 0x80
+            out.push(u8('\\'))
+            out.push(u8('0') + (x >> 6))
+            out.push(u8('0') + ((x >> 3) & 7))
+            out.push(u8('0') + (x & 7))
+        elif x == u8('\\')
+            out.push(u8('\\'))
+            out.push(u8('\\'))
+        else
+            out.push(x)
+
+    ascii_string(out.view())
+
+private is_octal(c: u8) -> bool = c >= u8('0') && c <= u8('7')
+
+/** `decode(t, 'escape')`: `\\` is a backslash and `\ooo` (first digit 0–3) the octet it spells; any
+ * other backslash is `R0006`.
+ */
+private escape_octets(t: []const u8) -> Result[Buf[u8], CodecError]
+    val out = buf[u8]()
+    var i: usize = 0
+
+    while i < t.len
+        if t[i] != u8('\\')
+            out.push(t[i])
+            i += 1
+        elif i + 1 < t.len && t[i + 1] == u8('\\')
+            out.push(u8('\\'))
+            i += 2
+        elif i + 3 < t.len &&t[i + 1] >= u8('0') && t[i + 1] <= u8('3') && is_octal(t[i + 2]) && is_octal(t[i + 3])
+            out.push((t[i + 1] - u8('0')) << 6 | (t[i + 2] - u8('0')) << 3 | (t[i + 3] - u8('0')))
+            i += 4
+        else
+            return fail("R0006", "a backslash in escape data is followed by neither a backslash nor three octal digits")
+
+    Ok(out)
