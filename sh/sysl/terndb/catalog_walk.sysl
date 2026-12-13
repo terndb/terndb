@@ -28,6 +28,8 @@ struct TreeRefs
     sequences: Buf[QualName]
     /** Whether a `next_value` names its sequence other than by two text literals. */
     dynamic_sequence: bool
+    /** The collations named in calls' collation arguments and sort keys. */
+    collations: Buf[string]
 
     /** Whether the tree reads column `name` through any of `binders`, by name or as a whole row. */
     reads_column(self, binders: Buf[string], name: string) -> bool
@@ -58,13 +60,17 @@ enum Rename derives Eq
     RenameCol(binders: Buf[string], old_name: string, new_name: string)
     RenameRel(old_name: QualName, new_name: QualName)
     RenameTypeRef(old_name: QualName, new_name: QualName)
+    /** Every collation named `names[i]`, in a call's collation argument or a sort key, becomes
+     * `resolved[i]` (`query-tree.md` §2.21 rule 7).
+     */
+    ResolveCollations(names: Buf[string], resolved: Buf[string])
 
 private struct Walker
     rename: Rename
     refs: TreeRefs
 
 private walker(rename: Rename) -> Walker =
-    Walker(rename, TreeRefs(buf[ScanRef](), buf[ColRef](), buf[string](), buf[QualName](), buf[QualName](), false))
+    Walker(rename, TreeRefs(buf[ScanRef](), buf[ColRef](), buf[string](), buf[QualName](), buf[QualName](), false, buf[string]()))
 
 /** What `r` names. */
 rel_refs(r: Rel) -> TreeRefs
@@ -95,6 +101,32 @@ renamed_expr(e: Expr, rename: Rename) -> Expr
 renamed_type(t: Type, rename: Rename) -> Type
     var w = walker(rename)
     w.ty(t)
+
+/** `env` with every collation name catalog `c` defines resolved to the name it runs under
+ * (`query-tree.md` §2.21 rule 7), so that execution, which reads no catalog, compares by its
+ * definition. A catalog that defines no collation leaves `env` as it is.
+ */
+with_collations(env: Envelope, c: MemCatalog) -> Envelope = if c.collations.len() == 0 then env else resolved_envelope(env, c)
+
+/** `with_collations` against any catalog: the names `env` uses are gathered, each resolved in `c`. */
+resolved_envelope(env: Envelope, c: &Catalog) -> Envelope
+    var seen = walker(NoRename)
+    val _ = seen.statement(env.statement)
+
+    val names = buf[string]()
+    val resolved = buf[string]()
+
+    for n in seen.refs.collations
+        c.collation(n) match
+            Some(d) ->
+                names.push(n)
+                resolved.push(resolved_def(d))
+            None -> ()
+
+    if names.len() == 0 then return env
+
+    var w = walker(ResolveCollations(names, resolved))
+    Envelope(env.major, env.minor, env.params, w.statement(env.statement), env.spans)
 
 renamed_opt(e: Option[Expr], rename: Rename) -> Option[Expr] = e match
     Some(x) -> Some(renamed_expr(x, rename))
@@ -169,9 +201,25 @@ impl Walker
         val out = buf[SortKey]()
 
         for k in ks
-            out.push(SortKey(self.expr(k.expr), k.desc, k.nulls_first, k.collation))
+            val c = k.collation match
+                Some(n) -> Some(self.collation(n))
+                None -> None
+
+            out.push(SortKey(self.expr(k.expr), k.desc, k.nulls_first, c))
 
         out
+
+    /** Collation `n` as the rename resolves it. */
+    collation(*self, n: string) -> string
+        self.refs.collations.push(n)
+
+        self.rename match
+            ResolveCollations(names, resolved) ->
+                for i in 0..<names.len()
+                    if names[i] == n then return resolved[i]
+
+                n
+            _ -> n
 
     column(*self, binder: string, name: string) -> Expr
         self.refs.cols.push(ColRef(binder, name))
@@ -189,7 +237,18 @@ impl Walker
             else
                 self.refs.dynamic_sequence = true
 
-        Call(f, self.exprs(args))
+        Call(f, self.call_args(f, args))
+
+    /** The arguments `args` of a call of `f` walked, a trailing collation argument resolved. */
+    call_args(*self, f: string, args: Buf[Expr]) -> Buf[Expr]
+        val out = self.exprs(args)
+
+        if has_collation_arg(f, out.len())
+            out[out.len() - 1] match
+                Literal(t, Text(n)) -> out[out.len() - 1] = Literal(t, Text(self.collation(n)))
+                _ -> ()
+
+        out
 
     expr(*self, e: Expr) -> Expr = e match
         Col(binder, name) -> self.column(binder, name)
@@ -224,7 +283,29 @@ impl Walker
         In(es, r) -> In(self.exprs(es), self.rel(*r))
         Literal(t, v) -> Literal(self.ty(t), v)
 
-    agg(*self, a: AggCall) -> AggCall = AggCall(a.function, self.exprs(a.args), a.distinct, self.opt(a.filter), self.sort_keys(a.order))
+    opt_rel(*self, r: Option[Rel]) -> Option[Rel] = r match
+        Some(x) -> Some(self.rel(x))
+        None -> None
+
+    /** A query or DML statement walked; any other statement as it is. */
+    statement(*self, s: Statement) -> Statement = s match
+        Query(r) -> Query(self.rel(r))
+        Insert(table, binder, old, columns, source, on_conflict, returning) ->
+            val oc = on_conflict match
+                Some(o) -> o.action match
+                    DoUpdate(set, where) -> Some(OnConflict(o.target, o.excluded, DoUpdate(self.items(set), self.opt(where))))
+                    Nothing -> on_conflict
+                None -> None
+
+            Insert(table, binder, old, columns, self.rel(source), oc, self.items(returning))
+        Update(table, binder, old, from, filter, set, returning) ->
+            Update(table, binder, old, self.opt_rel(from), self.opt(filter), self.items(set), self.items(returning))
+        Delete(table, binder, old, using, filter, returning) ->
+            Delete(table, binder, old, self.opt_rel(using), self.opt(filter), self.items(returning))
+        Explain(inner, analyze, verbose) -> Explain(self.statement(*inner), analyze, verbose)
+        _ -> s
+
+    agg(*self, a: AggCall) -> AggCall = AggCall(a.function, self.call_args(a.function, a.args), a.distinct, self.opt(a.filter), self.sort_keys(a.order))
 
     bound(*self, b: Bound) -> Bound = Bound(b.kind, self.opt(b.offset))
 
@@ -233,7 +314,7 @@ impl Walker
             Some(f) -> Some(Frame(f.unit, self.bound(f.start), self.bound(f.end), f.exclude))
             None -> None
 
-        WinCall(w.function, self.exprs(w.args), self.exprs(w.partition), self.sort_keys(w.order), frame)
+        WinCall(w.function, self.call_args(w.function, w.args), self.exprs(w.partition), self.sort_keys(w.order), frame)
 
     rels(*self, rs: Buf[Rel]) -> Buf[Rel]
         val out = buf[Rel]()
