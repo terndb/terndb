@@ -188,8 +188,10 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    ignores trailing spaces, and `'a'::char(1) < 'a' || U&'\0009'` is false (the pad space sorts above a tab).
    Only U+0020 pads: a tab or U+00A0 is part of the value. The hash of a `char(n)` value is that of its text
    without trailing U+0020, so values PAD SPACE makes equal hash alike whatever their lengths; a join of a
-   `char(n)` operand with a `varchar` or `text` one matches PAD SPACE too. Inside a record or union the
-   comparison is PAD SPACE where the common type's field is `char(n)`.
+   `char(n)` operand with a `varchar` or `text` one matches PAD SPACE too, and so does `In`. Inside a record,
+   a union's payload or a relation's element the same holds field by field: a field is compared PAD SPACE
+   where either operand's field in that place is `char(n)`, whatever the common type's field is (§4.2), in
+   `eq` … `ge`, `same`, `cmp`, the hash and join keys alike, so values PAD SPACE makes equal hash alike.
 5. **Encoding.** Parameters, literals and results carry the value's UTF-8 (`char(n)` padded to `n` code points).
    A row stores `char(n)` without its trailing U+0020, and a key holds it padded (DISK §4.4, §4.6).
 6. **Operators.** `concat` (`||`): `varchar(n)` with `varchar(m)` is `varchar(n + m)`, `char(n)` with `char(m)`
@@ -932,8 +934,8 @@ The least type is unique for the types of §2.7, which makes it, for example: `v
 `varchar(m)` → `varchar(max(n, m))`; any character string type and `text` → `text`; `decimal` and
 `numeric` → `numeric`; `time(p)` and `time(q)` → `time(max(p, q))`; `interval_dt` qualifiers → the
 one spanning both, with the larger precisions. Assignment (§4.1 rule 15) does not take part: the
-common type of `text` and `varchar(3)` is `text`. A comparison of which an operand is `char(n)` keeps
-PAD SPACE after coercion (§2.8 rule 4).
+common type of `text` and `varchar(3)` is `text`. A comparison of which an operand, or a field of one at
+any depth, is `char(n)` keeps PAD SPACE after coercion, for that value or field (§2.8 rule 4).
 
 ### 4.3 Function and operator resolution
 
