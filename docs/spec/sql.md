@@ -634,7 +634,7 @@ From lowest to highest; all binary operators are left-associative except the com
 | 4 | `IS [NOT] NULL`, `IS [NOT] DISTINCT FROM` | `is_null`, `is_not_null` (rule 12); `not(same)`, `same` |
 | 5 | `= <> < <= > >=` | `eq ne lt le gt ge` |
 | 6 | `[NOT] BETWEEN a AND b`, `[NOT] IN (…)`, `[NOT] LIKE p [ESCAPE e]` | see below |
-| 7 | `\|\|`, `@>`, `<@`, `<<`, `<<=`, `>>`, `>>=`, `&&`, `&`, `\|`, `#`, `&<`, `&>`, `-\|-` | `concat`, `contained_by`; the others by operand type (rule 10) |
+| 7 | `\|\|`, `@>`, `<@`, `<<`, `<<=`, `>>`, `>>=`, `&&`, `&`, `\|`, `#`, `&<`, `&>`, `-\|-`, `->`, `->>`, `#>`, `#>>`, `#-`, `?`, `?\|`, `?&` | `concat`, `contained_by`; the others by operand type (rule 10) |
 | 8 | `+ -` | `add sub` |
 | 9 | `* / %` | `mul div mod` |
 | 10 | unary `-`, `+`, `~` | `neg` (a negated number is a constant, §2.6) ; `+` is nothing; `~` is `bitnot` |
@@ -733,6 +733,29 @@ From lowest to highest; all binary operators are left-associative except the com
       is an `int32` (an `int64` count is `Q3002`, as PostgreSQL's `integer << bigint`).
    4. On ranges `<<` and `>>` are `strictly_left` and `strictly_right` ([QT] §2.19 rule 5), as in PostgreSQL;
       `&<`, `&>` and `-|-` are tokens of their own, which have only the range readings.
+   5. **`jsonb` operators** ([QT] §2.16 rule 5). `->`, `->>`, `#>`, `#>>`, `#-`, `?`, `?|` and `?&` are only
+      `jsonb`'s, and `||`, `@>`, `<@` and `-` are `jsonb`'s when their left operand is known to be `jsonb`:
+
+      | Token | Function | Right operand |
+      |---|---|---|
+      | `a -> k` | `jsonb_field` | a key (`text`) or an index (an integer) |
+      | `a ->> k` | `jsonb_field_text` | as `->` |
+      | `a #> p` | `jsonb_extract_path` | a path, `text[]` |
+      | `a #>> p` | `jsonb_extract_path_text` | a path, `text[]` |
+      | `a #- p` | `jsonb_delete_path` | a path, `text[]` |
+      | `a ? k` | `jsonb_exists` | a key, `text` |
+      | `a ?\| ks`, `a ?& ks` | `jsonb_exists_any`, `jsonb_exists_all` | keys, `text[]` |
+      | `a @> b`, `a <@ b` | `jsonb_contains`, `jsonb_contained` | `jsonb` |
+      | `a \|\| b` | `jsonb_concat` | `jsonb` |
+      | `a - k` | `jsonb_delete` | a key (`text`), an index (an integer) or keys (`text[]`) |
+
+      Each operand is typed by the operator, not by the other operand: a constant on the left is read as
+      `jsonb`, and one on the right as the column says (a string beside `->`, `->>`, `?` or `-` is `text`, a
+      number its own type, §2.6). `-` binds at level 8 with `+`, as in PostgreSQL; every other one at level 7.
+      `#-` is one token, so `a #-1` is `a #- 1` (refused: `1` is no path), not `a # -1`; write `a # -1`, with
+      a space, or `a # (-1)` for `bitxor` (Q153). The printer writes each function with two arguments
+      as its token, its operands in the same contexts, so every reading prints back as itself. A run-time
+      refusal of any of them is `R0006` (Q154).
    The binary tokens are one precedence level with `||` (level 7), left-associative, so `a & b << c` is
    `(a & b) << c` and `a + 1 << c` is `(a + 1) << c`; prefix `~` binds as unary minus (level 10), tighter than
    PostgreSQL's. The printer writes each of these functions with two arguments as its operator (`contained_by`
