@@ -1248,7 +1248,10 @@ its old type and at its new one (`Q6022`, nothing recorded), whether the retype 
    - **Rule 2, a `convert_column` job**: every narrowing — a shorter `varchar(n)`, `char(n)`, `varbinary(n)`,
      `binary(n)` or `varbit(n)`, or a smaller array bound — and every retype to `binary(n)` from another type
      (a longer `binary` included, which pads each value with X'00'), whose guard is the store assignment of [QT] §4.1 rule
-     15 and fails with `R0009`, `R0010` or `R0012`; a smaller datetime precision (the guard always passes, the
+     15 and fails with `R0009`, `R0010` or `R0012` — a string narrowed as a field, variant payload or element of
+     a record, union, relation or array included, at any depth, so an element is refused, never cut, while the
+     rest of the value converts by the cast; the bound is checked before the elements ([QT] §2.13 rule 3); a
+     smaller datetime precision (the guard always passes, the
      values round); a type to a domain over it, or to another domain (the guard is the target domain's
      constraints, `T3002`/`T3004`); and every retype with a `using`.
    - `timestamp ↔ timestamptz` has no conversion ([QT] §7.6): `Q6008` unless `using` names the zone
