@@ -133,6 +133,9 @@ during the handshake.
 | `Q8012` | `sql_column_count_mismatch` | A column list or `VALUES` row of the wrong length (`sql.md` §3.2, §5.3, §5.4). |
 | `Q8013` | `sql_invalid_table_definition` | Two primary keys, a column given twice, `NULL` with `NOT NULL`, or two defaults, of a table or a domain (`sql.md` §3.4, §3.9). |
 | `Q8014` | `sql_collation_conflict` | Two operands whose implicit collations differ and no `COLLATE` decides (`sql.md` §4.2). SQLSTATE 42P21. |
+| `Q8015` | `sql_no_statement` | The SQL text of an `ExecuteSql` or `PrepareSql` holds no statement: it is empty, or only white space, comments and `;` (`wire-protocol.md` §4.7 rule 2). SQLSTATE 42601. |
+| `Q8016` | `sql_multiple_statements` | The SQL text of an `ExecuteSql` or `PrepareSql` holds more than one statement (`wire-protocol.md` §4.7 rule 2). SQLSTATE 42601. |
+| `Q8017` | `sql_transaction_control` | The SQL text of an `ExecuteSql` or `PrepareSql` is a transaction-control statement (`BEGIN`, `COMMIT`, `ROLLBACK`, a savepoint statement), which is a request of its own (`wire-protocol.md` §4.7 rule 3). SQLSTATE 25000. |
 
 ## 3. Query tree: runtime (`R`)
 
@@ -209,7 +212,7 @@ Raised under the rules of `wire-protocol.md`. Section references below are to th
 | `W2012` | `unknown_savepoint` | Unknown savepoint | | |
 | `W2014` | `row_not_encodable` | A single row exceeds an encoding limit (§6.3.8) or `max_message_size` | | |
 | `W2016` | `too_many_transactions` | Too many open transactions on the connection | | |
-| `W2018` | `unsupported_request` | A request this server does not support; like any error in a transaction it aborts it (§5.3). No request of this protocol version raises it: every server implements savepoints (§5.5) | | |
+| `W2018` | `unsupported_request` | A request this server does not support; like any error in a transaction it aborts it (§5.3). Every server implements savepoints (§5.5); a server at wire 1.1 or later that serves no replication answers the replication requests (`replication.md` §2.3) with it (§2.2 rule 6) | | |
 | `W2017` | `union_not_encodable` | *Withdrawn*: a union wider than 65,536 variants is now refused by validation (`Q3016`) | | |
 | `W3001` | `authentication_failed` | Authentication failed | yes | |
 | `W3002` | `no_auth_method` | No acceptable authentication method | yes | |
