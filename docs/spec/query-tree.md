@@ -475,7 +475,11 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    unspecified order) and the text form.
 3. **Assignment and casts.** Storing an array of more than `m` elements is `R0012` (SQLSTATE 2202F, *array data,
    right truncation*), and so is a `Cast` to `array<T, m>`. Casts are elementwise (`array<T> → array<U>` when
-   `T` casts to `U`), `array<T> ↔ list<T>` (order kept), and to and from `text`.
+   `T` casts to `U`), `array<T> ↔ list<T>` (order kept), and to and from `text`. The bound is checked before
+   any element converts, at every level: an array both longer than `m` and holding an element that does not
+   convert (or a nested array that does not fit its own bound) is `R0012`, from an array, a `list` or the text
+   form alike; within the bound, the first element that does not convert gives its own error. Text that does
+   not spell an array at all is `R0006`, whatever the bound.
 4. **Text form.** PostgreSQL's: `{`, the elements' text forms separated by `,`, `}`; null is `NULL`; an element
    is double-quoted, with `\` before `"` and `\`, when it is empty, equals `NULL` in any case, or contains
    `{`, `}`, `,`, `"`, `\` or white space. A nested array is a nested `{…}` (`{{1,2},{3}}`; nested arrays need

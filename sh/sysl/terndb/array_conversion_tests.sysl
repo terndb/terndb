@@ -1,0 +1,514 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.rand.{Rng, rng}
+
+// Arrays converted as relations of their elements (`query-tree.md` §2.13 rules 3 and 7): reading a row
+// of an older schema version (`ddl.md` §5.3) whose array column was retyped losslessly, element by
+// element, nested arrays and arrays of named records among them; the `convert_column` job (§8.5 rule
+// 2) over arrays of text becoming arrays of an enum, failing on a middle row with every value kept;
+// a narrowed element string guarded by store assignment (`R0009`); the bound checked before any
+// element (`R0012`); inserts into arrays of an enum, a domain and records holding a distinct type;
+// NULL arrays, NULL elements and empty arrays throughout; and a random round trip.
+
+// -- fixtures -------------------------------------------------------------------------------------
+
+private ac_mood_union() -> Type = union_of([Field("sad", record([])), Field("ok", record([])), Field("happy", record([]))])
+
+private ac_mood() -> Type = Named("app", "mood")
+
+private ac_qty() -> Type = Named("app", "qty")
+
+private ac_pos() -> Type = Named("app", "pos")
+
+private ac_point() -> Type = Named("app", "point")
+
+/** Enum `mood` ('sad', 'ok', 'happy'), distinct `qty` over `int64`, domain `pos` (`int64`, `value > 0`)
+ * and record `point {x: int32, y: int32}`; table `app.t(id int64, a <ty>, b int64?)`, keyed by `id`.
+ */
+private ac_store(ty: Type) -> &Store
+    var c = cat_ok(mem_catalog(), CreateNamespace("app", false))
+    c = cat_ok(c, CreateType(cat_q("mood"), ac_mood_union(), false, AliasType))
+    c = cat_ok(c, CreateType(cat_q("qty"), Int64, false, DistinctType))
+    c = cat_ok(c, CreateType(cat_q("pos"), Int64, false, DomainType(None, false, items_of([DomainCheck("positive", call("gt", [Row("value"), Literal(Int64, Int(0))]))]))))
+    c = cat_ok(c, CreateType(cat_q("point"), record([Field("x", Int32), Field("y", Int32)]), false, AliasType))
+    c = cat_ok(c, cat_table("t", [cat_col("id", Int64), cat_col("a", ty), cat_col("b", nullable(Int64))], ["id"]))
+    mem_store(c)
+
+private ac_t(s: &Store) -> u64 = st_oid(s, "t")
+
+/** Each of `sts` run in one transaction, which must commit; the transaction's id. */
+private ac_ddls(s: &Store, sts: []const Statement, file: string = __FILE__, line: long = __LINE__) -> u64
+    val t = s.begin(Snapshot)
+    s.enter(t).unwrap()
+
+    for st in sts
+        s.ddl(t, envelope([], st), BootstrapRole) match
+            Ok(Done(_)) -> ()
+            Ok(Wait(h)) -> assert(false, s"the statement waits for $h", file, line)
+            Err(e) -> assert(false, s"the statement is refused with ${e.code}: ${e.message}", file, line)
+
+    st_commit(s, t, file, line)
+    t.id
+
+private ac_retype(s: &Store, to: Type, using: Option[Expr] = None, file: string = __FILE__, line: long = __LINE__) -> u64 =
+    ac_ddls(s, [cat_alter("t", [RetypeColumn("a", to, using)])], file, line)
+
+/** `create unique index t_a on app.t (a)`. */
+private ac_unique() -> Statement
+    val keys = buf[IndexKey]()
+    keys.push(IndexKey(KeyColumn("a"), false))
+    CreateIndex("t_a", IndexDef(cat_q("t"), true, keys, None), false)
+
+private ac_index_oid(s: &Store) -> u64
+    for x in s.latest_catalog().indexes
+        if x.name == "t_a" then return x.oid
+
+    0
+
+/** The `convert_column` job transaction `txid` started: "none", "succeeded", or the failed one's code. */
+private ac_job(s: &Store, txid: u64) -> string
+    var out = "none"
+
+    for j in s.jobs_of(txid)
+        if j.kind == "convert_column"
+            out = j.end match
+                JobSucceeded -> "succeeded"
+                JobFailed(code, _) -> code
+
+    out
+
+private ac_col(s: &Store) -> CatColumn = cat_table_of(s.latest_catalog(), "t").column_named("a").unwrap()
+
+/** Inserts `(id, a, null)` straight into the store, in a transaction of its own: "ok" or the code. */
+private ac_put(s: &Store, id: i128, a: Value) -> string
+    val t = s.begin(Snapshot)
+    s.enter(t).unwrap()
+    val r = st_code(s.insert(t, ac_t(s), store_row(s, ac_t(s), rec([Int(id), a, Null]))))
+    if r != "ok" then return r
+    st_code(s.commit(t))
+
+/** Each of `values` inserted as rows 1, 2, … */
+private ac_puts(s: &Store, values: Buf[Value], file: string = __FILE__, line: long = __LINE__)
+    for i in 0..<values.len()
+        assert_eq(ac_put(s, i128(i) + 1, values[i]), "ok", "the row is written", file, line)
+
+/** `insert into t (id, a) values (id, $1)`, `$1` of type `ty` bound to `v`, run by the executor in a
+ * transaction of its own: "ok" or the code.
+ */
+private ac_insert(s: &Store, id: i128, ty: Type, v: Value) -> string
+    val fs = items_of([Field("id", Int64), Field("a", ty)])
+    val rows = items_of([items_of([Literal(Int64, Int(id)), Param(0)])])
+    val env = Envelope(TreeMajor, 0, items_of([ParamDecl(None, ty)]), Insert(cat_q("t"), "n", None, items_of(["id", "a"]), Values("s", fs, rows), None, buf[Item]()), None)
+    val t = s.begin(Snapshot)
+    val code = xd_code(s, t, env, [v])
+    if code == "ok" then assert(s.commit(t).is_ok()) else assert(s.abort(t).is_ok())
+    code
+
+/** Column `a` of every row of `t` a new transaction scans, in key order. */
+private ac_scan_a(s: &Store) -> Buf[Value]
+    val t = s.begin(Snapshot)
+    s.enter(t).unwrap()
+    val out = buf[Value]()
+
+    for h in s.scan(t, ac_t(s), all_rows()).unwrap()
+        out.push(h.row.at(1))
+
+    out
+
+private ac_vals(xs: []const Value) -> Buf[Value]
+    val b = buf[Value]()
+    b.extend(xs)
+    b
+
+private ac_tags(xs: []const usize) -> Value
+    val b = buf[Value]()
+    for x in xs
+        b.push(variant(x, rec([])))
+    Relation(b)
+
+private ac_texts(xs: []const string) -> Value
+    val b = buf[Value]()
+    for x in xs
+        b.push(Value.Text(x))
+    Relation(b)
+
+private ac_ints(xs: []const i128) -> Value
+    val b = buf[Value]()
+    for x in xs
+        b.push(Int(x))
+    Relation(b)
+
+/** The lossless retype `from` → `to` with no index and no `using`: metadata-only (no job), the column
+ * in its new type, and the rows written before it reading `want`.
+ */
+private ac_reads(from: Type, to: Type, values: []const Value, want: []const Value, file: string = __FILE__, line: long = __LINE__)
+    val s = ac_store(from)
+    ac_puts(s, ac_vals(values), file, line)
+    val txid = ac_retype(s, to, None, file, line)
+    assert_eq(ac_job(s, txid), "none", "a lossless retype runs no job", file, line)
+    assert(ac_col(s).ty == to && ac_col(s).state == ColumnReady, "the column is ready in its new type", file, line)
+    assert(ac_scan_a(s) == ac_vals(want), "every old row reads converted", file, line)
+
+/** The retype `from` → `to` through a `convert_column` job: its outcome, and the rows as read after. */
+private ac_converts(from: Type, to: Type, values: []const Value, file: string = __FILE__, line: long = __LINE__) -> (string, Buf[Value], &Store)
+    val s = ac_store(from)
+    ac_puts(s, ac_vals(values), file, line)
+    val txid = ac_retype(s, to, Some(Cast(cat_row("a"), to, Strict)), file, line)
+    (ac_job(s, txid), ac_scan_a(s), s)
+
+/** `v` of `from` converted to `to` on read, against a catalog holding the fixture's named types. */
+private ac_tr(v: Value, from: Type, to: Type) -> string = converted_value(ac_store(Int64).latest_catalog(), v, from, to) match
+    Ok(x) -> if x == v then "same" else "changed"
+    Err(e) -> e.code
+
+private ac_tr_is(v: Value, from: Type, to: Type, want: Value, file: string = __FILE__, line: long = __LINE__)
+    converted_value(ac_store(Int64).latest_catalog(), v, from, to) match
+        Ok(got) -> assert(got == want, "the converted value", file, line)
+        Err(e) -> assert(false, s"the conversion fails with ${e.code}: ${e.message}", file, line)
+
+// -- reading an older version: the conversion itself ----------------------------------------------
+
+@test
+an_array_converts_element_by_element_on_read()
+    ac_tr_is(ac_ints([1, -3]), ArrayOf(Int32, 0), ArrayOf(Int64, 0), ac_ints([1, -3]))
+    ac_tr_is(rel([Int(127), Null]), ArrayOf(nullable(Int8), 0), ArrayOf(nullable(Float32), 0), rel([Float(127.0), Null]))
+    ac_tr_is(ac_ints([12345]), ArrayOf(Decimal(5, 2), 0), ArrayOf(Decimal(7, 4), 0), ac_ints([1234500]))
+
+@test
+an_array_gains_a_larger_bound_or_none_on_read()
+    ac_tr_is(ac_ints([1, 2, 3]), ArrayOf(Int32, 3), ArrayOf(Int32, 5), ac_ints([1, 2, 3]))
+    ac_tr_is(ac_ints([1, 2, 3]), ArrayOf(Int32, 3), ArrayOf(Int64, 0), ac_ints([1, 2, 3]))
+
+@test
+a_null_array_and_an_empty_array_read_as_they_are()
+    ac_tr_is(Null, nullable(ArrayOf(Int32, 0)), nullable(ArrayOf(Int64, 0)), Null)
+    ac_tr_is(rel([]), ArrayOf(Int32, 0), ArrayOf(Int64, 0), rel([]))
+    ac_tr_is(rel([Null, Null]), ArrayOf(nullable(Int32), 2), ArrayOf(nullable(Int64), 0), rel([Null, Null]))
+
+@test
+a_nested_array_converts_at_every_level_on_read()
+    val v = rel([ac_ints([1, 2]), rel([]), Null, ac_ints([-128])])
+    ac_tr_is(v, ArrayOf(nullable(ArrayOf(Int8, 0)), 0), ArrayOf(nullable(ArrayOf(Int16, 0)), 0), v)
+    ac_tr_is(rel([rel([ac_ints([7])])]), ArrayOf(ArrayOf(ArrayOf(Int32, 1), 0), 0), ArrayOf(ArrayOf(ArrayOf(Int64, 0), 0), 0), rel([rel([ac_ints([7])])]))
+
+@test
+an_array_of_records_reads_each_records_appended_field()
+    val from = ArrayOf(record([Field("q", ac_qty())]), 0)
+    val to = ArrayOf(record([Field("q", ac_qty()), Field("n", nullable(Int32))]), 0)
+    ac_tr_is(rel([rec([Int(4)]), rec([Int(5)])]), from, to, rel([rec([Int(4), Null]), rec([Int(5), Null])]))
+    ac_tr_is(rel([]), from, to, rel([]))
+
+@test
+an_array_of_an_enum_reads_its_tags_unchanged()
+    assert_eq(ac_tr(ac_tags([2, 0]), ArrayOf(ac_mood(), 0), ArrayOf(nullable(ac_mood()), 0)), "same")
+    assert_eq(ac_tr(rel([Null, variant(1, rec([]))]), ArrayOf(nullable(ac_mood()), 3), ArrayOf(nullable(ac_mood()), 0)), "same")
+
+@test
+a_stored_array_value_that_is_not_an_array_is_data_corrupted()
+    assert_eq(ac_tr(Int(1), ArrayOf(Int32, 0), ArrayOf(Int64, 0)), "D1001")
+    assert_eq(ac_tr(rel([Value.Text("1")]), ArrayOf(Int32, 0), ArrayOf(Int64, 0)), "D1001")
+    assert_eq(ac_tr(rel([Int(10000000000)]), ArrayOf(Int32, 0), ArrayOf(Decimal(10, 0), 0)), "D1001")
+
+// -- reading an older version: through the store ------------------------------------------------
+
+@test
+a_lossless_retype_of_an_array_reads_old_rows_converted()
+    ac_reads(nullable(ArrayOf(nullable(Int32), 0)), nullable(ArrayOf(nullable(Int64), 0)),
+        [rel([Int(1), Null, Int(-3)]), rel([]), Null, rel([Null])],
+        [rel([Int(1), Null, Int(-3)]), rel([]), Null, rel([Null])])
+
+@test
+a_larger_bound_keeps_the_index_and_reads_old_rows()
+    val s = ac_store(ArrayOf(nullable(Int32), 3))
+    ac_ddls(s, [ac_unique()])
+    val oid = ac_index_oid(s)
+    assert(oid != 0, "the index exists")
+    ac_puts(s, ac_vals([ac_ints([1, 2, 3]), rel([]), rel([Null, Int(9)])]))
+
+    val txid = ac_retype(s, ArrayOf(nullable(Int32), 5))
+    assert_eq(ac_job(s, txid), "none", "the key encoding is unchanged, so no job")
+    assert_eq(ac_index_oid(s), oid, "the index is kept")
+    assert(ac_scan_a(s) == ac_vals([ac_ints([1, 2, 3]), rel([]), rel([Null, Int(9)])]), "every row reads as written")
+    assert_eq(ac_put(s, 4, ac_ints([1, 2, 3, 4, 5])), "ok", "a longer array fits the new bound")
+    assert_eq(ac_put(s, 5, ac_ints([1, 2, 3])), "T3001", "the index still refuses a duplicate")
+
+@test
+a_nested_array_widens_on_read()
+    ac_reads(ArrayOf(ArrayOf(nullable(Int32), 0), 0), ArrayOf(ArrayOf(nullable(Int64), 0), 0),
+        [rel([ac_ints([1]), rel([]), rel([Null, Int(2)])]), rel([])],
+        [rel([ac_ints([1]), rel([]), rel([Null, Int(2)])]), rel([])])
+
+@test
+an_array_of_records_with_a_distinct_field_widens_a_field_on_read()
+    val from = ArrayOf(record([Field("q", ac_qty()), Field("n", nullable(Int32))]), 0)
+    val to = ArrayOf(record([Field("q", ac_qty()), Field("n", nullable(Int64))]), 0)
+    val v = rel([rec([Int(4), Int(-2147483648)]), rec([Int(-5), Null])])
+    ac_reads(from, to, [v, rel([])], [v, rel([])])
+
+@test
+an_array_of_a_named_record_reads_its_appended_fields_fills()
+    val s = ac_store(nullable(ArrayOf(ac_point(), 0)))
+    ac_puts(s, ac_vals([rel([rec([Int(1), Int(2)]), rec([Int(3), Int(4)])]), rel([]), Null]))
+    ac_ddls(s, [AlterType(cat_q("point"), AppendFields(items_of([FieldFill("z", Int64, Some(Literal(Int32, Int(7))))])))])
+    assert(ac_scan_a(s) == ac_vals([rel([rec([Int(1), Int(2), Int(7)]), rec([Int(3), Int(4), Int(7)])]), rel([]), Null]), "each element reads the fill")
+
+@test
+a_nested_array_of_a_named_record_reads_its_fills()
+    val s = ac_store(ArrayOf(ArrayOf(ac_point(), 0), 0))
+    ac_puts(s, ac_vals([rel([rel([rec([Int(1), Int(2)])]), rel([])])]))
+    ac_ddls(s, [AlterType(cat_q("point"), AppendFields(items_of([FieldFill("z", nullable(Text), None)])))])
+    assert(ac_scan_a(s) == ac_vals([rel([rel([rec([Int(1), Int(2), Null])]), rel([])])]), "the inner elements read null")
+
+// -- the convert_column job over arrays ------------------------------------------------------------
+
+@test
+a_lossless_array_retype_with_using_runs_a_job_that_converts()
+    val (code, got, _) = ac_converts(nullable(ArrayOf(nullable(Int32), 0)), nullable(ArrayOf(nullable(Int64), 0)), [ac_ints([1, 2]), Null, rel([Null]), rel([])])
+    assert_eq(code, "succeeded")
+    assert(got == ac_vals([ac_ints([1, 2]), Null, rel([Null]), rel([])]), "every row converted")
+
+@test
+an_array_of_text_retypes_to_an_array_of_an_enum()
+    val (code, got, s) = ac_converts(nullable(ArrayOf(nullable(Text), 0)), nullable(ArrayOf(nullable(ac_mood()), 0)),
+        [ac_texts(["ok", "sad"]), Null, rel([Null, Value.Text("happy")]), rel([])])
+    assert_eq(code, "succeeded")
+    assert(ac_col(s).ty == nullable(ArrayOf(nullable(ac_mood()), 0)), "the column's new type")
+    assert(got == ac_vals([ac_tags([1, 0]), Null, rel([Null, variant(2, rec([]))]), rel([])]), "each element is its tag's variant")
+
+@test
+a_nested_array_of_text_retypes_to_a_nested_array_of_an_enum()
+    val (code, got, _) = ac_converts(ArrayOf(ArrayOf(Text, 0), 0), ArrayOf(ArrayOf(ac_mood(), 0), 0), [rel([ac_texts(["happy"]), rel([])])])
+    assert_eq(code, "succeeded")
+    assert(got == ac_vals([rel([ac_tags([2]), rel([])])]), "the inner elements convert")
+
+@test
+an_array_retype_failing_on_a_middle_row_keeps_every_value()
+    val values = [ac_texts(["ok"]), ac_texts(["sad", "bogus"]), ac_texts(["happy"])]
+    val from = ArrayOf(Text, 0)
+    val (code, got, s) = ac_converts(from, ArrayOf(ac_mood(), 0), values)
+    assert_eq(code, "R0006")
+    assert(ac_col(s).state == ColumnReady && ac_col(s).ty == from, "ready in its old type")
+    assert(got == ac_vals(values), "every row reads as it was")
+
+@test
+a_nested_array_retype_failing_deep_inside_keeps_every_value()
+    val values = [rel([ac_texts(["ok"]), ac_texts(["sad", "nope"])])]
+    val from = ArrayOf(ArrayOf(Text, 0), 0)
+    val (code, got, s) = ac_converts(from, ArrayOf(ArrayOf(ac_mood(), 0), 0), values)
+    assert_eq(code, "R0006")
+    assert(ac_col(s).ty == from && got == ac_vals(values), "the column and its rows are unchanged")
+
+@test
+an_array_too_long_for_the_new_bound_fails_with_r0012()
+    val (code, got, _) = ac_converts(ArrayOf(Text, 0), ArrayOf(ac_mood(), 2), [ac_texts(["ok", "sad", "happy"])])
+    assert_eq(code, "R0012")
+    assert(got == ac_vals([ac_texts(["ok", "sad", "happy"])]), "the row is kept")
+
+@test
+the_bound_is_checked_before_the_elements_in_a_retype()
+    // Too long and holding a tag that is not the enum's: the bound is checked first.
+    val (code, _, _) = ac_converts(ArrayOf(Text, 0), ArrayOf(ac_mood(), 2), [ac_texts(["bogus", "ok", "sad"])])
+    assert_eq(code, "R0012")
+    // Within the bound, the element's own error.
+    val (one, _, _) = ac_converts(ArrayOf(Text, 0), ArrayOf(ac_mood(), 2), [ac_texts(["bogus"])])
+    assert_eq(one, "R0006")
+
+@test
+the_bound_is_checked_before_the_elements_in_a_cast()
+    val to = ArrayOf(ac_mood_union(), 2)
+    assert_eq(st_code(cast_value(ac_texts(["bogus", "ok", "sad"]), ArrayOf(Text, 0), to)), "R0012")
+    assert_eq(st_code(cast_value(ac_texts(["bogus"]), ArrayOf(Text, 0), to)), "R0006")
+    assert_eq(st_code(cast_value(Value.Text("{bogus,ok,sad}"), Text, to)), "R0012")
+    assert_eq(st_code(cast_value(Value.Text("{bogus}"), Text, to)), "R0006")
+
+@test
+the_text_form_checks_the_bound_before_the_elements_at_every_level()
+    val mood = ac_mood_union()
+    // The outer bound before an inner element, and before an inner bound.
+    assert_eq(st_code(from_text(ArrayOf(ArrayOf(mood, 0), 1), "{{bogus},{ok}}")), "R0012")
+    assert_eq(st_code(from_text(ArrayOf(ArrayOf(mood, 1), 1), "{{ok,sad},{ok}}")), "R0012")
+    // Within the outer bound, an inner array's own bound before its elements.
+    assert_eq(st_code(from_text(ArrayOf(ArrayOf(mood, 1), 2), "{{bogus,ok},{ok}}")), "R0012")
+    assert_eq(st_code(from_text(ArrayOf(ArrayOf(mood, 2), 2), "{{bogus,ok},{ok}}")), "R0006")
+    // A null where the element is not nullable is the element's fault, after the bound.
+    assert_eq(st_code(from_text(ArrayOf(Int32, 1), "{NULL,1}")), "R0012")
+    assert_eq(st_code(from_text(ArrayOf(Int32, 2), "{NULL,1}")), "R0006")
+    // Text that does not spell an array is R0006 whatever the bound, past a bad element too.
+    assert_eq(st_code(from_text(ArrayOf(mood, 1), "{bogus,ok")), "R0006")
+    assert_eq(st_code(from_text(ArrayOf(mood, 1), "{bogus,ok,}")), "R0006")
+    // A text within its bound and every element good reads as before.
+    assert(from_text(ArrayOf(ArrayOf(mood, 2), 2), "{{ok,sad},{}}").unwrap() == rel([ac_tags([1, 0]), rel([])]), "the nested value")
+
+@test
+an_array_of_varchar_narrowed_is_guarded_by_store_assignment()
+    // A narrowed element is refused, not cut (`ddl.md` §8.5 rule 6, elementwise).
+    val s = ac_store(ArrayOf(Varchar(5), 0))
+    ac_puts(s, ac_vals([ac_texts(["abc"]), ac_texts(["ab", "abcde"])]))
+    val txid = ac_retype(s, ArrayOf(Varchar(3), 0))
+    assert_eq(ac_job(s, txid), "R0009")
+    assert(ac_col(s).ty == ArrayOf(Varchar(5), 0), "the column keeps its old type")
+    assert(ac_scan_a(s) == ac_vals([ac_texts(["abc"]), ac_texts(["ab", "abcde"])]), "no value is cut")
+
+@test
+an_array_of_varchar_narrowed_converts_values_that_fit()
+    val s = ac_store(ArrayOf(Varchar(5), 0))
+    ac_puts(s, ac_vals([ac_texts(["abc"]), rel([]), ac_texts(["ab  "])]))
+    val txid = ac_retype(s, ArrayOf(Varchar(3), 0))
+    assert_eq(ac_job(s, txid), "succeeded")
+    assert(ac_scan_a(s) == ac_vals([ac_texts(["abc"]), rel([]), ac_texts(["ab "])]), "trailing spaces past the length are dropped")
+
+@test
+an_array_of_records_narrowing_a_field_is_guarded_by_store_assignment()
+    val from = ArrayOf(record([Field("s", Text), Field("n", Int32)]), 0)
+    val s = ac_store(from)
+    ac_puts(s, ac_vals([rel([rec([Value.Text("ab"), Int(1)]), rec([Value.Text("abcd"), Int(2)])])]))
+    val txid = ac_retype(s, ArrayOf(record([Field("s", Varchar(3)), Field("n", Int64)]), 0))
+    assert_eq(ac_job(s, txid), "R0009")
+    assert(ac_col(s).ty == from, "the column keeps its old type")
+
+@test
+an_array_of_records_narrowing_a_field_and_casting_another_is_guarded()
+    // `text` to an enum is no store assignment, so the conversion is the cast; the narrowed field
+    // must still be refused, not cut.
+    val from = ArrayOf(record([Field("s", Text), Field("m", Text)]), 0)
+    val s = ac_store(from)
+    ac_puts(s, ac_vals([rel([rec([Value.Text("abcd"), Value.Text("ok")])])]))
+    val txid = ac_retype(s, ArrayOf(record([Field("s", Varchar(3)), Field("m", ac_mood())]), 0))
+    assert_eq(ac_job(s, txid), "R0009")
+    assert(ac_scan_a(s) == ac_vals([rel([rec([Value.Text("abcd"), Value.Text("ok")])])]), "no value is cut")
+
+@test
+an_array_of_records_narrowing_a_field_and_casting_another_converts_values_that_fit()
+    val from = ArrayOf(record([Field("s", Text), Field("m", Text)]), 0)
+    val to = ArrayOf(record([Field("s", Varchar(3)), Field("m", ac_mood())]), 0)
+    val s = ac_store(from)
+    ac_puts(s, ac_vals([rel([rec([Value.Text("abc"), Value.Text("ok")]), rec([Value.Text("a"), Value.Text("sad")])]), rel([])]))
+    val txid = ac_retype(s, to)
+    assert_eq(ac_job(s, txid), "succeeded")
+    assert(ac_col(s).ty == to, "the column's new type")
+    assert(ac_scan_a(s) == ac_vals([rel([rec([Value.Text("abc"), variant(1, rec([]))]), rec([Value.Text("a"), variant(0, rec([]))])]), rel([])]), "each field converted")
+
+@test
+a_bag_of_records_narrowing_a_field_and_casting_another_is_guarded()
+    val from = bag(record([Field("s", Text), Field("m", Text)]))
+    val s = ac_store(from)
+    ac_puts(s, ac_vals([rel([rec([Value.Text("abcd"), Value.Text("ok")])])]))
+    val txid = ac_retype(s, bag(record([Field("s", Varchar(3)), Field("m", ac_mood())])))
+    assert_eq(ac_job(s, txid), "R0009")
+
+@test
+a_record_narrowing_a_field_and_casting_another_is_guarded()
+    val from = record([Field("s", Text), Field("m", Text)])
+    val s = ac_store(from)
+    ac_puts(s, ac_vals([rec([Value.Text("abcd"), Value.Text("ok")])]))
+    val txid = ac_retype(s, record([Field("s", Varchar(3)), Field("m", ac_mood())]))
+    assert_eq(ac_job(s, txid), "R0009")
+
+// -- inserts through the executor ----------------------------------------------------------------
+
+@test
+an_array_of_an_enum_column_takes_an_insert()
+    val ty = nullable(ArrayOf(nullable(ac_mood()), 0))
+    val s = ac_store(ty)
+    assert_eq(ac_insert(s, 1, ty, ac_tags([2, 0, 1])), "ok")
+    assert_eq(ac_insert(s, 2, ty, Null), "ok")
+    assert_eq(ac_insert(s, 3, ty, rel([])), "ok")
+    assert_eq(ac_insert(s, 4, ty, rel([Null, variant(1, rec([]))])), "ok")
+    assert(ac_scan_a(s) == ac_vals([ac_tags([2, 0, 1]), Null, rel([]), rel([Null, variant(1, rec([]))])]), "every array reads as inserted")
+
+@test
+an_array_of_text_inserted_into_an_array_of_an_enum_converts_or_refuses()
+    val s = ac_store(ArrayOf(ac_mood(), 0))
+    assert_eq(ac_insert(s, 1, ArrayOf(ac_mood(), 0), ac_tags([0])), "ok")
+    assert_eq(ac_insert(s, 2, ArrayOf(Text, 0), ac_texts(["ok"])), "Q3001")
+
+@test
+an_array_of_a_domain_refuses_an_element_its_check_fails()
+    val ty = nullable(ArrayOf(nullable(ac_pos()), 0))
+    val s = ac_store(ty)
+    assert_eq(ac_insert(s, 1, ty, ac_ints([1, 2])), "ok")
+    assert_eq(ac_insert(s, 2, ty, ac_ints([1, -1, 3])), "T3002")
+    assert_eq(ac_insert(s, 3, ty, ac_ints([0])), "T3002")
+    assert_eq(ac_insert(s, 4, ty, rel([])), "ok")
+    assert_eq(ac_insert(s, 5, ty, Null), "ok")
+    assert_eq(ac_insert(s, 6, ty, rel([Null, Int(5)])), "ok")
+    assert(ac_scan_a(s) == ac_vals([ac_ints([1, 2]), rel([]), Null, rel([Null, Int(5)])]), "only the passing arrays are stored")
+
+@test
+a_nested_array_of_a_domain_refuses_an_inner_element()
+    val ty = ArrayOf(ArrayOf(ac_pos(), 0), 0)
+    val s = ac_store(ty)
+    assert_eq(ac_insert(s, 1, ty, rel([ac_ints([1]), rel([])])), "ok")
+    assert_eq(ac_insert(s, 2, ty, rel([ac_ints([1]), ac_ints([2, -2])])), "T3002")
+
+@test
+an_array_of_records_with_a_domain_field_refuses_a_failing_field()
+    val ty = ArrayOf(record([Field("p", ac_pos())]), 0)
+    val s = ac_store(ty)
+    assert_eq(ac_insert(s, 1, ty, rel([rec([Int(3)])])), "ok")
+    assert_eq(ac_insert(s, 2, ty, rel([rec([Int(3)]), rec([Int(-3)])])), "T3002")
+
+@test
+an_array_of_records_with_a_distinct_field_takes_an_insert()
+    val ty = ArrayOf(record([Field("q", ac_qty()), Field("m", nullable(ac_mood()))]), 0)
+    val s = ac_store(ty)
+    val v = rel([rec([Int(7), variant(2, rec([]))]), rec([Int(-1), Null])])
+    assert_eq(ac_insert(s, 1, ty, v), "ok")
+    assert_eq(ac_insert(s, 2, ty, rel([])), "ok")
+    assert(ac_scan_a(s) == ac_vals([v, rel([])]), "the records read as inserted")
+
+// -- property: a random array of an enum or a distinct type survives a lossless retype ---------------
+
+private ac_rng(seed: u64) -> Rng = rng(0xac0c_0000 + seed, 11)
+
+/** A random `array<mood?, 8>?`: null one time in eight, else up to 8 elements, a fifth of them null. */
+private ac_random_moods(r: *Rng) -> Value
+    if r.below(8) == 0 then return Null
+    val n = r.below(9)
+    val out = buf[Value]()
+
+    for _ in 0..<n
+        out.push(if r.below(5) == 0 then Null else variant(usize(r.below(3)), rec([])))
+
+    Relation(out)
+
+/** A random `array<qty?, 8>?`, its elements spanning the `int64` range's edges. */
+private ac_random_qtys(r: *Rng) -> Value
+    if r.below(8) == 0 then return Null
+    val n = r.below(9)
+    val edges: []const i128 = [0, 1, -1, 9223372036854775807, -9223372036854775808, 42]
+    val out = buf[Value]()
+
+    for _ in 0..<n
+        out.push(if r.below(5) == 0 then Null else Int(edges[usize(r.below(u64(edges.len)))]))
+
+    Relation(out)
+
+@test
+random_arrays_of_an_enum_read_back_identical_after_a_lossless_retype()
+    for seed in 0..<4
+        var r = ac_rng(u64(seed))
+        val values = buf[Value]()
+        for _ in 0..<30
+            values.push(ac_random_moods(&r))
+
+        val s = ac_store(nullable(ArrayOf(nullable(ac_mood()), 8)))
+        ac_puts(s, values)
+        assert(ac_scan_a(s) == values, s"seed $seed: the arrays read as written")
+        ac_retype(s, nullable(ArrayOf(nullable(ac_mood()), 0)))
+        assert(ac_scan_a(s) == values, s"seed $seed: the arrays read back identical")
+
+@test
+random_arrays_of_a_distinct_type_read_back_identical_after_a_lossless_retype()
+    for seed in 0..<4
+        var r = ac_rng(100 + u64(seed))
+        val values = buf[Value]()
+        for _ in 0..<30
+            values.push(ac_random_qtys(&r))
+
+        val s = ac_store(nullable(ArrayOf(nullable(ac_qty()), 8)))
+        ac_puts(s, values)
+        ac_retype(s, nullable(ArrayOf(nullable(ac_qty()), 0)))
+        assert(ac_scan_a(s) == values, s"seed $seed: the arrays read back identical")
