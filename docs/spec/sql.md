@@ -512,7 +512,8 @@ columns (§5.6).
    every source in `FROM` order (`USING` columns first, §5.1); they need the columns (`Q8010`) unless rule 6 of
    §5.1 applies.
 2. An item's name is its alias; else, for a column reference the column's name, for a function call the function's
-   name as written, for a cast the name its operand would have if that is a column, call or cast; and otherwise
+   name as written, for a cast the name its operand would have if that is a column, call or cast, for an array
+   constructor `array`, for a row constructor `row`, for a field `(x).f` the field's name `f`; and otherwise
    `column<n>`, `n` the item's 1-based position.
 3. A derived name (not an alias) that an alias or an earlier item already has is suffixed `_1`, `_2`, … (the first
    free one): `SELECT a.id, b.id` outputs `id` and `id_1`. Two equal aliases are left for validation (`Q2005`).
@@ -568,19 +569,19 @@ From lowest to highest; all binary operators are left-associative except the com
 | 1 | `OR` | `or` |
 | 2 | `AND` | `and` |
 | 3 | `NOT` | `not` |
-| 4 | `IS [NOT] NULL` | `is_null`, `is_not_null` |
+| 4 | `IS [NOT] NULL`, `IS [NOT] DISTINCT FROM` | `is_null`, `is_not_null` (rule 11); `not(same)`, `same` |
 | 5 | `= <> < <= > >=` | `eq ne lt le gt ge` |
 | 6 | `[NOT] BETWEEN a AND b`, `[NOT] IN (…)`, `[NOT] LIKE p [ESCAPE e]` | see below |
 | 7 | `\|\|`, `@>`, `<@`, `&&` | `concat`, `contains_all`, `contained_by`, `overlaps` |
 | 8 | `+ -` | `add sub` |
 | 9 | `* / %` | `mul div mod` |
 | 10 | unary `-`, `+` | `neg` (a negated number is a constant, §2.6) ; `+` is nothing |
-| 11 | `::`, `a[i]`, `a[i:j]` | `Cast`, `element`, `slice` (rule 9) |
+| 11 | `::`, `a[i]`, `a[i:j]`, `(x).f` | `Cast`, `element`, `slice` (rule 9), `Field` (rule 10) |
 
 1. `x BETWEEN a AND b` is `and(ge(x, a), le(x, b))`; `NOT BETWEEN` is `not` of that.
 2. `x IN (a, b, …)` is `or(or(eq(x, a), eq(x, b)), …)` (one item: `eq(x, a)`), which has SQL's three-valued
    result; `NOT IN` is `not` of that. `x IN (query)` and `(x, y) IN (query)` are `In([x…], rel)` ([QT] §7.11);
-   `NOT IN` is `not(In(…))`. A row constructor `(x, y)` anywhere else is `Q8005`.
+   `NOT IN` is `not(In(…))`. A row constructor `(x, y)` anywhere else is a row (rule 10).
 3. `x LIKE p` is `like(x, p, '')`; with `ESCAPE e` it is `like(x, p, e)`. **There is no default escape
    character**, as in standard SQL (PostgreSQL's default is `\`).
 4. `CAST(x AS T)` and `x::T` are `Cast(x, T?, strict)`: the target is nullable, because a nullable value casts
@@ -629,6 +630,19 @@ From lowest to highest; all binary operators are left-associative except the com
 9. **Subscripts.** `a[i]` is `element(a, i)` ([QT] §2.13 rule 6: 1-based, `R0011` outside the bounds, not
    PostgreSQL's null, which `try_element(a, i)` gives); `a[i:j]` is `slice(a, i, j)`, clamped, `i` left out being
    `1::int64` and `j` left out `2147483647::int64`. Subscripts follow a primary, any number of them, as `::` does.
+10. **Rows** ([QT] §2.15). `ROW(e, …)`, with any number of items, and `(e₁, e₂, …)`, with two or more, are
+    `Record`s with fields `f1`, `f2`, …; `(e)` is `e` parenthesised, so a row of one item is written `ROW(e)`. Where
+    a record type is the context — the other operand of a comparison or of `IS [NOT] DISTINCT FROM`, a cast to
+    `row(…)` or a catalog record type, an assignment's target — a row of as many items takes that type's field
+    names, and each item is typed as its field is (§5.9); two row constructors of one length compare field by field,
+    each pair typed as two operands are. Rows of different lengths are refused by validation. `(x).f` is
+    `Field(x, f)`, and `(x).f.g` reads on; `t.c` stays a column reference, as in PostgreSQL, and `(x).*` is `Q8005`.
+11. **`IS [NOT] NULL` on a row** is ISO's: `ROW(a, b) IS NULL` is `and(is_null(a), is_null(b))`, and a value `x` of
+    a known record type `{f, g}` is `and(is_null(Field(x, f)), is_null(Field(x, g)))`, a field of a null record
+    being null; `IS NOT NULL` is the same with `is_not_null`. So a row of nulls is null, and a row with some nulls
+    is neither null nor not null. A row of no fields is `true` for both; an operand whose type the front end does
+    not know is `is_null(x)`. `x IS DISTINCT FROM y` is `not(same(x, y))` and `IS NOT DISTINCT FROM` `same(x, y)`
+    ([QT] §3.1), so a null row is distinct from a row of nulls.
 
 ### 5.9 Constants take their type from context
 
@@ -749,10 +763,10 @@ where none may be), `Q5002` (a statement `EXPLAIN` may not describe, §3.7), `Q6
 Each of these is refused with `Q8005` (or `Q8006` for a type), so a script that uses one fails before it runs:
 
 - window functions (`OVER`, `WINDOW`), `WITHIN GROUP`, grouping sets (`ROLLUP`, `CUBE`, `GROUPING SETS`);
-- nested-relation syntax: records, unions, relation-valued columns, `collect`, `Nest`, `ROW(…)`;
+- nested-relation syntax: unions, relation-valued columns, `collect`, `Nest`;
 - `WITH RECURSIVE`, `MATERIALIZED`, `LATERAL`, `NATURAL JOIN`, aliases on a parenthesised join, column aliases on a
   table, `ONLY`, table functions other than `UNNEST`, `TABLE t`;
-- `SELECT DISTINCT ON`, `SELECT INTO`, `IS [NOT] DISTINCT FROM`, `IS TRUE` and
+- `SELECT DISTINCT ON`, `SELECT INTO`, `IS TRUE` and
   kin, `ILIKE`, `SIMILAR TO`, `BETWEEN SYMMETRIC`, `ORDER BY … USING`, `NULLIF`, the special syntax of
   `POSITION`, `SUBSTRING` and `TRIM`;
 - `DEFAULT` as a `VALUES` or `SET` value, row assignments in `SET`, data-modifying CTEs, `RETURNING` with `old`;
@@ -767,4 +781,4 @@ to the tree to add.
 
 The types of §4.1, the constants of §2.5 and the ISO forms of §5.10 are specified, and arrive item by item as
 `docs/design/sql-types-plan.md` orders them; a type name whose item has not landed is `Q8006`, and an array or row
-constructor, `ROW(…)` or one of those ISO forms is `Q8005`, as this list says, until then.
+constructor or one of those ISO forms is `Q8005`, as this list says, until then.

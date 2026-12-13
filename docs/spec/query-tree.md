@@ -579,9 +579,19 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    key-encodable may be a key component (DISK §4.6).
 3. **Text form.** PostgreSQL's composite form: `(`, the fields' text forms separated by `,`, `)`; a null field is
    empty; a field is double-quoted, with `"` doubled and `\` before `\`, when it is the empty string or contains
-   `(`, `)`, `,`, `"`, `\` or white space.
-4. **Operators.** `Field` (SQL `x.f` and `(x).f`), `Record`, comparisons, and SQL's `IS [NOT] DISTINCT FROM`
-   (`not(same(…))`, `same`).
+   `(`, `)`, `,`, `"`, `\` or white space. An enum field is its tag; a nested record or an array field is its own
+   form, quoted by this rule. Parsing skips white space outside quotes, before and after each field and around
+   the parentheses; inside quotes `""` and `\` before any character stand for that character. An unquoted
+   field runs to `,` or `)`, less its trailing white space, and may not hold `(`, `"` or `\`; an empty field is
+   null. A record of no fields is `()`, and `()` is one null field where the type has one. Fewer or more fields
+   than the type's, a null in a field that is not nullable, and anything after `)` are `R0006`. *PostgreSQL keeps
+   unquoted white space as part of a field and reads `\` and quotes anywhere in one; TernDB reads each field
+   whole, quoted or not, so a text has one reading.* A record whose fields all have a text form has one; a
+   record holding a union other than an enum, or a relation, has none (`Q3012`).
+4. **Operators.** `Field` (SQL `(x).f`; `Field` of a null record is null), `Record`, comparisons, and SQL's
+   `IS [NOT] DISTINCT FROM` (`not(same(…))`, `same`). `is_null` and `is_not_null` test the value itself, so a
+   record of null fields is not null in the tree; SQL's `IS [NOT] NULL` on a row is ISO's fieldwise test, which
+   the front end writes out (`sql.md` §5.8 rule 11).
 5. *Required by:* ISO/IEC 9075-2:2023 §6.1 `<row type>` (feature T051); PostgreSQL 17 §8.16.
 
 ### 2.16 JSON
@@ -945,7 +955,7 @@ MUST raise `R0006` (or yield null under `try`) on anything else, including surro
 | `timetz` | the `time` form, then `±HH:MM`, and `:SS` when the offset has seconds | `Z` |
 | `interval_ym`, `interval_dt` | §2.12 rule 4 | — |
 | arrays | §2.13 rule 4 | white space around elements and braces; `NULL` in any case; any element double-quoted, with `\` before any character in it standing for that character |
-| records | §2.15 rule 3 | white space outside quotes |
+| records | §2.15 rule 3 | white space outside quotes; `\` in a quoted field before any character |
 | enums | the tag | — |
 | `jsonb` | §2.16 rule 2 | any RFC 8259 JSON text |
 | `xml` | the value | any well-formed content (§2.17) |
