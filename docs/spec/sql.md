@@ -123,6 +123,9 @@ PostgreSQL's: an unqualified interval is written `P1D`, not `1 day`. It is
    a query of more than one column is `Q5009`. A string where an array type is the context (§5.9 rule 1), or cast
    to one, is the array's text form ([QT] §2.13 rule 4), read as `Cast(text, T, strict)`, since the tree has no
    array literal; a text that is not one is `Q8004`. `MULTISET[e, …]` is a `bag` built from `Values`. `ROW(e, …)` is a `Record` with fields `f1`, `f2`, ….
+   A string where a row type is the context, or cast to one, is likewise the record's text form ([QT] §2.15 rule 3)
+   read as `Cast(text, T, strict)`, and a constant text that is not one is `Q8004` at translation; a cast of a
+   text that is not a constant is checked when it runs, `R0006`.
 
 ### 2.6 Numbers
 
