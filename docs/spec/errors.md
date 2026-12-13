@@ -90,7 +90,7 @@ during the handshake.
 | `Q5005` | `duplicate_assignment` | Column assigned or listed twice. |
 | `Q5006` | `correlated_join` | `Join` right input references the left input; use `Apply`. |
 | `Q5008` | `invalid_window_frame` | Invalid window frame. |
-| `Q5009` | `arity_violation` | Arity or required-field violation (empty items, missing `mark`, row width, `Scalar` width). |
+| `Q5009` | `arity_violation` | Arity or required-field violation (empty items, missing `mark`, row width, `Scalar` width, `array_from` width). |
 | `Q6001` | `ddl_parameters` | A DDL envelope declares parameters, or binds other than one empty tuple (`ddl.md` §3.1). |
 | `Q6002` | `object_exists` | The name is already used in its namespace, or by another role or namespace. |
 | `Q6003` | `unknown_object` | Unknown namespace, index, constraint, sequence, view, role or job. |
@@ -145,7 +145,7 @@ Raised during evaluation. None is retryable or fatal.
 | `R0003` | `more_than_one_row` | More than one row for a scalar subquery or `single` join. |
 | `R0004` | `null_asserted` | `assert_not_null` on null. |
 | `R0005` | `recursion_limit` | Recursion bound exceeded. |
-| `R0006` | `invalid_value` | A value does not convert (cast failure), or is out of a node's domain (negative limit, a null or negative window frame offset, a negative `lag`/`lead` offset, a negative `substring` length, an `overlay` start below 1, a `split_part` field 0, a `trim` side other than `both`, `leading` or `trailing`, a `chr` code that is no Unicode scalar value, an unknown regular-expression flag, a `similar_to` escape of more than one character or ending its pattern), or names no time zone (`at_zone`, `from_zone`, `query-tree.md` §7.6). |
+| `R0006` | `invalid_value` | A value does not convert (cast failure), or is out of a node's domain (negative limit, a null or negative window frame offset, a negative `lag`/`lead` offset, a negative `substring` length, an `overlay` start below 1, a `split_part` field 0, a `trim` side other than `both`, `leading` or `trailing`, a `chr` code that is no Unicode scalar value, a `get_byte`/`set_byte`/`get_bit`/`set_bit` index outside the binary string or a `set_bit` bit other than 0 or 1, an unknown `encode`/`decode` format or malformed `decode` input (`query-tree.md` §2.9 rule 5), an unknown regular-expression flag, a `similar_to` escape of more than one character or ending its pattern), or names no time zone (`at_zone`, `from_zone`, `query-tree.md` §7.6). |
 | `R0007` | `row_affected_twice` | A target row affected twice by one statement. |
 | `R0008` | `sequence_exhausted` | `next_value` or an identity column would pass a non-cycling sequence's bound, or draws from one already exhausted (`ddl.md` §2.7 rules 4 and 6). |
 | `R0009` | `string_data_right_truncation` | A value stored into a `varchar(n)`, `char(n)`, `varbinary(n)`, `binary(n)` or `varbit(n)` is longer than `n` beyond trailing spaces (or X'00') (`query-tree.md` §2.8 rule 2, §2.9, §2.18). SQLSTATE 22001. |
