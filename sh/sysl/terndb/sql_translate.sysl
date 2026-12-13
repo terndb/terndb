@@ -161,6 +161,26 @@ sql_statement(text: string, schema: string = SqlDefaultSchema, tables: &SqlTable
     if all.len() != 1 then return Err(sql_located(text, SqlError("Q8001", s"expected one statement, found ${all.len()}", 0, 0, 0)))
     Ok(all[0].action)
 
+/** The one statement of `text`, as a request that carries SQL text takes it (`wire-protocol.md` §4.7
+ * rule 2): text with no statement (empty, blank, only comments or `;`) is `Q8015`, and text with more
+ * than one is `Q8016`, at the second's start; both are found before any statement is translated.
+ */
+sql_one_statement(text: string, schema: string, tables: &SqlTables) -> Result[SqlStatement, SqlError]
+    val parsed = sql_parse(text, schema) match
+        Ok(p) -> p
+        Err(e) -> return Err(sql_located(text, e))
+
+    if parsed.len() == 0 then return Err(sql_located(text, SqlError("Q8015", "the text holds no statement", 0, 0, 0)))
+    if parsed.len() > 1 then
+        return Err(sql_located(text, SqlError("Q8016", s"the text holds ${parsed.len()} statements; a request carries one",
+            parsed[1].start, 0, 0)))
+
+    var tr = sql_translator(schema, tables)
+    val p = parsed[0]
+    tr.translate(p.stmt, p.types) match
+        Ok(a) -> Ok(SqlStatement(p.start, p.end, a))
+        Err(e) -> Err(sql_located(text, e))
+
 // -- the translator's state ------------------------------------------------------------------------
 
 /** A column of a source, its type known or not: its SQL name, and the tree column it reads, the
@@ -619,6 +639,23 @@ private sql_datetime_arg(f: string, i: usize) -> Option[Type] = f match
     "make_date" -> Some(Int32)
     "make_time" -> Some(if i < 2 then Int32 else Float64)
     "make_timestamp" | "make_timestamptz" -> Some(if i < 5 then Int32 elif i == 5 then Float64 else Text)
+    else None
+
+/** The type a constant `e` takes as argument `i` of `jsonb` function `f` (`query-tree.md` §2.16 rule
+ * 5): the targets and values `jsonb`, the paths `text[]` and the flags `bool`. A bare `NULL` among
+ * `jsonb_build_object`'s or `jsonb_build_array`'s arguments is a `text` null, which PostgreSQL writes
+ * as JSON `null` (and refuses as a key).
+ */
+private sql_jsonb_arg(f: string, i: usize, e: SqlExpr) -> Option[Type] = f match
+    "jsonb_typeof" | "jsonb_array_length" | "jsonb_strip_nulls" | "jsonb_pretty" -> if i == 0 then Some(Jsonb) else None
+    "jsonb_set" | "jsonb_insert" -> i match
+        0 | 2 -> Some(Jsonb)
+        1 -> Some(ArrayOf(nullable(Text), 0))
+        3 -> Some(Bool)
+        _ -> None
+    "jsonb_build_object" | "jsonb_build_array" -> e match
+            SqNull(_) -> Some(Text)
+            _ -> None
     else None
 
 private sql_number(text: string, negative: bool, at: u64) -> Result[Expr, SqlError]
@@ -1248,6 +1285,31 @@ struct SqlTr
     /** `e` where a constant takes type `ty`, if given (`sql.md` §5.9). In an assignment (`strict`) a
      * constant that is not a value of `ty` is `Q8004`; elsewhere it keeps its own type.
      */
+    /** `l op r` for a `jsonb` operator: the left a `jsonb` value, the right a key, an index, a path (a
+     * text array) or another `jsonb` value as `op` takes (`sql.md` §5.8 rule 10).
+     */
+    jsonb_operator(*self, op: string, l: SqlExpr, r: SqlExpr) -> Result[Expr, SqlError]
+        val a = self.typed(l, Some(Jsonb), false)?
+        val path = op == "#>" || op == "#>>" || op == "#-" || op == "?|" || op == "?&"
+        val ty: Option[Type] = if path then Some(ArrayOf(nullable(Text), 0)) elif op == "@>" || op == "<@" || op == "||" then Some(Jsonb) else r match
+            SqString(_, _) -> Some(Text)
+            _ -> None
+        val b = self.typed(r, ty, false)?
+        val f = op match
+            "->" -> "jsonb_field"
+            "->>" -> "jsonb_field_text"
+            "#>" -> "jsonb_extract_path"
+            "#>>" -> "jsonb_extract_path_text"
+            "#-" -> "jsonb_delete_path"
+            "?" -> "jsonb_exists"
+            "?|" -> "jsonb_exists_any"
+            "?&" -> "jsonb_exists_all"
+            "@>" -> "jsonb_contains"
+            "<@" -> "jsonb_contained"
+            "||" -> "jsonb_concat"
+            else "jsonb_delete"
+        Ok(sql_call2(f, a, b))
+
     typed(*self, e: SqlExpr, ty: Option[Type], strict: bool) -> Result[Expr, SqlError]
         // `x COLLATE c` is `x`, typed as `x` would be: the collation goes to the site that uses it.
         e match
@@ -1405,6 +1467,11 @@ struct SqlTr
             SqNot(x, _) -> Ok(sql_call1("not", self.cond(*x)?))
             SqBinary(op, l, r, at) ->
                 if op == "and" || op == "or" then return Ok(sql_call2(op, self.cond(*l)?, self.cond(*r)?))
+                // The `jsonb` operators, and `||`, `@>`, `<@` and `-` beside a `jsonb` value (`sql.md`
+                // §5.8 rule 10): each is its function of `query-tree.md` §2.16 rule 5.
+                val jl = self.peek_type(*l).map(t -> t.base() == Jsonb).unwrap_or(false)
+                if sql_jsonb_only_operator(op) || (jl && (op == "||" || op == "@>" || op == "<@" || op == "-"))
+                    return self.jsonb_operator(op, *l, *r)
                 // A shift's count is an `int32` whatever its value's type, so `<<` and `>>` type a
                 // constant beside an operand only for the network reading (§5.8 rule 10).
                 val lp = self.peek_type(*l)
@@ -1760,10 +1827,12 @@ struct SqlTr
         for i in 0..<args.len()
             val want = sql_datetime_arg(f, i) match
                 Some(w) -> Some(w)
-                None ->
-                    if ctor_sub.is_some() && i < 2 then ctor_sub
-                    elif (ctor_sub.is_some() || f == "range") && i == 2 then Some(Text)
-                    else t
+                None -> sql_jsonb_arg(f, i, args[i]) match
+                    Some(w) -> Some(w)
+                    None ->
+                        if ctor_sub.is_some() && i < 2 then ctor_sub
+                        elif (ctor_sub.is_some() || f == "range") && i == 2 then Some(Text)
+                        else t
             xs.push(self.typed(args[i], want, false)?)
         // `position` searches by its arguments' collation ([QT] §2.21 rule 2).
         if f == "position" && xs.len() == 2 then return Ok(sql_collated(f, xs, self.site(args, "position", at)?))
@@ -3127,6 +3196,11 @@ private sql_operator_function(op: string) -> string = op match
     "@>" -> "contains_all"
     "<@" -> "contained_by"
     else op
+
+/** Whether `op` is one of the operators only `jsonb` has (`sql.md` §5.8 rule 10). */
+private sql_jsonb_only_operator(op: string) -> bool = op match
+    "->" | "->>" | "#>" | "#>>" | "#-" | "?" | "?|" | "?&" -> true
+    else false
 
 /** Whether `op` is a binary operator whose function depends on its operands' types (`sql.md` §5.8 rule 10). */
 private sql_is_typed_operator(op: string) -> bool = op match

@@ -627,7 +627,8 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
 3. **Comparison.** `json` as before (`eq`, no ordering). `jsonb` is orderable, by PostgreSQL 17 §8.14.4's
    order: object > array > boolean > number > string > null; objects by pair count, then key and value pairs in
    stored order; arrays by element count, then elements; strings by octets (PostgreSQL uses the database
-   collation); numbers numerically, so `1.0` and `1` are `same`.
+   collation; Q151); numbers numerically, so `1.0` and `1` are `same`. An empty top-level array sorts by its kind,
+   above `null` (PostgreSQL puts it below; Q150).
 4. **Casts.** `json ↔ jsonb` (to `json` by RFC 8785, `R0006` for a number outside binary64), `text ↔ jsonb`, and
    `jsonb` to `bool`, the numeric types and `text` when it is a scalar of that kind (else `R0006`).
 5. **Operators.** For both: ISO's SQL/JSON functions `is_json(text, kind, unique)` (SQL `IS JSON [VALUE | ARRAY |
@@ -638,7 +639,33 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    `jsonb_insert`, `jsonb_typeof`, `jsonb_array_length`, `jsonb_each`, `jsonb_object_keys`,
    `jsonb_array_elements`, `jsonb_build_object`, `jsonb_build_array`, `jsonb_agg`, `jsonb_object_agg`, `to_jsonb`,
    `jsonb_strip_nulls`, `jsonb_pretty` and `jsonb_path_query`/`_exists`/`_match` (PostgreSQL 17 §9.16).
-6. **Encoding.** `jsonb`: a binary form in rows (DISK §4.4), its text form in parameters and results.
+   1. **The tree's functions.** The operators are functions of two arguments, the left a `jsonb` value:
+      `jsonb_field(j, k)` (`->`, `k` a key of a character string type or an index of an integer type),
+      `jsonb_field_text(j, k)` (`->>`), `jsonb_extract_path(j, p)` (`#>`, `p` a `text[]`),
+      `jsonb_extract_path_text(j, p)` (`#>>`), `jsonb_contains(j, b)` (`@>`, `b` a `jsonb`), `jsonb_contained(j,
+      b)` (`<@`), `jsonb_exists(j, k)` (`?`), `jsonb_exists_any(j, ks)` (`?|`, `ks` a `text[]`),
+      `jsonb_exists_all(j, ks)` (`?&`), `jsonb_concat(j, b)` (`||`), `jsonb_delete(j, k)` (`-`, `k` a key, an
+      index or a `text[]` of keys) and `jsonb_delete_path(j, p)` (`#-`). The functions are `jsonb_set(j, p, v[,
+      create_missing bool])`, `jsonb_insert(j, p, v[, insert_after bool])`, `jsonb_typeof(j)`,
+      `jsonb_array_length(j)` (`int32`), `jsonb_strip_nulls(j)`, `jsonb_pretty(j)` (`text`, four-space indents),
+      `jsonb_build_object(k₁, v₁, …)` (an even count of arguments of any type with a JSON form),
+      `jsonb_build_array(v…)` and `to_jsonb(v)`. Any other argument types are `Q3002`.
+   2. **Results.** `->`, `->>`, `#>` and `#>>` are nullable whatever their arguments: a missing key or element, an
+      index on an object, a key on an array or a path through a scalar is SQL null; every other function is
+      null exactly when an argument is, except `jsonb_build_object` and `jsonb_build_array`, which write SQL null
+      as JSON `null`. A negative index counts from the end; a path step reads as an index the way PostgreSQL's
+      `strtoint` does (spaces before, a sign). A path is a `text[]`, and a null step makes `#>` null and `#-`
+      `R0006`.
+   3. **Values.** `to_jsonb` gives a number for the integer, decimal, `numeric` and finite float types (display
+      scale kept), a boolean for `bool`, a string in the type's own text form otherwise (Q152), an array for an
+      array and an object for a record. A float's NaN and infinities are the strings `"NaN"`, `"Infinity"` and
+      `"-Infinity"`.
+   4. **Refusals** at run time are `R0006` with PostgreSQL 17's message (Q154).
+   5. Not yet in the tree: `jsonb_each`, `jsonb_object_keys`, `jsonb_array_elements`, `jsonb_agg`,
+      `jsonb_object_agg`, subscripts, `@?`, `@@` and the `jsonb_path_*` functions.
+6. **Encoding.** `jsonb`: a binary form in rows (DISK §4.4: a kind tag, then a number's `numeric` encoding, a
+   string's octets, or a container's count, little-endian `u32` end offsets counted from its first element, and
+   the elements; an object's members in stored key order), its text form in parameters and results.
 7. **Nulls and edges.** JSON `null` is a value, not SQL null: `'null'::jsonb` is not null, and `->` of a missing
    key is SQL null.
 8. *Required by:* ISO/IEC 9075-2:2023 §6.1 `<JSON type>` (feature T801) and its SQL/JSON functions; PostgreSQL 17

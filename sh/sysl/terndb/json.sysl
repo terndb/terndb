@@ -3,7 +3,7 @@ module sh.sysl.terndb
 import sysl.buf.{Buf, buf}
 import sysl.fmt.real_digits
 import sysl.slices.sort_by
-import sysl.text.{StrBuilder, char_from_u32, parse_real, str_builder}
+import sysl.text.{StrBuilder, char_from_u32, from_utf8, parse_real, str_builder}
 
 // `json`'s canonical form (`query-tree.md` §3.5): RFC 8785, the JSON Canonicalization Scheme. Whitespace
 // between tokens goes; an object's members are sorted by their names' UTF-16 code units; a string
@@ -323,3 +323,504 @@ private utf16_less(a: string, b: string) -> bool
         val rq = utf16_rank(q.unwrap())
 
         if rp != rq then return rp < rq
+
+// -- jsonb (`query-tree.md` §2.16 rules 2–4, 6) ---------------------------------------------------
+//
+// A `jsonb` value is held as its row encoding (`on-disk-format.md` §4.4) in a `Value.Bytes`, so a row
+// stores the octets a value holds and reads them back after a check. An operator reads the octets
+// into a `Jb` tree, works on the tree and writes the result back. Every `Jb` object keeps the
+// invariant of rule 2: its keys unique and ordered by octet length, then octets.
+
+/** One member of a `jsonb` object. */
+struct JbMember
+    key: string
+    value: Jb
+
+/** A `jsonb` value as a tree. Numbers are finite `numeric` values with their display scale; strings
+ * hold no U+0000; an object's members are in key order with no key twice.
+ */
+enum Jb
+    JNull
+    JBool(b: bool)
+    JNum(n: Numeric)
+    JStr(s: string)
+    JArr(items: Buf[Jb])
+    JObj(members: Buf[JbMember])
+
+/** How deep arrays and objects may nest in one `jsonb` value: one more is `R0006` (rule 2). */
+const MaxJsonbDepth: usize = 256
+
+/** Where a key sorts in an object: by octet length, then by octets (rule 2). */
+private[terndb] jb_key_cmp(a: string, b: string) -> int =
+    if a.len != b.len then (if a.len < b.len then -1 else 1) else octets_cmp(a.bytes, b.bytes)
+
+private octets_cmp(a: []const u8, b: []const u8) -> int
+    val n = if a.len < b.len then a.len else b.len
+
+    for i in 0..<n
+        if a[i] != b[i] then return if a[i] < b[i] then -1 else 1
+
+    if a.len == b.len then 0 elif a.len < b.len then -1 else 1
+
+private struct JbPlaced
+    member: JbMember
+    at: usize
+
+/** An object of `members`, in the order they were written: the last of each key kept, in key order. */
+private[terndb] jb_object(members: []const JbMember) -> Jb
+    var placed = buf[JbPlaced]()
+
+    for i in 0..<members.len
+        placed.push(JbPlaced(members[i], i))
+
+    sort_by(placed.view_mut(), (a, b) ->
+        val c = jb_key_cmp(a.member.key, b.member.key)
+        c < 0 || (c == 0 && a.at < b.at))
+
+    val out = buf[JbMember]()
+
+    for i in 0..<placed.len()
+        if i + 1 < placed.len() && placed[i + 1].member.key == placed[i].member.key then continue
+
+        out.push(placed[i].member)
+
+    JObj(out)
+
+/** `text` read as a `jsonb` value (rule 2): RFC 8259 JSON, refused with `R0006` where it is not JSON,
+ * holds `\u0000`, nests deeper than `MaxJsonbDepth`, or has a number past `numeric`'s range.
+ */
+parse_jsonb(text: string) -> Result[Jb, CodecError]
+    var r = JsonReader(text, 0)
+
+    r.space()
+
+    val v = jb_value(&r, 0)?
+
+    r.space()
+
+    if r.at != text.len then return jb_syntax(&r)
+
+    Ok(v)
+
+private jb_syntax[T](r: *JsonReader) -> Result[T, CodecError] =
+    fail("R0006", s"invalid input syntax for type jsonb at offset ${r.at}")
+
+private jb_value(r: *JsonReader, depth: usize) -> Result[Jb, CodecError]
+    val c = r.peek()
+
+    if (c == u8('{') || c == u8('[')) && depth >= MaxJsonbDepth then
+        return fail("R0006", s"jsonb nests deeper than $MaxJsonbDepth")
+
+    c match
+        u8('{') -> jb_read_object(r, depth + 1)
+        u8('[') -> jb_read_array(r, depth + 1)
+        u8('"') -> Ok(JStr(jb_read_string(r)?))
+        u8('t') -> jb_word(r, "true", JBool(true))
+        u8('f') -> jb_word(r, "false", JBool(false))
+        u8('n') -> jb_word(r, "null", JNull)
+        _ -> jb_read_number(r)
+
+private jb_word(r: *JsonReader, word: string, v: Jb) -> Result[Jb, CodecError]
+    val end = r.at + word.len
+
+    if end > r.text.len || !same_octets(r.text.bytes[r.at..<end], word.bytes) then return jb_syntax(r)
+
+    r.at = end
+    Ok(v)
+
+private jb_read_string(r: *JsonReader) -> Result[string, CodecError]
+    val start = r.at
+
+    r.string() match
+        Some(s) ->
+            for b in s.bytes
+                if b == 0 then return fail("R0006", "unsupported Unicode escape sequence: \\u0000 cannot be converted to text")
+
+            Ok(s)
+        None ->
+            r.at = start
+            jb_syntax(r)
+
+private jb_read_object(r: *JsonReader, depth: usize) -> Result[Jb, CodecError]
+    val members = buf[JbMember]()
+
+    r.at += 1
+    r.space()
+
+    if r.peek() == u8('}')
+        r.at += 1
+        return Ok(JObj(members))
+
+    loop
+        r.space()
+
+        if r.peek() != u8('"') then return jb_syntax(r)
+
+        val key = jb_read_string(r)?
+
+        r.space()
+
+        if r.peek() != u8(':') then return jb_syntax(r)
+
+        r.at += 1
+        r.space()
+        members.push(JbMember(key, jb_value(r, depth)?))
+        r.space()
+
+        val c = r.peek()
+
+        if c == u8('}')
+            r.at += 1
+            break
+
+        if c != u8(',') then return jb_syntax(r)
+
+        r.at += 1
+
+    Ok(jb_object(members.view()))
+end jb_read_object
+
+private jb_read_array(r: *JsonReader, depth: usize) -> Result[Jb, CodecError]
+    val items = buf[Jb]()
+
+    r.at += 1
+    r.space()
+
+    if r.peek() == u8(']')
+        r.at += 1
+        return Ok(JArr(items))
+
+    loop
+        r.space()
+        items.push(jb_value(r, depth)?)
+        r.space()
+
+        val c = r.peek()
+
+        if c == u8(']')
+            r.at += 1
+            break
+
+        if c != u8(',') then return jb_syntax(r)
+
+        r.at += 1
+
+    Ok(JArr(items))
+end jb_read_array
+
+// RFC 8259's number grammar, read as a `numeric` with its display scale (`1.10` stays `1.10`).
+private jb_read_number(r: *JsonReader) -> Result[Jb, CodecError]
+    val start = r.at
+
+    if r.peek() == u8('-') then r.at += 1
+
+    if r.peek() == u8('0')
+        r.at += 1
+    elif is_digit(r.peek())
+        r.digits()
+    else
+        return jb_syntax(r)
+
+    if r.peek() == u8('.')
+        r.at += 1
+
+        if !is_digit(r.peek()) then return jb_syntax(r)
+
+        r.digits()
+
+    if r.peek() == u8('e') || r.peek() == u8('E')
+        r.at += 1
+
+        if r.peek() == u8('+') || r.peek() == u8('-') then r.at += 1
+        if !is_digit(r.peek()) then return jb_syntax(r)
+
+        r.digits()
+
+    Ok(JNum(parse_numeric(r.text[start..<r.at])?))
+end jb_read_number
+
+/** `j` in `jsonb`'s text form (rule 2): PostgreSQL's output. */
+jb_text(j: Jb) -> string
+    var out = str_builder()
+
+    jb_write(j, &out)
+    out.finish()
+
+private jb_write(j: Jb, out: *StrBuilder)
+    j match
+        JNull -> out.push("null")
+        JBool(b) -> out.push(if b then "true" else "false")
+        JNum(n) -> out.push(n.to_text())
+        JStr(s) -> escape(s, out)
+        JArr(items) ->
+            out.push("[")
+
+            for i in 0..<items.len()
+                if i > 0 then out.push(", ")
+
+                jb_write(items[i], out)
+
+            out.push("]")
+        JObj(ms) ->
+            out.push("{")
+
+            for i in 0..<ms.len()
+                if i > 0 then out.push(", ")
+
+                escape(ms[i].key, out)
+                out.push(": ")
+                jb_write(ms[i].value, out)
+
+            out.push("}")
+
+/** `j` as `jsonb_pretty` writes it: one element or member to a line, four spaces a level. */
+jb_pretty(j: Jb) -> string
+    var out = str_builder()
+
+    jb_write_pretty(j, &out, 0)
+    out.finish()
+
+private jb_indent(out: *StrBuilder, level: usize)
+    for _ in 0..<level
+        out.push("    ")
+
+private jb_write_pretty(j: Jb, out: *StrBuilder, level: usize)
+    j match
+        JArr(items) ->
+            out.push("[\n")
+
+            for i in 0..<items.len()
+                if i > 0 then out.push(",\n")
+
+                jb_indent(out, level + 1)
+                jb_write_pretty(items[i], out, level + 1)
+
+            if items.len() > 0 then out.push("\n")
+
+            jb_indent(out, level)
+            out.push("]")
+        JObj(ms) ->
+            out.push("{\n")
+
+            for i in 0..<ms.len()
+                if i > 0 then out.push(",\n")
+
+                jb_indent(out, level + 1)
+                escape(ms[i].key, out)
+                out.push(": ")
+                jb_write_pretty(ms[i].value, out, level + 1)
+
+            if ms.len() > 0 then out.push("\n")
+
+            jb_indent(out, level)
+            out.push("}")
+        _ -> jb_write(j, out)
+
+/** `j`'s row encoding (`on-disk-format.md` §4.4): a tag, then the number, string, or the count, the
+ * end offsets and the elements or members. Every integer is a little-endian `u32`; an end offset
+ * counts from the first element's octet.
+ */
+jb_bytes(j: Jb) -> Buf[u8]
+    val out = buf[u8]()
+
+    jb_put(out, j)
+    out
+
+private jb_put(out: Buf[u8], j: Jb)
+    j match
+        JNull -> out.push(0)
+        JBool(b) -> out.push(if b then 2 else 1)
+        JNum(n) ->
+            val body = buf[u8]()
+
+            push_numeric_row(body, n)
+            out.push(3)
+            push_le(out, u128(body.len()), 4)
+            out.extend(body.view())
+        JStr(s) ->
+            out.push(4)
+            push_le(out, u128(s.len), 4)
+            out.extend(s.bytes)
+        JArr(items) ->
+            val body = buf[u8]()
+
+            out.push(5)
+            push_le(out, u128(items.len()), 4)
+
+            for x in items
+                jb_put(body, x)
+                push_le(out, u128(body.len()), 4)
+
+            out.extend(body.view())
+        JObj(ms) ->
+            val body = buf[u8]()
+
+            out.push(6)
+            push_le(out, u128(ms.len()), 4)
+
+            for m in ms
+                push_le(body, u128(m.key.len), 4)
+                body.extend(m.key.bytes)
+                jb_put(body, m.value)
+                push_le(out, u128(body.len()), 4)
+
+            out.extend(body.view())
+
+/** The tree `bytes` encodes, checked whole: `D1001` where the octets are not one `jsonb` value's row
+ * encoding with nothing after it.
+ */
+jb_of_bytes(bytes: []const u8) -> Result[Jb, CodecError]
+    var at: usize = 0
+    val v = jb_get(bytes, &at, 0)?
+
+    if at != bytes.len then return corrupt("a jsonb value has octets after its end")
+
+    Ok(v)
+
+/** Why `bytes` is not a `jsonb` value's row encoding, or `None` where it is one. */
+jb_fault(bytes: []const u8) -> Option[string] = jb_of_bytes(bytes) match
+    Ok(_) -> None
+    Err(e) -> Some(e.message)
+
+/** The tree a held `jsonb` value encodes; the octets are known to be valid. */
+jb_of_value(v: Value) -> Jb = v match
+    Bytes(b) -> jb_of_bytes(b.view()).unwrap()
+    _ -> panic("a jsonb value was expected")
+
+/** `j` as the value a `jsonb` column holds. */
+jb_value_of(j: Jb) -> Value = Bytes(jb_bytes(j))
+
+private jb_u32(bytes: []const u8, at: *usize) -> Result[usize, CodecError]
+    if *at + 4 > bytes.len then return corrupt("a jsonb value is cut short")
+
+    val p = *at
+    *at = p + 4
+
+    Ok(usize(bytes[p]) | usize(bytes[p + 1]) << 8 | usize(bytes[p + 2]) << 16 | usize(bytes[p + 3]) << 24)
+
+private jb_utf8(bytes: []const u8, at: *usize, what: string) -> Result[string, CodecError]
+    val n = jb_u32(bytes, at)?
+
+    if *at + n > bytes.len then return corrupt(s"a jsonb $what is cut short")
+
+    val p = *at
+    *at = p + n
+
+    for b in bytes[p..<p + n]
+        if b == 0 then return corrupt(s"a jsonb $what holds U+0000")
+
+    from_utf8(bytes[p..<p + n]) match
+        Ok(s) -> Ok(s)
+        Err(_) -> corrupt(s"a jsonb $what is not valid UTF-8")
+
+private jb_get(bytes: []const u8, at: *usize, depth: usize) -> Result[Jb, CodecError]
+    if *at >= bytes.len then return corrupt("a jsonb value is cut short")
+
+    val tag = bytes[*at]
+
+    *at += 1
+
+    tag match
+        0 -> Ok(JNull)
+        1 -> Ok(JBool(false))
+        2 -> Ok(JBool(true))
+        3 ->
+            val n = jb_u32(bytes, at)?
+
+            if *at + n > bytes.len then return corrupt("a jsonb number is cut short")
+
+            val x = read_numeric_row(bytes[*at..<*at + n])?
+
+            if !x.is_finite() then return corrupt("a jsonb number is not finite")
+
+            *at += n
+            Ok(JNum(x))
+        4 -> Ok(JStr(jb_utf8(bytes, at, "string")?))
+        5 | 6 ->
+            if depth >= MaxJsonbDepth then return corrupt("a jsonb value nests too deep")
+
+            val count = jb_u32(bytes, at)?
+
+            if count > bytes.len then return corrupt("a jsonb container's count is past its octets")
+
+            val ends = buf[usize]()
+
+            for _ in 0..<count
+                ends.push(jb_u32(bytes, at)?)
+
+            val base = *at
+
+            if tag == 5
+                val items = buf[Jb]()
+
+                for i in 0..<count
+                    items.push(jb_get(bytes, at, depth + 1)?)
+
+                    if *at - base != ends[i] then return corrupt("a jsonb element's end offset is wrong")
+
+                return Ok(JArr(items))
+
+            val ms = buf[JbMember]()
+
+            for i in 0..<count
+                val key = jb_utf8(bytes, at, "key")?
+
+                if i > 0 && jb_key_cmp(ms[i - 1].key, key) >= 0 then return corrupt("a jsonb object's keys are not unique and in order")
+
+                ms.push(JbMember(key, jb_get(bytes, at, depth + 1)?))
+
+                if *at - base != ends[i] then return corrupt("a jsonb member's end offset is wrong")
+
+            Ok(JObj(ms))
+        _ -> corrupt(s"a jsonb value has tag $tag")
+end jb_get
+
+/** Where `j`'s kind sorts (rule 3): null, string, number, boolean, array, object. */
+private[terndb] jb_rank(j: Jb) -> int = j match
+    JNull -> 0
+    JStr(_) -> 1
+    JNum(_) -> 2
+    JBool(_) -> 3
+    JArr(_) -> 4
+    JObj(_) -> 5
+
+/** `jsonb`'s order (rule 3): by kind, then strings by octets, numbers by value, `false` before
+ * `true`, arrays by element count and then elementwise, objects by member count and then key, value,
+ * key, value in stored order.
+ */
+jb_cmp(a: Jb, b: Jb) -> int
+    val ra = jb_rank(a)
+    val rb = jb_rank(b)
+
+    if ra != rb then return if ra < rb then -1 else 1
+
+    (a, b) match
+        (JStr(x), JStr(y)) -> octets_cmp(x.bytes, y.bytes)
+        (JNum(x), JNum(y)) -> int(x.compare(y))
+        (JBool(x), JBool(y)) -> if x == y then 0 elif y then -1 else 1
+        (JArr(xs), JArr(ys)) ->
+            if xs.len() != ys.len() then return if xs.len() < ys.len() then -1 else 1
+
+            for i in 0..<xs.len()
+                val c = jb_cmp(xs[i], ys[i])
+
+                if c != 0 then return c
+
+            0
+        (JObj(xs), JObj(ys)) ->
+            if xs.len() != ys.len() then return if xs.len() < ys.len() then -1 else 1
+
+            for i in 0..<xs.len()
+                val k = octets_cmp(xs[i].key.bytes, ys[i].key.bytes)
+
+                if k != 0 then return k
+
+                val c = jb_cmp(xs[i].value, ys[i].value)
+
+                if c != 0 then return c
+
+            0
+        _ -> 0
+
+/** The order of two held `jsonb` values' row encodings. */
+jsonb_order(p: []const u8, q: []const u8) -> i8 = i8.wrap(jb_cmp(jb_of_bytes(p).unwrap(), jb_of_bytes(q).unwrap()))
