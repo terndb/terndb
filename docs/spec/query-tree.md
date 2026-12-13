@@ -466,8 +466,9 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    type, and is usually nullable: SQL's `T ARRAY` is `array<T?>`. An array is a value, not a relation: it is
    compared with `eq`, has a text form and may be a key, and it is a relation only after `Unnest` (§6.14) or a
    `Cast` to `list<T>`.
-2. **Construction.** `array_of(x₁, …, xₙ)` (the common type of its arguments, `n ≥ 0`, an empty call needs a
-   `Cast`), and in SQL `ARRAY[…]`, `ARRAY(query)` (a `Cast` of the query's `list` or `bag`; a bag gives an
+2. **Construction.** `array_of(x₁, …, xₙ) → array<T>` (`T` the common type of its arguments, `n ≥ 0`; never
+   null, a null argument being a null element; an empty call is typed only as the operand of a `Cast` to an
+   array type, whose target it takes, and is `Q3002` anywhere else), and in SQL `ARRAY[…]`, `ARRAY(query)` (a `Cast` of the query's `list` or `bag`; a bag gives an
    unspecified order) and the text form.
 3. **Assignment and casts.** Storing an array of more than `m` elements is `R0012` (SQLSTATE 2202F, *array data,
    right truncation*), and so is a `Cast` to `array<T, m>`. Casts are elementwise (`array<T> → array<U>` when
@@ -482,12 +483,19 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    one has decided makes `lt` null, as for records (§3.2 rule 2). `same` is elementwise `same`.
 6. **Operators.** `element(a, i)` (SQL `a[i]`; an index outside `1 … cardinality(a)` is `R0011`, SQLSTATE 2202E,
    *array element error*, and a null index gives null), `try_element(a, i)` (null outside the bounds, which is
-   PostgreSQL's `a[i]`), `slice(a, i, j)` (PostgreSQL's `a[i:j]`, clamped), `cardinality → int64`,
+   PostgreSQL's `a[i]`), `slice(a, i, j)` (PostgreSQL's `a[i:j]`, clamped: the elements from `max(i, 1)` to
+   `min(j, cardinality(a))`, none when those cross), `cardinality → int64`,
    `max_cardinality` (null when unbounded), `concat` (`||`; the bound is the sum, or none), `array_append`,
    `array_prepend`, `trim_array(a, n)`, `array_position`, `array_positions`, `array_remove`, `array_replace`,
    `array_to_string`, `string_to_array`, `array_length(a, 1)`, `array_lower`, `array_upper`, `array_ndims`,
    `contains_all` (`@>`), `contained_by` (`<@`), `overlaps` (`&&`), and the aggregate `array_agg`. SQL's
    `x = ANY (a)` and `x op ALL (a)` read an array as the relation `Unnest` gives (`sql.md` §5.8).
+   **Typing**, for `a: array<T, m>` and integer indexes: `element(a, i) → T`, made nullable when `a` or `i`
+   is; `try_element(a, i) → T?`; `slice(a, i, j) → array<T, m>`; `cardinality(a) → int64`; `concat(a, b)`
+   with `b: array<U, n>` `→ array<V, m + n>`, `V` the common type of `T` and `U`, with no bound when either
+   has none or the sum passes 2³¹ − 1. Each is strict: a null argument gives null, and the result is
+   nullable when an argument is. `concat` names this function when either argument is an array, and the
+   character-string one (§2.8 rule 6) otherwise.
 7. **Encoding.** As a relation of `T` (DISK §4.5, WIRE §6.2 relation node); the key form is in DISK §4.6.
 8. **Nulls and edges.** A null array and an empty array differ: `cardinality(null)` is null, of `{}` 0.
    PostgreSQL's multi-dimensional arrays (one value of fixed rank and rectangular shape) and its non-1 lower
@@ -859,7 +867,7 @@ MUST raise `R0006` (or yield null under `try`) on anything else, including surro
 | `time(p)`, `timestamp(p)`, `timestamptz(p)` | as the type without a precision | more fraction digits, rounded (§2.11) |
 | `timetz` | the `time` form, then `±HH:MM`, and `:SS` when the offset has seconds | `Z` |
 | `interval_ym`, `interval_dt` | §2.12 rule 4 | — |
-| arrays | §2.13 rule 4 | white space around elements and braces |
+| arrays | §2.13 rule 4 | white space around elements and braces; `NULL` in any case; any element double-quoted, with `\` before any character in it standing for that character |
 | records | §2.15 rule 3 | white space outside quotes |
 | enums | the tag | — |
 | `jsonb` | §2.16 rule 2 | any RFC 8259 JSON text |
@@ -1527,8 +1535,8 @@ the core operators' names and typing:
 The operands of the comparisons, `same` and `coalesce` meet at their common type (§4.2, `Q3001`);
 `eq`/`ne` then refuse a relation type anywhere in it (`Q3006`) and the orderings an unorderable one
 (`Q3007`). A comparison other than `same` is `bool?` when an operand is nullable **or when the common
-type holds a nullable type in a record field or a union payload at any depth**, since §3.2 rules 2
-and 3 make it null where a field pair is; otherwise it is `bool`. `and`, `or` and `not` take
+type holds a nullable type in a record field, a union payload or an array element at any depth**,
+since §3.2 rules 2, 3 and 6 make it null where a field or element pair is; otherwise it is `bool`. `and`, `or` and `not` take
 `bool`/`bool?` (`Q3002`) and are `bool?` when an argument is.
 
 How the functions evaluate, where the tables above leave it open:
