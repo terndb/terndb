@@ -1,0 +1,565 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.rand.{Rng, rng}
+
+// Per-operator actuals (`exec_actuals.sysl`, `query-tree.md` §5 rule 7): the exact rows, batches and
+// loops of every operator kind on known data, through `EXPLAIN ANALYZE` over the store and through a
+// measured plan over in-memory tables (where a correlated input is not unnested and so is planned
+// per outer row); the exclusive counters summing to what the statement did, over random queries; the
+// text rendering with actuals; and an unmeasured execution measuring nothing.
+
+// -- fixtures --------------------------------------------------------------------------------------
+
+private oa_env(s: &Store, text: string, file: string = __FILE__, line: long = __LINE__) -> Envelope
+    sql_statements(text, "app", s.latest_catalog()) match
+        Ok(sts) -> sts[0].action match
+            SqlTree(env) -> return env
+            SqlControl(_) -> ()
+        Err(e) -> println(s"\n$text\n  -> ${e.code} ${e.message}\n")
+
+    assert(false, "the statement translates", file, line)
+    panic("untranslated")
+
+private oa_ddl(s: &Store, text: string)
+    val t = s.begin(Snapshot)
+    s.enter(t).unwrap()
+
+    s.ddl(t, oa_env(s, text), BootstrapRole) match
+        Ok(Done(_)) -> ()
+        Ok(Wait(h)) -> assert(false, s"the statement waits for $h")
+        Err(e) -> assert(false, s"the statement is refused with ${e.code}: ${e.message}")
+
+    val _ = st_commit(s, t)
+
+private oa_ok(s: &Store, text: string)
+    val t = s.begin(Snapshot)
+    s.enter(t).unwrap()
+    val _ = xd_ran(s, t, oa_env(s, text))
+    assert(s.commit(t).is_ok(), "the transaction commits")
+
+/** `t(id, b, c)`, `u(id, t_id, n)`, `w(id, u_id)`, the empty `e(id)` and `big(id)` of 2,500 rows. */
+private oa_store() -> &Store
+    val s = xd_store()
+    oa_ddl(s, "CREATE TABLE t (id int64 PRIMARY KEY, b text, c int64)")
+    oa_ddl(s, "CREATE TABLE u (id int64 PRIMARY KEY, t_id int64, n int64)")
+    oa_ddl(s, "CREATE TABLE w (id int64 PRIMARY KEY, u_id int64)")
+    oa_ddl(s, "CREATE TABLE e (id int64 PRIMARY KEY)")
+    oa_ddl(s, "CREATE TABLE big (id int64 PRIMARY KEY)")
+    oa_ddl(s, "CREATE VIEW v AS SELECT id, b FROM t")
+    oa_ok(s, "INSERT INTO t VALUES (1, 'x', 10), (2, 'y', 20), (3, 'x', 30)")
+    oa_ok(s, "INSERT INTO u VALUES (1, 1, 5), (2, 1, 6), (3, 2, 7)")
+    oa_ok(s, "INSERT INTO w VALUES (1, 1), (2, 3), (3, 3), (4, 3)")
+    var vals = ""
+
+    for i in 0..<2500
+        if i > 0 then vals = vals + ", "
+        vals = vals + s"($i)"
+
+    oa_ok(s, "INSERT INTO big VALUES " + vals)
+    s
+
+/** The plan rows of `EXPLAIN ANALYZE` of SQL `text` (`verbose` as asked), in a transaction rolled back. */
+private oa_analyze(s: &Store, text: string, verbose: bool = false) -> Value
+    val env = oa_env(s, text)
+    val t = s.begin(Snapshot)
+    s.enter(t).unwrap()
+    val o = xd_ran(s, t, Envelope(env.major, env.minor, env.params, Explain(env.statement, true, verbose), None))
+    assert(s.abort(t).is_ok(), "the transaction rolls back")
+    val rows = xd_rows(o)
+    assert_eq(rows.len(), 1)
+    rows[0]
+
+private oa_fields(v: Value) -> Buf[Value] = v match
+    Record(fs) -> fs
+    _ -> buf[Value]()
+
+private oa_plan(row: Value) -> Buf[Buf[Value]]
+    val out = buf[Buf[Value]]()
+
+    oa_fields(row)[2] match
+        Relation(es) ->
+            for e in es
+                out.push(oa_fields(e))
+        _ -> ()
+
+    out
+
+private oa_text(v: Value) -> string = v match
+    Text(x) -> x
+    _ -> "?"
+
+/** `rows/batches/loops` of an `actual`, or `-` when it is null. */
+private oa_rbl(actual: Value) -> string = actual match
+    Record(fs) -> s"${st_int(fs[0])}/${st_int(fs[1])}/${st_int(fs[2])}"
+    _ -> "-"
+
+/** The plan as `depth:op rows/batches/loops` per operator, in pre-order, separated by `; `. */
+private oa_figs(row: Value) -> string
+    var out = ""
+
+    for r in oa_plan(row)
+        if out.len > 0 then out = out + "; "
+        out = out + s"${st_int(r[2])}:${oa_text(r[3])} ${oa_rbl(r[8])}"
+
+    out
+
+/** The exclusive counters of the `n`th operator named `op`, as `name=actual` separated by spaces. */
+private oa_counters(row: Value, op: string, n: usize = 0) -> string
+    var seen: usize = 0
+
+    for r in oa_plan(row)
+        if oa_text(r[3]) != op then continue
+
+        if seen == n
+            var out = ""
+
+            oa_fields(r[8])[5] match
+                Relation(cs) ->
+                    for c in cs
+                        val f = oa_fields(c)
+                        assert(f[1] == Null, "a counter has no estimate")
+                        if out.len > 0 then out = out + " "
+                        out = out + s"${oa_text(f[0])}=${st_int(f[2])}"
+                _ -> ()
+
+            return out
+
+        seen += 1
+
+    "absent"
+
+/** `r` over in-memory `ts`, measured: the plan as `oa_figs` writes it, from the operators' explain. */
+private oa_mem(ts: []const XnTable, r: Rel) -> string
+    val q = envelope([], Query(r))
+    val typing = type_envelope(q, xn_catalog(ts)).unwrap()
+    val ctx = xe_ctx([])
+    ctx.work.ops = Some(op_stats(None))
+    val op = flat_input(plan_query(q, typing, ctx, xn_mem(ts)))
+    val _ = drain(op).unwrap()
+    oa_step_figs(op.explain(), 0)
+
+private oa_step_figs(s: PlanStep, depth: usize) -> string
+    val a = s.actual match
+        Some(x) -> s"${x.rows}/${x.batches}/${x.loops}"
+        None -> "-"
+
+    var out = s"$depth:${s.op} $a"
+
+    for k in s.inputs
+        out = out + "; " + oa_step_figs(k, depth + 1)
+
+    out
+
+/** `a(ak, v)` of `aks` in batches of 2 and `b(bk, w)` of `bks` in batches of 3. */
+private oa_tables(aks: []const i128, bks: []const i128) -> [2]XnTable = [
+    xn_table("a", [Field("ak", nullable(Int64)), Field("v", Text)], xj_rows("a", aks), 2),
+    xn_table("b", [Field("bk", nullable(Int64)), Field("w", Text)], xj_rows("b", bks), 3)]
+
+private oa_keys() -> Expr = call("eq", [col("a", "ak"), col("b", "bk")])
+
+// -- sources, filter, project ------------------------------------------------------------------------
+
+@test
+a_scan_filter_and_project_report_their_rows_batches_and_loops()
+    val row = oa_analyze(oa_store(), "SELECT id FROM t WHERE c > 15")
+    assert_eq(oa_figs(row), "0:Project 2/1/1; 1:Filter 2/1/1; 2:TableScan 3/1/1")
+
+@test
+a_scan_s_reads_are_its_own_and_not_its_parents()
+    val row = oa_analyze(oa_store(), "SELECT id FROM t WHERE c > 15")
+    assert_eq(oa_counters(row, "TableScan"), "slots_read=3 values=3 columns=3 skipped=3")
+    assert_eq(oa_counters(row, "Filter"), "")
+    assert_eq(oa_counters(row, "Project"), "")
+
+@test
+a_filter_that_keeps_nothing_hands_up_no_batch()
+    val row = oa_analyze(oa_store(), "SELECT id FROM t WHERE c > 100")
+    assert_eq(oa_figs(row), "0:Project 0/0/1; 1:Filter 0/0/1; 2:TableScan 3/1/1")
+
+@test
+an_empty_table_s_scan_is_opened_once_and_hands_up_nothing()
+    val row = oa_analyze(oa_store(), "SELECT id FROM e")
+    assert_eq(oa_figs(row), "0:Project 0/0/1; 1:TableScan 0/0/1")
+    assert_eq(oa_counters(row, "TableScan"), "")
+
+@test
+a_scan_of_more_than_one_batch_counts_each_batch()
+    val row = oa_analyze(oa_store(), "SELECT id FROM big")
+    assert_eq(oa_figs(row), "0:Project 2500/3/1; 1:TableScan 2500/3/1")
+
+@test
+values_report_their_rows()
+    val row = oa_analyze(oa_store(), "SELECT * FROM (VALUES (1), (2), (3)) AS x(a)")
+    assert_eq(oa_figs(row), "0:Values 3/1/1")
+
+@test
+a_view_s_scan_has_actuals_and_its_stored_query_none()
+    val row = oa_analyze(oa_store(), "SELECT * FROM v")
+    assert_eq(oa_figs(row), "0:ViewScan 3/1/1; 1:Project -; 2:TableScan -")
+    val c = oa_counters(row, "ViewScan")
+    assert(c.starts_with("slots_read=3 "), c)
+
+// -- joins -------------------------------------------------------------------------------------------
+
+@test
+a_hash_join_builds_and_probes_on_its_own_account()
+    val row = oa_analyze(oa_store(), "SELECT t.id, u.n FROM t JOIN u ON t.id = u.t_id")
+    assert_eq(oa_figs(row), "0:Project 3/1/1; 1:HashJoin 3/1/1; 2:TableScan 3/1/1; 2:TableScan 3/1/1")
+    assert_eq(oa_counters(row, "HashJoin"), "pairs=3 built=3 probed=3 compared=3")
+    assert_eq(oa_counters(row, "TableScan", 0), "slots_read=3 values=3 skipped=6")
+    assert_eq(oa_counters(row, "TableScan", 1), "slots_read=3 values=3 columns=6")
+
+@test
+a_join_of_joins_attributes_each_build_to_its_own_join()
+    val row = oa_analyze(oa_store(), "SELECT t.id, w.id AS wid FROM t JOIN u ON t.id = u.t_id JOIN w ON u.id = w.u_id")
+    assert_eq(oa_figs(row), "0:Project 4/1/1; 1:HashJoin 4/1/1; 2:HashJoin 3/1/1; 3:TableScan 3/1/1; 3:TableScan 3/1/1; 2:TableScan 4/1/1")
+    assert_eq(oa_counters(row, "HashJoin", 0), "pairs=4 built=3 probed=4 compared=4")
+    assert_eq(oa_counters(row, "HashJoin", 1), "pairs=3 built=3 probed=3 compared=3")
+
+@test
+a_nested_loop_join_tests_every_pair_itself()
+    val row = oa_analyze(oa_store(), "SELECT t.id FROM t JOIN u ON t.c > u.n")
+    assert_eq(oa_figs(row), "0:Project 9/1/1; 1:NestedLoopJoin 9/1/1; 2:TableScan 3/1/1; 2:TableScan 3/1/1")
+    assert_eq(oa_counters(row, "NestedLoopJoin"), "pairs=9")
+
+@test
+a_left_join_reports_its_padded_rows()
+    val row = oa_analyze(oa_store(), "SELECT t.id, u.n FROM t LEFT JOIN u ON t.id = u.t_id")
+    assert_eq(oa_figs(row), "0:Project 4/1/1; 1:HashJoin 4/1/1; 2:TableScan 3/1/1; 2:TableScan 3/1/1")
+
+@test
+semi_and_anti_joins_report_their_rows()
+    val s = oa_store()
+    assert_eq(oa_figs(oa_analyze(s, "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.t_id = t.id)")),
+        "0:Project 2/1/1; 1:Filter 2/1/1; 2:HashJoin 3/1/1; 3:TableScan 3/1/1; 3:Project 3/1/1; 4:HashJoin 3/1/1; 5:TableScan 3/1/1; 5:Distinct 3/1/1; 6:Project 3/1/1; 7:TableScan 3/1/1")
+    assert_eq(oa_figs(oa_analyze(s, "SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.t_id = t.id)")),
+        "0:Project 1/1/1; 1:Filter 1/1/1; 2:HashJoin 3/1/1; 3:TableScan 3/1/1; 3:Project 3/1/1; 4:HashJoin 3/1/1; 5:TableScan 3/1/1; 5:Distinct 3/1/1; 6:Project 3/1/1; 7:TableScan 3/1/1")
+
+@test
+a_correlated_apply_opens_its_right_input_once_per_left_row()
+    // Left keys 1, 2, 2, 3 and null in batches of 2; right keys 2, 2, 3, 4, null in batches of 3. The
+    // right input is planned for each of the 5 left rows: 5 loops, 2 batches of the scan each.
+    val ts = oa_tables([1, 2, 2, 3, -1], [2, 2, 3, 4, -1])
+    val apply = Apply(Cross, scan("app", "a", "a"), Filter(scan("app", "b", "b"), oa_keys()), None, None, None)
+    assert_eq(oa_mem(ts, apply), "0:Flatten 5/2/1; 1:Apply 5/2/1; 2:Rows 5/3/1; 2:Filter 5/3/5; 3:Rows 25/10/5")
+
+@test
+an_apply_over_no_left_row_never_opens_its_right_input()
+    val ts = oa_tables([], [2, 3])
+    val apply = Apply(Cross, scan("app", "a", "a"), Filter(scan("app", "b", "b"), oa_keys()), None, None, None)
+    assert_eq(oa_mem(ts, apply), "0:Flatten 0/0/1; 1:Apply 0/0/1; 2:Rows 0/0/1; 2:Filter 0/0/0; 3:Rows 0/0/0")
+
+@test
+a_correlated_subquery_expression_is_opened_once_per_row_it_is_evaluated_on()
+    val ts = oa_tables([1, 2, 2, 3, -1], [2, 2, 3, 4, -1])
+    val r = Filter(scan("app", "a", "a"), Exists(Filter(scan("app", "b", "b"), oa_keys())))
+    assert_eq(oa_mem(ts, r), "0:Filter 3/2/1; 1:Rows 5/3/1")
+
+@test
+a_subquery_expression_s_work_is_the_evaluating_operator_s()
+    // The subquery's own operators are not in the plan (an expression's subquery shows in its text),
+    // so they are not measured: their work is the `Filter`'s, which evaluates it.
+    val ts = oa_tables([1, 2], [1, 2, 3])
+    val q = envelope([], Query(Filter(scan("app", "a", "a"), Exists(Filter(scan("app", "b", "b"), oa_keys())))))
+    val typing = type_envelope(q, xn_catalog(ts)).unwrap()
+    val ctx = xe_ctx([])
+    val st = op_stats(None)
+    ctx.work.ops = Some(st)
+    val _ = drain(flat_input(plan_query(q, typing, ctx, xn_mem(ts)))).unwrap()
+    var loops = buf[u64]()
+
+    for a in st.ops
+        loops.push(a.loops)
+
+    // The scan of `a`, then the filter of `a`.
+    assert_eq(loops.len(), 2)
+    assert_eq(loops[0], 1u64)
+    assert_eq(loops[1], 1u64)
+
+// -- aggregate, sort, distinct, limit ---------------------------------------------------------------
+
+@test
+an_aggregate_reports_its_groups()
+    val row = oa_analyze(oa_store(), "SELECT b, count(*) AS k FROM t GROUP BY b")
+    assert_eq(oa_figs(row), "0:Project 2/1/1; 1:Aggregate 2/1/1; 2:TableScan 3/1/1")
+
+@test
+an_aggregate_over_no_rows_without_keys_hands_up_its_one_row()
+    val row = oa_analyze(oa_store(), "SELECT count(*) AS k FROM e")
+    assert_eq(oa_figs(row), "0:Project 1/1/1; 1:Aggregate 1/1/1; 2:TableScan 0/0/1")
+
+@test
+a_sort_hands_up_every_row()
+    val row = oa_analyze(oa_store(), "SELECT id FROM t ORDER BY c DESC")
+    assert_eq(oa_figs(row), "0:Project 3/1/1; 1:Sort 3/1/1; 2:TableScan 3/1/1")
+
+@test
+distinct_reports_the_distinct_rows()
+    val row = oa_analyze(oa_store(), "SELECT DISTINCT b FROM t")
+    assert_eq(oa_figs(row), "0:Distinct 2/1/1; 1:Project 3/1/1; 2:TableScan 3/1/1")
+
+@test
+a_limit_stops_pulling_its_input_once_it_has_its_rows()
+    val row = oa_analyze(oa_store(), "SELECT id FROM big LIMIT 5")
+    assert_eq(oa_figs(row), "0:Project 5/1/1; 1:Limit 5/1/1; 2:TableScan 1024/1/1")
+
+@test
+a_limit_of_zero_hands_up_nothing()
+    val row = oa_analyze(oa_store(), "SELECT id FROM t LIMIT 0")
+    assert_eq(oa_figs(row), "0:Project 0/0/1; 1:Limit 0/0/1; 2:TableScan 0/0/0")
+
+@test
+a_limit_of_zero_with_ties_never_pulls_its_input()
+    val row = oa_analyze(oa_store(), "SELECT id FROM t ORDER BY c FETCH FIRST 0 ROWS WITH TIES")
+    assert_eq(oa_figs(row), "0:Project 0/0/1; 1:Limit 0/0/1; 2:Sort 0/0/0; 3:TableScan 0/0/0")
+
+@test
+a_limit_that_ties_past_its_count_keeps_pulling_for_the_ties()
+    val row = oa_analyze(oa_store(), "SELECT id FROM t ORDER BY b FETCH FIRST 1 ROWS WITH TIES")
+    assert_eq(oa_figs(row), "0:Project 2/1/1; 1:Limit 2/1/1; 2:Sort 3/1/1; 3:TableScan 3/1/1")
+
+@test
+an_offset_past_the_end_hands_up_nothing()
+    val row = oa_analyze(oa_store(), "SELECT id FROM t LIMIT 2 OFFSET 5")
+    assert_eq(oa_figs(row), "0:Project 0/0/1; 1:Limit 0/0/1; 2:TableScan 3/1/1")
+
+// -- set operations -----------------------------------------------------------------------------------
+
+@test
+set_operations_report_their_rows()
+    val s = oa_store()
+    assert_eq(oa_figs(oa_analyze(s, "SELECT id FROM t UNION SELECT t_id AS id FROM u")),
+        "0:Union 3/1/1; 1:Project 3/1/1; 2:TableScan 3/1/1; 1:Project 3/1/1; 2:TableScan 3/1/1")
+    assert_eq(oa_figs(oa_analyze(s, "SELECT id FROM t UNION ALL SELECT t_id AS id FROM u")),
+        "0:Union 6/2/1; 1:Project 3/1/1; 2:TableScan 3/1/1; 1:Project 3/1/1; 2:TableScan 3/1/1")
+    assert_eq(oa_figs(oa_analyze(s, "SELECT id FROM t EXCEPT SELECT t_id AS id FROM u")),
+        "0:Except 1/1/1; 1:Project 3/1/1; 2:TableScan 3/1/1; 1:Project 3/1/1; 2:TableScan 3/1/1")
+    assert_eq(oa_figs(oa_analyze(s, "SELECT id FROM t INTERSECT SELECT t_id AS id FROM u")),
+        "0:Intersect 2/1/1; 1:Project 3/1/1; 2:TableScan 3/1/1; 1:Project 3/1/1; 2:TableScan 3/1/1")
+
+@test
+a_cte_referenced_twice_is_run_once()
+    val row = oa_analyze(oa_store(), "WITH c AS (SELECT id FROM t) SELECT x.id FROM c AS x JOIN c AS y ON x.id = y.id")
+    val f = oa_figs(row)
+    assert(f.contains("CteScan 3/1/1"), f)
+
+// -- DML roots ----------------------------------------------------------------------------------------
+
+@test
+an_insert_s_root_reports_the_rows_it_wrote()
+    val row = oa_analyze(oa_store(), "INSERT INTO t VALUES (4, 'z', 40), (5, 'z', 50)")
+    assert_eq(oa_figs(row), "0:Insert 2/0/1; 1:Values 2/1/1")
+
+@test
+an_insert_returning_reports_its_result_batches()
+    val row = oa_analyze(oa_store(), "INSERT INTO t VALUES (4, 'z', 40) RETURNING id")
+    assert_eq(oa_figs(row), "0:Insert 1/1/1; 1:Values 1/1/1")
+
+@test
+an_update_s_root_reports_the_rows_it_wrote()
+    val row = oa_analyze(oa_store(), "UPDATE t SET c = c + 1 WHERE b = 'x'")
+    assert_eq(oa_figs(row), "0:Update 2/0/1; 1:Filter 2/1/1; 2:TableScan 3/1/1")
+
+@test
+a_delete_of_nothing_reports_zero_rows()
+    val row = oa_analyze(oa_store(), "DELETE FROM t WHERE c > 100")
+    assert_eq(oa_figs(row), "0:Delete 0/0/1; 1:Filter 0/0/1; 2:TableScan 3/1/1")
+
+@test
+a_delete_of_every_row_reads_its_target_with_no_filter()
+    val row = oa_analyze(oa_store(), "DELETE FROM w")
+    assert_eq(oa_figs(row), "0:Delete 4/0/1; 1:TableScan 4/1/1")
+
+@test
+an_update_from_a_join_measures_the_join_over_its_target()
+    val row = oa_analyze(oa_store(), "UPDATE t SET c = u.n FROM u WHERE u.id = t.id")
+    assert_eq(oa_figs(row), "0:Update 3/0/1; 1:HashJoin 3/1/1; 2:TableScan 3/1/1; 2:TableScan 3/1/1")
+
+// -- the text rendering ---------------------------------------------------------------------------------
+
+@test
+explain_analyze_renders_each_operator_s_actuals()
+    val row = oa_analyze(oa_store(), "SELECT id FROM t WHERE c > 15")
+    assert_eq(explain_text(row, false),
+        "Project as=t items=[id: t.id]                 actual=2 batches=1 loops=1\n" +
+        "  Filter predicate=(call gt t.c '15'::int64)  actual=2 batches=1 loops=1\n" +
+        "    TableScan app.t access=full cols=[id, c]  actual=3 batches=1 loops=1\n")
+
+@test
+explain_analyze_verbose_renders_the_exclusive_counters()
+    val row = oa_analyze(oa_store(), "SELECT t.id, u.n FROM t JOIN u ON t.id = u.t_id", true)
+    val text = explain_text(row, true)
+    assert(text.contains("HashJoin inner keys=[t.id = u.t_id]           actual=3 batches=1 loops=1 counters=[pairs=3, built=3, probed=3, compared=3]\n"), text)
+    assert(text.contains("TableScan app.t access=full cols=[id]       actual=3 batches=1 loops=1 counters=[slots_read=3, values=3, skipped=6]\n"), text)
+    assert(text.contains("TableScan app.u access=full cols=[t_id, n]  actual=3 batches=1 loops=1 counters=[slots_read=3, values=3, columns=6]\n"), text)
+
+// -- the measurement itself --------------------------------------------------------------------------
+
+@test
+plain_explain_measures_nothing()
+    val s = oa_store()
+    val env = oa_env(s, "SELECT id FROM t WHERE c > 15")
+    val t = s.begin(Snapshot)
+    s.enter(t).unwrap()
+    val row = xd_rows(xd_ran(s, t, Envelope(env.major, env.minor, env.params, Explain(env.statement, false, false), None)))[0]
+    assert_eq(oa_figs(row), "0:Project -; 1:Filter -; 2:TableScan -")
+
+@test
+an_unmeasured_execution_plans_no_measured_operator()
+    val ts = oa_tables([1, 2], [1])
+    val q = envelope([], Query(Apply(Cross, scan("app", "a", "a"), Filter(scan("app", "b", "b"), oa_keys()), None, None, None)))
+    val typing = type_envelope(q, xn_catalog(ts)).unwrap()
+    val op = flat_input(plan_query(q, typing, xe_ctx([]), xn_mem(ts)))
+    val _ = drain(op).unwrap()
+    assert_eq(oa_step_figs(op.explain(), 0), "0:Flatten -; 1:Apply -; 2:Rows -; 2:Filter -; 3:Rows -")
+
+@test
+a_plan_not_measured_as_the_statement_is_not_measured_in_a_measured_execution()
+    val ts = oa_tables([1, 2], [1])
+    val q = envelope([], Query(scan("app", "a", "a")))
+    val typing = type_envelope(q, xn_catalog(ts)).unwrap()
+    val ctx = xe_ctx([])
+    val st = op_stats(None)
+    ctx.work.ops = Some(st)
+    val op = flat_input(plan_query(q, typing, ctx, xn_mem(ts), false))
+    val _ = drain(op).unwrap()
+    assert_eq(oa_step_figs(op.explain(), 0), "0:Rows -")
+    assert_eq(st.ops.len(), 0)
+
+@test
+explain_analyze_leaves_the_execution_unmeasured_after_it()
+    val s = oa_store()
+    val env = oa_env(s, "SELECT id FROM t")
+    val ctx = xe_ctx([])
+    val t = s.begin(Snapshot)
+    s.enter(t).unwrap()
+    assert(run_statement(Envelope(env.major, env.minor, env.params, Explain(env.statement, true, false), None), s, t, ctx).is_ok())
+    assert(ctx.work.ops.is_none(), "the measurement ends with the statement")
+
+@test
+a_failing_explain_analyze_leaves_the_execution_unmeasured()
+    val s = oa_store()
+    val env = oa_env(s, "SELECT 1 / (c - 10) AS q FROM t")
+    val ctx = xe_ctx([])
+    val t = s.begin(Snapshot)
+    s.enter(t).unwrap()
+    assert(run_statement(Envelope(env.major, env.minor, env.params, Explain(env.statement, true, false), None), s, t, ctx).is_err())
+    assert(ctx.work.ops.is_none(), "the measurement ends with the failed statement")
+
+// -- exclusive attribution sums to the statement's totals ---------------------------------------------
+
+private oa_pick(g: *Rng, xs: []const string) -> string = xs[usize(g.below(u64(xs.len)))]
+
+/** A random query over `t`, `u` and `w`: a source, perhaps joined, filtered, grouped, made distinct,
+ * sorted and limited, or a set operation of two such, or with a subquery predicate.
+ */
+private oa_query(g: *Rng) -> string
+    val base = oa_pick(g, [
+        "SELECT t.id AS k, t.c AS m FROM t",
+        "SELECT u.t_id AS k, u.n AS m FROM u",
+        "SELECT t.id AS k, u.n AS m FROM t JOIN u ON t.id = u.t_id",
+        "SELECT t.id AS k, u.n AS m FROM t LEFT JOIN u ON t.id = u.t_id",
+        "SELECT t.id AS k, u.n AS m FROM t JOIN u ON t.c > u.n",
+        "SELECT u.id AS k, w.id AS m FROM t JOIN u ON t.id = u.t_id JOIN w ON u.id = w.u_id",
+        "SELECT big.id AS k, big.id AS m FROM big"])
+    val filter = oa_pick(g, ["", " WHERE m > 6", " WHERE k IN (SELECT t_id FROM u)", " WHERE EXISTS (SELECT 1 FROM w WHERE w.u_id = k)"])
+    var q = s"SELECT k, m FROM ($base) AS s$filter"
+
+    g.below(4) match
+        0 -> q = s"SELECT k, count(*) AS m FROM ($q) AS g GROUP BY k"
+        1 -> q = s"SELECT DISTINCT k, m FROM ($q) AS d"
+        2 -> q = s"($q) UNION (SELECT id AS k, c AS m FROM t)"
+        _ -> ()
+
+    oa_pick(g, ["", " ORDER BY k", " ORDER BY k LIMIT 2", " LIMIT 0"]) match
+        "" -> q
+        tail -> s"SELECT k, m FROM ($q) AS o" + tail
+
+@test
+random_queries_attribute_every_counter_exactly_once()
+    val s = oa_store()
+
+    for seed in 0..<40
+        var g = rng(u64(seed), 4242)
+        val text = oa_query(&g)
+        val env = oa_env(s, text)
+        val ctx = xe_ctx([])
+        val st = op_stats(Some(s))
+        ctx.work.ops = Some(st)
+        val before = counters_now(ctx.work, Some(s))
+        val t = s.begin(Snapshot)
+        s.enter(t).unwrap()
+        assert(run_statement(env, s, t, ctx).is_ok(), text)
+        assert(s.abort(t).is_ok())
+
+        for i in 0..<CounterCount
+            val total = counter_now(ctx.work, Some(s), i) - before[i]
+            assert_eq(st.exclusive_total(i), total, s"seed $seed ${counter_name(i)}: $text")
+
+        for a in st.ops
+            for i in 0..<CounterCount
+                assert(a.kids[i] <= a.incl[i], s"seed $seed node ${a.node}: children did more than the operator")
+
+@test
+random_queries_plan_rows_sum_to_the_statement_s_counters()
+    val s = oa_store()
+
+    for seed in 0..<40
+        var g = rng(u64(seed), 4242)
+        oa_rows_sum_to_totals(s, oa_query(&g))
+
+@test
+dml_attributes_every_counter_exactly_once_with_its_root()
+    for text in ["UPDATE t SET c = c + 1 WHERE b = 'x'", "DELETE FROM u WHERE t_id IN (SELECT id FROM t WHERE c > 15)",
+        "INSERT INTO e SELECT id FROM big WHERE id < 3", "UPDATE t SET c = u.n FROM u WHERE u.id = t.id", "DELETE FROM w",
+        "INSERT INTO t VALUES (9, 'q', (SELECT max(n) FROM u)) RETURNING id"]
+        oa_rows_sum_to_totals(oa_store(), text)
+
+/** `EXPLAIN ANALYZE` of `text` in a transaction rolled back: every plan row measured, and each
+ * counter summed over the rows equal to its growth over the whole statement.
+ */
+private oa_rows_sum_to_totals(s: &Store, text: string)
+    val env = oa_env(s, text)
+    val ctx = xe_ctx([])
+    val t = s.begin(Snapshot)
+    s.enter(t).unwrap()
+    val before = counters_now(ctx.work, Some(s))
+    val o = run_statement(Envelope(env.major, env.minor, env.params, Explain(env.statement, true, false), None), s, t, ctx).unwrap()
+    val after = counters_now(ctx.work, Some(s))
+    assert(s.abort(t).is_ok())
+    val sums = buf[u64]()
+
+    for _ in 0..<CounterCount
+        sums.push(0)
+
+    for r in oa_plan(xd_rows(o)[0])
+        val af = oa_fields(r[8])
+        assert(af.len() > 0, s"every operator of $text is measured")
+        if af.len() == 0 then continue
+
+        af[5] match
+            Relation(cs) ->
+                for c in cs
+                    val f = oa_fields(c)
+
+                    for i in 0..<CounterCount
+                        if counter_name(i) == oa_text(f[0]) then sums[i] += u64(st_int(f[2]))
+            _ -> ()
+
+    for i in 0..<CounterCount
+        assert_eq(sums[i], after[i] - before[i], s"${counter_name(i)}: $text")
+
+@test
+explain_analyze_keeps_the_caller_s_measurement()
+    val s = oa_store()
+    val env = oa_env(s, "SELECT id FROM t")
+    val ctx = xe_ctx([])
+    val st = op_stats(Some(s))
+    ctx.work.ops = Some(st)
+    val t = s.begin(Snapshot)
+    s.enter(t).unwrap()
+    assert(run_statement(Envelope(env.major, env.minor, env.params, Explain(env.statement, true, false), None), s, t, ctx).is_ok())
+    assert(ctx.work.ops.is_some(), "the caller's measurement is restored")
+    assert_eq(st.ops.len(), 0)

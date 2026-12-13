@@ -1093,17 +1093,20 @@ wire alike:
                est_rows: float64, est_cost: float64,
                confidence: text,        -- exact | statistical | default
                actual: { rows: int64, batches: int64, loops: int64,
-                         time_us: int64?, q_error: float64,
-                         counters: list<{name: text, est: float64, actual: int64}> }? }>,
+                         time_us: int64?, q_error: float64?,
+                         counters: list<{name: text, est: float64?, actual: int64}> }? }>,
   notes: list<text> }                  -- budget cut, defaults used, stale tables, would-spill, re-optimised
 ```
 
 `actual` is null under plain `EXPLAIN`. `time_us` is null unless timing is asked for (`EXPLAIN (ANALYZE,
 TIMING)`), since timing perturbs a vectorised plan little but is not deterministic; every other field is
 deterministic for a given plan and data, so tests can compare whole `EXPLAIN ANALYZE` outputs. `q_error` is
-`max(est, act) / min(est, act)` with both clamped to at least 1. `counters` lists each component of §8.1 that
-the operator's cost predicted, with the predicted and the actual value, the actual attributed to the operator
-exclusively (§14.1's attribution).
+`max(est, act) / min(est, act)` with both clamped to at least 1, and null without an estimate. `counters`
+lists each component of §8.1 that the operator's cost predicted or that grew while the operator ran, with
+the predicted value (null where nothing predicted it) and the actual one, the actual attributed to the
+operator exclusively (§14.1's attribution; `query-tree.md` §5 rule 7). The measurement is per statement:
+only an `EXPLAIN ANALYZE` puts a measuring operator over each planned operator, so an ordinary execution
+pays nothing for it.
 
 ### 13.3 The text rendering
 
