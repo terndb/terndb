@@ -1,0 +1,692 @@
+module sh.sysl.terndb
+
+import sysl.buf.{Buf, buf}
+import sysl.text.to_lower
+import sysl.math.Float
+import sysl.time.Zone
+
+// The datetime functions of `query-tree.md` §2.11 rule 7: the fields (`date_part`, and the kernel
+// `extract` shares with it), `date_trunc`, `date_bin`, the `make_*` constructors, `age`, `overlaps`,
+// `isfinite`, the statement-time functions `current_date`, `current_time`, `current_timestamp`,
+// `localtime` and `localtimestamp`, and the zone conversions `at_zone` and `from_zone` at every
+// precision. Each is typed here and run here, row by row over values. All are strict but `overlaps`.
+// A `timestamptz` is read in UTC unless a zone is named.
+
+private const UsPerSecond: i64 = 1000000
+private const UsPerMinute: i64 = 60000000
+private const UsPerHour: i64 = 3600000000
+
+/** The Julian day of 1970-01-01. */
+private const JulianOf1970: i64 = 2440588
+
+// `a / b` rounded towards −∞, and its remainder, for `b > 0`.
+private dt_floor(a: i64, b: i64) -> i64 = if a % b < 0 then a / b - 1 else a / b
+
+private dt_mod(a: i64, b: i64) -> i64 = if a % b < 0 then a % b + b else a % b
+
+// -- typing ---------------------------------------------------------------------------------------
+
+/** Why a datetime call does not type: the code and the message. */
+private[terndb] struct DtRefusal
+    code: string
+    message: string
+
+/** The functions this file types and runs. */
+private[terndb] is_datetime_function(f: string) -> bool = f match
+    "date_part" | "date_trunc" | "date_bin" | "make_date" | "make_time" | "make_timestamp" -> true
+    "make_timestamptz" | "age" | "overlaps" | "isfinite" | "at_zone" | "from_zone" -> true
+    "current_date" | "current_time" | "current_timestamp" | "localtime" | "localtimestamp" -> true
+    _ -> false
+
+/** The functions that read the statement's timestamp (§1 rule 4): volatile in a definition. */
+private[terndb] is_statement_time(f: string) -> bool = f match
+    "statement_timestamp" | "current_date" | "current_time" | "current_timestamp" | "localtime" | "localtimestamp" -> true
+    _ -> false
+
+private dt_refuse(code: string, message: string) -> Option[Result[Type, DtRefusal]] = Some(Err(DtRefusal(code, message)))
+
+private dt_typed(t: Type) -> Option[Result[Type, DtRefusal]] = Some(Ok(t))
+
+/** The datetime family of a non-null type: `date`, `time`, `timetz(6)`, `timestamp`, `timestamptz`, or the type. */
+private dt_family(t: Type) -> Type = datetime_family(t.base())
+
+private is_texty(t: Type) -> bool = coerces(t.base(), Text)
+
+private is_stamp_family(f: Type) -> bool = f == Timestamp || f == TimestampTz
+
+/** Whether `f` is one of the five datetime families. */
+private is_dt_family(f: Type) -> bool = f match
+    Date | Time | TimeTz(_) | Timestamp | TimestampTz -> true
+    _ -> false
+
+/** The precision a statement-time function names: an integer literal 0–6 (`Q3019` beyond, `Q3002`
+ * for anything that is not an integer literal).
+ */
+private precision_arg(e: Expr) -> Result[u8, DtRefusal]
+    val n = e match
+        Literal(t, Int(n)) if is_int_type(t) -> n
+        _ -> return Err(DtRefusal("Q3002", "a precision is an integer constant"))
+
+    if n < 0 || n > 6 then return Err(DtRefusal("Q3019", s"a precision is 0 to 6, not $n"))
+
+    Ok(u8(n))
+
+/** The type of a call of datetime function `f` with arguments `exprs` of types `args` (§2.11 rule
+ * 7), or `None` where `f` is not one of them.
+ */
+private[terndb] datetime_call_type(f: string, args: Buf[Type], exprs: Buf[Expr]) -> Option[Result[Type, DtRefusal]]
+    if !is_datetime_function(f) then return None
+
+    var nulls = false
+
+    for a in args
+        if a.is_nullable() then nulls = true
+
+    val n = args.len()
+    val bad = s"no overload of '$f' takes these arguments"
+
+    f match
+        "date_part" ->
+            if n != 2 || !is_texty(args[0]) || !is_dt_family(dt_family(args[1])) then return dt_refuse("Q3002", bad)
+
+            // An infinity has no value for most fields, so a date or timestamp gives a nullable result.
+            val fam = dt_family(args[1])
+            dt_typed(null_when(nulls || fam == Date || is_stamp_family(fam), Float64))
+        "date_trunc" ->
+            if (n != 2 && n != 3) || !is_texty(args[0]) || !is_stamp_family(dt_family(args[1])) then return dt_refuse("Q3002", bad)
+            if n == 3 && (dt_family(args[1]) != TimestampTz || !is_texty(args[2])) then return dt_refuse("Q3002", bad)
+
+            dt_typed(null_when(nulls, args[1].base()))
+        "date_bin" ->
+            if n != 3 || args[0].base() != Interval || !is_stamp_family(dt_family(args[1])) || dt_family(args[2]) != dt_family(args[1]) then
+                return dt_refuse("Q3002", bad)
+
+            dt_typed(null_when(nulls, dt_family(args[1])))
+        "make_date" | "make_time" | "make_timestamp" | "make_timestamptz" ->
+            val ints: usize = if f == "make_date" then 3 elif f == "make_time" then 2 else 5
+            val want = ints + (if f == "make_date" then 0 else 1) + (if f == "make_timestamptz" then 1 else 0)
+
+            if n != want then return dt_refuse("Q3002", bad)
+
+            for i in 0..<ints
+                if !coerces(args[i].base(), Int32) then return dt_refuse("Q3002", bad)
+
+            if f != "make_date" && !coerces(args[ints].base(), Float64) then return dt_refuse("Q3002", bad)
+            if f == "make_timestamptz" && !is_texty(args[n - 1]) then return dt_refuse("Q3002", bad)
+
+            val result = f match
+                "make_date" -> Date
+                "make_time" -> Time
+                "make_timestamp" -> Timestamp
+                _ -> TimestampTz
+
+            dt_typed(null_when(nulls, result))
+        "age" ->
+            if n != 2 || !is_stamp_family(dt_family(args[0])) || dt_family(args[1]) != dt_family(args[0]) then return dt_refuse("Q3002", bad)
+
+            dt_typed(null_when(nulls, Interval))
+        "overlaps" ->
+            if n != 4 then return dt_refuse("Q3002", bad)
+
+            val fam = dt_family(args[0])
+
+            if !is_dt_family(fam) || dt_family(args[2]) != fam then return dt_refuse("Q3002", bad)
+
+            if !period_end(args[1], fam) || !period_end(args[3], fam) then return dt_refuse("Q3002", bad)
+
+            dt_typed(null_when(nulls, Bool))
+        "isfinite" ->
+            if n != 1 then return dt_refuse("Q3002", bad)
+
+            val fam = dt_family(args[0])
+
+            if fam != Date && !is_stamp_family(fam) && fam != Interval then return dt_refuse("Q3002", bad)
+
+            dt_typed(null_when(nulls, Bool))
+        "current_date" ->
+            if n != 1 || !is_texty(args[0]) then return dt_refuse("Q3002", bad)
+
+            dt_typed(null_when(nulls, Date))
+        "current_timestamp" ->
+            if n != 1 then return dt_refuse("Q3002", bad)
+
+            precision_arg(exprs[0]) match
+                Ok(p) -> dt_typed(timestamptz_type(p))
+                Err(r) -> Some(Err(r))
+        "current_time" | "localtime" | "localtimestamp" ->
+            if n != 2 || !is_texty(args[1]) then return dt_refuse("Q3002", bad)
+
+            val p = precision_arg(exprs[0]) match
+                Ok(p) -> p
+                Err(r) -> return Some(Err(r))
+
+            val result = f match
+                "current_time" -> TimeTz(p)
+                "localtime" -> time_type(p)
+                _ -> timestamp_type(p)
+
+            dt_typed(null_when(nulls, result))
+        _ ->
+            // `at_zone` of a `timestamptz(p)` or `timetz(p)`, `from_zone` of a `timestamp(p)`: each
+            // keeps its operand's precision (§7.6, §2.11 rule 4).
+            if n != 2 || !is_texty(args[1]) then return dt_refuse("Q3002", bad)
+
+            val x = args[0].base()
+            val p = datetime_precision(x).unwrap_or(6)
+
+            val result = (f, datetime_family(x)) match
+                ("at_zone", TimestampTz) -> timestamp_type(p)
+                ("at_zone", TimeTz(_)) -> TimeTz(p)
+                ("from_zone", Timestamp) -> timestamptz_type(p)
+                _ -> return dt_refuse("Q3002", bad)
+
+            dt_typed(null_when(nulls, result))
+end datetime_call_type
+
+private null_when(nulls: bool, t: Type) -> Type = if nulls then nullable(t) else t
+
+/** Whether `t` may end an `overlaps` period starting in family `fam`: that family, or for the
+ * timestamps an `interval`.
+ */
+private period_end(t: Type, fam: Type) -> bool = dt_family(t) == fam || (t.base() == Type.Interval && is_stamp_family(fam))
+
+// -- fields: extract and date_part ----------------------------------------------------------------
+
+/** The value of a field (§2.11 rule 7): an exact decimal (`unscaled` × 10^−`scale`), a Julian day
+ * and the microseconds into it (a timestamp's `julian`, whose fraction of a day has no finite
+ * decimal), an infinity, or none (an infinity's field that has no infinite value).
+ */
+private[terndb] enum Part derives Eq
+    Exact(unscaled: i128, scale: u8)
+    Julian(day: i64, micros: i64)
+    Infinite(positive: bool)
+    Absent
+
+private is_field(f: string) -> bool = f match
+    "year" | "month" | "day" | "hour" | "minute" | "second" | "timezone_hour" | "timezone_minute" -> true
+    "epoch" | "dow" | "isodow" | "doy" | "week" | "quarter" | "isoyear" | "century" | "decade" -> true
+    "millennium" | "microseconds" | "milliseconds" | "julian" | "timezone" -> true
+    _ -> false
+
+private is_calendar_field(f: string) -> bool = f match
+    "year" | "month" | "day" | "dow" | "isodow" | "doy" | "week" | "quarter" | "isoyear" | "century" -> true
+    "decade" | "millennium" -> true
+    _ -> false
+
+private is_clock_field(f: string) -> bool = f match
+    "hour" | "minute" | "second" | "microseconds" | "milliseconds" -> true
+    _ -> false
+
+private is_zone_field(f: string) -> bool = f == "timezone" || f == "timezone_hour" || f == "timezone_minute"
+
+/** Whether a value of family `fam` has field `f` (PostgreSQL's table: a date has no clock or zone
+ * fields, a time no calendar ones, and only the zoned types have the zone fields).
+ */
+private field_applies(f: string, fam: Type) -> bool = fam match
+    Date -> is_calendar_field(f) || f == "epoch" || f == "julian"
+    Time -> is_clock_field(f) || f == "epoch"
+    TimeTz(_) -> is_clock_field(f) || f == "epoch" || is_zone_field(f)
+    Timestamp -> !is_zone_field(f)
+    _ -> true
+
+/** The fields an infinity has: `year`, `isoyear`, `decade`, `century`, `millennium`, `epoch` and `julian`
+ * are infinite, every other is none (§2.11 rule 9).
+ */
+private infinite_part(f: string, positive: bool) -> Part = f match
+    "year" | "isoyear" | "decade" | "century" | "millennium" | "epoch" | "julian" -> Infinite(positive)
+    _ -> Absent
+
+/** Field `field` (any case) of `n`, a value of the datetime type `t`: `R0006` for a name that is no
+ * field, or a field the type does not have.
+ */
+private[terndb] extract_part(field: string, t: Type, n: i128) -> Result[Part, CodecError]
+    val f = to_lower(field)
+
+    if !is_field(f) then return fail("R0006", s"'$field' is not a datetime field")
+
+    val fam = datetime_family(t)
+
+    if !field_applies(f, fam) then return fail("R0006", s"a ${type_text(t)} has no field '$f'")
+
+    fam match
+        Date ->
+            if is_infinite_date(n) then return Ok(infinite_part(f, n > 0))
+            if f == "epoch" then return Ok(Exact(n * 86400, 0))
+            if f == "julian" then return Ok(Exact(n + i128(JulianOf1970), 0))
+
+            Ok(Exact(i128(calendar_field(f, i64(n))), 0))
+        Time -> Ok(if f == "epoch" then Exact(n, 6) else clock_field(f, i64(n)))
+        TimeTz(_) ->
+            val off = i64(timetz_offset(n))
+            val us = i64(timetz_micros(n))
+
+            Ok(f match
+                "epoch" -> Exact(i128(us - off * UsPerSecond), 6)
+                "timezone" -> Exact(i128(off), 0)
+                "timezone_hour" -> Exact(i128(off / 3600), 0)
+                "timezone_minute" -> Exact(i128((off / 60) % 60), 0)
+                _ -> clock_field(f, us))
+        _ ->
+            if is_infinite_stamp(n) then return Ok(infinite_part(f, n > 0))
+
+            val us = i64(n)
+            val day = dt_floor(us, DayMicros)
+            val clock = us - day * DayMicros
+
+            if is_calendar_field(f) then return Ok(Exact(i128(calendar_field(f, day)), 0))
+
+            Ok(f match
+                "epoch" -> Exact(n, 6)
+                "julian" -> Julian(day + JulianOf1970, clock)
+                "timezone" | "timezone_hour" | "timezone_minute" -> Exact(0, 0)
+                _ -> clock_field(f, clock))
+end extract_part
+
+/** A clock field of the time of day `us`. */
+private clock_field(f: string, us: i64) -> Part = f match
+    "hour" -> Exact(i128(us / UsPerHour), 0)
+    "minute" -> Exact(i128((us / UsPerMinute) % 60), 0)
+    "second" -> Exact(i128(us % UsPerMinute), 6)
+    "milliseconds" -> Exact(i128(us % UsPerMinute), 3)
+    _ -> Exact(i128(us % UsPerMinute), 0)
+
+/** The ISO day of the week of `days` since 1970-01-01 (a Thursday): 1 Monday to 7 Sunday. */
+private iso_dow(days: i64) -> i64 = dt_mod(days + 3, 7) + 1
+
+/** The ISO 8601 year and week of `days`: the year of the week's Thursday, and the week in it. */
+private iso_week(days: i64) -> (i64, i64)
+    val thursday = days - iso_dow(days) + 4
+    val (y, _, _) = civil_date(thursday)
+
+    (y, (thursday - civil_days(y, 1, 1)) / 7 + 1)
+
+/** A calendar field of `days` since 1970-01-01, by PostgreSQL's rules for BCE years: the years count
+ * astronomically inside (0 is 1 BCE), and `year`, `isoyear`, `century` and `millennium` of a BCE date
+ * are negative with no 0.
+ */
+private calendar_field(f: string, days: i64) -> i64
+    val (y, m, d) = civil_date(days)
+
+    f match
+        "year" -> if y > 0 then y else y - 1
+        "month" -> m
+        "day" -> d
+        "dow" -> iso_dow(days) % 7
+        "isodow" -> iso_dow(days)
+        "doy" -> days - civil_days(y, 1, 1) + 1
+        "quarter" -> (m - 1) / 3 + 1
+        "week" -> iso_week(days).1
+        "isoyear" ->
+            val iy = iso_week(days).0
+            if iy > 0 then iy else iy - 1
+        "decade" -> if y >= 0 then y / 10 else -((8 - (y - 1)) / 10)
+        "century" -> if y > 0 then (y + 99) / 100 else -((99 - (y - 1)) / 100)
+        _ -> if y > 0 then (y + 999) / 1000 else -((999 - (y - 1)) / 1000)
+
+/** `p` as `date_part` gives it (PostgreSQL's `float8`): the nearest `float64`, an infinity, or null. */
+private[terndb] part_float(p: Part) -> Value = p match
+    Exact(u, s) ->
+        var d: real = 1.0
+
+        for _ in 0..<s
+            d *= 10.0
+
+        Float(real(u) / d)
+    Julian(day, us) -> Float(real(day) + real(us) / real(DayMicros))
+    Infinite(positive) -> Float(if positive then real.infinity() else -real.infinity())
+    Absent -> Null
+
+// -- date_trunc -------------------------------------------------------------------------------------
+
+private is_trunc_unit(f: string) -> bool = f match
+    "microseconds" | "milliseconds" | "second" | "minute" | "hour" | "day" | "week" | "month" -> true
+    "quarter" | "year" | "decade" | "century" | "millennium" -> true
+    _ -> false
+
+/** Whether truncating to `f` keeps the date and changes only the clock. */
+private below_day(f: string) -> bool = f match
+    "microseconds" | "milliseconds" | "second" | "minute" | "hour" -> true
+    _ -> false
+
+/** The year a decade, century or millennium truncates astronomical year `y` to, as PostgreSQL does. */
+private trunc_year(f: string, y: i64) -> i64 = f match
+    "decade" -> if y > 0 then (y / 10) * 10 else -((8 - (y - 1)) / 10) * 10
+    "century" -> if y > 0 then ((y + 99) / 100) * 100 - 99 else -((99 - (y - 1)) / 100) * 100 + 1
+    "millennium" -> if y > 0 then ((y + 999) / 1000) * 1000 - 999 else -((999 - (y - 1)) / 1000) * 1000 + 1
+    _ -> y
+
+/** Microseconds `us` truncated to unit `unit` (lower-case, a `date_trunc` unit): `R0001` where the
+ * start of the unit lies past the finite range.
+ */
+private[terndb] trunc_micros(unit: string, us: i64) -> Result[i64, CodecError]
+    val day = dt_floor(us, DayMicros)
+
+    val r: i128 = unit match
+        "microseconds" -> i128(us)
+        "milliseconds" -> i128(dt_floor(us, 1000)) * 1000
+        "second" -> i128(dt_floor(us, UsPerSecond)) * i128(UsPerSecond)
+        "minute" -> i128(dt_floor(us, UsPerMinute)) * i128(UsPerMinute)
+        "hour" -> i128(dt_floor(us, UsPerHour)) * i128(UsPerHour)
+        "day" -> i128(day) * i128(DayMicros)
+        "week" -> i128(day - iso_dow(day) + 1) * i128(DayMicros)
+        _ ->
+            val (y, m, _) = civil_date(day)
+            val start = unit match
+                "month" -> civil_days(y, m, 1)
+                "quarter" -> civil_days(y, 3 * ((m - 1) / 3) + 1, 1)
+                _ -> civil_days(trunc_year(unit, y), 1, 1)
+            i128(start) * i128(DayMicros)
+
+    if r <= i128(StampNegInfinity) || r >= i128(StampInfinity) then return fail("R0001", "the timestamp is out of range")
+
+    Ok(i64(r))
+
+/** `date_trunc(field, x)` of the timestamp `us`, in UTC, or on the wall clocks of `zone` where one is
+ * given: below a day the result keeps the offset in force at `us`; from a day up the truncated
+ * reading is found again as `from_zone` finds it. An infinity is itself.
+ */
+private date_trunc_value(field: string, us: i64, zone: Option[Zone]) -> Result[i64, CodecError]
+    val unit = to_lower(field)
+
+    if !is_trunc_unit(unit) then return fail("R0006", s"'$field' is not a date_trunc unit")
+    if us == StampNegInfinity || us == StampInfinity then return Ok(us)
+
+    val z = zone match
+        Some(z) -> z
+        None -> return trunc_micros(unit, us)
+
+    if beyond_zone_limit(us) then return fail("R0001", "the instant is out of range")
+
+    val wall = wall_at(us, z)
+    val t = trunc_micros(unit, wall)?
+
+    if below_day(unit) then return Ok(t - (wall - us))
+
+    Ok(instant_of_wall(t, z))
+
+// -- date_bin -------------------------------------------------------------------------------------
+
+/** `date_bin(stride, x, origin)`: the latest `origin + k × stride` not after `x`. A stride holding
+ * months, or not above zero, is `R0006`; an infinite `x` is itself; an infinite origin, or a bin
+ * outside the finite range, is `R0001`.
+ */
+private[terndb] date_bin_value(stride: Ival, x: i64, origin: i64) -> Result[i64, CodecError]
+    if x == StampNegInfinity || x == StampInfinity then return Ok(x)
+    if origin == StampNegInfinity || origin == StampInfinity then return fail("R0001", "the origin is out of range")
+    if stride.months != 0 then return fail("R0006", "a stride holds no months or years")
+
+    val s = i128(stride.days) * i128(DayMicros) + i128(stride.micros)
+
+    if s <= 0 then return fail("R0006", "a stride is greater than zero")
+
+    val diff = i128(x) - i128(origin)
+    var k = diff / s
+
+    if diff % s < 0 then k -= 1
+
+    val r = i128(origin) + k * s
+
+    if r <= i128(StampNegInfinity) || r >= i128(StampInfinity) then return fail("R0001", "the timestamp is out of range")
+
+    Ok(i64(r))
+
+// -- make_* ---------------------------------------------------------------------------------------
+
+/** The days of `make_date(year, month, day)`: a negative year is BCE (−1 is 1 BCE) and there is no
+ * year 0. A part out of range is `R0006`; a date outside `date`'s finite range is `R0001`.
+ */
+private[terndb] make_date_days(year: i128, month: i128, day: i128) -> Result[i64, CodecError]
+    if year == 0 || year > 100000000 || year < -100000000 then return fail("R0006", s"year $year is out of range")
+    if month < 1 || month > 12 then return fail("R0006", s"month $month is out of range")
+
+    val y = i64(if year < 0 then year + 1 else year)
+
+    if day < 1 || day > i128(month_days(y, i64(month))) then return fail("R0006", s"day $day is out of range for $year-$month")
+
+    val d = civil_days(y, i64(month), i64(day))
+
+    if d <= i64(DateNegInfinity) || d >= i64(DateInfinity) then return fail("R0001", "the date is out of range")
+
+    Ok(d)
+
+/** The microseconds into a day of `hour`:`minute`:`second`, the seconds rounded half up to a
+ * microsecond. An hour beyond 0–23, a minute beyond 0–59 or seconds outside [0, 60) is `R0006`; the
+ * result may reach a whole day, where seconds round up to the next.
+ */
+private clock_micros(hour: i128, minute: i128, second: real) -> Result[i64, CodecError]
+    if hour < 0 || hour > 23 then return fail("R0006", s"hour $hour is out of range")
+    if minute < 0 || minute > 59 then return fail("R0006", s"minute $minute is out of range")
+    if second.is_nan() || !(second >= 0.0 && second < 60.0) then return fail("R0006", "seconds are 0 to under 60")
+
+    Ok(i64(hour) * UsPerHour + i64(minute) * UsPerMinute + i64((second * 1000000.0).round()))
+
+/** `make_time(hour, minute, second)`: `R0001` where the seconds round to 24:00:00 (§2.11 rule 2). */
+private[terndb] make_time_micros(hour: i128, minute: i128, second: real) -> Result[i64, CodecError]
+    val us = clock_micros(hour, minute, second)?
+
+    if us >= DayMicros then return fail("R0001", "the time rounds to 24:00:00")
+
+    Ok(us)
+
+/** `make_timestamp(…)`: the date's midnight plus the clock, which rolls into the next day where the
+ * seconds round up to it.
+ */
+private[terndb] make_stamp_micros(vs: []const Value) -> Result[i64, CodecError]
+    val d = make_date_days(int_value(vs[0]), int_value(vs[1]), int_value(vs[2]))?
+    val c = clock_micros(int_value(vs[3]), int_value(vs[4]), float_value(vs[5]))?
+    val r = i128(d) * i128(DayMicros) + i128(c)
+
+    if r <= i128(StampNegInfinity) || r >= i128(StampInfinity) then return fail("R0001", "the timestamp is out of range")
+
+    Ok(i64(r))
+
+private int_value(v: Value) -> i128 = v match
+    Int(n) -> n
+    UInt(n) -> i128(n)
+    _ -> 0
+
+private float_value(v: Value) -> real = v match
+    Float(x) -> x
+    Int(n) -> real(n)
+    _ -> 0.0
+
+// -- age ------------------------------------------------------------------------------------------
+
+/** `age(a, b)`, PostgreSQL's: the parts of `a` minus those of `b`, the negative ones borrowed from the
+ * next larger part, a day borrowing the length of the month of the earlier operand; the result
+ * carries `a`'s sign. Both are read in UTC. An infinite operand is `R0001` (§2.11 rule 9).
+ */
+private[terndb] age_interval(a: i64, b: i64) -> Result[Ival, CodecError]
+    if is_infinite_stamp(i128(a)) || is_infinite_stamp(i128(b)) then return fail("R0001", "the age of an infinity")
+
+    val before = a < b
+    val (x, y) = if before then (b, a) else (a, b)
+    val dx = dt_floor(x, DayMicros)
+    val dy = dt_floor(y, DayMicros)
+    val (yx, mx, ddx) = civil_date(dx)
+    val (yy, my, ddy) = civil_date(dy)
+    var clock = (x - dx * DayMicros) - (y - dy * DayMicros)
+    var days = ddx - ddy
+    var months = mx - my
+    var years = yx - yy
+
+    if clock < 0
+        clock += DayMicros
+        days -= 1
+
+    // PostgreSQL borrows the length of the month of its first operand when that one is the earlier,
+    // else of its second: the earlier operand's month either way.
+    while days < 0
+        days += month_days(yy, my)
+        months -= 1
+
+    while months < 0
+        months += 12
+        years -= 1
+
+    val total = years * 12 + months
+
+    if total > i64(i32::Max) then return fail("R0001", "the interval is out of range")
+
+    Ok(if before then Ival(-i32(total), -i32(days), -clock) else Ival(i32(total), i32(days), clock))
+
+// -- overlaps -------------------------------------------------------------------------------------
+
+/** ISO/IEC 9075-2 §8.14 `(s1, e1) OVERLAPS (s2, e2)` as PostgreSQL reads it, over values already
+ * ordered as integers (`None` for a null): each period's ends are put in order, a period with one end
+ * null is that end alone, and the answer is null where a null end could decide it.
+ */
+private[terndb] overlaps_value(s1: Option[i128], e1: Option[i128], s2: Option[i128], e2: Option[i128]) -> Option[bool]
+    val (a, ae) = ordered_period(s1, e1)?
+    val (b, be) = ordered_period(s2, e2)?
+
+    if a > b
+        val end = be?
+
+        if a < end then return Some(true)
+        if ae == None then return None
+
+        return Some(false)
+
+    if a < b
+        val end = ae?
+
+        if b < end then return Some(true)
+        if be == None then return None
+
+        return Some(false)
+
+    if ae == None || be == None then return None
+
+    Some(true)
+
+/** A period's start and end, the lesser first; `None` where both are null. */
+private ordered_period(s: Option[i128], e: Option[i128]) -> Option[(i128, Option[i128])] = (s, e) match
+    (None, None) -> None
+    (None, Some(x)) -> Some((x, None))
+    (Some(x), None) -> Some((x, None))
+    (Some(x), Some(y)) -> Some(if x > y then (y, Some(x)) else (x, Some(y)))
+
+// -- running them ---------------------------------------------------------------------------------
+
+private stamp_of(v: Value) -> i64 = i64(int_value(v))
+
+private text_of(v: Value) -> string = v match
+    Text(s) -> s
+    _ -> ""
+
+/** The statement's timestamp rounded to precision `p` (§2.11 rule 2). */
+private now_at(now: i64, p: Value) -> Result[i64, CodecError] =
+    round_stamp(i128(now), precision_step(u8(int_value(p)))).map(x -> i64(x))
+
+/** Datetime function `f` over one row: `vs` the argument values, `ts` their non-null types. */
+private datetime_row(f: string, vs: []const Value, ts: []const Type, now: i64, zones: *Zones) -> Result[Value, CodecError]
+    if f == "overlaps" then return overlaps_row(vs, ts)
+
+    for v in vs
+        if v.is_null() then return Ok(Null)
+
+    f match
+        "date_part" ->
+            // A date's field is its midnight's, as PostgreSQL reads a date given to `date_part`.
+            if ts[1] == Date
+                val midnight = date_micros(i32(int_value(vs[1])))?
+                return Ok(part_float(extract_part(text_of(vs[0]), Timestamp, i128(midnight))?))
+
+            Ok(part_float(extract_part(text_of(vs[0]), ts[1], int_value(vs[1]))?))
+        "date_trunc" ->
+            val zone = if vs.len == 3 then Some(zones.get(text_of(vs[2]))?) else None
+            Ok(Int(i128(date_trunc_value(text_of(vs[0]), stamp_of(vs[1]), zone)?)))
+        "date_bin" ->
+            val stride = vs[0] match
+                Interval(m, d, u) -> Ival(m, d, u)
+                _ -> Ival(0, 0, 0)
+            Ok(Int(i128(date_bin_value(stride, stamp_of(vs[1]), stamp_of(vs[2]))?)))
+        "make_date" -> Ok(Int(i128(make_date_days(int_value(vs[0]), int_value(vs[1]), int_value(vs[2]))?)))
+        "make_time" -> Ok(Int(i128(make_time_micros(int_value(vs[0]), int_value(vs[1]), float_value(vs[2]))?)))
+        "make_timestamp" -> Ok(Int(i128(make_stamp_micros(vs)?)))
+        "make_timestamptz" ->
+            val z = zones.get(text_of(vs[6]))?
+            val wall = make_stamp_micros(vs)?
+
+            if beyond_zone_limit(wall) then return fail("R0001", "the timestamp is out of range")
+
+            Ok(Int(i128(instant_of_wall(wall, z))))
+        "age" ->
+            val iv = age_interval(stamp_of(vs[0]), stamp_of(vs[1]))?
+            Ok(Interval(iv.months, iv.days, iv.micros))
+        "isfinite" ->
+            Ok(Bool(datetime_family(ts[0]) match
+                Date -> !is_infinite_date(int_value(vs[0]))
+                Timestamp | TimestampTz -> !is_infinite_stamp(int_value(vs[0]))
+                _ -> true))
+        "current_timestamp" -> Ok(Int(i128(now_at(now, vs[0])?)))
+        "current_date" ->
+            val z = zones.get(text_of(vs[0]))?
+            Ok(Int(i128(dt_floor(wall_at(now, z), DayMicros))))
+        "current_time" | "localtime" | "localtimestamp" ->
+            val z = zones.get(text_of(vs[1]))?
+            val t = now_at(now, vs[0])?
+            val wall = wall_at(t, z)
+            val clock = dt_mod(wall, DayMicros)
+
+            Ok(f match
+                "localtimestamp" -> Int(i128(wall))
+                "localtime" -> Int(i128(clock))
+                _ -> Int(timetz_number(i128(clock), i128(zone_offset_at(t, z)))))
+        _ ->
+            // `at_zone(timetz, zone)`: the same UTC time at the zone's offset at the statement's
+            // timestamp (§2.11 rule 4).
+            val z = zones.get(text_of(vs[1]))?
+            val n = int_value(vs[0])
+            val off = i128(zone_offset_at(now, z))
+            val utc = timetz_micros(n) - timetz_offset(n) * 1000000
+            val local = i128(dt_mod(i64(utc + off * 1000000), DayMicros))
+
+            Ok(Int(timetz_number(local, off)))
+end datetime_row
+
+/** `overlaps` over one row: an `interval` end is its start plus the interval, null where either is. */
+private overlaps_row(vs: []const Value, ts: []const Type) -> Result[Value, CodecError]
+    val s1 = point_of(vs[0])
+    val s2 = point_of(vs[2])
+
+    Ok(overlaps_value(s1, end_of(s1, vs[1], ts[1])?, s2, end_of(s2, vs[3], ts[3])?) match
+        Some(b) -> Bool(b)
+        None -> Null)
+
+private point_of(v: Value) -> Option[i128] = v match
+    Int(n) -> Some(n)
+    _ -> None
+
+/** A period's end: the value itself, or where it is an `interval` the start plus it (null where either
+ * is null; `R0001` where the sum leaves the range, as `add` is).
+ */
+private end_of(start: Option[i128], v: Value, t: Type) -> Result[Option[i128], CodecError]
+    if t != Type.Interval then return Ok(point_of(v))
+
+    (start, v) match
+        (Some(s), Interval(m, d, u)) -> Ok(Some(i128(add_interval(i64(s), Ival(m, d, u))?)))
+        _ -> Ok(None)
+
+/** Datetime function `f` (`is_datetime_function`) over the argument vectors `args`, typed `result`,
+ * with `now` the statement's timestamp.
+ */
+private[terndb] datetime_function(f: string, args: []const ColumnVector, result: Type, now: i64) -> Result[ColumnVector, CodecError]
+    var zones = zone_cache()
+    val ts = buf[Type]()
+
+    for a in args
+        ts.push(a.ty.base())
+
+    val out = buf[Value]()
+
+    for i in 0..<args[0].len
+        val vs = buf[Value]()
+
+        for a in args
+            vs.push(value_at(a, i))
+
+        out.push(datetime_row(f, vs.view(), ts.view(), now, &zones)?)
+
+    Ok(vector_of(result, out.view()))

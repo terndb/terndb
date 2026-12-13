@@ -179,12 +179,17 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    first `n` and pads a shorter value with U+0020. A cast is the explicit, truncating conversion of ISO/IEC 9075-2
    §6.13, so it never raises `R0009`. `char(n)` to `text` or `varchar(m)` keeps the padding (`m ≥ n`; a smaller
    `m` truncates). Every type castable to `text` (§7.6) is castable to `varchar(n)` and `char(n)` through its text
-   form, and back.
+   form, and back; a `char(n)` value cast to a type that is not a character string drops its trailing U+0020
+   first (`CAST('12'::char(4) AS int64)` is 12), since PAD SPACE makes them no part of the value.
 4. **Comparison.** `text` and `varchar(n)` compare by the collation of the comparison (§2.21), binary code point
    order when none is named, with **no padding**. A comparison (`eq` … `ge`, `same`, `cmp`, and the hash) of which
    an operand has type `char(n)` is **PAD SPACE**: the shorter operand is first extended with U+0020 to the
    longer's length, as ISO/IEC 9075-2 §8.2 requires. So `'ab'::char(4) = 'ab'` is true, `same` on `char` values
    ignores trailing spaces, and `'a'::char(1) < 'a' || U&'\0009'` is false (the pad space sorts above a tab).
+   Only U+0020 pads: a tab or U+00A0 is part of the value. The hash of a `char(n)` value is that of its text
+   without trailing U+0020, so values PAD SPACE makes equal hash alike whatever their lengths; a join of a
+   `char(n)` operand with a `varchar` or `text` one matches PAD SPACE too. Inside a record or union the
+   comparison is PAD SPACE where the common type's field is `char(n)`.
 5. **Encoding.** Parameters, literals and results carry the value's UTF-8 (`char(n)` padded to `n` code points).
    A row stores `char(n)` without its trailing U+0020, and a key holds it padded (DISK §4.4, §4.6).
 6. **Operators.** `concat` (`||`): `varchar(n)` with `varchar(m)` is `varchar(n + m)`, `char(n)` with `char(m)`
@@ -196,6 +201,25 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    `replace`, `split_part`, `left`, `right`, `lpad`, `rpad`, `repeat`, `reverse`, `ltrim`, `rtrim`, `btrim`,
    `initcap`, `ascii`, `chr`, `strpos`, `starts_with`, `regexp_like`, `regexp_replace`, `regexp_substr`,
    `regexp_count`, `regexp_split_to_array` (PostgreSQL 17 §9.4, §9.7). Results are `text` unless stated.
+   Their rules (positions and lengths count code points, counts are `int64`):
+   - `octet_length → int64` counts a `char(n)` value's padding; `strpos(t, s) → int64` is `position(s, t)`.
+   - `substring(s, from[, for])` keeps positions `from` up to, not including, `from + for` (to the end without
+     `for`) that lie in the string. `overlay(s, r, from[, for])` is `substring(s, 1, from − 1) || r ||
+     substring(s, from + for)`, `for` defaulting to `length(r)`; so `from` below 1 is `R0006`, a negative `for`
+     re-includes the characters before `from`.
+   - `trim`'s `side` is the text `both`, `leading` or `trailing`, any other `R0006`; `chars` is a set of code
+     points, the empty set trimming nothing. `ltrim`, `rtrim` and `btrim` take an optional set, U+0020 by default.
+   - `replace(s, from, to)` replaces left to right without overlap; an empty `from` leaves `s`.
+     `split_part(s, d, n)` is the `n`th field (from the end when `n < 0`), the empty text past the last, the whole
+     of `s` for an empty `d`; `n` = 0 is `R0006`.
+   - `left(s, n)` and `right(s, n)` keep `n` code points, or all but `|n|` when `n < 0`. `lpad(s, n[, fill])` and
+     `rpad` pad to `n` with `fill` repeated (U+0020 by default), cut a longer `s` to its first `n`, give the empty
+     text for `n ≤ 0`, and leave a shorter `s` for an empty `fill`. `repeat(s, n)` is empty for `n ≤ 0`.
+   - `reverse` reverses code points; `initcap` makes the first letter or digit of each run of letters and digits
+     upper case and the rest lower, by the simple case mappings of §7.12 rule 2; `ascii(s) → int32` is the first
+     code point, 0 for the empty text; `chr(n: int64)` is the code point `n`, `R0006` for a surrogate, a
+     negative `n` or one past U+10FFFF (U+0000 is a value, §2.1).
+   - A result past 2³¹ − 1 octets (`repeat`) or code points (`lpad`, `rpad`) is `R0001`.
    A `regexp_*` pattern is a PostgreSQL advanced regular expression without back references and
    lookaround constraints, matched by code point in time linear in the text; its flags are PostgreSQL's
    but `b` and `e`. A bound counts to at most 255, and a pattern whose expansion passes 100 000 NFA
@@ -312,6 +336,70 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    timetz(p)`, `current_timestamp(p) → timestamptz(p)`, `localtime(p, zone) → time(p)`,
    `localtimestamp(p, zone) → timestamp(p)`, all stable within a statement and computed from
    `statement_timestamp()`; the SQL front end supplies the zone from its session (`sql.md` §5.10).
+   The functions behave as follows (§2.7 rule 3); each is strict unless it says otherwise, a `timestamptz`
+   is read in UTC unless a zone is named, and a zone is as §7.6 defines it (`R0006` otherwise):
+   - **Fields.** `extract(field, x)` and `date_part(field, x)` take the field as `text`, matched against
+     the names above in any case; another name is `R0006`. A `date` has the calendar fields (`year` to
+     `millennium`, `dow` to `isoyear`), `epoch` and `julian`; a `time(p)` has `hour`, `minute`, `second`,
+     `milliseconds`, `microseconds` and `epoch`; a `timetz(p)` those and the three `timezone` fields; a
+     `timestamp(p)` every field but the `timezone` ones; a `timestamptz(p)` every field, its `timezone`
+     fields 0. A field the type lacks is `R0006`. The values are PostgreSQL's: `year` of a BCE date is
+     negative and has no 0 (1 BCE is −1); with `y` the astronomical year (1 BCE is 0), `decade` is `y ÷ 10`
+     for `y ≥ 0` and `−((8 − (y − 1)) ÷ 10)` below, `century` `(y + 99) ÷ 100` for `y > 0` and
+     `−((99 − (y − 1)) ÷ 100)` from 1 BCE down, `millennium` likewise with 999 and 1000; `dow` is 0–6 from
+     Sunday, `isodow` 1–7 from Monday, `week` and `isoyear` ISO 8601's (2021-01-03 is week 53 of 2020; a
+     BCE `isoyear` is negative with no 0); `doy` 1–366; `quarter` 1–4; `second` carries the fraction
+     (scale 6), `milliseconds` and `microseconds` count the minute's current second with its fraction (scale
+     3 and 0: `1.25` s is `1250.000` and `1250000`); `epoch` is seconds since 1970-01-01T00:00Z (scale 6,
+     0 for a `date`; a `timetz`'s is its UTC time of day's, which may be negative); `julian` is the Julian
+     day, 0 at 4714-11-24 BCE, plus a timestamp's fraction of its day; `timezone` is the offset in seconds
+     east and `timezone_hour` and `timezone_minute` its parts, each with its sign. `extract` is `numeric`;
+     `date_part` is PostgreSQL's `float64`, the nearest `float64` to the same value, and reads a `date` as
+     its midnight (so its `hour` is 0). Both are nullable for a `date` or a timestamp, whose infinities
+     give null in most fields (rule 9).
+   - **`date_trunc(unit, x[, zone])`** of a `timestamp(p)` or `timestamptz(p)` is the same type; the zone
+     is for a `timestamptz` only. `unit` is one of `microseconds`, `milliseconds`, `second`, `minute`,
+     `hour`, `day`, `week` (its Monday), `month`, `quarter`, `year`, `decade`, `century` or `millennium`, in
+     any case (`R0006` otherwise); `decade`, `century` and `millennium` start, for astronomical year `y`,
+     at `y ÷ 10 × 10`, `(y + 99) ÷ 100 × 100 − 99` and `(y + 999) ÷ 1000 × 1000 − 999` for `y > 0`, and at
+     `−((8 − (y − 1)) ÷ 10) × 10`, `−((99 − (y − 1)) ÷ 100) × 100 + 1` and
+     `−((999 − (y − 1)) ÷ 1000) × 1000 + 1` below (PostgreSQL's). With a zone, `x` is truncated on that
+     zone's wall clock: below a day the result keeps the offset in force at `x`; from a day up the
+     truncated reading is found again as `from_zone` finds it (§7.6). A start of a unit outside the
+     finite range is `R0001`.
+   - **`date_bin(stride, x, origin)`**, an `interval` and two timestamps of one family (any precisions),
+     is that family's precision-6 type: the latest `origin + k × stride`, `k` an integer, not after `x`, so
+     an origin after `x` works backwards. A stride holding months, or not greater than zero, is `R0006`;
+     an infinite origin, or a result outside the finite range, is `R0001`.
+   - **`make_date(year, month, day)`** (`int32`s) is a `date`: a negative year is BCE (−1 is 1 BCE) and
+     year 0, a month outside 1–12 or a day the month lacks is `R0006`; a date outside `date`'s finite
+     range is `R0001`. **`make_time(hour, minute, second)`** (`int32`, `int32`, `float64`) is a `time`:
+     an hour outside 0–23, a minute outside 0–59 or a second that is not in `[0, 60)` is `R0006`; the
+     second rounds half up to a microsecond, and a time that rounds to 24:00:00 is `R0001`.
+     **`make_timestamp(year, month, day, hour, minute, second)`** is a `timestamp`, rolling into the next
+     day where the second rounds up to it; **`make_timestamptz(…, zone)`** reads that reading in `zone`
+     as `from_zone` does.
+   - **`age(a, b)`**, two timestamps of one family, is an `interval`: PostgreSQL's symbolic difference.
+     The later minus the earlier part by part (years, months, days, time of day); a negative time borrows
+     a day, a negative day count borrows the length of the earlier operand's month, a negative month
+     count a year; then the sign of `a − b`. An infinite operand is `R0001` (rule 9).
+   - **`overlaps(s1, e1, s2, e2)`** is `bool`, `bool?` where an argument is nullable, and not strict:
+     ISO/IEC 9075-2 §8.14 as PostgreSQL reads it, over four values of one family among `date`, `time`,
+     `timetz`, `timestamp` and `timestamptz`, or for the timestamps with `e1` or `e2` an `interval` added to
+     its start (calendar `add`, §7.12). A period's ends are put in order; a period with one null end is its
+     other end alone; with `s1 < s2` the answer is `s2 < e1`, with `s1 > s2` it is `s1 < e2`, with
+     `s1 = s2` true; null where a null end would have decided it, and null where both ends of a period are.
+     Touching periods do not overlap. `timetz` compares in its order of rule 5.
+   - **`isfinite(x)`** of a `date`, a timestamp or an `interval` is `bool`: false for the infinities.
+   - **The statement-time functions.** `p` is an integer literal 0–6 (`Q3019` outside it, `Q3002` for
+     anything else). Each rounds the statement's timestamp half up to `p` (rule 2), then:
+     `current_timestamp(p)` is it; `localtimestamp(p, zone)` is its reading on the zone's wall clock,
+     `localtime(p, zone)` that reading's time of day, and `current_time(p, zone)` that time with the
+     offset in force; `current_date(zone)` is the date of the unrounded reading. Every call in one
+     statement reads the same timestamp. They are volatile in a definition (`Q6006`).
+   - **`at_zone(timetz(p), zone) → timetz(p)`** keeps the UTC time and takes the offset the zone has at
+     the statement's timestamp; `at_zone(timestamptz(p), zone) → timestamp(p)` and
+     `from_zone(timestamp(p), zone) → timestamptz(p)` keep their operand's precision.
 8. **Nulls and edges.** Strict. A result outside the type's range is `R0001`. A zone that is not one is `R0006`.
 9. **Infinity.** `date`, `timestamp` and `timestamptz` (at every precision) also hold `-infinity` and
    `infinity`, PostgreSQL's special values, held as the least and greatest values of their integer: `date`'s
@@ -554,7 +642,14 @@ These are named in the catalog (`ddl.md` §2.8).
 
 1. **Enum.** PostgreSQL's `CREATE TYPE … AS ENUM` is a named union whose payloads are all `{}` (§2.4 rule 1). Its
    text form is the tag; `Cast` from text takes a tag (`R0006` for any other text); it orders by declaration
-   (§3.3 rule 6) and may be a key. Functions `enum_first`, `enum_last`, `enum_range`.
+   (§3.3 rule 6), the orderings and `min`/`max` included (§3.2 rule 4), and may be a key. **Casts**: an enum to
+   `text` gives its tag; `text` to an enum takes the tag it equals octet for octet — no case folding, no
+   trimming — and is `R0006` for any other text. **Functions**: `enum_first(x: E?) → E` and `enum_last(x: E?) →
+   E`, `E` an enum (`Q3002` otherwise), are its first and last tag in declaration order; only the argument's
+   type is read, so they are not strict and a null argument names the enum as well as a value does.
+   `enum_range(x: E?) → array<E>` is every tag in order; `enum_range(a: E?, b: E?) → array<E>` the tags from `a`
+   to `b` inclusive, a null bound standing for the first or the last tag, and empty when `a` is after `b`.
+   An enum of no tags is a union of no variants, `Q3016` (§2.4 rule 1), so `enum_first` always has a result.
 2. **Domain.** ISO's `CREATE DOMAIN d AS T` names `T` with a default, `NOT NULL` and checks. It is an **alias**: its
    values are `T`'s and it is identical to `T`, but a reference to it (kind 32) is kept in the tree, and every
    value **assigned** to something declared with it — a column, a field, a parameter, a `Cast` target — must
@@ -796,7 +891,8 @@ argument, a `SetOp` column, an insert or update target, an `If` arm, a `Values` 
 7. **Structural**: a record, union or relation coerces to another of the same shape (names, tags,
    order) when each component coerces; so does an array (rule 13), a range or a multirange.
 8. **String widening**: `varchar(n) → varchar(m) → text` for `m ≥ n`; `char(n) → varchar(m)` for
-   `m ≥ n`, and `char(n) → text`, keeping the padding (§2.8 rule 3).
+   `m ≥ n`, and `char(n) → text`, keeping the padding (§2.8 rule 3); `char(n) → char(m)` for `m ≥ n`,
+   padded to `m`. Each is one step for overload resolution (§4.3).
 9. **Binary and bit widening**: `varbinary(n) → varbinary(m) → bytes` and `binary(n) → varbinary(m)`
    for `m ≥ n`, `binary(n) → bytes`; `varbit(n) → varbit(m) → varbit` and `bit(n) → varbit(m)` for
    `m ≥ n`.
@@ -1387,7 +1483,7 @@ the core operators' names and typing:
 - `coalesce(x₁…xₙ)`: common type, nullable iff every argument is nullable;
 - `assert_not_null`, `at_zone`, `from_zone` (§7.6);
 - text: `concat length lower upper contains starts_with like` (`like` takes its escape character as an
-  argument), all strict: `concat(text, text) → text`, `length(text) → int64`, `lower(text)` and
+  argument), all strict: `concat` of two character strings typed by §2.8 rule 6, `length(text) → int64`, `lower(text)` and
   `upper(text) → text`, `contains(text, text)` and `starts_with(text, text) → bool`,
   `like(text, text, text) → bool`;
 - time: `add(timestamptz, interval)` computes calendar parts in UTC; `add(timestamp, interval)` and

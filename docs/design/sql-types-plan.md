@@ -137,9 +137,9 @@ the shared-files note above.
 |---|---|---|---|---|
 | F1 | `varchar(n)`, `char(n)`: PAD SPACE in every comparison, `char` stored stripped and keyed padded, `concat` typing, the §2.8 rule 6 functions except the regex, normalization and `similar_to` ones; `N'…'`, `U&'…'` | `exec_kernels.sysl` | `char_types_tests.sysl` | A3 |
 | F2 | `varbinary(n)`, `binary(n)`, `X'…'`, the §2.9 functions | — | `binary_types_tests.sysl` | A3 |
-| F3 | `time(p)`, `timestamp(p)`, `timestamptz(p)`, `timetz(p)`: rounding, `timetz` order and key, the §2.11 casts, `extract`, `date_trunc`, `date_bin`, `make_*`, `age`, `overlaps`, the `current_*`/`local*` functions, `AT TIME ZONE`/`AT LOCAL` | `exec_zone.sysl` | `datetime_types_tests.sysl` | A2 |
+| F3 | `time(p)`, `timestamp(p)`, `timestamptz(p)`, `timetz(p)`: rounding, `timetz` order and key, the §2.11 casts, `date_part` and the field kernel of `extract` (wired by F5), `date_trunc`, `date_bin`, `make_*`, `age`, `overlaps`, `isfinite`, the `current_*`/`local*` functions, `AT TIME ZONE`/`AT LOCAL` | `exec_zone.sysl`, `datetime_functions.sysl` | `datetime_types_tests.sysl`, `datetime_functions_tests.sysl` | A2 |
 | F4 | `interval_ym`, `interval_dt`: ISO interval literals, the §4.4 rule 8–9 arithmetic, window `range` offsets over them | `exec_window.sysl` | `interval_types_tests.sysl` | F3 |
-| F5 | `numeric` and `decimal(p > 38)`: §4.4 rules 2 and 5, the numeric key encoding, `numeric` constants in SQL (`sql.md` §2.6, more than 38 digits) | — | `numeric_type_tests.sysl` | A2, L1 |
+| F5 | `numeric` and `decimal(p > 38)`: §4.4 rules 2 and 5, the numeric key encoding, `numeric` constants in SQL (`sql.md` §2.6, more than 38 digits); `extract` (`query-tree.md` §2.11 rule 7) over F3's field kernel `extract_part`, whose `Julian` part needs the scale PostgreSQL's division gives, and SQL's `EXTRACT(f FROM x)` | `datetime_functions.sysl` | `numeric_type_tests.sysl` | A2, L1 |
 | F6 | `decfloat(16)`, `decfloat(34)` | — | `decfloat_type_tests.sysl` | F5, L2 |
 | F7 | `money` | — | `money_tests.sysl` | F5 |
 | F8 | `inet`, `cidr`, `macaddr`, `macaddr8` and their operators | — | `network_types_tests.sysl` | A2 |
@@ -161,7 +161,7 @@ the shared-files note above.
 | Item | Scope | Files | Tests | Depends |
 |---|---|---|---|---|
 | N1 | DDL plumbing: `CreateType.def`, the new `TypeChange` variants, `ColumnDef.collation`, `IndexKey.collation` (tree 1.1), `catalog.types` kinds, `catalog.columns.collation`, `catalog.indexes` collation; no behaviour beyond recording them | `catalog_objects.sysl`, `catalog_apply.sysl`, `catalog_alter.sysl`, `catalog_relations.sysl`, `qtree_decode.sysl`, `qtree_encode.sysl` | `ddl_typedef_tests.sysl` | A2 |
-| N2 | Enums' PostgreSQL surface: text casts, `enum_first`/`enum_last`/`enum_range`, `CREATE TYPE … AS ENUM`, `ALTER TYPE … ADD VALUE` (and `BEFORE`/`AFTER` as `Q6018`), `RENAME VALUE` | `sql_parser.sysl`, `sql_translate.sysl`, `catalog_alter.sysl` | `enum_sql_tests.sysl` | N1 |
+| N2 | Enums' PostgreSQL surface: text casts, `enum_first`/`enum_last`/`enum_range`, `CREATE TYPE … AS ENUM`, `ALTER TYPE … ADD VALUE` (and `BEFORE`/`AFTER` as `Q6018`), `RENAME VALUE`; `enum_range` returns an array, so it waits for F10 | `sql_parser.sysl`, `sql_translate.sysl`, `catalog_alter.sysl` | `enum_sql_tests.sysl` | N1 (`enum_range`: F10) |
 | N3 | Domains: assignment checks (`T3002`, `T3004`), defaults, `AlterType` domain changes with their validation jobs, `CREATE DOMAIN` | `exec_dml.sysl`, `store_jobs.sysl`, `catalog_alter.sysl` | `domain_tests.sysl` | N1, A3 |
 | N4 | Distinct types: nominal identity, casts both ways, comparison only within the type, results sent as the source | `qtree_check.sysl` | `distinct_type_tests.sysl` | N1 |
 | N5 | Structured types: hierarchy unions, constructors, observers, mutators, `treat`, `is_of`, `specifictype`, subtype coercion, appending a subtype or attribute as a metadata-only retype, `EQUALS ONLY BY STATE` | `catalog_alter.sysl`, `qtree_check.sysl` | `structured_type_tests.sysl` | N1 |

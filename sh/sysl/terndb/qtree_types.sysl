@@ -262,20 +262,39 @@ private is_window_only(f: string) -> bool = f match
 private is_rule_typed(f: string) -> bool = f match
     "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "same" | "is_null" | "is_not_null" -> true
     "and" | "or" | "not" | "add" | "sub" | "mul" | "div" | "mod" | "neg" | "abs" -> true
-    "coalesce" | "assert_not_null" -> true
+    "coalesce" | "assert_not_null" | "enum_first" | "enum_last" | "concat" -> true
     _ -> false
 
 private strict(params: []const Type, result: Type) -> Signature = Signature(items_of(params), result, true)
 
 /** The core functions with fixed signatures (§7.12); all of them are strict. */
+/** The type of `concat` of two character strings (§2.8 rule 6): `varchar(n + m)` of two `varchar`s,
+ * `char(n + m)` of two `char`s, each `text` when the sum passes 2³¹ − 1; `text` for any other pair.
+ */
+private[terndb] concat_type(a: Type, b: Type) -> Type = (a, b) match
+    (Varchar(n), Varchar(m)) -> if u64(n) + u64(m) <= MaxStringLength then Varchar(n + m) else Text
+    (Char(n), Char(m)) -> if u64(n) + u64(m) <= MaxStringLength then Char(n + m) else Text
+    _ -> Text
+
+/** The largest length of a `varchar(n)` or `char(n)` (§2.8 rule 1). */
+const MaxStringLength: u64 = 2147483647
+
 private core_overloads(f: string) -> Buf[Signature] = f match
-    "concat" -> items_of([strict([Text, Text], Text)])
-    "length" -> items_of([strict([Text], Int64)])
-    "lower" | "upper" -> items_of([strict([Text], Text)])
+    "length" | "char_length" | "character_length" | "octet_length" -> items_of([strict([Text], Int64)])
+    "lower" | "upper" | "reverse" | "initcap" -> items_of([strict([Text], Text)])
+    "position" | "strpos" -> items_of([strict([Text, Text], Int64)])
+    "substring" -> items_of([strict([Text, Int64], Text), strict([Text, Int64, Int64], Text)])
+    "overlay" -> items_of([strict([Text, Text, Int64], Text), strict([Text, Text, Int64, Int64], Text)])
+    "trim" -> items_of([strict([Text, Text, Text], Text)])
+    "ltrim" | "rtrim" | "btrim" -> items_of([strict([Text], Text), strict([Text, Text], Text)])
+    "replace" -> items_of([strict([Text, Text, Text], Text)])
+    "split_part" -> items_of([strict([Text, Text, Int64], Text)])
+    "left" | "right" | "repeat" -> items_of([strict([Text, Int64], Text)])
+    "lpad" | "rpad" -> items_of([strict([Text, Int64], Text), strict([Text, Int64, Text], Text)])
+    "ascii" -> items_of([strict([Text], Int32)])
+    "chr" -> items_of([strict([Int64], Text)])
     "contains" | "starts_with" -> items_of([strict([Text, Text], Bool)])
     "like" -> items_of([strict([Text, Text, Text], Bool)])
-    "at_zone" -> items_of([strict([TimestampTz, Text], Timestamp)])
-    "from_zone" -> items_of([strict([Timestamp, Text], TimestampTz)])
     "statement_timestamp" -> items_of([strict([], TimestampTz)])
     "next_value" -> items_of([strict([Text, Text], Int64)])
     _ -> buf[Signature]()
@@ -335,6 +354,9 @@ private castable(catalog: &Catalog, from: Type, to: Type) -> bool
     if is_numeric(x) && is_numeric(y) then return true
     if (x == Text && is_literal_type(y)) || (y == Text && is_literal_type(x)) then return true
     if datetime_castable(x, y) then return true
+
+    // An enum's text form is its tag (§2.20 rule 1, §3.5).
+    if (x == Text && is_enum(y)) || (y == Text && is_enum(x)) then return true
 
     // A bounded character string casts as `text` does, through its text form (§2.8 rule 3).
     if is_bounded_string(x) then return castable(catalog, Text, y)
@@ -1015,7 +1037,7 @@ private struct Typer
      * catalog, `Q2007` for no function at all.
      */
     not_this_kind(*self, f: string, what: string) -> Option[Type]
-        if is_aggregate(f) || is_window_only(f) || is_rule_typed(f) || core_overloads(f).len() > 0 || self.catalog.functions(f).len() > 0 then
+        if is_aggregate(f) || is_window_only(f) || is_rule_typed(f) || is_datetime_function(f) || core_overloads(f).len() > 0 || self.catalog.functions(f).len() > 0 then
             return self.refuse("Q3002", s"'$f' is not $what")
 
         self.refuse_on("Q2007", s"no function '$f'", [Detail("function", f)])
@@ -1201,7 +1223,7 @@ private struct Typer
             if is_aggregate(function) || is_window_only(function) then
                 return self.refuse("Q3013", s"'$function' is an aggregate or window function and is outside Aggregate and Window")
 
-            self.call(function, ts?)
+            self.call(function, ts?, args)
         Cast(inner, ty, mode) ->
             val from = self.expr(*inner, sees)
             val to = self.valued(self.resolve(ty), "a cast's target")?
@@ -1366,7 +1388,12 @@ private struct Typer
 
     // -- calls, §4.3, §4.4 and §7.12 --------------------------------------------------------------
 
-    call(*self, f: string, args: Buf[Type]) -> Option[Type]
+    call(*self, f: string, args: Buf[Type], exprs: Buf[Expr]) -> Option[Type]
+        datetime_call_type(f, args, exprs) match
+            Some(Ok(t)) -> return Some(t)
+            Some(Err(r)) -> return self.refuse(r.code, r.message)
+            None -> ()
+
         if !is_rule_typed(f) then return self.overloaded(f, args)
 
         val nulls =any_nullable(args)
@@ -1417,6 +1444,17 @@ private struct Typer
                 Some(if all then t else t.base())
             "assert_not_null" ->
                 if args.len() != 1 then self.refuse("Q3002", "assert_not_null takes one argument") else Some(args[0].base())
+            "enum_first" | "enum_last" ->
+                // Only the argument's type matters, so a null argument names the enum as well as any
+                // value of it does (§2.20 rule 1).
+                if args.len() != 1 || !is_enum(args[0].base()) then return self.refuse("Q3002", s"'$f' takes one enum")
+
+                Some(args[0].base())
+            "concat" ->
+                if args.len() != 2 || !is_char_string(args[0].base()) || !is_char_string(args[1].base()) then
+                    return self.refuse("Q3002", "concat takes two character strings")
+
+                Some(null_if(nulls, concat_type(args[0].base(), args[1].base())))
             _ ->
                 if args.len() != 2 then return self.refuse("Q3002", s"'$f' takes two arguments")
 
