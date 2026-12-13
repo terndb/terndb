@@ -825,7 +825,10 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
 2. **`multirange<T>`**: a set of non-empty ranges that neither overlap nor touch, held in order.
 3. **Text forms.** PostgreSQL's: `empty`, or `[` or `(`, the lower bound (nothing when infinite), `,`, the upper
    bound, `]` or `)`, bounds quoted as array elements are (§2.13 rule 4); a multirange is `{`, its ranges
-   separated by `,`, `}`.
+   separated by `,`, `}`. **Casts:** `range<T> ↔ text` through this form; text read as a range is made
+   canonical, so `CAST('[1,5]' AS int4range)` is `[1,6)`. Text that is no range form, or a bound that is no `T`, is
+   `R0006`; a lower bound above the upper is `R0015`, and a discrete bound that leaves `T` when made canonical
+   `R0001`. A constant text the translator reads beside a range type that is no such range is `Q8004` (`sql.md`).
 4. **Comparison.** `eq` and `same` on the canonical form. Order: empty first, then by lower bound (−∞ first; at
    one value an inclusive bound before an exclusive one), then by upper bound (at one value exclusive before
    inclusive; +∞ last). Multiranges compare range by range, a proper prefix first.
@@ -934,8 +937,10 @@ These are named in the catalog (`ddl.md` §2.8).
      CLDR tailorings itself, in sysl, at the Unicode and CLDR versions the on-disk format pins; it uses no
      host collation library (decision Q92);
    - an optional trailing `collation: text` argument on `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `same`, `like`,
-     `position`, `min`, `max`, and an optional `collation` field on `SortKey`, on `Aggregate` and `Distinct`
-     keys, on `SetOp` and on `Join` keys, appended in a minor version (§13.2) whose absence means binary;
+     `position`, `min`, `max`, an optional `collation` field on `SortKey`, and optional `collations` on
+     `Aggregate` (one per key), `Distinct` and `SetOp` (one per column) and on a window call's partition
+     (`partition_collations`, one per value), all of tree 1.1 (§13.2), whose absence means binary; a
+     `Join`'s keys are its `on` equalities, which carry their collation argument (rule 9);
    - a column's declared collation in the catalog (`ddl.md` §2.3), which the SQL front end applies by ISO's
      derivation rules (`sql.md` §4.2); the tree itself never applies a collation it is not given;
    - a **nondeterministic** collation makes different strings `same`, so its `same`, hash and keys use the UCA
@@ -983,7 +988,34 @@ These are named in the catalog (`ddl.md` §2.8).
    `like` and `position` under one are `Q3002`, as PostgreSQL 17 refuses LIKE and substring searches under
    one. Before a tree runs, each created collation it names is resolved to its locale, behind `~` for a
    nondeterministic one (`~und-u-ks-level2`); that spelling is the resolved name, and a tree may use it.
-8. *Required by:* ISO/IEC 9075-2:2023 `<collate clause>`, `<collation definition>`; PostgreSQL 17
+9. **Grouping and matching.** Every operator that groups or matches equal values does so by the equality
+   of the collation it is given, so under a nondeterministic one the strings the collation makes equal
+   (case or accent variants, composed and decomposed forms) are one value to it:
+   - **Fields.** `Aggregate.collations` holds no entry or one per key, `Distinct.collations` and
+     `SetOp.collations` none or one per column of the rows (§8.4; a `Distinct` with any reads one
+     binder), a window call's `partition_collations` none or one per partition value; an entry is a
+     collation name or null for binary. The wrong count, or a `Distinct` with collations over more than
+     one binder, is `Q5009`; a name that names no collation is `Q3021`; a name on a column that holds no
+     character string is `Q3002`. Under a deterministic collation each groups as binary (rule 4).
+   - **Grouping.** An `Aggregate`'s keys, a `Distinct`'s rows and a window's partitions group by each
+     column's collation: nulls form one group of their own, and the empty string another. A group's
+     value is its **first row in input order**; where the input's order is unspecified (a bag), it is
+     one of the group's values, which only an order the input has fixes. DISTINCT aggregates
+     (`count(distinct x)`) compare as binary unless the operand is grouped by a collated `Aggregate`
+     beneath.
+   - **Set operations.** `union`, `intersect` and `except`, with and without `all`, judge rows equal by
+     each column's collation; a row kept is the **leftmost input's**: of `union`, the first of the run
+     from the leftmost input holding it; of `intersect` and `except`, the first input's (`intersect
+     all` and `except all` keep the first input's first rows of the run, as many as §6.12 rule 2
+     counts). `union all` keeps every row.
+   - **Joins.** An equi-join key `eq(a, b, c)` or `same(a, b, c)` under a nondeterministic collation
+     `c` hashes and matches by the operands' sort keys, so a hash join pairs every variant; a key of a
+     type other than a character string under one is tested on each pair. A nested-loop join tests
+     `on` as written, with the same result. TernDB has no merge join (`docs/design/executor.md` §4).
+   - **Mixed collations.** The tree names one collation per comparison, key and column, so it holds no
+     mixture; deciding one from columns of different collations, and refusing two different implicit
+     ones (`Q8014`, as PostgreSQL 17 refuses with 42P21/42P22), is the SQL front end's (`sql.md` §4.2).
+10. *Required by:* ISO/IEC 9075-2:2023 `<collate clause>`, `<collation definition>`; PostgreSQL 17
    §24.2.
 
 ## 3. Value semantics: equality, ordering, hashing
@@ -1740,7 +1772,7 @@ any two numeric types (range-checked; rounding half away from zero into decimal 
 between `text` and every scalar (parsing and printing the forms of §3.5); `bytes` ↔ `uuid` (16 octets); records, unions and relations
 componentwise where shapes match (field and tag names equal in position), a record target also holding **nullable fields
 appended after the source's**, which the value reads as null, at any depth; `list<E> → bag<E>`; and the casts each section of §2.8–§2.21
-lists under **Casts** (lengths truncate, precisions round, `date ↔ timestamp`, intervals, arrays,
+lists under **Casts** (lengths truncate, precisions round, `date ↔ timestamp`, intervals, arrays, ranges,
 `jsonb`, `xml`, the network and bit types, enums from text, a distinct type and its source). Anything
 else, including `bag → list`, `timestamp ↔ timestamptz` and `T? → T`, is `Q3012`. Nullability is
 judged at every level: a nullable
@@ -2181,7 +2213,10 @@ Rel kinds: 1 `Scan`, 2 `Values`, 3 `ParamScan`, 4 `Filter`, 5 `Project`, 6 `Join
 16 `Action`, 17 `Literal` (payload `Type`, then the value's §12.6 encoding). The auxiliary records `AggCall`, `WinCall`, `Frame`, `Bound`, `SortKey`, `CteDef`,
 `OnConflict` are encoded inline as their fields in order (not as nodes); `SortKey.collation` (`opt<str>`)
 is of tree 1.1, and so is a call's trailing collation argument (§2.21), encoded as any argument is: an
-envelope of minor 0 that holds either is `Q1002`, and an encoder refuses to write one there. A choice inside them
+envelope of minor 0 that holds either is `Q1002`, and an encoder refuses to write one there. The
+grouping collations of §2.21 rule 9 are of tree 1.1 too, each a `list<opt<str>>` after the node's other
+fields (`Aggregate`, `Distinct`, `SetOp`) or after a window call's frame; under minor 0 they are absent,
+and an encoder refuses a non-empty one there (`Q1002`). A choice inside them
 (`OnConflict.target`, `action`) is an `enum` followed by the chosen alternative's fields (`target`: 0
 `columns`, then `list<str>`, 1 `constraint`, then `str`; `action`: 0 `nothing`, 1 `update`, then `set`
 and `where`). An optional list (`CteDef.columns`) is `opt<list<…>>`; `Values.rows` is

@@ -123,6 +123,15 @@ sql_type_name(t: Type) -> Option[string]
             if !(*e).is_nullable() then return None
             val inner = sql_type_name((*e).base())?
             Some(if m == 0 then inner + "[]" else inner + s" ARRAY[$m]")
+        // SQL spells a range type only by PostgreSQL's names (`sql.md` §4.1).
+        RangeOf(s) -> (*s) match
+            Int32 -> Some("int4range")
+            Int64 -> Some("int8range")
+            UnboundedNumeric -> Some("numrange")
+            Timestamp -> Some("tsrange")
+            TimestampTz -> Some("tstzrange")
+            Date -> Some("daterange")
+            _ -> None
         IntervalYm(_, _) | IntervalDt(_, _, _) -> Some(interval_sql_type(t))
         _ -> Some(type_text(t))
 
@@ -246,7 +255,7 @@ private struct SqlPrinter
                 self.scope_opt(on)
                 self.scope_name(mark)
                 self.scope_name(b)
-            Aggregate(input, b, keys, aggs) ->
+            Aggregate(input, b, keys, aggs, _) ->
                 self.scope_rel(*input)
                 self.binders.push(SpBinder(b, SpGroup(keys, aggs)))
                 for k in keys
@@ -261,8 +270,8 @@ private struct SqlPrinter
                 for k in keys
                     self.scope_expr(k.expr)
             Limit(input, _, _, _, _) -> self.scope_rel(*input)
-            Distinct(input) -> self.scope_rel(*input)
-            SetOp(_, _, b, inputs) ->
+            Distinct(input, _) -> self.scope_rel(*input)
+            SetOp(_, _, b, inputs, _) ->
                 for x in inputs
                     self.scope_rel(x)
                 self.binders.push(SpBinder(b, SpDerived))
@@ -357,9 +366,10 @@ private struct SqlPrinter
                     t -> sql_type_name(t)
                 if mode != Strict || name.is_none() then return sp_fallback(e)
                 // `'label'::t` reads back as the cast of the text to catalog type `t` (`sql.md` §5.9).
-                // So does `'{…}'::T[]`, the cast of a text to an array type (`sql.md` §5.9 rule 1).
+                // So does `'{…}'::T[]`, the cast of a text to an array type (`sql.md` §5.9 rule 1),
+                // and `'[1,5)'::int4range`, the cast of a text to a range type.
                 val xo = (ty, *x) match
-                    (Named(_, _), Literal(Text, Value.Text(s))) | (ArrayOf(_, _), Literal(Text, Value.Text(s))) -> SpOut(sql_string(s), SpPrimary, SpNoType, true)
+                    (Named(_, _), Literal(Text, Value.Text(s))) | (ArrayOf(_, _), Literal(Text, Value.Text(s))) | (RangeOf(_), Literal(Text, Value.Text(s))) -> SpOut(sql_string(s), SpPrimary, SpNoType, true)
                     _ -> self.ex(*x, SpUnsure)
                 SpOut(sp_wrap(xo, SpCast) + "::" + name.unwrap(), SpCast, SpType(ty.base()), false)
             If(arms, otherwise) -> self.case_of(arms, otherwise)
@@ -424,10 +434,27 @@ private struct SqlPrinter
                 val (lp, rp) = sp_binary_sides(f)
                 // A `jsonb` operator types its operands by itself, not from each other (`sql.md` §5.8
                 // rule 10): the left as `jsonb`, the right as the key, path or `jsonb` value it takes.
-                val (l, r) = if f.starts_with("jsonb_") then (self.ex(args[0], SpAs(Jsonb)), self.ex(args[1], sp_jsonb_right(f))) else self.pair(args[0], args[1])
-                // `contained_by` is `<@` on arrays and `<<=` on network values (`sql.md` §5.8 rule 10).
-                val written = if f == "contained_by" && (sp_is_network(l.peek) || sp_is_network(r.peek)) then "<<=" else op
-                return SpOut(sp_wrap(l, lp) + " " + written + " " + sp_wrap(r, rp), sp_binary_prec(f), SpNoType, false)
+                if f.starts_with("jsonb_")
+                    val jl = self.ex(args[0], SpAs(Jsonb))
+                    val jr = self.ex(args[1], sp_jsonb_right(f))
+                    return SpOut(sp_wrap(jl, lp) + " " + op + " " + sp_wrap(jr, rp), sp_binary_prec(f), SpNoType, false)
+                val (l, r) = self.pair(args[0], args[1])
+                val ranged = sp_is_range(l.peek) || sp_is_range(r.peek)
+                val network = sp_is_network(l.peek) || sp_is_network(r.peek)
+                // `contained_by` is `<@` on arrays and ranges and `<<=` on network values, and `contains`
+                // `@>` on ranges and `>>=` on network values (`sql.md` §5.8 rule 10). `<<` and `>>` read
+                // as `strictly_left` and `strictly_right` only beside an operand known to be a range, and
+                // `>>=` as `contains` only beside a network value or none known, so without the type
+                // that picks the reading these are written as calls.
+                val needs_type = f == "strictly_left" || f == "strictly_right" || (f == "contains" && !network)
+                if !needs_type || ranged
+                    val written =
+                        if f == "contained_by" && network then "<<="
+                        elif f == "contains" && ranged then "@>"
+                        else op
+                    // The union, intersection and difference of two ranges of one type are one.
+                    val peek = if (f == "add" || f == "sub" || f == "mul") && sp_is_range(l.peek) && sp_same_type(l.peek, r.peek) then l.peek else SpNoType
+                    return SpOut(sp_wrap(l, lp) + " " + written + " " + sp_wrap(r, rp), sp_binary_prec(f), peek, false)
             if f == "same" then return self.distinct_from(args[0], args[1], false)
             if f == "and" || f == "or"
                 val p = if f == "and" then SpAnd else SpOr
@@ -483,7 +510,7 @@ private struct SqlPrinter
         for i in 0..<outs.len()
             if i > 0 then text = text + ", "
             text = text + outs[i].text
-        SpOut(text + ")", SpPrimary, SpNoType, false)
+        SpOut(text + ")", SpPrimary, sp_call_peek(f, outs), false)
     end call
 
     /** A call of an `xml` operator in its ISO form (`sql.md` §5.10): `XMLPARSE`, `XMLSERIALIZE`,
@@ -770,7 +797,7 @@ private struct SqlPrinter
     query(*self, r: Rel) -> string
         r match
             With(recursive, ctes, body) -> return self.with_of(r, recursive, ctes, *body)
-            SetOp(op, all, _, inputs) -> return self.set_op(r, op, all, inputs)
+            SetOp(op, all, _, inputs, _) -> return self.set_op(r, op, all, inputs)
             Values(_, columns, rows) -> return self.values_query(r, columns, rows)
             Sort(_, _) | Limit(_, _, _, _, _) ->
                 // A tail over a `DISTINCT`, `VALUES` list or set operation reads its output by name.
@@ -788,7 +815,7 @@ private struct SqlPrinter
                         below = *input
                     _ -> ()
                 val outputs = below match
-                    Distinct(_) | SetOp(_, _, _, _) | Values(_, _, _) -> true
+                    Distinct(_, _) | SetOp(_, _, _, _, _) | Values(_, _, _) -> true
                     _ -> false
                 if outputs
                     val ob = sp_out_binder(below).unwrap_or("")
@@ -829,7 +856,7 @@ private struct SqlPrinter
         var cur = r
         var distinct = false
         cur match
-            Distinct(x) ->
+            Distinct(x, _) ->
                 distinct = true
                 cur = *x
             _ -> ()
@@ -874,13 +901,13 @@ private struct SqlPrinter
                 cur match
                     Filter(input, p) ->
                         *input match
-                            Aggregate(_, _, _, _) ->
+                            Aggregate(_, _, _, _, _) ->
                                 having = " HAVING " + self.ex(p, SpCond).text
                                 cur = *input
                             _ -> ()
                     _ -> ()
                 cur match
-                    Aggregate(input, _, keys, aggs) ->
+                    Aggregate(input, _, keys, aggs, _) ->
                         var ok = true
                         for a in aggs
                             if self.agg(a.call).is_none() then ok = false
@@ -985,7 +1012,7 @@ private struct SqlPrinter
                     return text
                 val lt = self.from_item(*input)
                 if padded then lt + " LEFT JOIN " + text + " ON TRUE" else lt + " CROSS JOIN " + text
-            Project(_, _, _) | SetOp(_, _, _, _) | With(_, _, _) | Distinct(_) | Filter(_, _) | Sort(_, _) | Limit(_, _, _, _, _) ->
+            Project(_, _, _) | SetOp(_, _, _, _, _) | With(_, _, _) | Distinct(_, _) | Filter(_, _) | Sort(_, _) | Limit(_, _, _, _, _) ->
                 sp_out_binder(r) match
                     Some(b) -> "(" + self.query(r) + ") AS " + sql_ident(b)
                     None -> rel_text(r)
@@ -1086,7 +1113,7 @@ private sp_quantified_parts(r: Rel) -> Option[(string, Expr, Rel, Expr, bool)]
     if items.len() != 1 || (items[0].name != "any" && items[0].name != "all") then return None
     val all = items[0].name == "all"
     val (compared, keys, aggs) = agg match
-        Aggregate(c, _, ks, gs) -> (*c, ks, gs)
+        Aggregate(c, _, ks, gs, _) -> (*c, ks, gs)
         _ -> return None
     if keys.len() != 0 || aggs.len() != 2 || aggs[0].call.function != (if all then "bool_and" else "bool_or") then return None
     compared match
@@ -1181,11 +1208,42 @@ private sp_binary_op(f: string) -> string = f match
     "jsonb_contained" -> "<@"
     "jsonb_concat" -> "||"
     "jsonb_delete" -> "-"
+    "strictly_left" -> "<<"
+    "strictly_right" -> ">>"
+    "not_extends_right" -> "&<"
+    "not_extends_left" -> "&>"
+    "adjacent" -> "-|-"
     else ""
 
 private sp_is_network(p: SpPeek) -> bool = p match
     SpType(t) -> is_network_type(t)
     _ -> false
+
+private sp_is_range(p: SpPeek) -> bool = p match
+    SpType(t) -> range_subtype(t).is_some()
+    _ -> false
+
+private sp_same_type(a: SpPeek, b: SpPeek) -> bool = (a, b) match
+    (SpType(x), SpType(y)) -> x == y
+    _ -> false
+
+/** The type the front end knows a call of `f` with printed arguments `outs` to have: a range
+ * constructor's range, `range_merge`'s range; `SpNoType` for any other call.
+ */
+private sp_call_peek(f: string, outs: Buf[SpOut]) -> SpPeek
+    range_constructor_subtype(f) match
+        Some(s) -> return SpType(RangeOf(s))
+        None -> ()
+
+    if f == "range" && outs.len() >= 2
+        for k in 0..<2
+            outs[k].peek match
+                SpType(t) -> return if is_range_subtype(t) then SpType(RangeOf(t)) else SpNoType
+                _ -> ()
+
+    if f == "range_merge" && outs.len() == 2 && sp_is_range(outs[0].peek) then return outs[0].peek
+
+    SpNoType
 
 private sp_binary_prec(f: string) -> int = f match
     "eq" | "ne" | "lt" | "le" | "gt" | "ge" -> SpCmp
@@ -1249,11 +1307,11 @@ private sp_out_binder(r: Rel) -> Option[string] = r match
     Values(b, _, _) -> Some(b)
     CteRef(_, b) -> Some(b)
     Project(_, b, _) -> Some(b)
-    SetOp(_, _, b, _) -> Some(b)
+    SetOp(_, _, b, _, _) -> Some(b)
     Filter(i, _) -> sp_out_binder(*i)
     Sort(i, _) -> sp_out_binder(*i)
     Limit(i, _, _, _, _) -> sp_out_binder(*i)
-    Distinct(i) -> sp_out_binder(*i)
+    Distinct(i, _) -> sp_out_binder(*i)
     With(_, _, body) -> sp_out_binder(*body)
     _ -> None
 
