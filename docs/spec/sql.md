@@ -80,9 +80,9 @@ says so.
 
 ### 2.3 Operators and punctuation
 
-The tokens are `( ) , ; . + - * / % = < > <= >= <> != || :: [ ] : @> <@ &&`, each taking its longest spelling; `!=`
-is `<>`. Any other character outside a string, identifier or comment (`^ & | ! ? { } @ # ~` and the like, and a
-lone `&`) is `Q8003`.
+The tokens are `( ) , ; . + - * / % = < > <= >= <> != || :: [ ] : @> <@ && & | # ~ << >>`, each taking its longest
+spelling; `!=` is `<>`. Any other character outside a string, identifier or comment (`^ ! ? { } @` and the like)
+is `Q8003`.
 
 ### 2.4 String constants
 
@@ -113,7 +113,8 @@ PostgreSQL's: an unqualified interval is written `P1D`, not `1 day`. It is
    at most its precision's digits (`INTERVAL '100' DAY(3)`). The qualifier's leading precision defaults to 9.
 3. `X'…'` (an even number of hexadecimal digits in either case, white space between pairs allowed) is a `bytes`
    constant, as ISO reads it (PostgreSQL reads it as a bit string); an odd count, white space inside a pair or any
-   other character is `Q8003`. `B'…'` (binary digits) is a `varbit` constant.
+   other character is `Q8003`. `B'…'` (or `b'…'`) is a `varbit` constant: only the digits `0` and `1`, no white
+   space (any other character is `Q8003`), and `B''` is the empty bit string ([QT] §2.18 rule 3).
 4. `N'…'` is a national character constant, the same as `'…'`. `U&'…'` reads `\XXXX` and `\+XXXXXX` escapes
    (Unicode scalar values) and `\\`; `UESCAPE 'c'` names another escape character. A bad escape is `Q8003`.
 5. `ARRAY[e, …]` is `array_of(e, …)`, its elements typed as `CASE` results are (§5.9 rule 2); `ARRAY[]` needs a
@@ -571,10 +572,10 @@ From lowest to highest; all binary operators are left-associative except the com
 | 4 | `IS [NOT] NULL` | `is_null`, `is_not_null` |
 | 5 | `= <> < <= > >=` | `eq ne lt le gt ge` |
 | 6 | `[NOT] BETWEEN a AND b`, `[NOT] IN (…)`, `[NOT] LIKE p [ESCAPE e]` | see below |
-| 7 | `\|\|`, `@>`, `<@`, `&&` | `concat`, `contains_all`, `contained_by`, `overlaps` |
+| 7 | `\|\|`, `@>`, `<@`, `&&`, `&`, `\|`, `#`, `<<`, `>>` | `concat`, `contains_all`, `contained_by`, `overlaps`, `bitand`, `bitor`, `bitxor`, `shiftleft`, `shiftright` (rule 10) |
 | 8 | `+ -` | `add sub` |
 | 9 | `* / %` | `mul div mod` |
-| 10 | unary `-`, `+` | `neg` (a negated number is a constant, §2.6) ; `+` is nothing |
+| 10 | unary `-`, `+`, `~` | `neg` (a negated number is a constant, §2.6) ; `+` is nothing; `~` is `bitnot` |
 | 11 | `::`, `a[i]`, `a[i:j]` | `Cast`, `element`, `slice` (rule 9) |
 
 1. `x BETWEEN a AND b` is `and(ge(x, a), le(x, b))`; `NOT BETWEEN` is `not` of that.
@@ -629,6 +630,11 @@ From lowest to highest; all binary operators are left-associative except the com
 9. **Subscripts.** `a[i]` is `element(a, i)` ([QT] §2.13 rule 6: 1-based, `R0011` outside the bounds, not
    PostgreSQL's null, which `try_element(a, i)` gives); `a[i:j]` is `slice(a, i, j)`, clamped, `i` left out being
    `1::int64` and `j` left out `2147483647::int64`. Subscripts follow a primary, any number of them, as `::` does.
+10. **Bitwise operators.** Each of `&`, `|`, `#`, `<<`, `>>` and unary `~` is always the one tree function of the
+   table, whatever its operands; the tree function resolves by its operands' types ([QT] §2.18 rule 3 for bit
+   strings), and operands of no type it takes are `Q3002` (`1 & 2`: TernDB has no integer bitwise operators).
+   A constant beside the other operand takes its type by §5.9 rule 2; nothing is widened (rule 7). PostgreSQL
+   puts these operators at one level with `||`, as here; its prefix `~` binds looser than here.
 
 ### 5.9 Constants take their type from context
 
@@ -646,7 +652,9 @@ it is written as a value of `T` rather than of its own type (§2.6):
 3. `NULL` is `Null(T)`; without context it is `Q8007`. A string without context is `text`, and so is a string
    whose context is `varchar(n)` or `char(n)`: the store assignment, cast or PAD SPACE comparison it meets
    decides what its length does ([QT] §2.8 rules 2–4), so `INSERT` of `'abcdef'` into a `varchar(3)` is
-   `R0009`, never a cut made here.
+   `R0009`, never a cut made here. Likewise a string whose context is `bit(n)` or `varbit(n)`, outside a cast, is
+   the `varbit` it writes, so `INSERT` of `'10'` into a `bit(3)` is `R0010` and `WHERE b = '10'` compares every
+   bit ([QT] §2.18 rule 3), as PostgreSQL's `bit_in` refuses a wrong length.
 4. **A boolean context** gives `NULL` the type `bool`: written as the whole condition of `WHERE` (of a `SELECT`,
    `UPDATE`, `DELETE` or `ON CONFLICT … DO UPDATE`), `HAVING`, `JOIN … ON`, a searched `CASE`'s `WHEN`, an
    aggregate's `FILTER (WHERE …)`, or as an operand of `AND`, `OR` or `NOT`, it is `Null(bool)`. A filter keeps no

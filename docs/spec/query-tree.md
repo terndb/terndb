@@ -653,11 +653,30 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    `trunc`, `macaddr8_set7bit`.
 3. **`bit(n)`** holds exactly `n` bits and **`varbit(n)`** at most `n` (`1 ≤ n ≤ 2³¹ − 1`; `varbit` without a
    length is unbounded). Storing a `bit(n)` value of another length is `R0010` (SQLSTATE 22026, *string data,
-   length mismatch*), and a `varbit(n)` value longer than `n` is `R0009`; a `Cast` truncates or zero-pads on the
-   right. Text is the bits as `0` and `1`. Ordered bitwise, a proper prefix first. Operators: `&`, `|`, `#`
-   (exclusive or) and `~` (operands of different lengths are `R0010`), `<<`, `>>` (length kept), `||`, `length`,
-   `octet_length`, `position`, `substring`, `overlay`, `get_bit`, `set_bit`, `bit_count`, and casts to and from
-   `int32` and `int64`.
+   length mismatch*), and a `varbit(n)` value longer than `n` is `R0009`: store assignment never cuts or pads a
+   bit string, trailing zeros included, as PostgreSQL. A `Cast` truncates or zero-pads on the right (to
+   `varbit(n)` it only truncates). Text is the bits as `0` and `1`, nothing else (no white space, no
+   PostgreSQL `x` hex form); from text to `bit(n)` or `varbit(n)` it is cut or padded as a `Cast` is. Ordered
+   bitwise, a proper prefix first (`B'1' < B'10'`); equality, hashing and grouping see every bit and no padding.
+   Operators and functions (PostgreSQL 17 §9.6), all strict, bits numbered from 0 at the left and positions
+   from 1:
+   - `bitand`, `bitor`, `bitxor` (SQL `&`, `|`, `#`) of two bit strings of one length, typed as their common
+     type; operands of different lengths are `R0010`. `bitnot` (SQL `~`) keeps its operand's type.
+   - `shiftleft`, `shiftright` (SQL `<<`, `>>`) of a bit string and an `int32`, keeping its type and length:
+     bits shifted out are lost, zeros come in, a negative count shifts the other way, and a count of the
+     length or more gives zeros.
+   - `concat` (`||`): `bit(n)` with `bit(m)` is `bit(n + m)`, bounded `varbit(n)` with `varbit(m)` is
+     `varbit(n + m)` (each `varbit` past 2³¹ − 1), any other pair of bit strings `varbit`.
+   - `length`, `bit_length`, `octet_length` (⌈bits/8⌉), `bit_count` (the ones) `→ int64`; `position(s, t)
+     → int64` is 1-based, 0 when absent, 1 for an empty `s`; `substring` and `overlay` are §2.8's on bits,
+     with its `R0006` cases, and give `varbit`.
+   - `get_bit(b, n: int32) → int32` and `set_bit(b, n: int32, v: int32)`, which keeps `b`'s type; an index
+     outside the string, and `v` other than 0 or 1, are `R0006`.
+   - Casts between every two bit string types, and to and from `int32` and `int64`: an integer to `bit(n)`
+     gives its low `n` bits, its sign repeated past its width (`Cast(-1 → bit(40))` is forty ones); to
+     `varbit(n)` it gives `bit(min(n, w))`'s, all `w` bits of its width `w` for `varbit`. A bit string to an
+     integer reads its bits as an unsigned number wrapped into the type (32 ones are `-1` as `int32`); more
+     bits than the type's width is `R0006`.
 4. **Encoding.** `inet`/`cidr`: 18 octets (family 4 or 6, prefix length, 16 address octets, an IPv4 address in
    the first 4); `macaddr`/`macaddr8`: their octets; `bit`/`varbit`: a `uint32` bit count, then the bits packed
    most significant first, the last octet zero-padded (§12.6).
@@ -1047,7 +1066,9 @@ arithmetic and comparison operands), the **common type** is the least type every
 
 The least type is unique for the types of §2.7, which makes it, for example: `varchar(n)` and
 `varchar(m)` → `varchar(max(n, m))`; `char(n)` and `char(m)` → `char(max(n, m))`; `char(n)` and
-`varchar(m)` → `varchar(max(n, m))`; any character string type and `text` → `text`; `decimal` and
+`varchar(m)` → `varchar(max(n, m))`; any character string type and `text` → `text`; `bit(n)` and `bit(m)`
+(`n ≠ m`), `bit(n)` and `varbit(m)`, or `varbit(n)` and `varbit(m)` → `varbit(max(n, m))`, `varbit` when either
+is unbounded; `decimal` and
 `numeric` → `numeric`; `time(p)` and `time(q)` → `time(max(p, q))`; `interval_dt` qualifiers → the
 one spanning both, with the larger precisions. Assignment (§4.1 rule 15) does not take part: the
 common type of `text` and `varchar(3)` is `text`. A comparison of which an operand, or a field of one at

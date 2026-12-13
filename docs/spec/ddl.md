@@ -1212,7 +1212,8 @@ its old type and at its new one (`Q6022`, nothing recorded), whether the retype 
    encodings of [DISK] §4.6:
    - **Metadata-only even when indexed** (the key encoding is unchanged): `varchar(n)` to a longer `varchar` or
      `text`; `varbinary(n)` to a longer one or `bytes`; `binary(n)` to a `varbinary(m)` with `m ≥ n` or `bytes`
-     (its padding stays in the value); `varbit(n)` to a longer one; a larger precision of
+     (its padding stays in the value); `varbit(n)` to a longer one or `varbit`; `bit(n)` to a `varbit(m)` with
+     `m ≥ n` or `varbit` (a bit string keys as its bits and count, whatever its type); a larger precision of
      `time`, `timestamp`, `timestamptz` or `timetz`; a `decimal(p > 38)` to a wider one or to `numeric` (the key
      is the value's, whatever its scale); an interval qualifier widening within a family; a larger or no array
      bound; `cidr → inet`; a domain to its base; and a type to a distinct type over it, or back (the
@@ -1222,8 +1223,9 @@ its old type and at its new one (`Q6022`, nothing recorded), whether the retype 
      `decimal(p > 38)`; the `decfloat` widenings; `macaddr → macaddr8`; an interval family to `interval`.
    - **Rule 2, a `convert_column` job**: every narrowing — a shorter `varchar(n)`, `char(n)`, `varbinary(n)`,
      `binary(n)` or `varbit(n)`, or a smaller array bound — and every retype to `binary(n)` from another type
-     (a longer `binary` included, which pads each value with X'00'), whose guard is the store assignment of [QT] §4.1 rule
-     15 and fails with `R0009`, `R0010` or `R0012`; a smaller datetime precision (the guard always passes, the
+     (a longer `binary` included, which pads each value with X'00'), and every retype to `bit(n)` from another
+     type (a bit string is never padded or cut, so any value of another length fails with `R0010`), whose
+     guard is the store assignment of [QT] §4.1 rule 15 and fails with `R0009`, `R0010` or `R0012`; a smaller datetime precision (the guard always passes, the
      values round); a type to a domain over it, or to another domain (the guard is the target domain's
      constraints, `T3002`/`T3004`); and every retype with a `using`.
    - `timestamp ↔ timestamptz` has no conversion ([QT] §7.6): `Q6008` unless `using` names the zone
