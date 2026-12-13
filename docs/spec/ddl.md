@@ -92,7 +92,8 @@ in the same statement, in dependency order (§2.11).
    metadata-only change unless an index or constraint uses it, when it rebuilds those (§8.9). A collation
    declared on a column whose type holds no character string, or on an index key component that is none, is
    `Q6005`; a retype (§8.5) to a type that holds none drops the column's collation and that of every index key
-   on the column. Whether the name names a collation (`Q3021`) is checked where collations are resolved.
+   on the column. A name that names no collation ([QT] §2.21 rule 3) is `Q3021`, found with the tree's checks, before the
+   statement reaches the catalog; a name out of a name's length is `Q6019` alone.
 
 ### 2.4 The primary key
 
