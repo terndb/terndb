@@ -257,6 +257,13 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    `trim_scale`, `gcd`, `lcm`, `factorial`; for `decfloat` also `quantize(x, y)`, `normalize_decfloat(x)` and
    `totalorder(x, y)` (IEEE 754 §5.3.2, §5.10). `money` has `add`, `sub`, `neg`, `mul` and `div` by an integer,
    `numeric` or `float64` (rounded half away from zero to a hundredth), and `div(money, money) → float64`.
+   `decfloat` `mod(x, y)` is the **exact truncating remainder** `x − y·trunc(x ÷ y)`: it has `x`'s sign (a zero
+   result too) and the smaller of the operands' exponents, and it is always exact and representable (it raises no
+   flag but subnormal, for a non-zero subnormal result), so it is
+   defined however many digits the integer quotient needs (`mod(1E+20, 7)` is `2` in `decfloat(16)`). This
+   departs from the General Decimal Arithmetic's `remainder`, which is Division-impossible (NaN, invalid) once
+   the quotient passes the format's precision. The special values follow it: `mod(±∞, y)` and `mod(x, 0)` are
+   NaN with invalid operation, `mod(x, ±∞)` is `x`, and NaN operands propagate (a signalling NaN raises invalid).
 10. **Nulls and edges.** Strict. `numeric` NaN equals NaN, unlike IEEE. `numeric` has no −0; a `decfloat` −0 is
     `same` as +0 but prints `-0`.
 11. *Required by:* ISO/IEC 9075-2:2023 §6.1 `<exact numeric type>` (`NUMERIC` and `DECIMAL` without a precision:
