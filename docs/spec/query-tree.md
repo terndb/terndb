@@ -257,6 +257,13 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    `trim_scale`, `gcd`, `lcm`, `factorial`; for `decfloat` also `quantize(x, y)`, `normalize_decfloat(x)` and
    `totalorder(x, y)` (IEEE 754 §5.3.2, §5.10). `money` has `add`, `sub`, `neg`, `mul` and `div` by an integer,
    `numeric` or `float64` (rounded half away from zero to a hundredth), and `div(money, money) → float64`.
+   `decfloat` `mod(x, y)` is the **exact truncating remainder** `x − y·trunc(x ÷ y)`: it has `x`'s sign (a zero
+   result too) and the smaller of the operands' exponents, and it is always exact and representable (it raises no
+   flag but subnormal, for a non-zero subnormal result), so it is
+   defined however many digits the integer quotient needs (`mod(1E+20, 7)` is `2` in `decfloat(16)`). This
+   departs from the General Decimal Arithmetic's `remainder`, which is Division-impossible (NaN, invalid) once
+   the quotient passes the format's precision. The special values follow it: `mod(±∞, y)` and `mod(x, 0)` are
+   NaN with invalid operation, `mod(x, ±∞)` is `x`, and NaN operands propagate (a signalling NaN raises invalid).
 10. **Nulls and edges.** Strict. `numeric` NaN equals NaN, unlike IEEE. `numeric` has no −0; a `decfloat` −0 is
     `same` as +0 but prints `-0`.
 11. *Required by:* ISO/IEC 9075-2:2023 §6.1 `<exact numeric type>` (`NUMERIC` and `DECIMAL` without a precision:
@@ -862,7 +869,7 @@ A tree on the wire or across the C ABI is an **envelope**:
 ```
 Envelope  = { version: (major, minor), params: [ParamDecl], statement: Statement, spans: Spans? }
 ParamDecl = { name: text?, type: Type }
-Statement = Query | Insert | Update | Delete | DDL statement (ddl.md §3)
+Statement = Query | Insert | Update | Delete | Explain | DDL statement (ddl.md §3)
 ```
 
 1. `Query { rel: Rel }` returns `rel`'s value. Its result type is `rel`'s relation type.
@@ -883,6 +890,18 @@ Statement = Query | Insert | Update | Delete | DDL statement (ddl.md §3)
    It is metadata: it changes neither meaning nor shape, and it lets errors point at source.
 5. The output columns of the root `Rel`, of every `Relation`/`Scalar` subquery and of every `SetOp`
    input and `Insert` source MUST have unique names (`Q2005`).
+6. `Explain { statement: Statement, analyze: bool, verbose: bool }` describes how `statement` runs.
+   `statement` MUST be a `Query`, `Insert`, `Update` or `Delete`; an `Explain` or a DDL statement there
+   is `Q5002`, with the path `/statement/statement`. `statement` is validated as the statement of an
+   envelope with the same `params` would be, its nodes keeping their paths under
+   `/statement/statement`; a parameter it reads is a parameter the envelope uses. The result type of
+   every `Explain` is `bag` of the one record
+   `{tree: text, digest: bytes, plan: list<{id: int32, parent: int32?, depth: int32, op: text,
+   detail: text, est_rows: float64?, est_cost: float64?, confidence: text?, actual: {rows: int64,
+   batches: int64, loops: int64, time_us: int64?, q_error: float64, counters: list<{name: text, est:
+   float64, actual: int64}>}?}>, notes: list<text>}`: `tree` is `statement` in the §15 text form,
+   `digest` its shape digest (§10.2), `plan` its operators in pre-order. A server MAY leave the
+   estimates and `actual` null where it has none.
 
 ## 6. Relational nodes
 
@@ -1707,7 +1726,9 @@ decode phase (§11.2) raises.
 
 ### 12.5 Statement kinds
 
-1 `Query`, 2 `Insert`, 3 `Update`, 4 `Delete`; 32–63 DDL, assigned and encoded by `ddl.md` §3.
+1 `Query`, 2 `Insert`, 3 `Update`, 4 `Delete`, 5 `Explain` (payload: `node statement, bool analyze,
+bool verbose`; the inner statement is one level deeper for `Q1006`); 32–63 DDL, assigned and encoded
+by `ddl.md` §3.
 
 ### 12.6 Parameter and literal values
 
@@ -1857,8 +1878,8 @@ reachable only through a tree.
 
 ## 15. Text form and EXPLAIN
 
-`EXPLAIN` prints the validated tree in the text form below, then the physical plan, then the shape
-digest. The text form is also how this spec writes examples. A server SHOULD provide a parser for it
+`EXPLAIN` (§5 rule 6) returns the validated tree in the text form below, the physical plan and the shape
+digest; §15.1 gives the plan's text and how a client prints the whole. The text form is also how this spec writes examples. A server SHOULD provide a parser for it
 (tests are written in it); the binary encoding stays the only input format a client is required to
 produce.
 
@@ -1887,6 +1908,43 @@ auxiliary records print as nodes named after them: `(if_arm :cond … :value …
 :expr …)`, `(cte_def :name … :columns […] :rel …)`, `(frame :unit … :start … :end … :exclude …)`, `(bound :kind …
 :offset …)`. A `ParamScan`'s `param` prints as `$i`, like a `Param`. A list of lists (`Values.rows`) nests
 brackets: `[['1'::int64] ['2'::int64]]`.
+
+### 15.1 The plan and its text rendering
+
+Each `plan` row of an `EXPLAIN` result names an operator (`op`, `HashJoin`, `IndexScan`, …) and gives its
+arguments as `detail`, exactly the text a rendering prints after the name:
+
+1. A detail is a run of words separated by single spaces, possibly none: a bare word for a flag or a kind
+   (`inner`, `distinct`), `name=value` for an argument, an expression in the text form above
+   (`predicate=(call gt t.c '10'::int64)`), and a list as `[a, b]`, its elements separated by `, ` (`cols=[id, b]`,
+   `keys=[(asc t.b nulls_last)]`). An argument holding its default (an absent option, an empty list or name) is
+   left out. A table is its qualified name, or `oid:n` when the catalog no longer has it.
+2. The rows are in pre-order: a row's `id` is its position, `parent` its parent's `id` (null at the root), and
+   `depth` its distance from the root. The root of an explained DML statement is the statement itself
+   (`Insert`, `Update`, `Delete`), its detail the target table and its arguments, over the operators that
+   produce its rows.
+
+The **text rendering** is what a shell prints for an `EXPLAIN` result and what tests compare. Every line ends in
+a line break and has no trailing blanks:
+
+3. Each plan row is one line: two spaces per `depth`, `op`, and, when `detail` is not empty, a space and
+   `detail`. After it come the row's figures, space-separated, each left out when its field is null:
+   `rows=n` (`est_rows` rounded half away from zero, digits grouped by threes with commas: `9,980`),
+   `cost=c` (`est_cost` in thousands with at most three significant figures — two decimals under 1, one
+   under 100, none above — suffixed `k`, and `M`, `G`, `T` past each thousand: `0.31k`, `41.2k`, `1.5M`);
+   then, from `actual`, `actual=n` (its `rows`, grouped), `q=x` (`q_error` to two decimals) and `time=nus`
+   (`time_us`, grouped). Under `VERBOSE` these are followed by `confidence=c` and `counters=[name=est/actual,
+   …]` (each counter's estimate as a row count, its actual grouped). The figures of every line that has any
+   start in one column: two spaces past the widest such line's operator and detail, measured in terminal
+   columns. A line without figures ends at its detail.
+4. A plain `EXPLAIN` renders the plan lines, then one `note: text` line per note. Under `VERBOSE` a line
+   `tree: <the tree field>` comes first and a line `digest: <hex>` (the shape digest, two lowercase hex digits
+   an octet) follows the plan, before the notes. A label whose text is empty prints as `label:` alone.
+
+```
+Filter predicate=(call gt t.c '10'::int64)     rows=12 cost=0.31k
+  TableScan app.t access=full cols=[id, b, c]  rows=1,000 cost=5.1k
+```
 
 ## 16. Worked examples
 
