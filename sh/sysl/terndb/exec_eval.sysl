@@ -125,7 +125,16 @@ private eval_node(x: TExpr, env: Env) -> Result[ColumnVector, CodecError]
         Null(_) -> Ok(repeated(x.ty, Null, n))
         Literal(t, v) -> Ok(repeated(t, v, n))
         Call(f, _) -> call_vector(f, x, env)
-        Cast(_, _, mode) -> cast_vector(eval(x.kids[0], env)?, x.ty, mode == Strict)
+        Cast(_, target, mode) ->
+            val v = cast_vector(eval(x.kids[0], env)?, x.ty, mode == Strict)?
+
+            // A `Cast` to a domain assigns to it (§2.20 rule 2): its value meets the domain's
+            // constraints, checked against the catalog of the statement's store.
+            env.ctx.draws match
+                Some(d) -> check_domain_vector(d.store.catalog, target, v)?
+                None -> ()
+
+            Ok(v)
         If(_, otherwise) -> eval_if(x, otherwise.is_some(), env)
         Match(_, arms, otherwise) -> eval_match(x, arms, otherwise.is_some(), env)
         Record(_) ->
@@ -166,6 +175,10 @@ end eval_node
  * established that `v`'s type `assigns` to `to`.
  */
 assign_vector(v: ColumnVector, to: Type) -> Result[ColumnVector, CodecError]
+    (v.ty.base(), to.base()) match
+        (Union(fv), Union(tv)) -> if !same_tags(fv, tv) then return assign_vector(retagged(v, tv), to)
+        _ -> ()
+
     if coerces(v.ty, to) then return coerce_vector(v, to)
 
     val t = to.base()
@@ -400,13 +413,16 @@ private call_vector(f: string, x: TExpr, env: Env) -> Result[ColumnVector, Codec
         args.push(eval(k, env)?)
 
     if is_array_function(f) || (f == "concat" && is_array_type(x.ty)) then return array_function(f, args.view(), x.ty, env.n)
+    if is_structured_call(f) then return structured_vector(f, x, args, env.n)
 
     f match
         "and" | "or" -> Ok(logic_vectors(f, args[0], args[1], x.ty))
         "not" -> Ok(not_vector(args[0]).as_type(x.ty))
         "is_null" -> Ok(null_test_vector(args[0], false))
         "is_not_null" -> Ok(null_test_vector(args[0], true))
-        "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "same" -> Ok(compare_vectors(f, args[0], args[1])?.as_type(x.ty))
+        "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "same" ->
+            val (a, b) = aligned(args[0], args[1])
+            Ok(compare_vectors(f, a, b)?.as_type(x.ty))
         "add" | "sub" | "mul" | "div" | "mod" -> arith_vectors(f, args[0], args[1], x.ty)
         "neg" | "abs" -> unary_vector(f, args[0])
         "assert_not_null" ->
@@ -427,6 +443,121 @@ private call_vector(f: string, x: TExpr, env: Env) -> Result[ColumnVector, Codec
 
             panic(s"call_vector: the executor does not run '$f'")
 end call_vector
+
+/** A structured type's operation (§2.20 rule 4) over its evaluated arguments. A value is its union's
+ * variant, tagged with its most specific type's qualified name, so `specifictype` is the tag, a type
+ * argument's union lists the type and its subtypes, and `treat` moves a variant to its tag's place in
+ * the target's union.
+ */
+private structured_vector(f: string, x: TExpr, args: Buf[ColumnVector], n: usize) -> Result[ColumnVector, CodecError]
+    val out = buf[Value]()
+
+    if f.index_of(".").is_some()
+        // A constructor: the variant of its own type, with the arguments, or nulls, as its payload.
+        val vs = fields_of_type(x.ty)
+        val j = member_index(vs, f)
+        val attrs = fields_of_type(vs[j].ty)
+        val given = buf[ColumnVector]()
+
+        for k in 0..<args.len()
+            given.push(coerce_vector(args[k], attrs[k].ty)?)
+
+        for i in 0..<n
+            val fs = buf[Value]()
+
+            for k in 0..<attrs.len()
+                fs.push(if given.len() == 0 then Null else value_at(given[k], i))
+
+            out.push(variant(j, Record(fs)))
+
+        return Ok(vector_of(x.ty, out.view()))
+
+    val v = args[0]
+    val vs = fields_of_type(v.ty)
+
+    // with_field's new value, as the attribute's type, which every payload declares alike.
+    var attr = ""
+
+    if f == "with_field"
+        x.kids[1].e match
+            Literal(_, Text(a)) -> attr = a
+            _ -> ()
+
+    val first = fields_of_type(vs[0].ty)
+    val fresh = if f == "with_field" then Some(coerce_vector(args[2], first[member_index(first, attr)].ty)?) else None
+
+    for i in 0..<n
+        val got = value_at(v, i)
+
+        val (tag, payload) = got match
+            Variant(t, p) -> (t, *p)
+            _ ->
+                out.push(Null)
+                continue
+
+        val name = vs[tag].name
+
+        f match
+            "specifictype" -> out.push(Text(name))
+            "is_of" ->
+                val only = x.kids[x.kids.len() - 1].e match
+                    Literal(_, Bool(b)) -> b
+                    _ -> false
+                var hit = false
+
+                for k in 1..<x.kids.len() - 1
+                    val below = fields_of_type(x.kids[k].ty)
+
+                    x.kids[k].e match
+                        Null(StructuredRef(schema, tn)) ->
+                            if only then hit = hit || name == s"$schema.$tn" else hit = hit || has_tag(below, name)
+                        _ -> ()
+
+                out.push(Bool(hit))
+            "treat" ->
+                val target = fields_of_type(x.ty)
+                if !has_tag(target, name) then return fail("R0006", s"the value's most specific type '$name' is not the target type or below it")
+                out.push(variant(member_index(target, name), payload))
+            _ ->
+                // with_field: the payload with the attribute replaced.
+                val at = member_index(fields_of_type(vs[tag].ty), attr)
+
+                val fs = payload match
+                    Record(xs) -> xs.copy()
+                    _ -> buf[Value]()
+
+                fs[at] = value_at(fresh.unwrap(), i)
+                out.push(variant(tag, Record(fs)))
+
+    Ok(vector_of(x.ty, out.view()))
+end structured_vector
+
+private has_tag(vs: Buf[Field], name: string) -> bool
+    for v in vs
+        if v.name == name then return true
+
+    false
+
+/** Two operands of one comparison, two structured values of different hierarchies' unions brought to
+ * one union holding the tags of both, so that a discriminant means one type on both sides (§2.20
+ * rule 4); any other operands as they are.
+ */
+private aligned(a: ColumnVector, b: ColumnVector) -> (ColumnVector, ColumnVector) = (a.ty.base(), b.ty.base()) match
+    (Union(fa), Union(fb)) ->
+        if same_tags(fa, fb) then return (a, b)
+
+        val all = fa.copy()
+
+        for v in fb
+            var held = false
+
+            for w in fa
+                if w.name == v.name then held = true
+
+            if !held then all.push(v)
+
+        (retagged(a, all), retagged(b, all))
+    _ -> (a, b)
 
 /** `coalesce` (§7.12): each argument only on the rows every earlier one left null. */
 private eval_coalesce(x: TExpr, env: Env) -> Result[ColumnVector, CodecError]

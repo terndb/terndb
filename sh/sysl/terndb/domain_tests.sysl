@@ -1,0 +1,583 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf}
+
+// Domains (`query-tree.md` §2.20 rule 2, `ddl.md` §2.8 rule 8): every value assigned to something
+// declared with a domain — a column, a field or element of one, a parameter, a `Cast` target —
+// meets its `not_null` (`T3004`) and its checks (`T3002`, a null check passing); a column takes its
+// domain's default when it has none of its own; and `AlterType`'s domain changes, an added check
+// or `not_null` validated over the stored values by one `validate_constraint` job per table, taken
+// back when one fails.
+
+// -- fixtures -------------------------------------------------------------------------------------
+
+private dm_ref(name: string) -> Type = Named("app", name)
+
+private dm_int(n: i128) -> Expr = Literal(Int64, Int(n))
+
+private dm_text(s: string) -> Expr = Literal(Text, Value.Text(s))
+
+private dm_value() -> Expr = Row("value")
+
+private dm_check(name: string, e: Expr) -> DomainCheck = DomainCheck(name, e)
+
+private dm_domain(name: string, ty: Type, checks: []const DomainCheck = [], default: Option[Expr] = None, not_null: bool = false) -> Statement =
+    CreateType(cat_q(name), ty, false, DomainType(default, not_null, items_of(checks)))
+
+private dm_positive() -> DomainCheck = dm_check("positive", call("gt", [dm_value(), dm_int(0)]))
+
+/** Domains `pos` (`int64`, `value > 0`), `small` (over `pos`, `value < 100`), `nn` (`int64` NOT
+ * NULL), `dflt` (`int64` default 42, `value > 0`), `unknown` (`int64`, `value > null`), `code` (`varchar(3)`, `value <> 'ab'`, `value <> 'abc  '`); record `pair {a: pos}`;
+ * table `t(id int64, p pos?, s small?, d dflt?, d2 dflt? default 5, c code?, r pair?, l bag<pos>?,
+ * u unknown?)`, and table `tn(id int64, n nn?)`, whose `n` every insert must name.
+ */
+private dm_catalog() -> MemCatalog
+    var c = cat_ok(mem_catalog(), CreateNamespace("app", false))
+    c = cat_ok(c, dm_domain("pos", Int64, [dm_positive()]))
+    c = cat_ok(c, dm_domain("small", dm_ref("pos"), [dm_check("under100", call("lt", [dm_value(), dm_int(100)]))]))
+    c = cat_ok(c, dm_domain("nn", Int64, [], None, true))
+    c = cat_ok(c, dm_domain("dflt", Int64, [dm_positive()], Some(dm_int(42))))
+    c = cat_ok(c, dm_domain("unknown", Int64, [dm_check("vs_null", call("gt", [dm_value(), Null(Int64)]))]))
+    c = cat_ok(c, dm_domain("code", Varchar(3), [dm_check("not_ab", call("ne", [dm_value(), dm_text("ab")])),
+        dm_check("not_padded", call("ne", [dm_value(), dm_text("abc  ")]))]))
+    c = cat_ok(c, CreateType(cat_q("pair"), record([Field("a", dm_ref("pos"))]), false, AliasType))
+    val d2 = ColumnDef("d2", nullable(dm_ref("dflt")), Some(dm_int(5)), None, NoIdentity, None)
+    c = cat_ok(c, cat_table("tn", [cat_col("id", Int64), cat_col("n", nullable(dm_ref("nn")))], ["id"]))
+    cat_ok(c, CreateTable(cat_q("t"), items_of([cat_col("id", Int64), cat_col("p", nullable(dm_ref("pos"))), cat_col("s", nullable(dm_ref("small"))),
+        cat_col("d", nullable(dm_ref("dflt"))), d2, cat_col("c", nullable(dm_ref("code"))),
+        cat_col("r", nullable(dm_ref("pair"))), cat_col("l", nullable(Bag(dm_ref("pos")))), cat_col("u", nullable(dm_ref("unknown")))]),
+        items_of(["id"]), buf[ConstraintDef](), false))
+
+private dm_store() -> &Store = mem_store(dm_catalog())
+
+/** `env` run in its own transaction: committed when it runs, aborted otherwise. Answers its code. */
+private dm_do(s: &Store, env: Envelope, params: []const Value = []) -> string
+    val t = s.begin(Snapshot)
+    val code = xd_code(s, t, env, params)
+
+    if code == "ok" then assert(s.commit(t).is_ok()) else assert(s.abort(t).is_ok())
+
+    code
+
+/** `insert into t (id, <cols>) values (<id>, $1, …)`, each value a parameter of the type beside it. */
+private dm_insert(ids: []const i128, cols: []const string, types: []const Type, table: string = "t") -> Envelope
+    val names = buf[string]()
+    names.push("id")
+    val fs = buf[Field]()
+    fs.push(Field("id", Int64))
+    val decls = buf[ParamDecl]()
+
+    for k in 0..<cols.len
+        names.push(cols[k])
+        fs.push(Field(cols[k], types[k]))
+
+    val rows = buf[Buf[Expr]]()
+    var p: u64 = 0
+
+    for id in ids
+        val row = buf[Expr]()
+        row.push(dm_int(id))
+
+        for k in 0..<cols.len
+            row.push(Param(p))
+            decls.push(ParamDecl(None, types[k]))
+            p += 1
+
+        rows.push(row)
+
+    Envelope(TreeMajor, 0, decls, Insert(cat_q(table), "n", None, names, Values("s", fs, rows), None, buf[Item]()), None)
+
+/** Inserts row `id` with column `col`, of parameter type `ty`, holding `v`; the code. */
+private dm_put(s: &Store, col: string, ty: Type, v: Value, id: i128 = 1, table: string = "t") -> string = dm_do(s, dm_insert([id], [col], [ty], table), [v])
+
+/** Inserts row `id` with every domain column null but those `dm_put` would leave out. */
+private dm_bare(s: &Store, id: i128) -> string = dm_do(s, dm_insert([id], [], []))
+
+/** `select <cols> from t order by id`, the rows. */
+private dm_rows(s: &Store, cols: []const string, table: string = "t") -> Buf[Value]
+    val items = buf[Item]()
+
+    for c in cols
+        items.push(item(c, col("t", c)))
+
+    xd_rows(xd_ran(s, s.begin(Snapshot), query([], Sort(Project(scan("app", table, "t"), "o", items), items_of([SortKey(col("o", cols[0]), false, false)])))))
+
+private dm_field(v: Value, i: usize) -> Value = v match
+    Record(fs) -> fs[i]
+    _ -> Null
+
+/** Column `c` of every row of `t`, by id. */
+private dm_column(s: &Store, c: string, table: string = "t") -> Buf[Value]
+    val out = buf[Value]()
+
+    for r in dm_rows(s, ["id", c], table)
+        out.push(dm_field(r, 1))
+
+    out
+
+/** The code `select <e>` fails with, with parameters `decls` bound to `params`, or "ok". */
+private dm_select(s: &Store, e: Expr, decls: []const ParamDecl = [], params: []const Value = []) -> string =
+    dm_do(s, query(decls, Project(Values("v", buf[Field](), items_of([buf[Expr]()])), "o", items_of([item("x", e)]))), params)
+
+/** Runs `sts` in one transaction of its own, which must commit; the transaction's id. */
+private dm_ddl(s: &Store, sts: []const Statement, file: string = __FILE__, line: long = __LINE__) -> u64
+    val t = s.begin(Snapshot)
+
+    for st in sts
+        s.enter(t).unwrap()
+
+        s.ddl(t, envelope([], st), BootstrapRole) match
+            Ok(Done(_)) -> ()
+            Ok(Wait(h)) -> assert(false, s"the statement waits for $h", file, line)
+            Err(e) -> assert(false, s"the statement is refused with ${e.code}: ${e.message}", file, line)
+
+    st_commit(s, t, file, line)
+    t.id
+
+private dm_alter(name: string, change: TypeChange) -> Statement = AlterType(cat_q(name), change)
+
+/** How each job transaction `txid` started ended: "succeeded" or its code, each a `validate_constraint`. */
+private dm_jobs(s: &Store, txid: u64) -> Buf[string]
+    val out = buf[string]()
+
+    for j in s.jobs_of(txid)
+        assert_eq(j.kind, "validate_constraint")
+        out.push(dm_end(j.end))
+
+    out
+
+private dm_end(e: JobEnd) -> string = e match
+    JobSucceeded -> "succeeded"
+    JobFailed(code, _) -> code
+
+/** The definition of domain `name` in the store's newest catalog. */
+private dm_def(s: &Store, name: string) -> TypeDef
+    val c = s.latest_catalog()
+    c.types[c.type_at(cat_q(name)).unwrap()].def
+
+private dm_check_names(s: &Store, name: string) -> Buf[string]
+    val out = buf[string]()
+
+    dm_def(s, name) match
+        DomainType(_, _, cs) ->
+            for k in cs
+                out.push(k.name)
+        _ -> ()
+
+    out
+
+private dm_not_null(s: &Store, name: string) -> bool = dm_def(s, name) match
+    DomainType(_, n, _) -> n
+    _ -> false
+
+private dm_ints(vs: Buf[Value]) -> Buf[i128]
+    val out = buf[i128]()
+
+    for v in vs
+        out.push(if v.is_null() then -999 else st_int(v))
+
+    out
+
+// -- checks at assignment -------------------------------------------------------------------------
+
+@test
+a_value_passing_the_domain_s_check_is_stored()
+    val s = dm_store()
+    assert_eq(dm_put(s, "p", Int64, Int(5)), "ok")
+    assert_eq(dm_ints(dm_column(s, "p")), items_of([5]))
+
+@test
+a_value_failing_the_domain_s_check_is_t3002()
+    val s = dm_store()
+    assert_eq(dm_put(s, "p", Int64, Int(0)), "T3002")
+    assert_eq(dm_put(s, "p", Int64, Int(-7)), "T3002")
+    assert_eq(dm_column(s, "p").len(), 0)
+
+@test
+a_null_assigned_to_a_domain_without_not_null_passes_its_checks()
+    val s = dm_store()
+    assert_eq(dm_put(s, "p", nullable(Int64), Null), "ok")
+    assert_eq(dm_ints(dm_column(s, "p")), items_of([-999]))
+
+@test
+a_check_that_is_null_for_a_value_passes()
+    val s = dm_store()
+    assert_eq(dm_put(s, "u", Int64, Int(-5)), "ok")
+
+@test
+a_boundary_value_meets_the_check_exactly()
+    val s = dm_store()
+    assert_eq(dm_put(s, "p", Int64, Int(1)), "ok")
+    assert_eq(dm_put(s, "s", Int64, Int(99), 2), "ok")
+    assert_eq(dm_put(s, "s", Int64, Int(100), 3), "T3002")
+
+@test
+the_largest_value_is_checked_like_any_other()
+    val s = dm_store()
+    assert_eq(dm_put(s, "p", Int64, Int(9223372036854775807)), "ok")
+    assert_eq(dm_put(s, "p", Int64, Int(-9223372036854775808), 2), "T3002")
+
+// -- NOT NULL -------------------------------------------------------------------------------------
+
+@test
+a_null_assigned_to_a_not_null_domain_is_t3004()
+    val s = dm_store()
+    assert_eq(dm_put(s, "n", nullable(Int64), Null, 1, "tn"), "T3004")
+    assert_eq(dm_do(s, dm_insert([2], [], [], "tn")), "T3004")
+    assert_eq(dm_column(s, "n", "tn").len(), 0)
+
+@test
+a_value_assigned_to_a_not_null_domain_is_stored()
+    val s = dm_store()
+    assert_eq(dm_put(s, "n", Int64, Int(-3), 1, "tn"), "ok")
+    assert_eq(dm_ints(dm_column(s, "n", "tn")), items_of([-3]))
+
+// -- defaults -------------------------------------------------------------------------------------
+
+@test
+a_column_without_a_default_takes_its_domain_s()
+    val s = dm_store()
+    assert_eq(dm_put(s, "p", Int64, Int(1)), "ok")
+    assert_eq(dm_ints(dm_column(s, "d")), items_of([42]))
+
+@test
+a_column_s_own_default_wins_over_its_domain_s()
+    val s = dm_store()
+    assert_eq(dm_put(s, "p", Int64, Int(1)), "ok")
+    assert_eq(dm_ints(dm_column(s, "d2")), items_of([5]))
+
+@test
+a_named_value_wins_over_both_defaults()
+    val s = dm_store()
+    assert_eq(dm_do(s, dm_insert([1], ["p", "d", "d2"], [Int64, Int64, Int64]), [Int(1), Int(8), Int(9)]), "ok")
+    assert_eq(dm_ints(dm_column(s, "d")), items_of([8]))
+    assert_eq(dm_ints(dm_column(s, "d2")), items_of([9]))
+
+@test
+a_domain_default_failing_the_domain_s_check_is_t3002()
+    val s = mem_store(cat_ok(cat_ok(dm_catalog(), dm_domain("nb", Int64, [dm_positive()], Some(dm_int(-1)))),
+        cat_table("w", [cat_col("id", Int64), cat_col("v", nullable(dm_ref("nb")))], ["id"])))
+    val env = envelope([], Insert(cat_q("w"), "n", None, items_of(["id"]), Values("s", items_of([Field("id", Int64)]), items_of([items_of([dm_int(1)])])), None, buf[Item]()))
+    assert_eq(dm_do(s, env), "T3002")
+
+@test
+a_domain_s_default_must_assign_to_its_type()
+    assert_eq(cat_code(dm_catalog(), dm_domain("x", Int64, [], Some(dm_text("a")))), "Q3001")
+
+@test
+a_domain_s_default_reads_no_value()
+    assert(cat_code(dm_catalog(), dm_domain("x", Int64, [], Some(dm_value()))) != "ok")
+
+@test
+a_domain_s_check_must_be_a_condition()
+    assert_eq(cat_code(dm_catalog(), dm_domain("x", Int64, [dm_check("c", dm_int(1))])), "Q3004")
+    assert_eq(cat_code(dm_catalog(), dm_alter("pos", DomainAddCheck("c", dm_int(1)))), "Q3004")
+    assert_eq(cat_code(dm_catalog(), dm_alter("pos", DomainSetDefault(Some(dm_text("a"))))), "Q3001")
+
+// -- a domain over a domain -----------------------------------------------------------------------
+
+@test
+a_domain_over_a_domain_meets_both_checks()
+    val s = dm_store()
+    assert_eq(dm_put(s, "s", Int64, Int(50)), "ok")
+    assert_eq(dm_put(s, "s", Int64, Int(150), 2), "T3002")
+    assert_eq(dm_put(s, "s", Int64, Int(-1), 3), "T3002")
+
+@test
+a_domain_over_a_not_null_domain_is_not_null_too()
+    val s = mem_store(cat_ok(cat_ok(dm_catalog(), dm_domain("nn2", dm_ref("nn"))),
+        cat_table("w", [cat_col("id", Int64), cat_col("v", nullable(dm_ref("nn2")))], ["id"])))
+    val env = envelope([ParamDecl(None, nullable(Int64))], Insert(cat_q("w"), "n", None, items_of(["id", "v"]),
+        Values("s", items_of([Field("id", Int64), Field("v", nullable(Int64))]), items_of([items_of([dm_int(1), Param(0)])])), None, buf[Item]()))
+    assert_eq(dm_do(s, env, [Null]), "T3004")
+    assert_eq(dm_do(s, env, [Int(4)]), "ok")
+
+@test
+a_domain_over_a_domain_takes_the_inner_default_when_it_has_none()
+    val s = mem_store(cat_ok(cat_ok(dm_catalog(), dm_domain("d3", dm_ref("dflt"))),
+        cat_table("w", [cat_col("id", Int64), cat_col("v", nullable(dm_ref("d3")))], ["id"])))
+    val env = envelope([], Insert(cat_q("w"), "n", None, items_of(["id"]), Values("s", items_of([Field("id", Int64)]), items_of([items_of([dm_int(1)])])), None, buf[Item]()))
+    assert_eq(dm_do(s, env), "ok")
+    val r = xd_rows(xd_ran(s, s.begin(Snapshot), query([], Project(scan("app", "w", "w"), "o", items_of([item("v", col("w", "v"))])))))
+    assert_eq(dm_ints(items_of([dm_field(r[0], 0)])), items_of([42]))
+
+// -- a domain over varchar(n): the store assignment cuts first, then the check runs ---------------
+
+@test
+a_domain_over_varchar_checks_the_value_after_the_assignment_cuts_it()
+    val s = dm_store()
+    // `not_padded` refuses 'abc  ' as written, which the cut to 'abc' leaves passing.
+    assert_eq(dm_put(s, "c", Text, Value.Text("ab")), "T3002")
+    assert_eq(dm_put(s, "c", Text, Value.Text("abc  ")), "ok")
+    assert(dm_column(s, "c")[0] == Value.Text("abc"))
+    assert_eq(dm_put(s, "c", Text, Value.Text("ab "), 2), "ok")
+
+@test
+a_value_too_long_for_the_domain_s_varchar_is_r0009_before_any_check()
+    val s = dm_store()
+    assert_eq(dm_put(s, "c", Text, Value.Text("abcd")), "R0009")
+
+// -- fields, elements, parameters, updates and upserts --------------------------------------------
+
+@test
+a_record_field_declared_with_a_domain_is_checked()
+    val s = dm_store()
+    val ty = record([Field("a", Int64)])
+    assert_eq(dm_put(s, "r", ty, rec([Int(-1)])), "T3002")
+    assert_eq(dm_put(s, "r", ty, rec([Int(2)])), "ok")
+
+@test
+a_null_record_holding_a_domain_field_is_not_checked()
+    val s = dm_store()
+    assert_eq(dm_put(s, "r", nullable(record([Field("a", Int64)])), Null), "ok")
+
+@test
+every_element_of_a_relation_of_a_domain_is_checked()
+    val s = dm_store()
+    val ty = Bag(Int64)
+    assert_eq(dm_put(s, "l", ty, rel([Int(1), Int(-1), Int(3)])), "T3002")
+    assert_eq(dm_put(s, "l", ty, rel([Int(1), Int(2)])), "ok")
+    assert_eq(dm_put(s, "l", ty, rel([]), 2), "ok")
+    assert_eq(dm_put(s, "l", ty, rel([Int(7), Int(7)]), 3), "ok")
+
+@test
+a_parameter_declared_with_a_domain_is_checked()
+    val s = dm_store()
+    assert_eq(dm_select(s, Param(0), [ParamDecl(None, dm_ref("pos"))], [Int(-1)]), "T3002")
+    assert_eq(dm_select(s, Param(0), [ParamDecl(None, dm_ref("pos"))], [Int(1)]), "ok")
+    assert_eq(dm_select(s, Param(0), [ParamDecl(None, nullable(dm_ref("nn")))], [Null]), "T3004")
+    assert_eq(dm_select(s, Param(0), [ParamDecl(None, nullable(dm_ref("pos")))], [Null]), "ok")
+
+@test
+an_update_setting_a_domain_column_is_checked()
+    val s = dm_store()
+    assert_eq(dm_put(s, "p", Int64, Int(5)), "ok")
+    assert_eq(dm_do(s, envelope([], Update(cat_q("t"), "t", None, None, None, items_of([item("p", dm_int(-1))]), buf[Item]()))), "T3002")
+    assert_eq(dm_do(s, envelope([], Update(cat_q("t"), "t", None, None, None, items_of([item("p", dm_int(6))]), buf[Item]()))), "ok")
+    assert_eq(dm_ints(dm_column(s, "p")), items_of([6]))
+
+@test
+an_upsert_set_of_a_domain_column_is_checked()
+    val s = dm_store()
+    assert_eq(dm_put(s, "p", Int64, Int(5)), "ok")
+    val source = Values("s", items_of([Field("id", Int64), Field("p", Int64)]), items_of([items_of([dm_int(1), dm_int(2)])]))
+    val bad = DoUpdate(items_of([item("p", dm_int(-2))]), None)
+    val good = DoUpdate(items_of([item("p", dm_int(3))]), None)
+    assert_eq(dm_do(s, envelope([], Insert(cat_q("t"), "t", None, items_of(["id", "p"]), source, Some(OnConflict(Columns(items_of(["id"])), "x", bad)), buf[Item]()))), "T3002")
+    assert_eq(dm_do(s, envelope([], Insert(cat_q("t"), "t", None, items_of(["id", "p"]), source, Some(OnConflict(Columns(items_of(["id"])), "x", good)), buf[Item]()))), "ok")
+    assert_eq(dm_ints(dm_column(s, "p")), items_of([3]))
+
+@test
+a_many_row_insert_with_one_failing_row_inserts_nothing()
+    val s = dm_store()
+    assert_eq(dm_do(s, dm_insert([1, 2, 3], ["p"], [Int64]), [Int(1), Int(2), Int(-3)]), "T3002")
+    assert_eq(dm_do(s, dm_insert([1, 2, 3], ["p"], [Int64]), [Int(-1), Int(2), Int(3)]), "T3002")
+    assert_eq(dm_column(s, "p").len(), 0)
+    assert_eq(dm_do(s, dm_insert([1, 2, 3], ["p"], [Int64]), [Int(1), Int(2), Int(3)]), "ok")
+    assert_eq(dm_ints(dm_column(s, "p")), items_of([1, 2, 3]))
+
+// -- casts ----------------------------------------------------------------------------------------
+
+@test
+a_cast_to_a_domain_runs_its_checks()
+    val s = dm_store()
+    assert_eq(dm_select(s, Cast(dm_int(-1), dm_ref("pos"), Strict)), "T3002")
+    assert_eq(dm_select(s, Cast(dm_int(5), dm_ref("pos"), Strict)), "ok")
+    assert_eq(dm_select(s, Cast(dm_int(500), dm_ref("small"), Strict)), "T3002")
+
+@test
+a_cast_to_a_not_null_domain_of_a_null_is_t3004()
+    val s = dm_store()
+    assert_eq(dm_select(s, Cast(Null(Int64), nullable(dm_ref("nn")), Strict)), "T3004")
+
+@test
+a_cast_to_a_domain_over_varchar_cuts_then_checks()
+    val s = dm_store()
+    assert_eq(dm_select(s, Cast(dm_text("abxy"), dm_ref("code"), Strict)), "ok")
+    assert_eq(dm_select(s, Cast(dm_text("ab"), dm_ref("code"), Strict)), "T3002")
+
+// -- AlterType: checks ----------------------------------------------------------------------------
+
+private dm_filled(ps: []const i128) -> &Store
+    val s = dm_store()
+    var id: i128 = 1
+
+    for p in ps
+        assert_eq(dm_put(s, "p", Int64, Int(p), id), "ok")
+        id += 1
+
+    s
+
+@test
+adding_a_check_existing_values_meet_validates_it()
+    val s = dm_filled([1, 2, 3])
+    val txid = dm_ddl(s, [dm_alter("pos", DomainAddCheck("under10", call("lt", [dm_value(), dm_int(10)])))])
+    assert_eq(dm_jobs(s, txid), items_of(["succeeded"]))
+    assert_eq(dm_check_names(s, "pos"), items_of(["positive", "under10"]))
+    assert_eq(dm_put(s, "p", Int64, Int(10), 9), "T3002")
+
+@test
+adding_a_check_an_existing_value_fails_takes_the_check_back()
+    val s = dm_filled([1, 20, 3])
+    val txid = dm_ddl(s, [dm_alter("pos", DomainAddCheck("under10", call("lt", [dm_value(), dm_int(10)])))])
+    assert_eq(dm_jobs(s, txid), items_of(["T3002"]))
+    assert_eq(dm_check_names(s, "pos"), items_of(["positive"]))
+    assert_eq(dm_ints(dm_column(s, "p")), items_of([1, 20, 3]))
+    assert_eq(dm_put(s, "p", Int64, Int(50), 9), "ok")
+
+@test
+adding_a_check_over_an_empty_table_validates_it()
+    val s = dm_store()
+    val txid = dm_ddl(s, [dm_alter("pos", DomainAddCheck("under10", call("lt", [dm_value(), dm_int(10)])))])
+    assert_eq(dm_jobs(s, txid), items_of(["succeeded"]))
+
+@test
+adding_a_check_to_a_domain_no_column_uses_starts_no_job()
+    val s = mem_store(cat_ok(dm_catalog(), dm_domain("lone", Int64)))
+    val txid = dm_ddl(s, [dm_alter("lone", DomainAddCheck("c", call("gt", [dm_value(), dm_int(0)])))])
+    assert_eq(dm_jobs(s, txid).len(), 0)
+    assert_eq(dm_check_names(s, "lone"), items_of(["c"]))
+
+@test
+an_added_check_is_validated_over_each_table_by_a_job_of_its_own()
+    val s = mem_store(cat_ok(dm_catalog(), cat_table("w", [cat_col("id", Int64), cat_col("v", dm_ref("pos"))], ["id"])))
+    val txid = dm_ddl(s, [dm_alter("pos", DomainAddCheck("c", call("lt", [dm_value(), dm_int(10)])))])
+    assert_eq(dm_jobs(s, txid), items_of(["succeeded", "succeeded"]))
+
+@test
+an_added_check_is_validated_through_a_domain_over_it_fields_and_elements()
+    val s = dm_store()
+    assert_eq(dm_put(s, "r", record([Field("a", Int64)]), rec([Int(30)])), "ok")
+    var txid = dm_ddl(s, [dm_alter("pos", DomainAddCheck("c", call("lt", [dm_value(), dm_int(10)])))])
+    assert_eq(dm_jobs(s, txid), items_of(["T3002"]))
+    val s2 = dm_store()
+    assert_eq(dm_put(s2, "l", Bag(Int64), rel([Int(1), Int(30)])), "ok")
+    txid = dm_ddl(s2, [dm_alter("pos", DomainAddCheck("c", call("lt", [dm_value(), dm_int(10)])))])
+    assert_eq(dm_jobs(s2, txid), items_of(["T3002"]))
+    val s3 = dm_store()
+    assert_eq(dm_put(s3, "s", Int64, Int(30)), "ok")
+    txid = dm_ddl(s3, [dm_alter("pos", DomainAddCheck("c", call("lt", [dm_value(), dm_int(10)])))])
+    assert_eq(dm_jobs(s3, txid), items_of(["T3002"]))
+
+@test
+an_added_check_null_values_pass_validates()
+    val s = dm_store()
+    assert_eq(dm_put(s, "p", nullable(Int64), Null), "ok")
+    val txid = dm_ddl(s, [dm_alter("pos", DomainAddCheck("c", call("lt", [dm_value(), dm_int(10)])))])
+    assert_eq(dm_jobs(s, txid), items_of(["succeeded"]))
+
+@test
+adding_a_check_by_a_name_the_domain_has_is_q6002_and_dropping_one_it_lacks_q6003()
+    assert_eq(cat_code(dm_catalog(), dm_alter("pos", DomainAddCheck("positive", call("gt", [dm_value(), dm_int(1)])))), "Q6002")
+    assert_eq(cat_code(dm_catalog(), dm_alter("pos", DomainDropCheck("nope"))), "Q6003")
+
+@test
+dropping_a_check_stops_enforcing_it()
+    val s = dm_store()
+    assert_eq(dm_put(s, "p", Int64, Int(-1)), "T3002")
+    val txid = dm_ddl(s, [dm_alter("pos", DomainDropCheck("positive"))])
+    assert_eq(dm_jobs(s, txid).len(), 0)
+    assert_eq(dm_put(s, "p", Int64, Int(-1)), "ok")
+
+@test
+a_check_added_and_dropped_in_one_transaction_has_no_job()
+    val s = dm_filled([20])
+    val add = dm_alter("pos", DomainAddCheck("c", call("lt", [dm_value(), dm_int(10)])))
+    val txid = dm_ddl(s, [add, dm_alter("pos", DomainDropCheck("c"))])
+    assert_eq(dm_jobs(s, txid).len(), 0)
+    assert_eq(dm_check_names(s, "pos"), items_of(["positive"]))
+
+// -- AlterType: not null and defaults -------------------------------------------------------------
+
+@test
+setting_not_null_over_null_values_fails_and_takes_it_back()
+    val s = dm_store()
+    assert_eq(dm_put(s, "p", nullable(Int64), Null), "ok")
+    val txid = dm_ddl(s, [dm_alter("pos", DomainSetNotNull(true))])
+    assert_eq(dm_jobs(s, txid), items_of(["T3004"]))
+    assert(!dm_not_null(s, "pos"))
+    assert_eq(dm_put(s, "p", nullable(Int64), Null, 2), "ok")
+
+@test
+setting_not_null_over_values_validates_it()
+    val s = dm_store()
+    assert_eq(dm_put(s, "u", Int64, Int(1), 1), "ok")
+    assert_eq(dm_put(s, "u", Int64, Int(2), 2), "ok")
+    val txid = dm_ddl(s, [dm_alter("unknown", DomainSetNotNull(true))])
+    assert_eq(dm_jobs(s, txid), items_of(["succeeded"]))
+    assert(dm_not_null(s, "unknown"))
+    assert_eq(dm_put(s, "u", nullable(Int64), Null, 9), "T3004")
+
+@test
+setting_not_null_fails_over_a_null_of_a_domain_over_it()
+    val s = dm_filled([1])
+    val txid = dm_ddl(s, [dm_alter("pos", DomainSetNotNull(true))])
+    assert_eq(dm_jobs(s, txid), items_of(["T3004"]))
+    assert(!dm_not_null(s, "pos"))
+
+@test
+setting_not_null_where_it_is_set_starts_no_job()
+    val s = dm_store()
+    val txid = dm_ddl(s, [dm_alter("nn", DomainSetNotNull(true))])
+    assert_eq(dm_jobs(s, txid).len(), 0)
+
+@test
+dropping_not_null_lets_a_null_in()
+    val s = dm_store()
+    val txid = dm_ddl(s, [dm_alter("nn", DomainSetNotNull(false))])
+    assert_eq(dm_jobs(s, txid).len(), 0)
+    assert_eq(dm_put(s, "n", nullable(Int64), Null, 1, "tn"), "ok")
+
+@test
+setting_a_domain_s_default_changes_what_new_rows_take()
+    val s = dm_store()
+    dm_ddl(s, [dm_alter("dflt", DomainSetDefault(Some(dm_int(7))))])
+    assert_eq(dm_bare(s, 1), "ok")
+    assert_eq(dm_ints(dm_column(s, "d")), items_of([7]))
+    assert_eq(dm_ints(dm_column(s, "d2")), items_of([5]))
+
+@test
+dropping_a_domain_s_default_leaves_the_column_null()
+    val s = dm_store()
+    dm_ddl(s, [dm_alter("dflt", DomainSetDefault(None))])
+    assert_eq(dm_bare(s, 1), "ok")
+    assert_eq(dm_ints(dm_column(s, "d")), items_of([-999]))
+
+// -- writers overlapping a domain change ----------------------------------------------------------
+
+/** `env` run in live transaction `w` with its catalog read recorded, as the engine records it. */
+private dm_write(s: &Store, w: &Txn, env: Envelope, params: []const Value = []) -> string
+    s.enter(w).unwrap()
+    s.note_read(w, env)
+    xd_code(s, w, env, params)
+
+@test
+a_writer_overlapping_an_added_check_aborts_at_commit()
+    val s = dm_store()
+    val w = s.begin(Snapshot)
+    assert_eq(dm_write(s, w, dm_insert([1], ["p"], [Int64]), [Int(50)]), "ok")
+    val txid = dm_ddl(s, [dm_alter("pos", DomainAddCheck("c", call("lt", [dm_value(), dm_int(10)])))])
+    assert_eq(dm_jobs(s, txid), items_of(["succeeded"]))
+    s.commit(w) match
+        Ok(_) -> assert(false, "the writer commits")
+        Err(e) -> assert_eq(e.code, "T1004")
+    assert_eq(dm_column(s, "p").len(), 0)
+
+@test
+a_writer_overlapping_a_dropped_check_commits()
+    val s = dm_store()
+    val w = s.begin(Snapshot)
+    assert_eq(dm_write(s, w, dm_insert([1], ["p"], [Int64]), [Int(50)]), "ok")
+    dm_ddl(s, [dm_alter("pos", DomainDropCheck("positive"))])
+    assert(s.commit(w).is_ok())
+    assert_eq(dm_ints(dm_column(s, "p")), items_of([50]))
+
+@test
+a_writer_of_a_table_without_the_domain_overlapping_its_change_commits()
+    val s = mem_store(cat_ok(dm_catalog(), cat_table("w", [cat_col("id", Int64)], ["id"])))
+    val w = s.begin(Snapshot)
+    val env = envelope([], Insert(cat_q("w"), "n", None, items_of(["id"]), Values("s", items_of([Field("id", Int64)]), items_of([items_of([dm_int(1)])])), None, buf[Item]()))
+    assert_eq(dm_write(s, w, env), "ok")
+    dm_ddl(s, [dm_alter("pos", DomainSetNotNull(true))])
+    assert(s.commit(w).is_ok())

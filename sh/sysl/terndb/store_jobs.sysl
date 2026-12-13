@@ -1,15 +1,15 @@
 module sh.sysl.terndb
 
 import sysl.buf.{Buf, buf}
-import sysl.slices.sort_by
+import sysl.slices.{contains, sort_by}
 
 // The jobs a DDL statement starts (`ddl.md` §7), as the in-memory store runs them. A job runs to its
 // end right after the commit that started it, before that commit returns, as one batch whose
 // internal transaction commits under a number of its own: the store is single-threaded, so no
 // statement of another transaction runs while a job does (Q71). The kinds it runs are `build_index`
 // (§8.9), for a created index and for the index of a `unique` constraint being validated (§8.7), and
-// `validate_constraint` (§8.7), for a check or foreign-key constraint and for the check `set_nullable`
-// false adds (§8.6), and `convert_column` (§8.5 rule 2), for a column left `converting`; the others
+// `validate_constraint` (§8.7), for a check or foreign-key constraint, for the check `set_nullable`
+// false adds (§8.6) and for a domain's added check or `not_null` (§2.8 rule 8), and `convert_column` (§8.5 rule 2), for a column left `converting`; the others
 // do not run yet (`docs/design/engine.md`).
 
 /** How a job ended (`ddl.md` §3.2 rule 4): it succeeded, or failed with an error code and message. */
@@ -80,7 +80,120 @@ impl Store
 
         for n in 0..<tables.len()
             self.convert_column(txid, tables[n], columns[n])
+
+        val domains = buf[u64]()
+
+        for t in self.latest_catalog().types
+            if t.checks_due.len() > 0 || t.not_null_due then domains.push(t.oid)
+
+        for oid in domains
+            self.validate_domain(txid, oid)
     end run_jobs
+
+    /** The `validate_constraint` jobs of domain `oid`'s checks added and `not_null` set since its last
+     * validation (`ddl.md` §2.8 rule 8, §8.7), one per table with a column declared with the domain,
+     * directly or in a field or element, all in one internal read committed transaction whose snapshot
+     * is the newest commit: every value of such a column visible to it meets the domain's constraints.
+     * In its final transaction the domain's changes are validated; when a job failed, they are taken
+     * back instead, as a `set_nullable` false whose check fails is (§8.6): the added checks dropped and
+     * `not_null` cleared.
+     */
+    private validate_domain(*self, txid: u64, oid: u64)
+        val before = self.latest_catalog()
+        var ti: usize = before.types.len()
+
+        for i in 0..<before.types.len()
+            if before.types[i].oid == oid then ti = i
+
+        if ti == before.types.len() then return
+
+        val t = before.types[ti]
+        var schema = ""
+
+        for n in before.namespaces
+            if n.oid == t.ns then schema = n.name
+
+        val q = QualName(schema, t.name)
+        val j = self.begin(ReadCommitted)
+        j.snapshot = self.horizon
+        self.install(before, false)
+        var failed = false
+
+        for tb in before.tables
+            val cols = buf[usize]()
+
+            for k in 0..<tb.columns.len()
+                if names_domain(before, tb.columns[k].ty, q) then cols.push(k)
+
+            if cols.len() > 0
+                val end = self.domain_violation(j, tb.oid, cols) match
+                    Ok(_) -> JobSucceeded
+                    Err(e) -> JobFailed(e.code, e.message)
+
+                if end != JobSucceeded then failed = true
+                self.jobs.push(JobRecord(u64(self.jobs.len()) + 1, txid, "validate_constraint", oid, end))
+
+        // The catalog `before` stays as it committed: `m` is a copy, since a `Buf` is shared.
+        var m = before.clone()
+
+        if failed
+            m.types[ti].def = t.def match
+                DomainType(default, not_null, checks) ->
+                    val kept = buf[DomainCheck]()
+
+                    for k in checks
+                        if !contains(t.checks_due.view(), k.name) then kept.push(k)
+
+                    DomainType(default, not_null && !t.not_null_due, kept)
+                _ -> t.def
+
+        m.types[ti].checks_due = buf[string]()
+        m.types[ti].not_null_due = false
+        val c = self.rows.commit(j.id).unwrap()
+        self.publish_job(before, m, c)
+        self.horizon = c
+        j.state = CommittedAt(c)
+        self.retire(j)
+    end validate_domain
+
+    // The first row of table `table` visible to job `j` whose columns at `cols` do not meet the domains
+    // their types name, in key order: the domain's `T3002` or `T3004`, naming the row's key.
+    private domain_violation(*self, j: &Txn, table: u64, cols: Buf[usize]) -> Result[unit, CodecError]
+        val d = self.table_data(table)?
+        val ti = self.catalog.table_by_oid(table) match
+            Some(i) -> i
+            None -> return Ok(())
+
+        val columns = self.catalog.tables[ti].columns
+        val keys = buf[Value]()
+        val rows = buf[Value]()
+
+        for s in self.slots_of(d)?
+            self.visible(d, s, j.snapshot, j.id)? match
+                Some(r) ->
+                    keys.push(s.key)
+                    rows.push(self.translated(table, r)?.value)
+                None -> ()
+
+        for k in cols
+            val vs = buf[Value]()
+
+            for r in rows
+                vs.push(member_value(r, k))
+
+            check_domain_values(self.catalog, columns[k].ty, vs) match
+                Ok(_) -> ()
+                Err(_) ->
+                    for n in 0..<rows.len()
+                        val one = buf[Value]()
+                        one.push(vs[n])
+
+                        check_domain_values(self.catalog, columns[k].ty, one) match
+                            Ok(_) -> ()
+                            Err(x) -> return Err(CodecError(x.code, "", s"the row keyed ${key_text(d, keys[n])}: ${x.message}", x.details, 0))
+
+        Ok(())
+    end domain_violation
 
     /** The `validate_constraint` job of check or foreign-key constraint `oid` (`ddl.md` §8.7), in an
      * internal read committed transaction whose snapshot is the newest commit: every row visible to
@@ -219,6 +332,11 @@ impl Store
 
         out
 end Store
+
+/** Field `k` of row `r`, or null. */
+private member_value(r: Value, k: usize) -> Value = r match
+    Record(fs) -> if k < fs.len() then fs[k] else Null
+    _ -> Null
 
 /** The type of the relation `AwaitJobs` returns (`ddl.md` §3.2 rule 4). */
 await_jobs_type() -> Type =

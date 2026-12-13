@@ -1,0 +1,184 @@
+module sh.sysl.terndb
+
+import sysl.buf.{Buf, buf}
+
+// Domains at assignment (`query-tree.md` §2.20 rule 2, `ddl.md` §2.8 rule 8). A domain is an alias of
+// its type `T`, so the values the executor holds are `T`'s; the domain is seen only in the type a
+// target was declared with: a column, a field or element of one, a parameter or a `Cast` target. Every
+// value assigned there is checked after the store assignment of §4.1 rule 15 has cut it to `T`: a null
+// against each domain's `not_null` (`T3004`), and a non-null value against each of its checks
+// (`T3002`; a check that is null passes, as a table's does). A domain over a domain meets both.
+
+/** The index in `c.types` of `q` when it names a domain. */
+private domain_at(c: MemCatalog, q: QualName) -> Option[usize] = c.type_at(q) match
+    Some(i) -> c.types[i].def match
+        DomainType(_, _, _) -> Some(i)
+        _ -> None
+    None -> None
+
+/** Whether declared type `ty` names a domain anywhere: at its top, in a field, variant or element,
+ * or through a named record or union that holds one.
+ */
+reaches_domain(c: MemCatalog, ty: Type, depth: usize = 0) -> bool
+    if depth > c.types.len() then return false
+
+    for q in type_refs(ty).types
+        c.type_at(q) match
+            Some(i) ->
+                c.types[i].def match
+                    DomainType(_, _, _) -> return true
+                    _ -> if reaches_domain(c, c.types[i].ty, depth + 1) then return true
+            None -> ()
+
+    false
+
+/** Whether declared type `ty` names domain `q` anywhere, directly or through other named types. */
+names_domain(c: MemCatalog, ty: Type, q: QualName, depth: usize = 0) -> bool
+    if depth > c.types.len() then return false
+
+    for r in type_refs(ty).types
+        if r == q then return true
+
+        c.type_at(r) match
+            Some(i) -> if names_domain(c, c.types[i].ty, q, depth + 1) then return true
+            None -> ()
+
+    false
+
+/** The default a column declared with type `ty` takes when it has none of its own (`ddl.md` §2.8
+ * rule 8): the default of the domain `ty` names at its top, else of the domain that one is over.
+ */
+domain_default(c: MemCatalog, ty: Type, depth: usize = 0) -> Option[Expr]
+    if depth > c.types.len() then return None
+
+    val q = ty.base() match
+        Named(schema, name) -> QualName(schema, name)
+        _ -> return None
+
+    domain_at(c, q) match
+        Some(i) -> c.types[i].def match
+            DomainType(default, _, _) -> if default.is_some() then default else domain_default(c, c.types[i].ty, depth + 1)
+            _ -> None
+        None -> None
+
+/** The default of column `col`: its own, else its domain's. */
+column_default(c: MemCatalog, col: CatColumn) -> Option[Expr] = if col.default.is_some() then col.default else domain_default(c, col.ty)
+
+/** The values met at one domain, to be checked together. */
+private struct DomainValues
+    at: usize
+    values: Buf[Value]
+
+/** Every value of `vs`, assigned to a target declared with type `ty`, checked against the domains
+ * `ty` names (§2.20 rule 2): a null where a `not_null` domain is is `T3004`, and a value that fails a
+ * domain's check is `T3002`. Each domain's checks run once over all the values met at it.
+ */
+check_domain_values(c: MemCatalog, ty: Type, vs: Buf[Value]) -> Result[unit, CodecError]
+    if !reaches_domain(c, ty) then return Ok(())
+
+    val met = buf[DomainValues]()
+
+    for v in vs
+        gather(c, ty, v, met, 0)?
+
+    for m in met
+        val t = c.types[m.at]
+
+        val checks = t.def match
+            DomainType(_, _, cs) -> cs
+            _ -> buf[DomainCheck]()
+
+        val exprs = buf[Expr]()
+
+        for k in checks
+            exprs.push(k.expr)
+
+        val cols = def_values(c, t.ty, m.values, exprs, DomainValueBinder)?
+
+        for j in 0..<checks.len()
+            for x in cols[j]
+                if x == Bool(false) then return fail("T3002", s"a value fails check '${checks[j].name}' of domain '${t.name}'")
+
+    Ok(())
+end check_domain_values
+
+/** `check_domain_values` over the values of vector `v`. */
+check_domain_vector(c: MemCatalog, ty: Type, v: ColumnVector) -> Result[unit, CodecError]
+    if !reaches_domain(c, ty) then return Ok(())
+    check_domain_values(c, ty, values_of(v))
+
+/** The binder through which a domain's check sees the value it checks (`ddl.md` §2.8 rule 8). */
+private const DomainValueBinder = "value"
+
+/** `v`, of declared type `ty`, walked to every domain `ty` names: a null at a `not_null` domain fails
+ * at once, and a non-null value is added to the domain's values in `met`, after those of the domain
+ * it is over.
+ */
+private gather(c: MemCatalog, ty: Type, v: Value, met: Buf[DomainValues], depth: usize) -> Result[unit, CodecError]
+    if depth > c.types.len() then return Ok(())
+
+    ty match
+        Named(schema, name) ->
+            val i = c.type_at(QualName(schema, name)) match
+                Some(i) -> i
+                None -> return Ok(())
+
+            val t = c.types[i]
+
+            t.def match
+                DomainType(_, not_null, _) ->
+                    if v.is_null() && not_null then return fail("T3004", s"a null is assigned to domain '${t.name}', which is NOT NULL")
+                    gather(c, t.ty, v, met, depth + 1)?
+                    if !v.is_null() then add_met(met, i, v)
+                _ -> if !v.is_null() then gather(c, t.ty, v, met, depth + 1)?
+        // A null of a nullable type still reaches a `not_null` domain the type is of.
+        Nullable(inner) -> gather(c, *inner, v, met, depth)?
+        Record(fs) ->
+            v match
+                Record(xs) ->
+                    for j in 0..<fs.len()
+                        if j < xs.len() then gather(c, fs[j].ty, xs[j], met, depth)?
+                _ -> ()
+        Union(vs) ->
+            v match
+                Variant(tag, payload) -> if tag < vs.len() then gather(c, vs[tag].ty, *payload, met, depth)?
+                _ -> ()
+        Bag(e) | List(e) | ArrayOf(e, _) ->
+            v match
+                Relation(xs) ->
+                    for x in xs
+                        gather(c, *e, x, met, depth)?
+                _ -> ()
+        _ -> ()
+
+    Ok(())
+end gather
+
+private add_met(met: Buf[DomainValues], at: usize, v: Value)
+    for m in met
+        if m.at == at
+            m.values.push(v)
+            return
+
+    val vs = buf[Value]()
+    vs.push(v)
+    met.push(DomainValues(at, vs))
+
+/** The parameter values `params` of `env` checked against the domains their declared types name:
+ * a parameter is assigned its value (§2.20 rule 2).
+ */
+check_param_domains(c: MemCatalog, env: Envelope, params: Buf[Value]) -> Result[unit, CodecError]
+    for i in 0..<env.params.len()
+        if i < params.len()
+            val one = buf[Value]()
+            one.push(params[i])
+            check_domain_values(c, env.params[i].ty, one)?
+
+    Ok(())
+
+/** A domain's check `e`, typed against `c` as a condition over the binder `value` of type `ty`, the
+ * domain's type (`ddl.md` §3.5 rule 2): `bool` or `bool?`, `Q3001` otherwise.
+ */
+check_domain_condition(c: MemCatalog, ty: Type, e: Expr) -> Result[unit, CodecError]
+    type_nominal(envelope([ParamDecl(None, bag(ty))], Query(Filter(ParamScan(DomainValueBinder, 0), e))), c)?
+    Ok(())
