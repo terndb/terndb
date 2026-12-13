@@ -105,9 +105,9 @@ tested against CLDR's tailoring examples; **L3c** the generated tailorings for e
 TO` translation, with a linear-time matcher. Tests: `regex_tests.sysl` against a backtracking reference on random
 patterns.
 
-**L6. XML** (`xml.sysl`): an XML 1.0 well-formedness parser for documents and content, a serializer, and the node
-model the constructors need. Tests: `xml_tests.sysl`, including the W3C XML conformance suite's well-formedness
-cases.
+**L6. XML**: the `xml` package (`sh.sysl.xml`, github.com/sysl-lang/xml) is the XML 1.0 well-formedness parser for
+documents and content, the serializer and the node model the constructors need; its own suite runs the W3C XML
+conformance cases. `xml.sysl` maps its refusals to TernDB's codes. Tests: `xml_tests.sysl`, the codes and details.
 
 **L7. XPath 1.0** (`xpath.sysl`) over L6's node model. Depends: L6. Tests: `xpath_tests.sysl`.
 
