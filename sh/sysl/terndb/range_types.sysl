@@ -1,0 +1,439 @@
+module sh.sysl.terndb
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{from_utf8, str_builder}
+
+// `range<T>` (`query-tree.md` §2.19): a value is the record `{flags: uint8, lower: T?, upper: T?}` of
+// rule 6, held canonical: an empty range is the flags 0x01 and two nulls; an infinite bound is null,
+// its flag set and never inclusive; a range over a discrete subtype is `[lower, upper)`. Every way a
+// range is made goes through `make_range`, so `Value` equality is the canonical form's.
+
+private[terndb] const RangeEmpty: u8 = 0x01
+private[terndb] const RangeLowerInc: u8 = 0x02
+private[terndb] const RangeUpperInc: u8 = 0x04
+private[terndb] const RangeLowerInf: u8 = 0x08
+private[terndb] const RangeUpperInf: u8 = 0x10
+
+/** The record a range of `sub` is sent and held as (§2.19 rule 6, `wire-protocol.md` §6.2). */
+range_shape(sub: Type) -> Type = record([Field("flags", UInt8), Field("lower", nullable(sub)), Field("upper", nullable(sub))])
+
+/** The subtype of `t` when `t`, nullability taken off, is a range. */
+range_subtype(t: Type) -> Option[Type] = t.base() match
+    RangeOf(s) -> Some(*s)
+    _ -> None
+
+/** The empty range. */
+empty_range() -> Value = rec([UInt(u64(RangeEmpty)), Null, Null])
+
+/** Whether a range over `sub` is held as `[lower, upper)`: the integers and `date` (§2.19 rule 1). */
+is_discrete_subtype(sub: Type) -> bool = sub.base() match
+    Int8 | Int16 | Int32 | Int64 | Int128 | UInt8 | UInt16 | UInt32 | UInt64 | Date -> true
+    _ -> false
+
+/** One bound of a range, as `range_cmp_bounds` compares it. */
+private[terndb] struct RangeBound
+    v: Value
+    inf: bool
+    inc: bool
+    lower: bool
+
+/** The flags, lower and upper bound of range value `r`. */
+private[terndb] range_parts(r: Value) -> (u8, RangeBound, RangeBound) = r match
+    Record(fs) ->
+        val f = fs[0] match
+            UInt(n) -> u8.wrap(n)
+            Int(n) -> u8.wrap(n)
+            _ -> panic("range_parts: the flags are not an integer")
+
+        (f, RangeBound(fs[1], f & RangeLowerInf != 0, f & RangeLowerInc != 0, true), RangeBound(fs[2], f & RangeUpperInf != 0, f & RangeUpperInc != 0, false))
+    _ -> panic("range_parts: a range value is a record")
+
+private[terndb] is_empty_range(r: Value) -> bool
+    val (f, _, _) = range_parts(r)
+    f & RangeEmpty != 0
+
+/** The range of `sub` from `lo` to `hi`, a null bound infinite, made canonical (§2.19 rule 1): a
+ * numeric NaN bound is `R0006`, a lower bound above the upper `R0015`; over a discrete subtype an
+ * exclusive lower bound and an inclusive upper one step to the next value, `R0001` past the type's
+ * last; bounds left equal and not both inclusive make the empty range.
+ */
+make_range(sub: Type, lo: Value, hi: Value, lo_inc: bool, hi_inc: bool) -> Result[Value, CodecError]
+    val s = sub.base()
+
+    if is_numeric_family(s)
+        for b in [lo, hi]
+            if !b.is_null() && numeric_of_value(b).is_nan() then return fail("R0006", "a range bound is NaN")
+
+    var l = lo
+    var h = hi
+    var li = lo_inc && !lo.is_null()
+    var hi2 = hi_inc && !hi.is_null()
+
+    if !l.is_null() && !h.is_null() && cmp(s, l, h) > 0 then
+        return fail("R0015", "a range's lower bound is above its upper bound")
+
+    if is_discrete_subtype(s)
+        if !l.is_null() && !li && !is_infinite_bound(s, l)
+            l = next_discrete(s, l)?
+            li = true
+        if !h.is_null() && hi2 && !is_infinite_bound(s, h)
+            h = next_discrete(s, h)?
+            hi2 = false
+
+    if !l.is_null() && !h.is_null()
+        val c = cmp(s, l, h)
+
+        if c > 0 || (c == 0 && !(li && hi2)) then return Ok(empty_range())
+
+    var f: u8 = 0
+    if l.is_null() then f = f | RangeLowerInf
+    if h.is_null() then f = f | RangeUpperInf
+    if li then f = f | RangeLowerInc
+    if hi2 then f = f | RangeUpperInc
+
+    Ok(rec([UInt(u64(f)), l, h]))
+end make_range
+
+// A `date` bound that is `infinity` or `-infinity` is a value, not a step away from another.
+private is_infinite_bound(s: Type, v: Value) -> bool = (s, v) match
+    (Date, Int(n)) -> is_infinite_date(n)
+    _ -> false
+
+// The discrete value after `v`: `R0001` past the type's last value.
+private next_discrete(s: Type, v: Value) -> Result[Value, CodecError] = v match
+    Int(n) ->
+        if n == i128::Max then return fail("R0001", "a range bound steps past its type's range")
+
+        val m = n + 1
+        val ok = s match
+            Date -> m < i128(DateInfinity)
+            _ -> fits_octets(m, row_width(s))
+
+        if ok then Ok(Int(m)) else fail("R0001", "a range bound steps past its type's range")
+    UInt(n) ->
+        val w = row_width(s)
+        val last: u64 = if w >= 8 then u64::Max else (u64(1) << (8 * u64(w))) - 1
+
+        if n >= last then fail("R0001", "a range bound steps past its type's range") else Ok(UInt(n + 1))
+    _ -> panic("next_discrete: a discrete value is an integer")
+
+/** Why range value `r` of `sub` is not one held canonical, or `None` when it is. */
+range_fault(sub: Type, r: Value) -> Option[string]
+    val fs = r match
+        Record(xs) -> xs
+        _ -> return Some("a range is a record of its flags and bounds")
+
+    if fs.len() != 3 then return Some("a range is a record of its flags and bounds")
+
+    val f = fs[0] match
+        UInt(n) -> n
+        _ -> return Some("a range's flags are not an integer")
+
+    if f > 0x1F then return Some("a range's flags set a reserved bit")
+
+    val flags = u8(f)
+
+    if flags & RangeEmpty != 0
+        if flags != RangeEmpty || !fs[1].is_null() || !fs[2].is_null() then return Some("an empty range has other flags or a bound")
+        return None
+
+    if (flags & RangeLowerInf != 0) != fs[1].is_null() then return Some("a range's lower bound and its infinite flag disagree")
+    if (flags & RangeUpperInf != 0) != fs[2].is_null() then return Some("a range's upper bound and its infinite flag disagree")
+
+    make_range(sub, fs[1], fs[2], flags & RangeLowerInc != 0, flags & RangeUpperInc != 0) match
+        Ok(c) -> if c == r then None else Some("the range is not in canonical form")
+        Err(e) -> Some(e.message)
+
+// -- order -------------------------------------------------------------------------------------
+
+/** PostgreSQL's `range_cmp_bounds`: two bounds of ranges of `sub`, where an infinite lower bound is
+ * least, an infinite upper bound greatest, and at one value an inclusive lower bound comes before an
+ * exclusive one and an exclusive upper bound before an inclusive one.
+ */
+private[terndb] bound_order(sub: Type, a: RangeBound, b: RangeBound) -> int
+    if a.inf && b.inf then return if a.lower == b.lower then 0 elif a.lower then -1 else 1
+    if a.inf then return if a.lower then -1 else 1
+    if b.inf then return if b.lower then 1 else -1
+
+    val c = cmp(sub, a.v, b.v)
+
+    if c != 0 then return c
+    if !a.inc && !b.inc then return if a.lower == b.lower then 0 elif a.lower then 1 else -1
+    if !a.inc then return if a.lower then 1 else -1
+    if !b.inc then return if b.lower then -1 else 1
+
+    0
+
+/** The total order of two ranges of `sub` (§2.19 rule 4): the empty range first, then by lower bound,
+ * then by upper bound.
+ */
+range_order(sub: Type, a: Value, b: Value) -> int
+    val (fa, la, ua) = range_parts(a)
+    val (fb, lb, ub) = range_parts(b)
+    val ea = fa & RangeEmpty != 0
+    val eb = fb & RangeEmpty != 0
+
+    if ea || eb then return if ea && eb then 0 elif ea then -1 else 1
+
+    val c = bound_order(sub, la, lb)
+
+    if c != 0 then c else bound_order(sub, ua, ub)
+
+// -- the text form, §2.19 rule 3 ----------------------------------------------------------------
+
+/** PostgreSQL's text form of range `r` of `sub`: `empty`, or the brackets around the bounds' forms,
+ * an infinite bound written as nothing, a bound quoted as an array element is or when it holds a
+ * bracket or a parenthesis.
+ */
+range_text(sub: Type, r: Value) -> Result[string, CodecError]
+    val (f, lo, hi) = range_parts(r)
+
+    if f & RangeEmpty != 0 then return Ok("empty")
+
+    var b = str_builder()
+    b.push(if lo.inc then "[" else "(")
+    if !lo.inf then b.push(bound_text(sub, lo.v)?)
+    b.push(",")
+    if !hi.inf then b.push(bound_text(sub, hi.v)?)
+    b.push(if hi.inc then "]" else ")")
+    Ok(b.finish())
+
+private bound_text(sub: Type, v: Value) -> Result[string, CodecError]
+    val s = to_text(sub, v)?
+
+    for c in s.bytes
+        if c == u8('(') || c == u8(')') || c == u8('[') || c == u8(']') then return Ok(quoted(s))
+
+    Ok(if needs_quotes(s) then quoted(s) else s)
+
+private not_range[T](why: string) -> Result[T, CodecError] = fail("R0006", s"the text is not a range: $why")
+
+/** The range of `sub` that `text` spells: `empty` in any case, or a bracket, the lower bound, `,`, the
+ * upper bound and a bracket, white space allowed around the whole; a bound is unquoted text, quoted
+ * text in which `\` makes the next character literal, or nothing for an infinite bound. A text that
+ * is no such form, or a bound that is no value of `sub`, is `R0006`; the range is then made as
+ * `make_range` makes it.
+ */
+range_from_text(sub: Type, text: string) -> Result[Value, CodecError]
+    val b = text.bytes
+    var i: usize = 0
+    var end = b.len
+
+    while i < end && is_array_space(b[i])
+        i += 1
+    while end > i && is_array_space(b[end - 1])
+        end -= 1
+
+    if end - i == 5
+        var word = true
+        val w = "empty".bytes
+
+        for k in 0..<5
+            if b[i + k] | 0x20 != w[k] then word = false
+
+        if word then return Ok(empty_range())
+
+    if i >= end then return not_range("it is empty")
+
+    val lo_inc = b[i] match
+        0x5B -> true
+        0x28 -> false
+        _ -> return not_range("it does not begin with [ or (")
+
+    i += 1
+    val (lo, after_lo) = read_bound(b, i, end, true)?
+
+    if after_lo >= end || b[after_lo] != u8(',') then return not_range("the bounds are not separated by a comma")
+
+    val (hi, after_hi) = read_bound(b, after_lo + 1, end, false)?
+
+    if after_hi + 1 != end then return not_range("it does not end with ] or ) after the upper bound")
+
+    val hi_inc = b[after_hi] match
+        0x5D -> true
+        0x29 -> false
+        _ -> return not_range("it does not end with ] or )")
+
+    val l = lo match
+        Some(s) -> from_text(sub, s)?
+        None -> Null
+    val h = hi match
+        Some(s) -> from_text(sub, s)?
+        None -> Null
+
+    make_range(sub, l, h, lo_inc, hi_inc)
+end range_from_text
+
+// One bound from `at`, up to the `,` (a lower bound) or the closing bracket (an upper bound): its
+// text, `None` when it is written as nothing, and where it ends.
+private read_bound(b: []const u8, at: usize, end: usize, lower: bool) -> Result[(Option[string], usize), CodecError]
+    var i = at
+    val out = buf[u8]()
+    var written = false
+
+    while i < end
+        val c = b[i]
+
+        if lower && c == u8(',') then break
+        if !lower && (c == u8(']') || c == u8(')')) && i + 1 == end then break
+        if c == u8(',') || c == u8('[') || c == u8('(') || ((c == u8(']') || c == u8(')')) && lower) then
+            return not_range("a bound holds an unquoted bracket or comma")
+
+        written = true
+
+        if c == u8('"')
+            i += 1
+
+            while true
+                if i >= end then return not_range("a quoted bound is not closed")
+
+                val q = b[i]
+                i += 1
+
+                if q == u8('"')
+                    if i < end && b[i] == u8('"')
+                        out.push(q)
+                        i += 1
+                    else
+                        break
+                elif q == u8('\\')
+                    if i >= end then return not_range("a bound ends in a backslash")
+
+                    out.push(b[i])
+                    i += 1
+                else
+                    out.push(q)
+        elif c == u8('\\')
+            if i + 1 >= end then return not_range("a bound ends in a backslash")
+
+            out.push(b[i + 1])
+            i += 2
+        else
+            out.push(c)
+            i += 1
+
+    if !written then return Ok((None, i))
+
+    from_utf8(out.view()) match
+        Ok(s) -> Ok((Some(s), i))
+        Err(_) -> not_range("a bound is not UTF-8")
+
+// -- the stored and key encodings ---------------------------------------------------------------
+
+/** Range `r` of `sub` as a row stores it (`on-disk-format.md` §4.4): the flags octet, then each finite
+ * bound, one of variable width preceded by its `u32` length.
+ */
+private[terndb] put_range_row(out: Buf[u8], sub: Type, r: Value) -> Result[unit, CodecError]
+    range_fault(sub, r) match
+        Some(why) -> return wrong_value(why)
+        None -> ()
+
+    val (f, lo, hi) = range_parts(r)
+    out.push(f)
+
+    for b in [lo, hi]
+        if f & RangeEmpty == 0 && !b.inf
+            val enc = encode_value(sub, b.v)?
+
+            if row_width(sub.base()) == 0 then push_u32_le(out, u32(enc.len()))
+
+            out.extend(enc.view())
+
+    Ok(())
+
+/** The range of `sub` a row stores as `bytes`; anything else, a range not held canonical included, is
+ * corruption.
+ */
+private[terndb] get_range_row(sub: Type, bytes: []const u8) -> Result[Value, CodecError]
+    var c = cursor(bytes)
+    val f = c.byte()?
+    val w = row_width(sub.base())
+    val bounds = buf[Value]()
+
+    for k in 0..<2
+        val inf = f & (if k == 0 then RangeLowerInf else RangeUpperInf) != 0
+
+        if f & RangeEmpty != 0 || inf
+            bounds.push(Null)
+        else
+            val n = if w > 0 then w else usize(c.le(4)?)
+            bounds.push(decode_value(sub, c.take(n)?)?)
+
+    if c.left() != 0 then return corrupt("octets follow a stored range's bounds")
+
+    val r = rec([UInt(u64(f)), bounds[0], bounds[1]])
+
+    range_fault(sub, r) match
+        Some(why) -> corrupt(s"a stored ${type_text(RangeOf(sub))} value: $why")
+        None -> Ok(r)
+
+/** Range `r` of `sub` as a key component (`on-disk-format.md` §4.6): 0x00 for empty; else 0x01, the
+ * lower bound (0x00 when −∞, else 0x01, the value, then 0x01 inclusive or 0x02 exclusive), the upper
+ * bound (0x01, the value, then 0x01 exclusive or 0x02 inclusive; or 0x02 when +∞). `put` writes a
+ * bound's value as a key.
+ */
+private[terndb] put_range_key(out: Buf[u8], sub: Type, r: Value, put: (Buf[u8], Value) -> Result[unit, CodecError]) -> Result[unit, CodecError]
+    range_fault(sub, r) match
+        Some(why) -> return wrong_value(why)
+        None -> ()
+
+    val (f, lo, hi) = range_parts(r)
+
+    if f & RangeEmpty != 0
+        out.push(0)
+        return Ok(())
+
+    out.push(1)
+
+    if lo.inf
+        out.push(0)
+    else
+        out.push(1)
+        put(out, lo.v)?
+        out.push(if lo.inc then 1 else 2)
+
+    if hi.inf
+        out.push(2)
+    else
+        out.push(1)
+        put(out, hi.v)?
+        out.push(if hi.inc then 2 else 1)
+
+    Ok(())
+
+/** The range `put_range_key` wrote, read through `c`; `get` reads a bound's value. */
+private[terndb] read_range_key(c: *ByteCursor, sub: Type, get: (*ByteCursor) -> Result[Value, CodecError]) -> Result[Value, CodecError]
+    val head = c.byte()?
+
+    if head == 0 then return Ok(empty_range())
+    if head != 1 then return corrupt("a range key component begins with neither 0x00 nor 0x01")
+
+    var f: u8 = 0
+    var lo = Value.Null
+    var hi = Value.Null
+
+    c.byte()? match
+        0 -> f = f | RangeLowerInf
+        1 ->
+            lo = get(c)?
+            c.byte()? match
+                1 -> f = f | RangeLowerInc
+                2 -> ()
+                _ -> return corrupt("a range key's lower bound is neither inclusive nor exclusive")
+        _ -> return corrupt("a range key's lower bound is neither finite nor infinite")
+
+    c.byte()? match
+        2 -> f = f | RangeUpperInf
+        1 ->
+            hi = get(c)?
+            c.byte()? match
+                1 -> ()
+                2 -> f = f | RangeUpperInc
+                _ -> return corrupt("a range key's upper bound is neither inclusive nor exclusive")
+        _ -> return corrupt("a range key's upper bound is neither finite nor infinite")
+
+    val r = rec([UInt(u64(f)), lo, hi])
+
+    range_fault(sub, r) match
+        Some(why) -> corrupt(s"a ${type_text(RangeOf(sub))} key component: $why")
+        None -> Ok(r)
