@@ -80,9 +80,9 @@ says so.
 
 ### 2.3 Operators and punctuation
 
-The tokens are `( ) , ; . + - * / % = < > <= >= <> != || :: [ ] : @> <@ &&`, each taking its longest spelling; `!=`
-is `<>`. Any other character outside a string, identifier or comment (`^ & | ! ? { } @ # ~` and the like, and a
-lone `&`) is `Q8003`.
+The tokens are `( ) , ; . + - * / % = < > <= >= <> != || :: [ ] : @> <@ << <<= >> >>= && & | ~`, each taking its
+longest spelling (`a<<<b` is `a << < b`); `!=` is `<>`. Any other character outside a string, identifier or comment
+(`^ ! ? { } # ` and the like, and a lone `@`) is `Q8003`.
 
 ### 2.4 String constants
 
@@ -620,10 +620,10 @@ From lowest to highest; all binary operators are left-associative except the com
 | 4 | `IS [NOT] NULL` | `is_null`, `is_not_null` |
 | 5 | `= <> < <= > >=` | `eq ne lt le gt ge` |
 | 6 | `[NOT] BETWEEN a AND b`, `[NOT] IN (…)`, `[NOT] LIKE p [ESCAPE e]` | see below |
-| 7 | `\|\|`, `@>`, `<@`, `&&` | `concat`, `contains_all`, `contained_by`, `overlaps` |
+| 7 | `\|\|`, `@>`, `<@`, `<<`, `<<=`, `>>`, `>>=`, `&&`, `&`, `\|` | `concat`, `contains_all`, `contained_by`; the others by operand type (rule 10) |
 | 8 | `+ -` | `add sub` |
 | 9 | `* / %` | `mul div mod` |
-| 10 | unary `-`, `+` | `neg` (a negated number is a constant, §2.6) ; `+` is nothing |
+| 10 | unary `-`, `+`, `~` | `neg` (a negated number is a constant, §2.6) ; `+` is nothing; `~` is `bitnot` |
 | 11 | `::`, `a[i]`, `a[i:j]` | `Cast`, `element`, `slice` (rule 9) |
 
 1. `x BETWEEN a AND b` is `and(ge(x, a), le(x, b))`; `NOT BETWEEN` is `not` of that.
@@ -678,6 +678,27 @@ From lowest to highest; all binary operators are left-associative except the com
 9. **Subscripts.** `a[i]` is `element(a, i)` ([QT] §2.13 rule 6: 1-based, `R0011` outside the bounds, not
    PostgreSQL's null, which `try_element(a, i)` gives); `a[i:j]` is `slice(a, i, j)`, clamped, `i` left out being
    `1::int64` and `j` left out `2147483647::int64`. Subscripts follow a primary, any number of them, as `::` does.
+10. **An operator token can name several functions; its operands' types pick one**, as PostgreSQL picks an
+   operator by its operands' types. After the constants are typed (§5.9 rule 2, so `c >>= '10.1.2.3'` reads the
+   string as `c`'s type), with each operand's type known as in rule 7.1:
+   1. Beside an `inet` or `cidr` operand (and, for `&`, `|` and `~`, a `macaddr` or `macaddr8` one) the tokens
+      are the network functions of [QT] §2.18: `a << b` is `strictly_contained_by(a, b)`, `<<=`
+      `contained_by`, `>>` `strictly_contains`, `>>=` `contains`, `&&` `overlaps`, `&` `bitand`, `|` `bitor`,
+      and prefix `~x` is `bitnot(x)`. The call is the tree's to check, so `inet << macaddr` or `inet << 1` is
+      `Q3002`.
+   2. `&&` beside anything else is `overlaps` too, the tree's overlap of arrays (and of ranges when they have
+      values). `@>` and `<@` are always `contains_all` and `contained_by`; the tree's `contained_by` is an
+      array function when an argument is an array and the network one otherwise, so `inet <@ cidr` is `<<=`.
+   3. With neither operand's type known, the reading is the network one, and validation decides.
+   4. Otherwise (both types known, neither a network type) the token has no reading and the statement is
+      refused with `Q3002`, at the operator. PostgreSQL reads `<<` and `>>` on integers and bit strings as
+      shifts, `&` and `|` as bitwise and/or and `<<`, `>>` on ranges as strictly left/right; the tree has no
+      such functions, so `1 << 2` and `1 & 3` are `Q3002`.
+   5. `~x` is `bitnot(x)` whatever `x` is; the tree refuses a `bitnot` it has no overload for (`Q3002`).
+   The binary tokens are one precedence level with `||` (level 7), left-associative, so `a & b << c` is
+   `(a & b) << c` and `a + 1 << c` is `(a + 1) << c`; prefix `~` binds as unary minus (level 10). The printer
+   writes each of these functions with two arguments as its operator (`contained_by` as `<<=` beside an operand
+   it knows to be a network value, else `<@`), and `bitnot(x)` as `~x`.
 
 ### 5.9 Constants take their type from context
 
