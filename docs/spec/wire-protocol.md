@@ -27,8 +27,9 @@ RFC 9266 (TLS channel binding `tls-exporter`), RFC 8446 (TLS 1.3), RFC 7301 (ALP
 3. **Replication** (the WAL stream from a primary to its replicas) is specified in `replication.md`, as messages
    of this protocol in the type ranges this document reserves for it (§3.2), from wire version 1.1.
 4. **DDL** arrives as trees, like every other statement: an `Execute` or `Prepare` whose envelope's root is a DDL
-   statement kind of `ddl.md` §3. There is no request that carries SQL text; the SQL front end is not part of this
-   protocol.
+   statement kind of `ddl.md` §3. From wire 1.2, `ExecuteSql` and `PrepareSql` (§4.7) also carry one statement
+   as SQL text in TernDB's dialect (`sql.md`), which the server translates with the same front end as the
+   shell into the tree it then validates and runs exactly as a sent one; a typed client sends trees.
 
 ## 1. Transport and framing
 
@@ -173,6 +174,13 @@ client                                        server
 5. A wire **major** version MAY change anything after the preface. The preface, the frame header layout, and the
    `ClientHello`/`ServerHello` layouts up to and including their version fields MUST NOT change in any version.
    *Rationale: those are what make negotiation itself possible.*
+6. The minors of major 1: **1.0**; **1.1** adds the replication messages (`replication.md` §2.3) and the remote
+   synchronous levels; **1.2** adds `ExecuteSql` and `PrepareSql` (§4.7) and `Prepared.params` (§3.6 rule 3).
+   A minor includes every lower one. A server at 1.1 or later that serves no replication answers each
+   replication request with `unsupported_request` (`W2018`), and runs a remote level as `on` (it has no
+   synchronous replica to wait for). A client that needs SQL text offers 1.2; a server whose highest minor is
+   lower negotiates that minor, and the client then MUST NOT send either message (rule 4) — a server that
+   received one anyway refuses it as an unknown type (`W1001`, fatal).
 
 ### 2.3 Limits
 
@@ -255,6 +263,8 @@ The high bit of `type` is the direction: `0x00–0x7F` client to server, `0x80�
 | `0x11` | `Execute` | new | request |
 | `0x12` | `ExecutePrepared` | new | request |
 | `0x13` | `ClosePrepared` | new | request |
+| `0x14` | `ExecuteSql` (from 1.2) | new | request |
+| `0x15` | `PrepareSql` (from 1.2) | new | request |
 | `0x20` | `Begin` | new | request |
 | `0x21` | `Commit` | new | request |
 | `0x22` | `Rollback` | new | request |
@@ -288,8 +298,8 @@ unlisted type is reserved. In 1.0 all are `W1001`.
 
 | Request | Responses, in order | Terminal |
 |---|---|---|
-| `Prepare` | `Prepared` | `Prepared` or `Error` |
-| `Execute`, `ExecutePrepared` | `ResultHeader`, then zero or more `Batch`, then `Complete` | `Complete` or `Error` |
+| `Prepare`, `PrepareSql` | `Prepared` | `Prepared` or `Error` |
+| `Execute`, `ExecutePrepared`, `ExecuteSql` | `ResultHeader`, then zero or more `Batch`, then `Complete` | `Complete` or `Error` |
 | `ClosePrepared`, `Rollback`, `Savepoint`, `RollbackToSavepoint`, `ReleaseSavepoint` | `Ok` | `Ok` or `Error` |
 | `Begin` | `TxnBegun` | `TxnBegun` or `Error` |
 | `Commit` | `TxnCommitted` | `TxnCommitted` or `Error` |
@@ -393,6 +403,16 @@ PlanRef         := enum { handle, digest }, then uvar handle | digest shape
 
 ClosePrepared   := uvar handle
 
+ExecuteSql      := uvar txn                                           (0 = an implicit transaction; from wire 1.2)
+                   opt<TxnOptions> implicit                           (MUST be absent when txn ≠ 0)
+                   ExecOptions
+                   str  sql                                           (one statement, TernDB's SQL dialect, sql.md)
+                   bin  params                                        (§4.2)
+                   opt<uvar> prepare_as                               (register the translated tree under a handle)
+
+PrepareSql      := uvar handle                                        (0 = describe only, do not register; from 1.2)
+                   str  sql
+
 ExecOptions     := opt<uvar> credit                                   (§7.2; absent = unlimited)
                    opt<uvar> batch_rows                               (most top-level rows per Batch)
                    opt<uvar> batch_bytes                              (target Batch payload size)
@@ -424,6 +444,7 @@ Synchronous     := enum { off, on, remote, remote_apply }                ([ISO] 
 Prepared      := digest shape
                  uvar catalog_version
                  opt<node Type> result_type                          (absent: the statement returns no value)
+                 list<node Type> params                              (from wire 1.2: the parameter types)
 
 ResultHeader  := uvar txid
                  uvar snapshot
@@ -454,6 +475,10 @@ Error         := §8.1
    not decode, is `W1008`.
 2. `Complete.counts` has one entry per parameter tuple, so it is never empty; `TxnStatus.commit` is present
    exactly when the state is `committed`. A breach of either is `W1001`.
+3. `Prepared.params` is present from wire 1.2 (absent, not empty, at a lower minor): the types of the
+   statement's `ParamDecl`s ([QT] §12.2) in declaration order, by which the client encodes a parameter block
+   (§4.2) for it. For `PrepareSql` they are the types the front end gave `$1`, `$2`, … (§4.7 rule 6); for
+   `Prepare`, the envelope's own. A type node that does not decode is `W1001`.
 
 ## 4. Requests
 
@@ -576,6 +601,52 @@ params := uvar tuple_count                    (≥ 1)
 6. *Informative.* A client that waits for one request's result before granting credit (§7.2) to an earlier
    request on the same transaction deadlocks itself; client libraries should grant credit independently of
    consumption order or use `credit` absent.
+
+### 4.7 SQL text: ExecuteSql and PrepareSql
+
+From wire 1.2 (§2.2 rule 6). Each carries one statement of SQL text in TernDB's dialect (`sql.md`) in place of a
+tree envelope.
+
+1. **Translation.** The server translates `sql` with the SQL front end the shell uses, unqualified names in the
+   schema `public`, against the catalog the request's transaction sees: for `ExecuteSql` on an explicit
+   transaction, that transaction's view ([ISO] §4.1; at read committed, as of the statement snapshot the
+   statement then runs at, §4.3 rule 2), so the transaction's own uncommitted DDL is visible; for an implicit
+   transaction and for `PrepareSql`, the newest committed catalog. The result is a tree envelope, which is then
+   handled exactly as `Execute` (§4.3) or `Prepare` (§4.4) handle a sent one: the same validation and [QT] codes,
+   the same `ResultHeader`, `Batch`es and `Complete`, the same `Prepared`, the same `prepare_as` and handle
+   rules. DDL in SQL is a DDL tree like any other (§0 rule 4).
+2. **One statement.** `sql` MUST hold exactly one statement; one trailing `;`, and white space and comments
+   around it, are allowed. Text with no statement (empty, or only white space, comments and `;`) is `Q8015`; text
+   with more than one is `Q8016`. The statements are counted after the whole text has lexed and parsed, so a
+   lexical or syntax error anywhere in it is reported first, with its own code; none is translated before the
+   count is known.
+3. **Transaction control** (`BEGIN`, `START TRANSACTION`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`,
+   `ROLLBACK TO`) is `Q8017`: those are the requests of §5.
+4. **Errors.** A translation error keeps the front end's code (`Q8001`–`Q8017`, `sql.md` §7), and a statement
+   that names a table or view the catalog does not hold is `Q2001`, as in the shell. Its entry has an empty
+   `path`, no `span`, and the `details` `column`, `line` and `offset`: the fault's byte offset into `sql` (from
+   0) and its line and column (from 1, the column in Unicode scalar values). Inside an explicit transaction a
+   translation error aborts it like any other error (§5.3 rule 1); for an implicit transaction and for
+   `PrepareSql` the state is `unaffected`. An `ExecuteSql` on an aborted transaction is `W2003`, and on an
+   unknown handle `W2001`, before anything is translated.
+5. **Text.** `sql` is a `str`, so octets that are not UTF-8 make the message malformed (`W1001`, fatal, §1.6);
+   a client checks its text before sending. The message size limits of §2.3 bound its length. A NUL character is
+   valid UTF-8 and reaches the front end, which refuses it as a character that starts no token (`Q8003`) unless
+   it is inside a string constant, quoted identifier or comment.
+6. **Parameters.** `$n` is parameter `n − 1` of the translated envelope, and its type is the one the front end
+   decides (`sql.md` §2.7: a cast written on it, the column it is assigned to or compared with); a parameter
+   nothing types is `Q8007`. `params` is decoded by those types exactly as for `Execute` (§4.2), and
+   `PrepareSql`'s `Prepared.params` reports them (§3.6 rule 3), so a client that does not know them prepares
+   first.
+7. **Prepared handles.** A handle registered by `PrepareSql` or by `ExecuteSql.prepare_as` holds the translated
+   tree, and is run with `ExecutePrepared` and released with `ClosePrepared` exactly as one `Prepare` registered.
+   The text is not kept: after a catalog change, the tree is re-validated as §4.4 rule 4 says, not translated
+   again, so it never silently changes meaning: a `SELECT *` whose table has gained a column now has another
+   result type, which is `W2007` and releases the handle; a table it reads that has been dropped is the
+   validation error that names it.
+8. **Ordering.** `ExecuteSql` and `PrepareSql` take part in §4.6 like `Execute` and `Prepare`: on an explicit
+   transaction one at a time in order, implicit ones independently, and a request naming a handle after the one
+   that registers it.
 
 ## 5. Transactions
 
@@ -1283,6 +1354,8 @@ reads them after the preface; a `reject` vector of a parameter block (V11) is a 
 file has one direction; V13's `txn-committed` without `commit` is `txn-committed-empty`; V14's states are
 `txn-status-committed`, `txn-status-aborted` and `txn-status-in-progress`; V16's no-null variant is
 `batch-nullable-no-null`. `wal-data` and `replica-status` are `replication.md` §15.1 and §15.2, at wire 1.1.
+At wire 1.2 (§4.7): `execute-sql` and `prepare-sql` (both refused as unknown types at 1.1),
+`prepare-sql-invalid-utf8` (`W1001`), and `prepared-params`, the answer to `prepare` with its parameter types.
 V17–V21 and V25 are batch payloads of §6, checked by the result codec's own tests until their files are
 written.
 
