@@ -585,8 +585,14 @@ These are named in the catalog (`ddl.md` §2.8).
    pass its constraints (`T3004`, `T3002`). `T` may be any type, another domain included.
 3. **Distinct type.** ISO's `CREATE TYPE d AS T FINAL`, `T` a predefined type: **nominal** (§2.6), referenced by
    kind 33. Its values and every encoding are `T`'s, and a result column of type `d` is sent as `T`. No implicit
-   coercion joins `d` and `T`; `Cast` goes both ways. Comparisons between two `d` values are `T`'s; no other
-   function of `T` applies to `d` without a `Cast` (`Q3002`).
+   coercion joins `d` and `T` (§4.1), nor `d` and another distinct type over `T`: comparing or unifying them is
+   refused as two types without a common type are (`Q3001`; `Q3010` for `SetOp` columns). `Cast` goes both ways between `d` and exactly `T`; a `Cast` between `d` and any other type is
+   `Q3012`, and goes through `T` (`cast(cast(x as T) as d)`). Comparisons between two `d` values are `T`'s,
+   refused as `T`'s are (`eq` on a `d` over `interval` holds and its orderings are `Q3007`), and so are `min`,
+   `max`, `Sort`, grouping and keys; no other function of `T` applies to `d` without a `Cast` (`Q3002`),
+   arithmetic included. A distinct type whose source has no values (§2.7) is `Q3002` wherever it is used. A
+   `Literal` is never of type `d` (`Q3017`, §7.3): its value is read by its type, which the decoder knows
+   without the catalog.
 4. **Structured type.** ISO's `CREATE TYPE t AS (a T, …) [UNDER s] [NOT] INSTANTIABLE [NOT] FINAL`: **nominal**,
    referenced by kind 34. A value of `t` is an instance of `t` or of one of its subtypes, its **most specific
    type**. Its structure — how it is stored and sent — is a union with one variant per instantiable type of the
@@ -1315,7 +1321,8 @@ The whole current row of `binder` as a record (or, for a union-element relation,
 
 `Param` refers to the envelope's parameter `index` (0-based; `Q4001`). `Null(type)` is the null value
 of `type?`. `Literal(type, value)` is a constant: `type` MUST be a non-nullable scalar (§2.1, or a
-scalar of §2.7 — not an array, range, multirange, record, union or relation; `Q3017`),
+scalar of §2.7 — not an array, range, multirange, record, union, relation or catalog type reference; `Q3017`;
+a constant of a distinct type is a `Cast` of its source's literal, §2.20 rule 3),
 and `value` is that type's §12.6 encoding (a `json` value in canonical form, `Q1007`; any other value
 outside its type's domain, `Q3020`). A
 `decimal(p, s)` literal's unscaled value MUST have at most `p` digits, `−10ᵖ < v < 10ᵖ` whatever `s`
