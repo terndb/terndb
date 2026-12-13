@@ -89,7 +89,10 @@ in the same statement, in dependency order (§2.11).
    ([QT] §2.21), kept in `sys.columns.collation` (`ucs_basic` when none is declared). The tree does not apply it:
    the SQL front end writes it onto each comparison of the column by ISO's derivation rules (`sql.md` §4.2), and
    an index key on the column uses the collation the index declares, the column's by default. Changing it is a
-   metadata-only change unless an index or constraint uses it, when it rebuilds those (§8.9).
+   metadata-only change unless an index or constraint uses it, when it rebuilds those (§8.9). A collation
+   declared on a column whose type holds no character string, or on an index key component that is none, is
+   `Q6005`; a retype (§8.5) to a type that holds none drops the column's collation and that of every index key
+   on the column. Whether the name names a collation (`Q3021`) is checked where collations are resolved.
 
 ### 2.4 The primary key
 
@@ -273,6 +276,7 @@ Every constraint has a name unique in the table's namespace, and is one of:
    table's check, passes when the check is null). `AlterType` may add a check (`domain_add_check`), which is
    validated over every column declared with the domain by one `validate_constraint` job per table, as §8.7 adds
    a check; drop a check; set or drop the default; and set `not_null` (validated the same way) or drop it.
+   Adding a check by a name the domain already has is `Q6002`, and dropping one it does not have `Q6003`.
 9. **Ranges.** `CREATE TYPE r AS RANGE (SUBTYPE = T)` names `range<T>` and, with it, `r`'s multirange name
    (`multirange_name`, else PostgreSQL's default: `r` with `range` replaced by `multirange`, or `r_multirange`)
    for `multirange<T>`. `T` must be orderable and key-encodable (`Q6005`). The PostgreSQL options
@@ -281,7 +285,8 @@ Every constraint has a name unique in the table's namespace, and is one of:
 10. **Distinct types.** The source is a predefined type of [QT] §2.1 or §2.7, not a named type (`Q6005`). A
     distinct type cannot be altered except renamed.
 11. **Structured types.** `type` is the record of the type's own attributes; `under` names a supertype, which
-    must be `NOT FINAL` (`Q6005`), and whose attributes come first. An attribute name that a supertype already
+    must exist (`Q6004`) and be a structured type that is `NOT FINAL` (`Q6005`), and whose attributes come
+    first. A supertype is used by its subtypes, so dropping it is `Q6007` (rule 6). An attribute name that a supertype already
     has is `Q3015`. A new subtype appends a variant, with the hierarchy's attributes, to the structure of every
     column declared with the supertype or one of its supertypes: a metadata-only retype (§8.5 rule 1) of each,
     in the `CreateType`'s transaction. `AlterType` may append an attribute (`add_attribute`, nullable or with a
@@ -484,6 +489,10 @@ These settle what §2 leaves to the catalog; each is checked when the statement 
    is kept; object, column, constraint, role and member names, every option and every literal are kept too. Two
    DDL statements therefore share a shape only when they differ in nothing but those binders and CTE names, and
    a DDL statement with no such binder has its encoding as its shape form.
+7. A field marked *tree 1.1* (§3.2, §3.3) is absent from an envelope of minor 0 and takes its default there
+   ([QT] §13 rule 5): an absent `collation`, `CreateType.def` `alias`. An encoder asked to write one holding
+   anything else under minor 0 refuses with `Q1002`, as for a kind of a later minor; a `TypeChange` ordinal of
+   4–9 under minor 0 is out of range, `Q1002`, when written or read.
 
 ### 3.2 Statement kinds
 
@@ -704,17 +713,20 @@ each phase in pre-order. They need nothing but the tree, so a client library MAY
 §2 and §3 needs the catalog and is checked when the statement executes.
 
 1. **Names** (`Q2…`, `Q6002`). The binders of a view query and of each definition expression follow [QT] §8, a
-   definition expression seeing only `row` (§2.12 rule 1); two `ColumnDef`s, or two `ConstraintDef`s, of one
-   `CreateTable` with the same name are `Q6002`.
+   definition expression seeing only `row` (§2.12 rule 1) and a domain's check only `value` (§2.8 rule 8); two
+   `ColumnDef`s, or two `ConstraintDef`s, of one `CreateTable`, or two checks of one domain, with the same name
+   are `Q6002`.
 2. **Types** (`Q6005`). A `CreateType` whose type is not what its `def` allows (`alias`: a record, a union or a
-   named reference; `domain`: any type; `range`: an orderable, key-encodable scalar, the subtype; `distinct`: a
-   predefined scalar; `structured`: a record), or whose type refers to the name it creates, or a structured
+   named reference; `domain`: any type but a nullable or relation type; `range`: an orderable, key-encodable
+   scalar, the subtype, which a named reference may be until the catalog resolves it; `distinct`: a predefined
+   scalar, never a named reference; `structured`: a record), or whose type refers to the name it creates, or a structured
    type `under` a `FINAL` type; an identity column (§2.7 rule 3), or a `SequenceDef`, whose type is not
    `int16`, `int32` or `int64`.
 3. **Parameters** (`Q6001`). A DDL envelope that declares any parameter.
 4. **Structure**:
    - `Q6019`: every name the statement's own fields hold — each part of a `QualName`, a column, constraint, index,
-     role, member, field or variant name, a `grantee` — that is empty or longer than 255 octets. Names inside a
+     role, member, field, variant, attribute or domain check name, a `multirange_name`, a declared collation, a
+     `grantee` — that is empty or longer than 255 octets. Names inside a
      `Type` or an `Expr` follow [QT].
    - `Q6014`: a `CreateNamespace` or `DropNamespace` of `sys` or `catalog`, or a statement whose created, changed or
      dropped object (`table`, `def.table`, `index`, `type_name`, `sequence`, `view`) is in one. `Grant`, `Revoke`
@@ -723,7 +735,8 @@ each phase in pre-order. They need nothing but the tree, so a client library MAY
      `predicate`, `retype_column.using`, `set_default.default`); rule 3 for checks, generated columns, index keys
      and predicates, a call of `statement_timestamp` or `next_value` being the volatile case; a default with a
      `Col` or `Row` of `row` (§2.7 rule 1); §3.3 rule 1's one-of rule and a `sequence` without an identity; an
-     `append_fields` fill that is present and not a `Literal`, or absent for a field type that is not nullable.
+     `append_fields` or `add_attribute` fill that is present and not a `Literal`, or absent for a field type that
+     is not nullable. A domain's default is held to the rules of a default and its checks to those of a check.
    - `Q6009`: a `CreateTable` with an empty `primary_key`.
    - `Q5005`: a column listed twice in a primary key, a `unique` or `foreign_key` column list, or `set_primary_key`.
    - `Q5009`: an empty `unique` or `foreign_key` column list, `set_primary_key`, index `keys`, `AlterTable.actions`,

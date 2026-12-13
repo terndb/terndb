@@ -32,7 +32,7 @@ impl MemCatalog
         AlterTable(table, actions) -> self.alter_table(table, actions, who)
         CreateIndex(name, index, if_not_exists) -> self.create_index(name, index, if_not_exists, who)
         DropIndex(index, if_exists) -> self.drop_index(index, if_exists, who)
-        CreateType(name, ty, if_not_exists) -> self.create_type(name, ty, if_not_exists, who)
+        CreateType(name, ty, if_not_exists, def) -> self.create_type(name, ty, if_not_exists, def, who)
         AlterType(name, change) -> self.alter_type(name, change, who)
         DropType(name, if_exists) -> self.drop_type(name, if_exists, who)
         CreateSequence(name, options, if_not_exists) -> self.create_sequence(name, options, if_not_exists, who)
@@ -96,8 +96,11 @@ impl MemCatalog
      * checked once every column is known (`check_generated`).
      */
     new_column(*self, table: QualName, ns: u64, oid: u64, def: ColumnDef, id: u32, who: u64) -> Result[CatColumn, CodecError]
-        self.usable_type(def.ty, who)?
+        val resolved = self.usable_type(def.ty, who)?
         var seq: u64 = 0
+
+        if def.collation.is_some() && !holds_character_string(resolved) then
+            return fail("Q6005", s"column '${def.name}' declares a collation, and its type holds no character string")
 
         def.default match
             Some(d) ->
@@ -119,7 +122,7 @@ impl MemCatalog
             s.owner_column = id
             self.sequences.push(s)
 
-        Ok(CatColumn(id, def.name, def.ty, def.default, def.generated, def.identity, seq, ColumnReady, None, None, None))
+        Ok(CatColumn(id, def.name, def.ty, def.default, def.generated, def.identity, seq, ColumnReady, None, None, None, def.collation))
     end new_column
 
     /** Generated column `c` among `columns`: it coerces to its type and reads no generated column
@@ -363,10 +366,17 @@ impl MemCatalog
                 KeyColumn(n) ->
                     val ids = self.column_ids(ti, items_of([n]))?
                     self.check_key_columns(ti, ids, false)?
-                    keys.push(CatKey(KeyOn(ids[0]), k.descending))
+
+                    if k.collation.is_some() then
+                        val col = t.column_by_id(ids[0]).unwrap()
+                        if !holds_character_string(resolve_type(*self, col.ty)?) then return fail("Q6005", s"key column '$n' declares a collation, and is no character string")
+
+                    keys.push(CatKey(KeyOn(ids[0]), k.descending, k.collation))
                 KeyExpr(e) ->
-                    if !is_key_component(definition_type(*self, t.columns, e)?) then return fail("Q6005", "an index expression's type cannot be a key component")
-                    keys.push(CatKey(KeyOver(e), k.descending))
+                    val kt = definition_type(*self, t.columns, e)?
+                    if !is_key_component(kt) then return fail("Q6005", "an index expression's type cannot be a key component")
+                    if k.collation.is_some() && !holds_character_string(kt) then return fail("Q6005", "an index expression declares a collation, and is no character string")
+                    keys.push(CatKey(KeyOver(e), k.descending, k.collation))
 
         def.predicate match
             Some(p) -> check_condition(*self, t.columns, p)?
@@ -379,18 +389,59 @@ impl MemCatalog
 
     // -- named types, §2.8 ------------------------------------------------------------------------
 
-    create_type(*self, name: QualName, ty: Type, if_not_exists: bool, who: u64) -> Result[(), CodecError]
+    /** Named type `name` of `ty`, which `def` says what it is (§2.8 rule 1): the catalog records it,
+     * with what each kind of definition allows of its type checked against the resolved structure.
+     */
+    create_type(*self, name: QualName, ty: Type, if_not_exists: bool, def: TypeDef, who: u64) -> Result[(), CodecError]
         val ns = self.namespaces[self.namespace_of(name.schema)?].oid
         if !self.name_free(ns, name.name) then return if if_not_exists then Ok(()) else fail("Q6002", s"'${name.name}' is already used in '${name.schema}'")
         self.need_create(who, name.schema)?
         val t = self.usable_type(ty, who)?
+        var stored = ty
 
-        t match
-            Record(_) | Union(_) -> ()
-            _ -> return fail("Q6005", "only a record or a union may be named")
+        def match
+            AliasType ->
+                t match
+                    Record(_) | Union(_) -> ()
+                    _ -> return fail("Q6005", "only a record or a union may be named as an alias")
+            // What a domain's or a distinct type's type may be is read from the tree (§3.5 rule 2): a
+            // named type is never nullable nor a relation type, and a distinct type names none.
+            DomainType(_, _, _) | DistinctType -> ()
+            RangeType(_) ->
+                val scalar = t match
+                    Union(_) -> false
+                    _ -> is_key_component(t) && !t.is_nullable()
+
+                if !scalar then return fail("Q6005", "a range's subtype must be an orderable, key-encodable scalar")
+                stored = RangeOf(ty)
+            StructuredType(under, _, _) ->
+                t match
+                    Record(_) -> ()
+                    _ -> return fail("Q6005", "a structured type's attributes must be a record")
+
+                under match
+                    Some(q) -> self.supertype(q, who)?
+                    None -> ()
 
         val oid = self.oid()
-        self.types.push(CatType(oid, ns, name.name, who, ty, buf()))
+        self.types.push(CatType(oid, ns, name.name, who, stored, buf(), def, false))
+        Ok(())
+
+    /** Type `q`, which a new structured type is `under`: a structured type (`Q6004` where there is no
+     * type `q`), not `FINAL` (`Q6005`), that `who` may use (`Q6015`).
+     */
+    supertype(self, q: QualName, who: u64) -> Result[(), CodecError]
+        val i = self.type_at(q) match
+            Some(x) -> x
+            None -> return fail("Q6004", s"type '${q.schema}.${q.name}' is not in the catalog")
+
+        self.need_usage(who, q.schema)?
+        self.need(who, self.type_target(i), PrivUsage)?
+
+        self.types[i].def match
+            StructuredType(_, _, is_final) -> if is_final then return fail("Q6005", s"type '${q.name}' is FINAL and has no subtype")
+            _ -> return fail("Q6005", s"type '${q.name}' is not a structured type")
+
         Ok(())
 
     // -- sequences, §2.7 --------------------------------------------------------------------------
@@ -520,6 +571,19 @@ well_formed(t: Type) -> Result[(), CodecError] = t match
     Nullable(inner) -> well_formed(*inner)
     Bag(e) | List(e) -> well_formed(*e)
     _ -> Ok(())
+
+/** Whether resolved `t` is, or holds, a character string: what may declare a collation (`ddl.md`
+ * §2.3 rule 4). A record, a union's payload, an array or a relation holds one when a member does.
+ */
+holds_character_string(t: Type) -> bool = t match
+    Text | Varchar(_) | Char(_) -> true
+    Nullable(x) | Bag(x) | List(x) | ArrayOf(x, _) -> holds_character_string(*x)
+    Record(ms) | Union(ms) ->
+        for m in ms
+            if holds_character_string(m.ty) then return true
+
+        false
+    _ -> false
 
 contains_u32(xs: Buf[u32], x: u32) -> bool
     for y in xs
