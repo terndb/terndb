@@ -98,8 +98,9 @@ in the same statement, in dependency order (§2.11).
 
 1. The primary key is a non-empty list of distinct columns of the table. Each MUST have a non-null type that may be
    a key component ([DISK] §4.6 rule 4): a scalar other than `json`, or an enum (§2.8). Anything else is `Q6005`.
-2. Primary-key columns are stored in the key only ([DISK] §4). Changing the primary key, or the type of a key
-   column, rebuilds the table (§8.11).
+2. Primary-key columns are stored in the key, and a key column whose key can lose part of a value (a `numeric`'s
+   display scale, a float's negative zero) also has a copy in the row, so that it reads back exactly as stored
+   ([DISK] §4, §4.2). Changing the primary key, or the type of a key column, rebuilds the table (§8.11).
 3. The primary key is also a constraint named `<table>_pkey`, listed in `catalog.constraints`, and it is the
    table's conflict target for an upsert ([QT] §9.3) like any unique constraint.
 
