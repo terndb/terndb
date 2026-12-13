@@ -140,12 +140,12 @@ Raised during evaluation. None is retryable or fatal.
 
 | Code | Name | Meaning |
 |---|---|---|
-| `R0001` | `arithmetic_overflow` | Arithmetic overflow, or a result outside its type's range. |
+| `R0001` | `arithmetic_overflow` | Arithmetic overflow, or a result outside its type's range (a string function's result past 2³¹ − 1 octets or code points, `query-tree.md` §2.8 rule 6). |
 | `R0002` | `division_by_zero` | Division by zero. |
 | `R0003` | `more_than_one_row` | More than one row for a scalar subquery or `single` join. |
 | `R0004` | `null_asserted` | `assert_not_null` on null. |
 | `R0005` | `recursion_limit` | Recursion bound exceeded. |
-| `R0006` | `invalid_value` | A value does not convert (cast failure), or is out of a node's domain (negative limit, a null or negative window frame offset, a negative `lag`/`lead` offset, an unknown regular-expression flag, a `similar_to` escape of more than one character or ending its pattern), or names no time zone (`at_zone`, `from_zone`, `query-tree.md` §7.6). |
+| `R0006` | `invalid_value` | A value does not convert (cast failure), or is out of a node's domain (negative limit, a null or negative window frame offset, a negative `lag`/`lead` offset, a negative `substring` length, an `overlay` start below 1, a `split_part` field 0, a `trim` side other than `both`, `leading` or `trailing`, a `chr` code that is no Unicode scalar value, an unknown regular-expression flag, a `similar_to` escape of more than one character or ending its pattern), or names no time zone (`at_zone`, `from_zone`, `query-tree.md` §7.6). |
 | `R0007` | `row_affected_twice` | A target row affected twice by one statement. |
 | `R0008` | `sequence_exhausted` | `next_value` or an identity column would pass a non-cycling sequence's bound, or draws from one already exhausted (`ddl.md` §2.7 rules 4 and 6). |
 | `R0009` | `string_data_right_truncation` | A value stored into a `varchar(n)`, `char(n)`, `varbinary(n)`, `binary(n)` or `varbit(n)` is longer than `n` beyond trailing spaces (or X'00') (`query-tree.md` §2.8 rule 2, §2.9, §2.18). SQLSTATE 22001. |

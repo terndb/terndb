@@ -386,8 +386,9 @@ alter_type  = ALTER TYPE qname ( ADD VALUE [IF NOT EXISTS] string [(BEFORE | AFT
 | `int4range`, `int8range`, `numrange`, `tsrange`, `tstzrange`, `daterange`, and each with `multirange` in place of `range` | `range<int32>` … `range<date>`, `multirange<…>` |
 | a name the resolver reports as a catalog type (§1 rule 4) | its reference ([QT] §12.3 kinds 32–34) |
 
-1. A precision outside 0–6, a zero length, or a length past 2³¹ − 1 is `Q8006`. A large-object length may end in
-   `K`, `M` or `G` (×1024, ×1024², ×1024³). `CHARACTER SET` is accepted only as `UTF8`, `UTF-8`, `SQL_TEXT` or
+1. A precision outside 0–6, a zero length, or a length past 2³¹ − 1 is `Q8006`. A large-object length may be
+   followed by the word `K`, `M` or `G` (×1024, ×1024², ×1024³), separated from the number by white space
+   (`clob(64 K)`), because a letter straight after a number is `Q8003` (§2.6). `CHARACTER SET` is accepted only as `UTF8`, `UTF-8`, `SQL_TEXT` or
    `UCS` (every string is UTF-8, [QT] §2.8); another name is `Q8006`. A `COLLATE` clause after a column's type is
    its collation ([DDL] §2.3 rule 4). `time` without a precision is precision 6, as PostgreSQL makes it; ISO's
    default for `TIME` is 0.
@@ -609,7 +610,10 @@ it is written as a value of `T` rather than of its own type (§2.6):
    arithmetically with a column reference (or a cast or typed constant) takes that operand's type without
    nullability, when it is exactly a value of it; otherwise it keeps its own type. The same holds among
    `coalesce`'s arguments and `CASE` results.
-3. `NULL` is `Null(T)`; without context it is `Q8007`. A string without context is `text`.
+3. `NULL` is `Null(T)`; without context it is `Q8007`. A string without context is `text`, and so is a string
+   whose context is `varchar(n)` or `char(n)`: the store assignment, cast or PAD SPACE comparison it meets
+   decides what its length does ([QT] §2.8 rules 2–4), so `INSERT` of `'abcdef'` into a `varchar(3)` is
+   `R0009`, never a cut made here.
 4. **A boolean context** gives `NULL` the type `bool`: written as the whole condition of `WHERE` (of a `SELECT`,
    `UPDATE`, `DELETE` or `ON CONFLICT … DO UPDATE`), `HAVING`, `JOIN … ON`, a searched `CASE`'s `WHEN`, an
    aggregate's `FILTER (WHERE …)`, or as an operand of `AND`, `OR` or `NOT`, it is `Null(bool)`. A filter keeps no
@@ -638,7 +642,11 @@ one) and pass it as the zone argument ([QT] §2.11 rule 7), so the tree stays fr
 `POSITION(s IN t)`, `SUBSTRING(s FROM i FOR n)`, `OVERLAY(s PLACING r FROM i FOR n)`, `TRIM([LEADING | TRAILING |
 BOTH] [c] FROM s)`, `x IS [NOT] DOCUMENT`, `x IS [NOT] JSON …`, `x MEMBER OF m`, `m SUBMULTISET OF n`, `m IS A SET`,
 `CARDINALITY(a)`, `UNNEST(a)`, `TREAT(x AS t)`, `x IS OF (t)` and `NEW t(…)` are the [QT] §2.8–§2.20 functions of
-those names; each is `Q8005` until its plan item (`docs/design/sql-types-plan.md`) lands.
+those names; each is `Q8005` until its plan item (`docs/design/sql-types-plan.md`) lands. `POSITION(s IN t)` is
+`position(s, t)`, `SUBSTRING(s FROM i [FOR n])` is `substring(s, i[, n])`, `OVERLAY(s PLACING r FROM i [FOR n])`
+is `overlay(s, r, i[, n])`, and `TRIM([side] [c] FROM s)` and `TRIM(s)` are `trim(s, c, side)`, `c` a space
+and `side` `'both'` when left out; each is also callable with commas. `left(…)` and `right(…)` are the
+functions of those names although `LEFT` and `RIGHT` are join words.
 
 ### 5.11 Set operations and WITH
 

@@ -2,6 +2,8 @@ module sh.sysl.terndb
 
 import sysl.buf.{Buf, buf}
 import sysl.math.Float
+import sysl.text.{char_from_u32, from_utf8, str_builder}
+import sysl.unicode.{to_upper as unicode_upper, to_lower as unicode_lower, is_alpha as unicode_alpha, is_digit as unicode_digit}
 
 // The kernels over whole vectors (`docs/design/executor.md` §3): coercion (`query-tree.md` §4.1),
 // arithmetic (§4.4), comparison (§3.1–§3.3) and three-valued logic (§7.12). Each is one generic
@@ -104,8 +106,14 @@ coerce_vector(v: ColumnVector, to: Type) -> Result[ColumnVector, CodecError]
 
     if f == t then return Ok(v.as_type(to))
 
-    // String widening (§4.1 rule 8) keeps every value as it is.
-    if is_char_string(f) && is_char_string(t) then return Ok(v.as_type(to))
+    // String widening (§4.1 rule 8) keeps every value as it is, but for `char(n)` to a longer
+    // `char(m)`, which pads it (§4.2).
+    if is_char_string(f) && is_char_string(t)
+        t match
+            Char(m) -> v.lanes match
+                Bins(offsets, data) -> return Ok(ColumnVector(to, v.len, v.validity, padded_bins(v, offsets, data, m)))
+                _ -> panic("coerce_vector: a string lane was expected")
+            _ -> return Ok(v.as_type(to))
 
     // A datetime widens its precision with its values unchanged (§4.1 rule 12).
     if datetime_precision(t).is_some() then return Ok(ColumnVector(to, v.len, v.validity, v.lanes))
@@ -156,6 +164,39 @@ coerce_vector(v: ColumnVector, to: Type) -> Result[ColumnVector, CodecError]
 
     Ok(ColumnVector(to, v.len, v.validity, lanes))
 end coerce_vector
+
+/** `v`, a string vector, with every value's trailing U+0020s dropped; any other vector as it is. */
+private[terndb] unpadded_vector(v: ColumnVector) -> ColumnVector = v.lanes match
+    Bins(offsets, data) ->
+        val out_offsets = buf[u32]()
+        val out = buf[u8]()
+        out_offsets.push(0)
+
+        for i in 0..<v.len
+            val b = data.view()[usize(offsets[i])..<usize(offsets[i + 1])]
+            out.extend(b[0..<unpadded_len(b)])
+            out_offsets.push(u32(out.len()))
+
+        ColumnVector(v.ty, v.len, v.validity, Bins(out_offsets, out))
+    _ -> v
+
+/** The string lanes of `v`, each valid slot padded with U+0020 to `m` code points. */
+private padded_bins(v: ColumnVector, offsets: Buf[u32], data: Buf[u8], m: u32) -> Lanes
+    val out_offsets = buf[u32]()
+    val out = buf[u8]()
+    out_offsets.push(0)
+
+    for i in 0..<v.len
+        val b = data.view()[usize(offsets[i])..<usize(offsets[i + 1])]
+        out.extend(b)
+
+        if v.is_valid(i)
+            for _ in code_point_count(b)..<usize(m)
+                out.push(0x20)
+
+        out_offsets.push(u32(out.len()))
+
+    Bins(out_offsets, out)
 
 // -- integer arithmetic, §4.4 rule 1 ------------------------------------------------------------
 
@@ -401,9 +442,14 @@ private[terndb] is_scalar_type(t: Type) -> bool = t.base() match
     _ -> true
 
 /** `cmp` (§3.3) of slot `i` of `x` with slot `i` of `y`, two scalar vectors of one type, for every
- * slot; a null slot's entry is unspecified.
+ * slot; a null slot's entry is unspecified. Strings compare PAD SPACE when either vector is
+ * `char(n)` (§2.8 rule 4).
  */
-private[terndb] cmp_scalars(x: ColumnVector, y: ColumnVector) -> Buf[i8] = (x.lanes, y.lanes) match
+private[terndb] cmp_scalars(x: ColumnVector, y: ColumnVector) -> Buf[i8] =
+    cmp_lanes(x, y, pad_compared(x.ty, y.ty))
+
+/** `cmp_scalars`, strings compared PAD SPACE when `pad`. */
+private cmp_lanes(x: ColumnVector, y: ColumnVector, pad: bool) -> Buf[i8] = (x.lanes, y.lanes) match
     (Bools(a), Bools(b)) ->
         val out = buf[i8]()
 
@@ -441,26 +487,30 @@ private[terndb] cmp_scalars(x: ColumnVector, y: ColumnVector) -> Buf[i8] = (x.la
         val out = buf[i8]()
 
         for i in 0..<x.len
-            out.push(octet_order(da.view()[usize(oa[i])..<usize(oa[i + 1])], db.view()[usize(ob[i])..<usize(ob[i + 1])]))
+            val p = da.view()[usize(oa[i])..<usize(oa[i + 1])]
+            val q = db.view()[usize(ob[i])..<usize(ob[i + 1])]
+            out.push(if pad then pad_order(p, q) else octet_order(p, q))
 
         out
     _ -> panic("cmp_scalars: two scalar lanes of one type were expected")
-end cmp_scalars
+end cmp_lanes
 
 /** The comparison `f` (`eq ne lt le gt ge same`, §7.12) of `a` and `b`, of types that meet at a
  * common type (§4.2). The orderings and `eq`/`ne` are null where an operand is; `same` is never null.
- * Scalars are compared by kernel; records, unions and relations by `compare.sysl`, slot by slot.
+ * Scalars are compared by kernel; records, unions and relations by `compare.sysl`, slot by slot. A
+ * `char(n)` operand makes the comparison PAD SPACE whatever the common type (§4.2).
  */
 compare_vectors(f: string, a: ColumnVector, b: ColumnVector) -> Result[ColumnVector, CodecError]
     val t = common_type(a.ty, b.ty)?
     val x = coerce_vector(a, t)?
     val y = coerce_vector(b, t)?
+    val pad = pad_compared(a.ty, b.ty)
     val n = x.len
     val out = buf[bool]()
 
     if f == "same"
         if is_scalar_type(t)
-            val c = cmp_scalars(x, y)
+            val c = cmp_lanes(x, y, pad)
 
             for i in 0..<n
                 val (u, w) = (x.is_valid(i), y.is_valid(i))
@@ -475,7 +525,7 @@ compare_vectors(f: string, a: ColumnVector, b: ColumnVector) -> Result[ColumnVec
     val nulls = buf[bool]()
 
     if is_scalar_type(t)
-        val c = cmp_scalars(x, y)
+        val c = cmp_lanes(x, y, pad)
 
         for i in 0..<n
             out.push(holds(f, c[i]))
@@ -551,3 +601,312 @@ null_test_vector(a: ColumnVector, negated: bool) -> ColumnVector
         out.push(a.is_valid(i) == negated)
 
     ColumnVector(Bool, a.len, buf[u8](), Bools(out))
+
+// -- the string functions, §2.8 rule 6 ----------------------------------------------------------
+
+/** The longest string a function builds, in octets: a longer result is `R0001`. */
+const MaxResultOctets: i128 = 2147483647
+
+/** The string function `f` of §2.8 rule 6 (all but `concat`, `length`, `lower`, `upper`, `like` and
+ * `starts_with`, which `text_function` runs) over `args`, typed `result`. Every one is strict: a slot
+ * is null where an argument is. Positions and lengths count code points.
+ */
+string_function(f: string, args: []const ColumnVector, result: Type) -> Result[ColumnVector, CodecError]
+    val n = args[0].len
+    val ints = buf[Buf[i128]]()
+
+    for a in args
+        ints.push(a.lanes match
+            Bins(_, _) -> buf[i128]()
+            _ -> wide_of(a.lanes))
+
+    val out = vector_builder(result)
+
+    for i in 0..<n
+        var valid = true
+
+        for a in args
+            if !a.is_valid(i) then valid = false
+
+        if !valid
+            out.push_null()
+            continue
+
+        val s = buf[string]()
+        val k = buf[i128]()
+
+        for j in 0..<args.len
+            args[j].lanes match
+                Bins(o, d) ->
+                    s.push(from_utf8(d.view()[usize(o[i])..<usize(o[i + 1])]).unwrap())
+                    k.push(0)
+                _ ->
+                    s.push("")
+                    k.push(ints[j][i])
+
+        out.push_value(string_call(f, s, k)?)
+
+    Ok(out.finish())
+end string_function
+
+/** One call of `string_function`'s `f` on non-null arguments: each argument's text in `s` (empty
+ * for a number) and its number in `k` (0 for a text).
+ */
+private string_call(f: string, s: Buf[string], k: Buf[i128]) -> Result[Value, CodecError]
+    val count = s.len()
+
+    f match
+        "char_length" | "character_length" -> Ok(Int(i128(code_point_count(s[0].bytes))))
+        "octet_length" -> Ok(Int(i128(s[0].bytes.len)))
+        "position" -> Ok(Int(position_of(s[0], s[1])))
+        "strpos" -> Ok(Int(position_of(s[1], s[0])))
+        "substring" -> Ok(Text(string_of(substring_chars(chars_of(s[0]), k[1], if count == 3 then Some(k[2]) else None)?.view())))
+        "overlay" ->
+            val cs = chars_of(s[0])
+            val r = chars_of(s[1])
+            val len = if count == 4 then k[3] else i128(r.len())
+            val out = substring_chars(cs, 1, Some(k[2] - 1))?
+            out.extend(r.view())
+            out.extend(substring_chars(cs, k[2] + len, None)?.view())
+            Ok(Text(string_of(out.view())))
+        "trim" ->
+            val (lead, trail) = s[2] match
+                "both" -> (true, true)
+                "leading" -> (true, false)
+                "trailing" -> (false, true)
+                else return fail("R0006", s"'${s[2]}' is not a trim side: both, leading or trailing")
+            Ok(Text(trimmed(s[0], s[1], lead, trail)))
+        "ltrim" | "rtrim" | "btrim" ->
+            val set = if count == 2 then s[1] else " "
+            Ok(Text(trimmed(s[0], set, f != "rtrim", f != "ltrim")))
+        "replace" -> Ok(Text(replaced(s[0], s[1], s[2])))
+        "split_part" -> split_part_of(s[0], s[1], k[2])
+        "left" | "right" ->
+            val cs = chars_of(s[0])
+            val l = i128(cs.len())
+            val keep = if k[1] >= 0 then (if k[1] < l then k[1] else l) else (if l + k[1] > 0 then l + k[1] else 0)
+            val from = if f == "left" then 0 else l - keep
+            Ok(Text(string_of(cs.view()[usize(from)..<usize(from + keep)])))
+        "repeat" ->
+            if k[1] <= 0 || s[0].bytes.len == 0 then return Ok(Text(""))
+            if i128(s[0].bytes.len) * k[1] > MaxResultOctets then return fail("R0001", "the repeated string is longer than 2147483647 octets")
+
+            val b = buf[u8]()
+
+            for _ in 0..<usize(k[1])
+                b.extend(s[0].bytes)
+
+            Ok(Text(from_utf8(b.view()).unwrap()))
+        "lpad" | "rpad" -> padded(s[0], k[1], if count == 3 then s[2] else " ", f == "lpad")
+        "reverse" ->
+            val cs = chars_of(s[0])
+            val out = buf[char]()
+            var j = cs.len()
+
+            while j > 0
+                j -= 1
+                out.push(cs[j])
+
+            Ok(Text(string_of(out.view())))
+        "initcap" -> Ok(Text(initcap_of(s[0])))
+        "ascii" ->
+            for c in s[0].chars
+                return Ok(Int(i128(u32(c))))
+
+            Ok(Int(0))
+        "chr" ->
+            if k[0] < 0 || k[0] > 0x10FFFF then return fail("R0006", s"${k[0]} is not a Unicode code point")
+
+            char_from_u32(u32(k[0])) match
+                Some(c) -> Ok(Text(string(c)))
+                None -> fail("R0006", s"${k[0]} is a surrogate, not a Unicode scalar value")
+        _ -> panic(s"string_call: the executor does not run '$f'")
+end string_call
+
+private chars_of(s: string) -> Buf[char]
+    val out = buf[char]()
+
+    for c in s.chars
+        out.push(c)
+
+    out
+
+private string_of(cs: []const char) -> string
+    var b = str_builder()
+
+    for c in cs
+        b.push_char(c)
+
+    b.finish()
+
+/** The octet offset of the first `needle` in `hay` at or after `from`, or `None`. */
+private octet_find(hay: []const u8, needle: []const u8, from: usize) -> Option[usize]
+    if needle.len > hay.len then return None
+
+    var at = from
+
+    while at + needle.len <= hay.len
+        var hit = true
+
+        for j in 0..<needle.len
+            if hay[at + j] != needle[j]
+                hit = false
+                break
+
+        if hit then return Some(at)
+
+        at += 1
+
+    None
+
+/** `position(s, t)`: the code point at which `s` first occurs in `t`, from 1; 0 when it does not,
+ * and 1 for the empty `s`. A match of valid UTF-8 starts on a code point, so the search is by octet.
+ */
+private position_of(s: string, t: string) -> i128 = octet_find(t.bytes, s.bytes, 0) match
+    Some(at) -> i128(code_point_count(t.bytes[0..<at])) + 1
+    None -> 0
+
+/** ISO's `substring` on code points (ISO/IEC 9075-2 §6.33): positions `start` up to, not including,
+ * `start + count` (to the end when `count` is absent), cut to the string. A negative count is
+ * `R0006`; a start below 1 counts the positions before 1 against it.
+ */
+private substring_chars(cs: Buf[char], start: i128, count: Option[i128]) -> Result[Buf[char], CodecError]
+    val l = i128(cs.len())
+    var end = l + 1
+
+    count match
+        Some(c) ->
+            if c < 0 then return fail("R0006", "a negative substring length")
+            end = start + c
+        None -> ()
+
+    val lo = if start > 1 then start else 1
+    val hi = if end < l + 1 then end else l + 1
+    val out = buf[char]()
+
+    if hi > lo then out.extend(cs.view()[usize(lo - 1)..<usize(hi - 1)])
+
+    Ok(out)
+
+/** `s` without the code points of `set` at its start (`lead`) and its end (`trail`). */
+private trimmed(s: string, set: string, lead: bool, trail: bool) -> string
+    val cs = chars_of(s)
+    val strip = chars_of(set)
+    var a: usize = 0
+    var b = cs.len()
+
+    if lead
+        while a < b && holds_char(strip, cs[a])
+            a += 1
+
+    if trail
+        while b > a && holds_char(strip, cs[b - 1])
+            b -= 1
+
+    string_of(cs.view()[a..<b])
+
+private holds_char(cs: Buf[char], c: char) -> bool
+    for x in cs
+        if x == c then return true
+
+    false
+
+/** `s` with every occurrence of `from`, left to right and not overlapping, made `to`; `s` itself
+ * when `from` is empty.
+ */
+private replaced(s: string, from: string, to: string) -> string
+    if from.bytes.len == 0 then return s
+
+    val b = s.bytes
+    val out = buf[u8]()
+    var at: usize = 0
+
+    loop
+        octet_find(b, from.bytes, at) match
+            Some(x) ->
+                out.extend(b[at..<x])
+                out.extend(to.bytes)
+                at = x + from.bytes.len
+            None ->
+                out.extend(b[at..])
+                break
+
+    from_utf8(out.view()).unwrap()
+
+/** `split_part(s, delimiter, n)`: the `n`th field of `s` cut at every `delimiter`, from 1, or counted
+ * from the end when `n` is negative; the empty text past the last. An empty delimiter makes `s` the
+ * one field; `n` = 0 is `R0006`.
+ */
+private split_part_of(s: string, d: string, n: i128) -> Result[Value, CodecError]
+    if n == 0 then return fail("R0006", "split_part's field position is zero")
+
+    val fields = buf[string]()
+    val b = s.bytes
+
+    if d.bytes.len == 0
+        fields.push(s)
+    else
+        var at: usize = 0
+
+        loop
+            octet_find(b, d.bytes, at) match
+                Some(x) ->
+                    fields.push(from_utf8(b[at..<x]).unwrap())
+                    at = x + d.bytes.len
+                None ->
+                    fields.push(from_utf8(b[at..]).unwrap())
+                    break
+
+    val m = i128(fields.len())
+    val j = if n > 0 then n - 1 else m + n
+
+    Ok(Text(if j >= 0 && j < m then fields[usize(j)] else ""))
+
+/** `lpad` (`left`) or `rpad` of `s` to `n` code points with `fill` repeated: a longer `s` is cut to
+ * its first `n`, an `n` of 0 or less gives the empty text, and an empty `fill` leaves a shorter `s`
+ * as it is. A result past 2³¹ − 1 code points is `R0001`.
+ */
+private padded(s: string, n: i128, fill: string, left: bool) -> Result[Value, CodecError]
+    if n <= 0 then return Ok(Text(""))
+    if n > MaxResultOctets then return fail("R0001", "the padded string is longer than 2147483647 code points")
+
+    val cs = chars_of(s)
+
+    if i128(cs.len()) >= n then return Ok(Text(string_of(cs.view()[0..<usize(n)])))
+
+    val f = chars_of(fill)
+
+    if f.len() == 0 then return Ok(Text(s))
+
+    val pad = buf[char]()
+
+    for j in 0..<usize(n) - cs.len()
+        pad.push(f[j % f.len()])
+
+    val out = buf[char]()
+
+    if left
+        out.extend(pad.view())
+        out.extend(cs.view())
+    else
+        out.extend(cs.view())
+        out.extend(pad.view())
+
+    Ok(Text(string_of(out.view())))
+
+/** `initcap(s)`: the first letter or digit of each run of them upper case and the rest lower, by the
+ * Unicode simple case mappings (§7.12 rule 2); every other code point as it is.
+ */
+private initcap_of(s: string) -> string
+    var b = str_builder()
+    var inside = false
+
+    for c in s.chars
+        if unicode_alpha(c) || unicode_digit(c)
+            b.push_char(if inside then unicode_lower(c) else unicode_upper(c))
+            inside = true
+        else
+            b.push_char(c)
+            inside = false
+
+    b.finish()

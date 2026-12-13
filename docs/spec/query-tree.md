@@ -179,12 +179,17 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    first `n` and pads a shorter value with U+0020. A cast is the explicit, truncating conversion of ISO/IEC 9075-2
    §6.13, so it never raises `R0009`. `char(n)` to `text` or `varchar(m)` keeps the padding (`m ≥ n`; a smaller
    `m` truncates). Every type castable to `text` (§7.6) is castable to `varchar(n)` and `char(n)` through its text
-   form, and back.
+   form, and back; a `char(n)` value cast to a type that is not a character string drops its trailing U+0020
+   first (`CAST('12'::char(4) AS int64)` is 12), since PAD SPACE makes them no part of the value.
 4. **Comparison.** `text` and `varchar(n)` compare by the collation of the comparison (§2.21), binary code point
    order when none is named, with **no padding**. A comparison (`eq` … `ge`, `same`, `cmp`, and the hash) of which
    an operand has type `char(n)` is **PAD SPACE**: the shorter operand is first extended with U+0020 to the
    longer's length, as ISO/IEC 9075-2 §8.2 requires. So `'ab'::char(4) = 'ab'` is true, `same` on `char` values
    ignores trailing spaces, and `'a'::char(1) < 'a' || U&'\0009'` is false (the pad space sorts above a tab).
+   Only U+0020 pads: a tab or U+00A0 is part of the value. The hash of a `char(n)` value is that of its text
+   without trailing U+0020, so values PAD SPACE makes equal hash alike whatever their lengths; a join of a
+   `char(n)` operand with a `varchar` or `text` one matches PAD SPACE too. Inside a record or union the
+   comparison is PAD SPACE where the common type's field is `char(n)`.
 5. **Encoding.** Parameters, literals and results carry the value's UTF-8 (`char(n)` padded to `n` code points).
    A row stores `char(n)` without its trailing U+0020, and a key holds it padded (DISK §4.4, §4.6).
 6. **Operators.** `concat` (`||`): `varchar(n)` with `varchar(m)` is `varchar(n + m)`, `char(n)` with `char(m)`
@@ -196,6 +201,25 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    `replace`, `split_part`, `left`, `right`, `lpad`, `rpad`, `repeat`, `reverse`, `ltrim`, `rtrim`, `btrim`,
    `initcap`, `ascii`, `chr`, `strpos`, `starts_with`, `regexp_like`, `regexp_replace`, `regexp_substr`,
    `regexp_count`, `regexp_split_to_array` (PostgreSQL 17 §9.4, §9.7). Results are `text` unless stated.
+   Their rules (positions and lengths count code points, counts are `int64`):
+   - `octet_length → int64` counts a `char(n)` value's padding; `strpos(t, s) → int64` is `position(s, t)`.
+   - `substring(s, from[, for])` keeps positions `from` up to, not including, `from + for` (to the end without
+     `for`) that lie in the string. `overlay(s, r, from[, for])` is `substring(s, 1, from − 1) || r ||
+     substring(s, from + for)`, `for` defaulting to `length(r)`; so `from` below 1 is `R0006`, a negative `for`
+     re-includes the characters before `from`.
+   - `trim`'s `side` is the text `both`, `leading` or `trailing`, any other `R0006`; `chars` is a set of code
+     points, the empty set trimming nothing. `ltrim`, `rtrim` and `btrim` take an optional set, U+0020 by default.
+   - `replace(s, from, to)` replaces left to right without overlap; an empty `from` leaves `s`.
+     `split_part(s, d, n)` is the `n`th field (from the end when `n < 0`), the empty text past the last, the whole
+     of `s` for an empty `d`; `n` = 0 is `R0006`.
+   - `left(s, n)` and `right(s, n)` keep `n` code points, or all but `|n|` when `n < 0`. `lpad(s, n[, fill])` and
+     `rpad` pad to `n` with `fill` repeated (U+0020 by default), cut a longer `s` to its first `n`, give the empty
+     text for `n ≤ 0`, and leave a shorter `s` for an empty `fill`. `repeat(s, n)` is empty for `n ≤ 0`.
+   - `reverse` reverses code points; `initcap` makes the first letter or digit of each run of letters and digits
+     upper case and the rest lower, by the simple case mappings of §7.12 rule 2; `ascii(s) → int32` is the first
+     code point, 0 for the empty text; `chr(n: int64)` is the code point `n`, `R0006` for a surrogate, a
+     negative `n` or one past U+10FFFF (U+0000 is a value, §2.1).
+   - A result past 2³¹ − 1 octets (`repeat`) or code points (`lpad`, `rpad`) is `R0001`.
    A `regexp_*` pattern is a PostgreSQL advanced regular expression without back references and
    lookaround constraints, matched by code point in time linear in the text; its flags are PostgreSQL's
    but `b` and `e`. A bound counts to at most 255, and a pattern whose expansion passes 100 000 NFA
@@ -801,7 +825,8 @@ argument, a `SetOp` column, an insert or update target, an `If` arm, a `Values` 
 7. **Structural**: a record, union or relation coerces to another of the same shape (names, tags,
    order) when each component coerces; so does an array (rule 13), a range or a multirange.
 8. **String widening**: `varchar(n) → varchar(m) → text` for `m ≥ n`; `char(n) → varchar(m)` for
-   `m ≥ n`, and `char(n) → text`, keeping the padding (§2.8 rule 3).
+   `m ≥ n`, and `char(n) → text`, keeping the padding (§2.8 rule 3); `char(n) → char(m)` for `m ≥ n`,
+   padded to `m`. Each is one step for overload resolution (§4.3).
 9. **Binary and bit widening**: `varbinary(n) → varbinary(m) → bytes` and `binary(n) → varbinary(m)`
    for `m ≥ n`, `binary(n) → bytes`; `varbit(n) → varbit(m) → varbit` and `bit(n) → varbit(m)` for
    `m ≥ n`.
@@ -1392,7 +1417,7 @@ the core operators' names and typing:
 - `coalesce(x₁…xₙ)`: common type, nullable iff every argument is nullable;
 - `assert_not_null`, `at_zone`, `from_zone` (§7.6);
 - text: `concat length lower upper contains starts_with like` (`like` takes its escape character as an
-  argument), all strict: `concat(text, text) → text`, `length(text) → int64`, `lower(text)` and
+  argument), all strict: `concat` of two character strings typed by §2.8 rule 6, `length(text) → int64`, `lower(text)` and
   `upper(text) → text`, `contains(text, text)` and `starts_with(text, text) → bool`,
   `like(text, text, text) → bool`;
 - time: `add(timestamptz, interval)` computes calendar parts in UTC; `add(timestamp, interval)` and
