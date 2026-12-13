@@ -1,0 +1,448 @@
+module sh.sysl.terndb
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+
+// The optimizer's memo (`docs/design/optimizer.md` §3.3, §3.6, §4.1–§4.3): groups of logically
+// equivalent relational expressions, each expression an operator over child *groups*.
+//
+// An expression is held as its query-tree node with every relational child replaced by a placeholder
+// naming the child's group (`memo_hole`), so its scalar payload stays query-tree `Expr`s and every node
+// kind of `query-tree.md` §6 is an operator without a second encoding of its fields. Expressions are
+// hash-consed by the text form of that node (`rel_text`), which spells the child groups out: adding an
+// expression already present returns the existing one. Two forms that are equal only by commutation
+// (`a ⋈ b` and `b ⋈ a`) are different expressions in different groups.
+//
+// Every column a group exposes has a **column id**, interned by binder and name: binders are unique
+// across a statement (`query-tree.md` §8.2), so a reference compares by id whatever position the
+// column has, and reordering a node's columns leaves every id unchanged. A column made by a projection
+// item that only renames another column keeps that column's **origin**, so a rename by `as` keeps it
+// traceable to the column it reads.
+//
+// A group's output type and exposed binders are taken from its first expression and never from a later
+// one (§4.2). Scalar expressions are interned by their text form, so two equal conjuncts are one id; a
+// `Filter`'s predicate and a `Join`'s or `Apply`'s `on` are also kept as their conjunct ids.
+
+/** A column a group exposes: its binder and name, its type where it is introduced, and the column it
+ * renames (itself when it renames none).
+ */
+struct MemoCol derives Eq
+    binder: string
+    name: string
+    ty: Type
+    origin: usize
+
+/** One binder a group exposes and its columns' ids, in the binder's own column order. */
+struct MemoBinder derives Eq
+    binder: string
+    cols: Buf[usize]
+
+/** One expression: its node with its relational children replaced by `memo_hole`s, the child groups
+ * in the order of those holes, the group it belongs to, and the conjunct ids of its predicate.
+ */
+struct MemoExpr
+    shell: Rel
+    children: Buf[usize]
+    group: usize
+    conjuncts: Buf[usize]
+
+    /** The operator: the node kind of `query-tree.md` §12.4. */
+    kind(self) -> u64 = self.shell.kind()
+
+/** A group: its expressions (the first one is the one it was created by), its output relation type,
+ * and the binders it exposes in output order (§8.4).
+ */
+struct MemoGroup
+    exprs: Buf[usize]
+    ty: Type
+    binders: Buf[MemoBinder]
+
+/** The memo: groups, expressions, interned scalars and column ids, each addressed by its index. */
+struct Memo
+    groups: Buf[MemoGroup]
+    exprs: Buf[MemoExpr]
+    scalars: Buf[Expr]
+    cols: Buf[MemoCol]
+    private expr_index: Map[string, usize]
+    private scalar_index: Map[string, usize]
+    private col_index: Map[string, usize]
+
+/** An empty memo. */
+memo() -> Memo = Memo(buf[MemoGroup](), buf[MemoExpr](), buf[Expr](), buf[MemoCol](), map[string, usize](), map[string, usize](),
+    map[string, usize]())
+
+/** The memo of relation `r`, whose types are `typing` (in the pre-order of `type_envelope`, `r`'s
+ * own first), and the group of its root.
+ */
+memo_build(r: Rel, typing: Typing) -> (Memo, usize)
+    var m = memo()
+    val g = m.insert(r, typing)
+    (m, g)
+
+/** The memo of the query `env` typed by `typing` (the unnested tree `unnest_plan` returns), or `None`
+ * when `env` is not a query.
+ */
+memo_query(env: Envelope, typing: Typing) -> Option[(Memo, usize)] = env.statement match
+    Query(r) -> Some(memo_build(r, typing))
+    _ -> None
+
+/** The placeholder standing for group `g` in an expression's node. */
+memo_hole(g: usize) -> Rel = CteRef(s"#memo-group-$g", s"#memo-group-$g")
+
+/** `r`'s relational children, in field order: the inputs the memo makes child groups of. */
+rel_children(r: Rel) -> Buf[Rel]
+    val out = buf[Rel]()
+
+    r match
+        Scan(_, _) | Values(_, _, _) | ParamScan(_, _) | CteRef(_, _) -> ()
+        Filter(input, _) -> out.push(*input)
+        Project(input, _, _) -> out.push(*input)
+        Join(_, left, right, _, _, _) ->
+            out.push(*left)
+            out.push(*right)
+        Apply(_, left, right, _, _, _) ->
+            out.push(*left)
+            out.push(*right)
+        Aggregate(input, _, _, _) -> out.push(*input)
+        Window(input, _, _) -> out.push(*input)
+        Sort(input, _) -> out.push(*input)
+        Limit(input, _, _, _, _) -> out.push(*input)
+        Distinct(input) -> out.push(*input)
+        SetOp(_, _, _, inputs) -> out.extend(inputs.view())
+        With(_, ctes, body) ->
+            for c in ctes
+                out.push(c.rel)
+
+            out.push(*body)
+        Nest(input, _, _, _, _, _) -> out.push(*input)
+        Unnest(input, _, _, _, _) -> out.push(*input)
+        Tag(input, _, _, _) -> out.push(*input)
+
+    out
+
+/** `r` with its relational children replaced by `kids`, in `rel_children`'s order. */
+with_children(r: Rel, kids: Buf[Rel]) -> Rel = r match
+    Scan(_, _) | Values(_, _, _) | ParamScan(_, _) | CteRef(_, _) -> r
+    Filter(_, p) -> Filter(kids[0], p)
+    Project(_, b, items) -> Project(kids[0], b, items)
+    Join(k, _, _, on, mark, b) -> Join(k, kids[0], kids[1], on, mark, b)
+    Apply(k, _, _, on, mark, b) -> Apply(k, kids[0], kids[1], on, mark, b)
+    Aggregate(_, b, keys, aggs) -> Aggregate(kids[0], b, keys, aggs)
+    Window(_, b, items) -> Window(kids[0], b, items)
+    Sort(_, keys) -> Sort(kids[0], keys)
+    Limit(_, count, offset, ties, arbitrary) -> Limit(kids[0], count, offset, ties, arbitrary)
+    Distinct(_) -> Distinct(kids[0])
+    SetOp(op, all, b, _) ->
+        val inputs = buf[Rel]()
+        inputs.extend(kids.view())
+        SetOp(op, all, b, inputs)
+    With(recursive, ctes, _) ->
+        val out = buf[CteDef]()
+
+        for i in 0..<ctes.len()
+            out.push(CteDef(ctes[i].name, ctes[i].columns, kids[i]))
+
+        With(recursive, out, kids[ctes.len()])
+    Nest(_, b, keys, name, items, order) -> Nest(kids[0], b, keys, name, items, order)
+    Unnest(_, b, value, outer, ordinality) -> Unnest(kids[0], b, value, outer, ordinality)
+    Tag(_, b, ty, tag) -> Tag(kids[0], b, ty, tag)
+
+/** The conjuncts of `e`: the operands of its `and`s at any nesting, left to right; `e` itself when
+ * it is not an `and`.
+ */
+memo_conjuncts(e: Expr) -> Buf[Expr]
+    val out = buf[Expr]()
+    memo_split(e, out)
+    out
+
+private memo_split(e: Expr, out: Buf[Expr])
+    e match
+        Call(f, args) ->
+            if f == "and" && args.len() == 2
+                memo_split(args[0], out)
+                memo_split(args[1], out)
+                return
+        _ -> ()
+
+    out.push(e)
+
+/** The columns of a relation of type `ty`. */
+private memo_columns(ty: Type) -> Buf[Field] = ty.base() match
+    Bag(e) -> element_columns((*e).base())
+    List(e) -> element_columns((*e).base())
+    _ -> buf[Field]()
+
+/** The index key of column `name` of `binder`, one key per pair whatever either string holds. */
+private memo_col_key(binder: string, name: string) -> string = s"${binder.len}:${binder}.${name}"
+
+private memo_width(bs: Buf[MemoBinder]) -> usize
+    var n: usize = 0
+
+    for b in bs
+        n += b.cols.len()
+
+    n
+
+impl Memo
+    /** Adds relation `r`, typed by `typing` with `r`'s type first, bottom-up: each node becomes an
+     * expression, in a new group unless the same expression is already present. Returns `r`'s group.
+     */
+    insert(*self, r: Rel, typing: Typing) -> usize = self.build(r, typing.nodes, 0)
+
+    private build(*self, r: Rel, types: Buf[Type], at: usize) -> usize
+        val groups = buf[usize]()
+        var pos = at + 1
+
+        for k in rel_children(r)
+            groups.push(self.build(k, types, pos))
+            pos += un_count(k)
+
+        val (_, g) = self.add(self.shell(r, groups), groups, None, types[at])
+        g
+
+    /** `r` with its children replaced by the holes of `groups`. */
+    shell(self, r: Rel, groups: Buf[usize]) -> Rel
+        val holes = buf[Rel]()
+
+        for g in groups
+            holes.push(memo_hole(g))
+
+        with_children(r, holes)
+
+    /** Adds the expression `shell` over child groups `children` (one per hole, in order): to group
+     * `target` when given, else to a new group of relation type `ty`. An expression already present is
+     * not added again; its id and group are returned instead. Returns the expression's id and group.
+     */
+    add(*self, shell: Rel, children: Buf[usize], target: Option[usize], ty: Type) -> (usize, usize)
+        val key = rel_text(shell)
+
+        self.expr_index.get(key) match
+            Some(e) -> return (e, self.exprs[e].group)
+            None -> ()
+
+        val e = self.exprs.len()
+
+        val g = target match
+            Some(t) ->
+                self.groups[t].exprs.push(e)
+                t
+            None ->
+                val binders = self.derive(shell, children, ty)
+                self.groups.push(MemoGroup(items_of([e]), ty, binders))
+                self.groups.len() - 1
+
+        val conjuncts = buf[usize]()
+
+        val predicate = shell match
+            Filter(_, p) -> Some(p)
+            Join(_, _, _, on, _, _) -> on
+            Apply(_, _, _, on, _, _) -> on
+            _ -> None
+
+        predicate match
+            Some(p) ->
+                for c in memo_conjuncts(p)
+                    conjuncts.push(self.intern(c))
+            None -> ()
+
+        self.exprs.push(MemoExpr(shell, children, g, conjuncts))
+        self.expr_index.put(key, e)
+        (e, g)
+
+    /** The id of scalar `e`: the same id for every structurally equal expression. */
+    intern(*self, e: Expr) -> usize
+        val key = expr_text(e)
+
+        self.scalar_index.get(key) match
+            Some(i) -> return i
+            None -> ()
+
+        val i = self.scalars.len()
+        self.scalars.push(e)
+        self.scalar_index.put(key, i)
+        i
+
+    /** The id of column `name` of `binder`, interned with type `ty` and the column it renames when
+     * new.
+     */
+    column(*self, binder: string, name: string, ty: Type, origin: Option[usize]) -> usize
+        val key = memo_col_key(binder, name)
+
+        self.col_index.get(key) match
+            Some(i) -> return i
+            None -> ()
+
+        val i = self.cols.len()
+        self.cols.push(MemoCol(binder, name, ty, origin.unwrap_or(i)))
+        self.col_index.put(key, i)
+        i
+
+    /** The id of column `name` of `binder`, if some group exposes it. */
+    resolve(self, binder: string, name: string) -> Option[usize] = self.col_index.get(memo_col_key(binder, name))
+
+    /** The column ids of group `g` in output order. */
+    group_cols(self, g: usize) -> Buf[usize]
+        val out = buf[usize]()
+
+        for b in self.groups[g].binders
+            out.extend(b.cols.view())
+
+        out
+
+    /** The distinct column ids `e` references, in first-reference order. `Row(b)` references every
+     * column of `b`; a subquery's inside is not looked into, and a reference no group exposes (a
+     * `Match` arm's binder) is skipped.
+     */
+    expr_cols(self, e: Expr) -> Buf[usize]
+        val out = buf[usize]()
+        self.gather(e, out)
+        out
+
+    private note(self, id: usize, out: Buf[usize])
+        for x in out
+            if x == id then return
+
+        out.push(id)
+
+    private gather(self, e: Expr, out: Buf[usize])
+        e match
+            Col(b, n) -> self.resolve(b, n) match
+                Some(id) -> self.note(id, out)
+                None -> ()
+            Row(b) ->
+                for i in 0..<self.cols.len()
+                    if self.cols[i].binder == b then self.note(i, out)
+            Call(_, args) ->
+                for a in args
+                    self.gather(a, out)
+            Cast(x, _, _) -> self.gather(*x, out)
+            If(arms, otherwise) ->
+                for a in arms
+                    self.gather(a.cond, out)
+                    self.gather(a.value, out)
+
+                otherwise match
+                    Some(x) -> self.gather(*x, out)
+                    None -> ()
+            Match(x, arms, otherwise) ->
+                self.gather(*x, out)
+
+                for a in arms
+                    self.gather(a.expr, out)
+
+                otherwise match
+                    Some(y) -> self.gather(*y, out)
+                    None -> ()
+            Expr.Record(fs) ->
+                for f in fs
+                    self.gather(f.expr, out)
+            Expr.Field(x, _) -> self.gather(*x, out)
+            Variant(_, _, x) -> self.gather(*x, out)
+            In(xs, _) ->
+                for x in xs
+                    self.gather(x, out)
+            _ -> ()
+
+    /** The origin of the column a renaming item `expr` reads, when `expr` is a bare column reference
+     * some group exposes.
+     */
+    private origin_of(self, expr: Expr) -> Option[usize] = expr match
+        Col(b, n) -> self.resolve(b, n).map(i -> self.cols[i].origin)
+        _ -> None
+
+    /** A binder introduced by a node, with columns `fields`; `items` are the node's named items, so a
+     * column that only renames another keeps that column's origin.
+     */
+    private own(*self, binder: string, fields: Buf[Field], items: Buf[Item]) -> MemoBinder
+        val cols = buf[usize]()
+
+        for f in fields
+            var origin: Option[usize] = None
+
+            for it in items
+                if it.name == f.name then origin = self.origin_of(it.expr)
+
+            cols.push(self.column(binder, f.name, f.ty, origin))
+
+        MemoBinder(binder, cols)
+
+    /** The binders a new group of expression `shell` over `children`, of type `ty`, exposes (§8.2
+     * rule 3, §6.5).
+     */
+    private derive(*self, shell: Rel, children: Buf[usize], ty: Type) -> Buf[MemoBinder]
+        val fields = memo_columns(ty)
+        val none = buf[Item]()
+        val out = buf[MemoBinder]()
+
+        shell match
+            Scan(_, b) -> out.push(self.own(b, fields, none))
+            Values(b, _, _) -> out.push(self.own(b, fields, none))
+            ParamScan(b, _) -> out.push(self.own(b, fields, none))
+            CteRef(_, b) -> out.push(self.own(b, fields, none))
+            SetOp(_, _, b, _) -> out.push(self.own(b, fields, none))
+            Tag(_, b, _, _) -> out.push(self.own(b, fields, none))
+            Project(_, b, items) -> out.push(self.own(b, fields, items))
+            Aggregate(_, b, keys, _) -> out.push(self.own(b, fields, keys))
+            Nest(_, b, keys, _, _, _) -> out.push(self.own(b, fields, keys))
+            Filter(_, _) | Sort(_, _) | Limit(_, _, _, _, _) | Distinct(_) -> out.extend(self.groups[children[0]].binders.view())
+            With(_, _, _) -> out.extend(self.groups[children[children.len() - 1]].binders.view())
+            Window(_, b, _) -> self.widened(out, children[0], b, fields)
+            Unnest(_, b, _, _, _) -> self.widened(out, children[0], b, fields)
+            Join(kind, _, _, _, mark, b) ->
+                out.extend(self.groups[children[0]].binders.view())
+
+                kind match
+                    Semi | Anti -> ()
+                    MarkJoin -> self.marked(out, b, mark, fields)
+                    _ -> out.extend(self.groups[children[1]].binders.view())
+            Apply(kind, _, _, _, mark, b) ->
+                out.extend(self.groups[children[0]].binders.view())
+
+                kind match
+                    SemiApply | AntiApply -> ()
+                    MarkApply -> self.marked(out, b, mark, fields)
+                    _ -> out.extend(self.groups[children[1]].binders.view())
+
+        out
+
+    /** The input's binders, then binder `b` holding the columns of `fields` past the input's. */
+    private widened(*self, out: Buf[MemoBinder], input: usize, b: string, fields: Buf[Field])
+        val ins = self.groups[input].binders
+        out.extend(ins.view())
+        val rest = buf[Field]()
+
+        for i in memo_width(ins)..<fields.len()
+            rest.push(fields[i])
+
+        out.push(self.own(b, rest, buf[Item]()))
+
+    /** A mark join's own binder `b` holding its one column `mark`, the last of `fields`. */
+    private marked(*self, out: Buf[MemoBinder], b: Option[string], mark: Option[string], fields: Buf[Field])
+        val f = fields[fields.len() - 1]
+        out.push(MemoBinder(b.unwrap_or(""), items_of([self.column(b.unwrap_or(""), mark.unwrap_or(f.name), f.ty, None)])))
+
+    /** Every group's first expression, indexed by group: the choice `extract` makes. */
+    first_choice(self) -> Buf[usize]
+        val out = buf[usize]()
+
+        for g in self.groups
+            out.push(g.exprs[0])
+
+        out
+
+    /** Group `g` as a tree, taking each group's first expression. */
+    extract(self, g: usize) -> Rel = self.extract_with(g, self.first_choice())
+
+    /** Group `g` as a tree, taking expression `chosen[h]` for each group `h` it reaches. */
+    extract_with(self, g: usize, chosen: Buf[usize]) -> Rel = self.extract_expr(chosen[g], chosen)
+
+    /** Expression `e` as a tree, its child groups extracted by `chosen`. */
+    extract_expr(self, e: usize, chosen: Buf[usize]) -> Rel
+        val x = self.exprs[e]
+        val kids = buf[Rel]()
+
+        for c in x.children
+            kids.push(self.extract_expr(chosen[c], chosen))
+
+        with_children(x.shell, kids)
+end Memo
