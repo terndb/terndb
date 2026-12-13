@@ -2,7 +2,7 @@ module sh.sysl.terndb
 
 import sysl.buf.{Buf, buf}
 import sysl.fmt.{RealDigits, RealKind, real_digits}
-import sysl.text.{parse_f32, parse_real, str_builder}
+import sysl.text.{from_utf8, parse_f32, parse_real, str_builder}
 
 // The canonical text forms of the scalars (`query-tree.md` §3.5): what `Cast` to `text` prints and
 // what `Cast` from `text` parses. Printing writes exactly one form per value; parsing takes that form
@@ -40,6 +40,10 @@ to_text(t: Type, v: Value) -> Result[string, CodecError]
     if !has_text_form(u) then return fail("Q3012", "records, unions and relations have no text form")
     if v.is_null() then return fail("R0006", "null has no text form")
 
+    (u, v) match
+        (ArrayOf(e, _), Relation(xs)) -> return array_text(*e, xs)
+        _ -> ()
+
     Ok((u, v) match
         (TimeTz(_), Int(n)) -> time_text(timetz_micros(n)) + offset_text(timetz_offset(n))
         (Bool, Bool(b)) -> if b then "true" else "false"
@@ -68,6 +72,10 @@ from_text(t: Type, text: string) -> Result[Value, CodecError]
     val b = text.bytes
 
     if !has_text_form(u) then return fail("Q3012", "records, unions and relations have no text form")
+
+    u match
+        ArrayOf(e, m) -> return array_from_text(*e, m, text)
+        _ -> ()
 
     // A type of smaller precision reads its family's form, then rounds (§3.5): a rounding that leaves
     // the type's range is `R0006` here, as any other text outside it is.
@@ -119,7 +127,214 @@ json_literal(text: string) -> Result[Value, CodecError] = canonical_json(text) m
 
 private has_text_form(u: Type) -> bool = u match
     Record(_) | Union(_) | Bag(_) | List(_) -> false
+    ArrayOf(e, _) -> has_element_text((*e).base())
     _ -> true
+
+/** Whether an array element of type `u` has a text form: a scalar with one, an enum (its tag) or an
+ * array of them (§2.13 rule 4).
+ */
+private has_element_text(u: Type) -> bool = if is_enum(u) then true else has_text_form(u)
+
+// -- arrays, §2.13 rule 4 -----------------------------------------------------------------------
+
+/** PostgreSQL's array text form: `{`, the elements' forms separated by `,`, `}`; a null element is
+ * `NULL`, and a nested array is a nested `{…}`.
+ */
+private array_text(e: Type, xs: Buf[Value]) -> Result[string, CodecError]
+    var b = str_builder()
+    b.push("{")
+
+    for i in 0..<xs.len()
+        if i > 0 then b.push(",")
+
+        b.push(element_text(e, xs[i])?)
+
+    b.push("}")
+    Ok(b.finish())
+
+private element_text(e: Type, x: Value) -> Result[string, CodecError]
+    if x.is_null() then return Ok("NULL")
+
+    val u = e.base()
+
+    val s = u match
+        ArrayOf(_, _) -> return to_text(u, x)
+        Union(vs) -> x match
+            Variant(tag, _) -> vs[tag].name
+            _ -> panic("element_text: an enum value was expected")
+        _ -> to_text(u, x)?
+
+    Ok(if needs_quotes(s) then quoted(s) else s)
+
+/** The white space an array's text form quotes and its parser skips: PostgreSQL's six. */
+private is_array_space(c: u8) -> bool = c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0B || c == 0x0C || c == 0x0D
+
+/** Whether `s` is `NULL` in any case. */
+private is_null_word(s: string) -> bool
+    val b = s.bytes
+
+    if b.len != 4 then return false
+
+    val w = "null".bytes
+
+    for i in 0..<4
+        if b[i] | 0x20 != w[i] then return false
+
+    true
+
+/** Whether an element's form must be quoted: it is empty, reads as `NULL`, or holds a brace, a comma,
+ * a quote, a backslash or white space.
+ */
+private needs_quotes(s: string) -> bool
+    if s.len == 0 || is_null_word(s) then return true
+
+    for c in s.bytes
+        if c == u8('{') || c == u8('}') || c == u8(',') || c == u8('"') || c == u8('\\') || is_array_space(c) then return true
+
+    false
+
+private quoted(s: string) -> string
+    val out = buf[u8]()
+    out.push(u8('"'))
+
+    for c in s.bytes
+        if c == u8('"') || c == u8('\\') then out.push(u8('\\'))
+        out.push(c)
+
+    out.push(u8('"'))
+    from_utf8(out.view()).unwrap()
+
+/** A position in the text an array is read from. */
+private struct ArrayText
+    b: []const u8
+    at: usize
+
+    done(self) -> bool = self.at >= self.b.len
+
+    peek(self) -> u8 = self.b[self.at]
+
+    skip_space(*self)
+        while self.at < self.b.len && is_array_space(self.b[self.at])
+            self.at += 1
+
+private not_array[T](why: string) -> Result[T, CodecError] = fail("R0006", s"the text is not an array: $why")
+
+/** The array of `e`, bound `m`, that `text` spells: the printed form, with white space around
+ * elements and braces and any element quoted. More elements than `m` is `R0012`.
+ */
+private array_from_text(e: Type, m: u32, text: string) -> Result[Value, CodecError]
+    var c = ArrayText(text.bytes, 0)
+    c.skip_space()
+
+    val v = read_array(&c, e, m)?
+
+    c.skip_space()
+
+    if !c.done() then return not_array("text follows the closing brace")
+
+    Ok(v)
+
+private read_array(c: *ArrayText, e: Type, m: u32) -> Result[Value, CodecError]
+    if c.done() || c.peek() != u8('{') then return not_array("an array begins with {")
+
+    c.at += 1
+    c.skip_space()
+
+    val out = buf[Value]()
+
+    if !c.done() && c.peek() == u8('}')
+        c.at += 1
+        return Ok(Relation(out))
+
+    var more = true
+
+    while more
+        out.push(read_element(c, e)?)
+        c.skip_space()
+
+        if c.done() then return not_array("an array ends with }")
+
+        val ch = c.peek()
+        c.at += 1
+
+        if ch == u8('}')
+            more = false
+        elif ch == u8(',')
+            c.skip_space()
+        else
+            return not_array("array elements are separated by ,")
+
+    check_array_bound(out.len(), m)?
+    Ok(Relation(out))
+end read_array
+
+private read_element(c: *ArrayText, e: Type) -> Result[Value, CodecError]
+    if c.done() then return not_array("an element is missing")
+
+    val u = e.base()
+    val quoted = c.peek() == u8('"')
+
+    u match
+        ArrayOf(inner, n) -> if !quoted && c.peek() == u8('{') then return read_array(c, *inner, n)
+        _ -> ()
+
+    val token = if quoted then read_quoted(c)? else read_bare(c)?
+
+    if !quoted && is_null_word(token)
+        if !e.is_nullable() then return not_array("a null element in an array whose element is not nullable")
+
+        return Ok(Null)
+
+    u match
+        ArrayOf(_, _) -> not_array("a nested array begins with {")
+        Union(vs) ->
+            for i in 0..<vs.len()
+                if vs[i].name == token then return Ok(Variant(i, rec([])))
+
+            not_array(s"'$token' is not a label of the enum")
+        _ -> from_text(u, token)
+end read_element
+
+// An unquoted element: the text up to a comma, a closing brace or white space, which may not hold a
+// brace, a quote or a backslash.
+private read_bare(c: *ArrayText) -> Result[string, CodecError]
+    val start = c.at
+
+    while !c.done()
+        val ch = c.peek()
+
+        if ch == u8(',') || ch == u8('}') || is_array_space(ch) then break
+        if ch == u8('{') || ch == u8('"') || ch == u8('\\') then return not_array("an unquoted element holds a brace, a quote or a backslash")
+
+        c.at += 1
+
+    if c.at == start then return not_array("an element is empty; an empty string is quoted")
+
+    Ok(from_utf8(c.b[start..<c.at]).unwrap())
+
+// A quoted element: `\` makes the next character literal.
+private read_quoted(c: *ArrayText) -> Result[string, CodecError]
+    c.at += 1
+
+    val out = buf[u8]()
+
+    while true
+        if c.done() then return not_array("a quoted element is not closed")
+
+        val ch = c.peek()
+        c.at += 1
+
+        if ch == u8('"') then break
+
+        if ch == u8('\\')
+            if c.done() then return not_array("a quoted element ends in a backslash")
+
+            out.push(c.peek())
+            c.at += 1
+        else
+            out.push(ch)
+
+    Ok(from_utf8(out.view()).unwrap())
 
 private signed_width(t: Type) -> int = t match
     Int8 -> 8

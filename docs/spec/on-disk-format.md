@@ -646,7 +646,8 @@ Keys MUST compare correctly with `memcmp`, so that prefix compression, `head` an
    does) for the root order and the locale tailorings. Changing any of the three is a format change: every
    collated index is rebuilt.
    Relation values (`bag`, `list`, so multisets), `json`, `xml`, structured types, and unions other than enums
-   MUST NOT be key components; a record is one only when every field could be. A bad component is refused
+   MUST NOT be key components; a record is one only when every field could be, and an array only when its
+   element could be. A bad component is refused
    when the index is defined (`Q6005`).
 5. A key component that is an expression (`ddl.md` §2.5) is encoded by its result type, as a column of that type
    would be.
