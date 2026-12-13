@@ -30,7 +30,7 @@ pg_ctl -D <data dir> -l <log> start
 ```
 
 `postgres.conf` puts the socket in `/Users/ed/.claude/tmp/tdbb`: a Unix socket's path must fit in 104 octets
-on macOS. Then, each through marshal (timing jobs with `--exclusive --quiet-load auto`):
+on macOS. Then, each through marshal (`--kind bench`; timing jobs also with `--exclusive`):
 
 ```
 zsh bench/build.zsh <repo> <bin dir>

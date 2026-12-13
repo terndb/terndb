@@ -17,6 +17,8 @@ sockdir=/Users/ed/.claude/tmp/tdbb
 conninfo="host=$sockdir dbname=bench"
 export TERNDB_PASSWORD=bench
 
+mkdir -p ${out:h}
+
 $pgbin/dropdb -h $sockdir --if-exists bench
 $pgbin/createdb -h $sockdir bench
 
