@@ -102,6 +102,11 @@ private sql_plain_ident(name: string) -> bool
 sql_type_name(t: Type) -> Option[string]
     t match
         Nullable(_) | Record(_) | Union(_) | Bag(_) | List(_) | Named(_, _) -> None
+        // SQL spells only arrays of nullable elements: `T[]` unbounded, `T ARRAY[m]` bounded.
+        ArrayOf(e, m) ->
+            if !(*e).is_nullable() then return None
+            val inner = sql_type_name((*e).base())?
+            Some(if m == 0 then inner + "[]" else inner + s" ARRAY[$m]")
         _ -> Some(type_text(t))
 
 // -- precedence, `sql.md` §5.8, lowest first ---------------------------------------------------
@@ -160,6 +165,8 @@ private enum SpKind
     SpGroup(keys: Buf[Item], aggs: Buf[NamedAgg])
     /** A query read as a derived table, a CTE or a match arm: its columns' types are the front end's. */
     SpDerived
+    /** An `UNNEST` written `AS b`: its scalar element, the tree's column `value`, is SQL's `b.b`. */
+    SpUnnest
 
 private struct SpBinder
     name: string
@@ -250,7 +257,7 @@ private struct SqlPrinter
                 self.binders.push(SpBinder(b, SpDerived))
             Unnest(input, b, value, _, ordinality) ->
                 self.scope_rel(*input)
-                self.binders.push(SpBinder(b, SpDerived))
+                self.binders.push(SpBinder(b, SpUnnest))
                 self.scope_expr(value)
                 self.scope_name(ordinality)
             Tag(input, b, _, _) ->
@@ -330,12 +337,17 @@ private struct SqlPrinter
                     t -> sql_type_name(t)
                 if mode != Strict || name.is_none() then return sp_fallback(e)
                 // `'label'::t` reads back as the cast of the text to catalog type `t` (`sql.md` §5.9).
+                // So does `'{…}'::T[]`, the cast of a text to an array type (`sql.md` §5.9 rule 1).
                 val xo = (ty, *x) match
-                    (Named(_, _), Literal(Text, Value.Text(s))) -> SpOut(sql_string(s), SpPrimary, SpNoType, true)
+                    (Named(_, _), Literal(Text, Value.Text(s))) | (ArrayOf(_, _), Literal(Text, Value.Text(s))) -> SpOut(sql_string(s), SpPrimary, SpNoType, true)
                     _ -> self.ex(*x, SpUnsure)
                 SpOut(sp_wrap(xo, SpCast) + "::" + name.unwrap(), SpCast, SpType(ty.base()), false)
             If(arms, otherwise) -> self.case_of(arms, otherwise)
-            Scalar(r) -> SpOut("(" + self.query(*r) + ")", SpPrimary, SpNoType, false)
+            Scalar(r) ->
+                self.quantified(*r) match
+                    Some(o) -> return o
+                    None -> ()
+                SpOut("(" + self.query(*r) + ")", SpPrimary, SpNoType, false)
             Exists(r) -> SpOut("EXISTS (" + self.query(*r) + ")", SpPrimary, SpNoType, false)
             In(xs, r) -> self.in_query(e, xs, *r, false)
             _ -> sp_fallback(e)
@@ -361,6 +373,9 @@ private struct SqlPrinter
                             Some(t) -> return SpOut(t, SpPrimary, SpNoType, false)
                             None -> ()
                 SpOut(qualified, SpPrimary, SpMaybe, false)
+            Some(SpUnnest) ->
+                val c = if name == "value" then b else name
+                SpOut(sql_ident(b) + "." + sql_ident(c), SpPrimary, SpMaybe, false)
             _ -> SpOut(qualified, SpPrimary, SpMaybe, false)
 
     /** A call: an operator where SQL has one for it (§5.8), else `f(args)` where `f` reads back as
@@ -393,6 +408,24 @@ private struct SqlPrinter
                 return SpOut(sp_wrap(x, SpIs) + (if f == "is_null" then " IS NULL" else " IS NOT NULL"), SpIs, SpNoType, false)
 
         if f == "like" && n == 3 then return self.like(args, false)
+
+        // The array forms (§2.5 rule 5, §5.8 rule 9): `ARRAY[…]`, `ARRAY(query)`, `a[i]`, `a[i:j]`.
+        if f == "array_of"
+            val outs = self.siblings(args, true, false)
+            var text = "ARRAY["
+            for i in 0..<outs.len()
+                if i > 0 then text = text + ", "
+                text = text + outs[i].text
+            return SpOut(text + "]", SpPrimary, SpNoType, false)
+        if f == "array_from" && n == 1
+            args[0] match
+                Relation(r) -> return SpOut("ARRAY(" + self.query(*r) + ")", SpPrimary, SpNoType, false)
+                _ -> ()
+        if (f == "element" && n == 2) || (f == "slice" && n == 3)
+            val a = sp_wrap(self.ex(args[0], SpUnsure), SpPrimary)
+            var text = a + "[" + self.ex(args[1], SpOwn).text
+            if n == 3 then text = text + ":" + self.ex(args[2], SpOwn).text
+            return SpOut(text + "]", SpPrimary, SpNoType, false)
         if f == "statement_timestamp" && n == 0 then return SpOut("now()", SpPrimary, SpNoType, false)
         sp_datetime_keyword(f, args) match
             Some(text) -> return SpOut(text, SpPrimary, SpNoType, false)
@@ -406,6 +439,46 @@ private struct SqlPrinter
             text = text + outs[i].text
         SpOut(text + ")", SpPrimary, SpNoType, false)
     end call
+
+    /** `x op ANY (…)` or `x op ALL (…)` where `r` is the relation of the `Scalar` the front end makes of
+     * one (`sql.md` §5.8 rule 8), over an array or a query; `None` for any other relation.
+     */
+    quantified(*self, r: Rel) -> Option[SpOut]
+        // The array form: the array held as column `array` of one row, a null array giving null.
+        r match
+            Project(held, _, items) ->
+                if items.len() != 1 || (items[0].name != "any" && items[0].name != "all") then return None
+                *held match
+                    Project(one, s, hs) ->
+                        if hs.len() != 1 || hs[0].name != "array" || !sp_no_from(*one) then return None
+                        items[0].expr match
+                            If(arms, other) ->
+                                if arms.len() != 1 || arms[0].cond != call("is_null", [Col(s, "array")]) then return None
+                                val inner = other match
+                                    Some(o) -> *o match
+                                        Scalar(x) -> *x
+                                        _ -> return None
+                                    None -> return None
+                                val (op, x, rows, elem, all) = sp_quantified_parts(inner)?
+                                rows match
+                                    Unnest(v, u, value, padded, ord) ->
+                                        if padded || ord.is_some() || !sp_no_from(*v) || value != Col(s, "array") || elem != Row(u) then return None
+                                    _ -> return None
+                                return Some(self.quantified_text(op, x, all, self.ex(hs[0].expr, SpUnsure).text))
+                            _ -> ()
+                    _ -> ()
+            _ -> ()
+
+        val (op, x, rows, elem, all) = sp_quantified_parts(r)?
+        val b = sp_out_binder(rows)?
+        elem match
+            Col(eb, _) -> if eb != b then return None
+            _ -> return None
+        Some(self.quantified_text(op, x, all, self.query(rows)))
+
+    quantified_text(*self, op: string, x: Expr, all: bool, inside: string) -> SpOut
+        val xo = self.ex(x, SpOwn)
+        SpOut(sp_wrap(xo, SpPred) + " " + op + (if all then " ALL (" else " ANY (") + inside + ")", SpCmp, SpNoType, false)
 
     /** `NOT x`, or `x NOT IN (q)` and `x NOT LIKE p` for the forms SQL negates in place. */
     not_of(*self, x: Expr) -> SpOut
@@ -750,6 +823,7 @@ private struct SqlPrinter
                         for k in keys
                             if k.name == c then return self.column_name(k.expr)
                         None
+                    Some(SpUnnest) -> Some(if c == "value" then b else c)
                     Some(_) -> Some(c)
                     None -> None
             _ -> None
@@ -783,6 +857,20 @@ private struct SqlPrinter
                     if i > 0 then names = names + ", "
                     names = names + sql_ident(columns[i].name)
                 "(" + self.values_rows(columns, rows) + ") AS " + sql_ident(b) + " (" + names + ")"
+            Unnest(input, b, value, padded, ordinality) ->
+                // `UNNEST(a) [WITH ORDINALITY] AS b`, laid over the items before it as a cross join,
+                // or a left join `ON TRUE` when padded (§5.1 rule 4).
+                var text = "UNNEST(" + self.ex(value, SpUnsure).text + ")"
+                ordinality match
+                    Some(n) ->
+                        text = text + " WITH ORDINALITY AS " + sql_ident(b)
+                        if n != "ordinality" then text = text + " (" + sql_ident(b) + ", " + sql_ident(n) + ")"
+                    None -> text = text + " AS " + sql_ident(b)
+                if sp_no_from(*input)
+                    if padded then return rel_text(r)
+                    return text
+                val lt = self.from_item(*input)
+                if padded then lt + " LEFT JOIN " + text + " ON TRUE" else lt + " CROSS JOIN " + text
             Project(_, _, _) | SetOp(_, _, _, _) | With(_, _, _) | Distinct(_) | Filter(_, _) | Sort(_, _) | Limit(_, _, _, _, _) ->
                 sp_out_binder(r) match
                     Some(b) -> "(" + self.query(r) + ") AS " + sql_ident(b)
@@ -874,6 +962,30 @@ end SqlPrinter
 
 // -- the pieces ----------------------------------------------------------------------------------
 
+/** The parts of the relation the front end makes of `x op ANY|ALL (rows)` (`sql.md` §5.8 rule 8): the
+ * comparison's SQL operator, `x`, `rows`, the element each row is read as, and whether it is `ALL`.
+ */
+private sp_quantified_parts(r: Rel) -> Option[(string, Expr, Rel, Expr, bool)]
+    val (agg, items) = r match
+        Project(a, _, its) -> (*a, its)
+        _ -> return None
+    if items.len() != 1 || (items[0].name != "any" && items[0].name != "all") then return None
+    val all = items[0].name == "all"
+    val (compared, keys, aggs) = agg match
+        Aggregate(c, _, ks, gs) -> (*c, ks, gs)
+        _ -> return None
+    if keys.len() != 0 || aggs.len() != 2 || aggs[0].call.function != (if all then "bool_and" else "bool_or") then return None
+    compared match
+        Project(rows, _, cs) ->
+            if cs.len() != 1 || cs[0].name != "c" then return None
+            cs[0].expr match
+                Call(f, args) ->
+                    val op = sp_binary_op(f)
+                    if args.len() != 2 || sp_binary_prec(f) != SpCmp || op.len == 0 then return None
+                    Some((op, args[0], *rows, args[1], all))
+                _ -> None
+        _ -> None
+
 /** `o`'s text, in parentheses where its precedence is below `min`. */
 private sp_wrap(o: SpOut, min: int) -> string = if o.prec < min then "(" + o.text + ")" else o.text
 
@@ -913,6 +1025,9 @@ private sp_binary_op(f: string) -> string = f match
     "div" -> "/"
     "mod" -> "%"
     "concat" -> "||"
+    "contains_all" -> "@>"
+    "contained_by" -> "<@"
+    "overlaps" -> "&&"
     else ""
 
 private sp_binary_prec(f: string) -> int = f match

@@ -462,14 +462,18 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
 ### 2.13 Arrays
 
 1. **Values.** `array<T>` is an ordered sequence of zero or more elements of type `T`, indexed from 1;
-   `array<T, m>` has at most `m`, `1 ≤ m ≤ 2³¹ − 1`. `T` is any type, including an array, a record or a relation
+   `array<T, m>` has at most `m`, `1 ≤ m ≤ 2³¹ − 1`, and `array<T>` at most 2³¹ − 1 (`R0012` past it, from any
+   operation that would build a longer one). `T` is any type, including an array, a record or a relation
    type, and is usually nullable: SQL's `T ARRAY` is `array<T?>`. An array is a value, not a relation: it is
    compared with `eq`, has a text form and may be a key, and it is a relation only after `Unnest` (§6.14) or a
    `Cast` to `list<T>`.
 2. **Construction.** `array_of(x₁, …, xₙ) → array<T>` (`T` the common type of its arguments, `n ≥ 0`; never
    null, a null argument being a null element; an empty call is typed only as the operand of a `Cast` to an
-   array type, whose target it takes, and is `Q3002` anywhere else), and in SQL `ARRAY[…]`, `ARRAY(query)` (a `Cast` of the query's `list` or `bag`; a bag gives an
-   unspecified order) and the text form.
+   array type, whose target it takes, and is `Q3002` anywhere else); `array_from(r) → array<T>` of a relation
+   `r` whose element is a record of one field of type `T` (that field of each element) or a scalar `T` (§2.5
+   rule 2), in the order of a list and an unspecified order of a bag, nullable only when `r` is (a record of
+   another width is `Q5009`); and in SQL `ARRAY[…]`, `ARRAY(query)` (`array_from(Relation(query))`) and the text
+   form (`Cast` from `text`: the tree has no array literal, §7.3).
 3. **Assignment and casts.** Storing an array of more than `m` elements is `R0012` (SQLSTATE 2202F, *array data,
    right truncation*), and so is a `Cast` to `array<T, m>`. Casts are elementwise (`array<T> → array<U>` when
    `T` casts to `U`), `array<T> ↔ list<T>` (order kept), and to and from `text`.
@@ -489,7 +493,26 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    `array_prepend`, `trim_array(a, n)`, `array_position`, `array_positions`, `array_remove`, `array_replace`,
    `array_to_string`, `string_to_array`, `array_length(a, 1)`, `array_lower`, `array_upper`, `array_ndims`,
    `contains_all` (`@>`), `contained_by` (`<@`), `overlaps` (`&&`), and the aggregate `array_agg`. SQL's
-   `x = ANY (a)` and `x op ALL (a)` read an array as the relation `Unnest` gives (`sql.md` §5.8).
+   `x op ANY (a)` and `x op ALL (a)` read an array as the relation `Unnest` gives, a null array giving null
+   (`sql.md` §5.8 rule 8).
+   **The rest, as PostgreSQL 17 has them for one dimension**: `max_cardinality(a) → int64?`, `m`, null when
+   unbounded. `array_append(a, x)` and `array_prepend(x, a)` `→ array<V, m + 1>` (`V` the common type of `T` and
+   `x`; no bound when `a` has none) are strict in `a` only, `x` null adding a null element (PostgreSQL also
+   takes a null `a` as empty). `trim_array(a, n)` drops the last `n`; `n` outside `0 … cardinality(a)` is `R0011`.
+   `array_position(a, x [, from]) → int64?` is the first index at or after `from` (default 1) whose element is not
+   distinct from `x` (both null, or `eq`, or `same`), null when none; `array_positions(a, x) → array<int64>`
+   every such index; `array_remove(a, x)` drops every such element and `array_replace(a, x, y)` replaces each by
+   `y` (`→ array<V, m>`); all four are strict in `a` only. `array_to_string(a, sep [, null_text]) → text` joins the
+   elements' text forms (§3.5; a nested array's elements in turn, as PostgreSQL's dimensions), a null element
+   written as `null_text` or left out without it; strict in `a` and `sep`. `string_to_array(s, sep [, null_text])
+   → array<text?>` splits `s` at each `sep`, into characters when `sep` is null and whole when it is empty, `''`
+   giving `{}`, a field equal to `null_text` null; strict in `s`. `array_length(a, 1)`, `array_lower(a, 1)`,
+   `array_upper(a, 1)` and `array_ndims(a)` `→ int64?` are `cardinality`, 1, `cardinality` and 1 for a non-empty
+   array, null for an empty one and for any other dimension. `contains_all(a, b)` is true when every element of
+   `b` is `eq`-true to one of `a` (so a null element is in nothing), `contained_by(a, b)` is `contains_all(b, a)`,
+   `overlaps(a, b)` is true when some element of each is `eq`-true; each `→ bool`, strict. `array_agg(x)` (§6.7)
+   is the values of `x`, nulls kept, in its reading order (its `order`, which it honours), `→ array<X>?`, null
+   over no rows.
    **Typing**, for `a: array<T, m>` and integer indexes: `element(a, i) → T`, made nullable when `a` or `i`
    is; `try_element(a, i) → T?`; `slice(a, i, j) → array<T, m>`; `cardinality(a) → int64`; `concat(a, b)`
    with `b: array<U, n>` `→ array<V, m + n>`, `V` the common type of `T` and `U`, with no bound when either
@@ -1199,7 +1222,7 @@ conceptually. Output columns follow §6.5 with `cross` as `inner` and `outer` as
    under binder `as`. With no keys, it emits **exactly one row**, also for empty input.
 2. `AggCall = { function, args: [Expr], distinct: bool, filter: Expr?, order: [SortKey] }`. `filter`
    restricts the rows the call sees. `order` is honoured by order-sensitive aggregates (`collect`,
-   `string_agg`) and refused on the others (`Q3002`).
+   `string_agg`, `array_agg`) and refused on the others (`Q3002`).
 3. Aggregate calls MUST appear only in `Aggregate.aggs` and `Window.items` (`Q3013`). `HAVING` is a
    `Filter` above the `Aggregate`.
 4. Core aggregates: `count()` (rows) and `count(x)` (non-null `x`) → `int64`; `sum` → `int128` for
@@ -1207,7 +1230,7 @@ conceptually. Output columns follow §6.5 with `cross` as `inner` and `outer` as
    for integer inputs, `decimal(38, max(s, 6))` for `decimal(p, s)`, `float64` for floats, and any
    other argument is `Q3002`; `min`, `max` (any type
    with `cmp`); `bool_and`, `bool_or`; `collect(x)` where `x` is a record, union or scalar (§2.5) → `bag<X>`, or
-   `list<X>` when `order` is non-empty. Over an empty set every core aggregate except `count` and
+   `list<X>` when `order` is non-empty; `array_agg(x)` → `array<X>?` (§2.13 rule 6). Over an empty set every core aggregate except `count` and
    `collect` (empty relation) yields null, so its result type is nullable.
 5. A group's key is the value of its first row in input order (it matters where `same` values differ:
    `−0.0` and `+0.0`, two NaN payloads). `filter` is evaluated on every row; the call sees a row on
@@ -1216,7 +1239,8 @@ conceptually. Output columns follow §6.5 with `cross` as `inner` and `outer` as
    row. A call reads its rows in its `order` (stably), or in input order without one.
 6. `distinct` drops every row whose arguments are all `same` (§3.1) as those of a row read before it,
    keeping the first; `count()` with `distinct` is therefore 1 over a non-empty set.
-7. Every core aggregate but `count()` and `collect` ignores a null argument; `collect` keeps nulls.
+7. Every core aggregate but `count()`, `collect` and `array_agg` ignores a null argument; `collect` and
+   `array_agg` keep nulls.
    `sum` of integers or decimals is exact and is `R0001` exactly when the sum lies outside the result
    type (`int128`, or an unscaled value beyond `10³⁸ − 1` in magnitude), whatever the order of the
    rows. `sum` of floats is the IEEE sum in `float64`, taken in reading order **starting from the first
@@ -1369,12 +1393,13 @@ Duplicates are judged by `same`, so two nulls in one column are duplicates. The 
    `collect(Record(items))` with that `order`. So with no `keys` the whole input is one group, also when
    it is empty: one row whose `name` is the empty relation (§6.7 rule 1). The keys of a group are those
    of its first row in input order, and within a bag the rows keep no particular order.
-2. `Unnest` evaluates `value`, a relation-typed expression that MAY reference the input's binders, per
+2. `Unnest` evaluates `value`, a relation-typed or array-typed expression (an array read as the list of its
+   elements, §2.13 rule 1) that MAY reference the input's binders, per
    input row, and emits one row per element: the input's columns followed by the element's columns
    (for a scalar relation, the one column `value`, §2.5) under binder `as`. With `outer = true`, an input row whose relation is empty or null emits one row
    with every element column null (so they are nullable); with `outer = false` it emits none, and a
    null relation is treated as an empty one. Without an ordinality, `Row(as)` of the padded row is null. `ordinality` adds an `int64` column, 1-based,
-   under `as`; it requires `value` to be a list (`Q3008`). With `outer = true` the ordinality column is
+   under `as`; it requires `value` to be a list or an array (`Q3008`). With `outer = true` the ordinality column is
    nullable too, null in the padded row; with an ordinality, `Row(as)` is the record of every column
    under `as`, the element's then the ordinality.
 

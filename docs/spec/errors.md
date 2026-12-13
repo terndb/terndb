@@ -90,7 +90,7 @@ during the handshake.
 | `Q5005` | `duplicate_assignment` | Column assigned or listed twice. |
 | `Q5006` | `correlated_join` | `Join` right input references the left input; use `Apply`. |
 | `Q5008` | `invalid_window_frame` | Invalid window frame. |
-| `Q5009` | `arity_violation` | Arity or required-field violation (empty items, missing `mark`, row width, `Scalar` width). |
+| `Q5009` | `arity_violation` | Arity or required-field violation (empty items, missing `mark`, row width, `Scalar` width, `array_from` width). |
 | `Q6001` | `ddl_parameters` | A DDL envelope declares parameters, or binds other than one empty tuple (`ddl.md` §3.1). |
 | `Q6002` | `object_exists` | The name is already used in its namespace, or by another role or namespace. |
 | `Q6003` | `unknown_object` | Unknown namespace, index, constraint, sequence, view, role or job. |
