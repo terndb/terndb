@@ -188,8 +188,10 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    ignores trailing spaces, and `'a'::char(1) < 'a' || U&'\0009'` is false (the pad space sorts above a tab).
    Only U+0020 pads: a tab or U+00A0 is part of the value. The hash of a `char(n)` value is that of its text
    without trailing U+0020, so values PAD SPACE makes equal hash alike whatever their lengths; a join of a
-   `char(n)` operand with a `varchar` or `text` one matches PAD SPACE too. Inside a record or union the
-   comparison is PAD SPACE where the common type's field is `char(n)`.
+   `char(n)` operand with a `varchar` or `text` one matches PAD SPACE too, and so does `In`. Inside a record,
+   a union's payload or a relation's element the same holds field by field: a field is compared PAD SPACE
+   where either operand's field in that place is `char(n)`, whatever the common type's field is (§4.2), in
+   `eq` … `ge`, `same`, `cmp`, the hash and join keys alike, so values PAD SPACE makes equal hash alike.
 5. **Encoding.** Parameters, literals and results carry the value's UTF-8 (`char(n)` padded to `n` code points).
    A row stores `char(n)` without its trailing U+0020, and a key holds it padded (DISK §4.4, §4.6).
 6. **Operators.** `concat` (`||`): `varchar(n)` with `varchar(m)` is `varchar(n + m)`, `char(n)` with `char(m)`
@@ -570,8 +572,9 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
 
 1. **Values.** `xml` holds a well-formed XML 1.0 document or content (ISO's `XML(CONTENT(ANY))`, PostgreSQL's
    `xml`), as the text it was given, UTF-8; an encoding declaration naming another encoding is `R0006`.
-2. **Comparison.** None: `eq`/`ne` on `xml` is `Q3018`, ordering `Q3007`, and so is grouping, `Distinct`, a
-   set operation's comparison or a key on it (`Q6005`), as in ISO and PostgreSQL. `same` is octet equality.
+2. **Comparison.** None: `eq`, `ne` and the orderings on `xml` are `Q3018` (§3.2 rule 5), and so are
+   grouping, `Distinct`, a window partition and a set operation's comparison on it (§2.20 rule 4
+   names them), and a key on it is `Q6005`, as in ISO and PostgreSQL. `same` is octet equality.
 3. **Casts.** `text`, `varchar`, `char → xml` parse as `xmlparse(content …)`: text that is not well-formed is
    `R0014` (SQLSTATE 2200N, *invalid XML content*), and a document form that is not a document `R0013` (2200M).
    `xml → text` serialises.
@@ -706,8 +709,17 @@ These are named in the catalog (`ddl.md` §2.8).
    supertype only (`Q3012`); `treat` goes down. Comparison: none (`Q3018`) unless an ordering is defined;
    `CREATE ORDERING FOR t EQUALS ONLY BY STATE`, on the hierarchy's maximal supertype, gives `eq` and `ne` as
    the same most specific type with `eq` attributes (§3.2 rule 3 on the union), and still no ordering
-   (`Q3018`), `min` and `max` included. `same` is always structural. A structured type is no key component
-   ([DISK] §4.6). Methods, `REF` types and typed tables are deferred (decision Q95).
+   (`Q3018`), `min` and `max` included. The refusal is by type, at any depth (§3.2 rule 5): a record,
+   union or element holding several structured types needs the comparison of each, and the equality
+   of `EQUALS ONLY BY STATE` compares attributes by `eq`, so each attribute of each type of the
+   hierarchy needs equality too. Grouping (`Aggregate` keys, §6.7 rule 1), an aggregate call's
+   `distinct` (rule 6), a `Window` partition (§6.8 rule 1), `Distinct` (§6.11) and every set operation
+   but `union all` (§6.12) judge values equal, so each needs the type's equality (`Q3018` without
+   it), though they compare by `same`; `Sort` and a window's `order` need nothing, ordering by the
+   stored octets (§3.3 rule 9). `same` is always structural. A structured type is no key component
+   ([DISK] §4.6, `Q6005`), decided by the type, not its structure: one of no attributes is a union
+   of empty payloads, an enum's shape, and is still no enum, so it is no key and has no enum text
+   cast, `enum_first` or `enum_last`. Methods, `REF` types and typed tables are deferred (decision Q95).
 5. *Required by:* ISO/IEC 9075-2:2023 `<domain definition>` (feature F251), `<user-defined type
    definition>` (features S011 distinct types, S023 and S024 structured types), `<user-defined ordering
    definition>`; PostgreSQL 17 §8.7 (enums), §8.18 (domains).
@@ -964,8 +976,8 @@ The least type is unique for the types of §2.7, which makes it, for example: `v
 `varchar(m)` → `varchar(max(n, m))`; any character string type and `text` → `text`; `decimal` and
 `numeric` → `numeric`; `time(p)` and `time(q)` → `time(max(p, q))`; `interval_dt` qualifiers → the
 one spanning both, with the larger precisions. Assignment (§4.1 rule 15) does not take part: the
-common type of `text` and `varchar(3)` is `text`. A comparison of which an operand is `char(n)` keeps
-PAD SPACE after coercion (§2.8 rule 4).
+common type of `text` and `varchar(3)` is `text`. A comparison of which an operand, or a field of one at
+any depth, is `char(n)` keeps PAD SPACE after coercion, for that value or field (§2.8 rule 4).
 
 ### 4.3 Function and operator resolution
 
@@ -1005,7 +1017,10 @@ Operators are functions with stable names (§7.12). A call `f(a₁…aₙ)` reso
 8. Intervals: `add`, `sub`, `neg`, `abs` within `interval_ym` or within `interval_dt` (the result
    qualifier spans both operands', the precisions are the larger); `mul` and `div` of an interval by an
    exact number or a float (§2.12 rule 5). `interval` keeps its existing calendar rules (§7.12).
-9. Datetimes: `add`/`sub` of `date` and an `int32` of days → `date`; `date` and `interval_ym` →
+9. Datetimes: `add`/`sub` of `date` and an `int32` of days → `date` (any integer type that coerces to
+   `int32` counts days; `add` takes the operands either way round, `sub` only with the date first; a
+   wider integer is `Q3002`; an infinite date is itself and a finite result reaching a reserved integer
+   is `R0001`, §2.11 rule 9); `date` and `interval_ym` →
    `date` (day clamped, §7.12 rule 4); `date` and `interval_dt` or `interval` → `timestamp`;
    `timestamp(p)` or `timestamptz(p)` and any interval → the same type, with precision `max(p,
    interval p)`; `time(p)` or `timetz(p)` and `interval_dt` → the same type, wrapping modulo 24 hours;
