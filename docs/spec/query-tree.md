@@ -845,8 +845,9 @@ These are named in the catalog (`ddl.md` §2.8).
    `Literal` (`Q3002`), and the call's operands (a comparison's common type, `min`'s and `max`'s argument)
    MUST hold a character string (`Q3002`); so MUST a `SortKey`'s expression that names a collation. A
    function the list above does not name takes no collation argument: an extra argument is an arity error.
-4. **Order of operations.** A comparison under a collation first pads a `char(n)` operand's shorter side with
-   U+0020 to the longer's length in code points (§2.8 rule 4), then compares the two by the collation's UCA
+4. **Order of operations.** A comparison under a collation first pads a `char(n)` operand with U+0020 to its
+   declared length `n` in code points, the value ISO stores, or to the other operand's length where that is
+   longer (§2.8 rule 4), then compares the two by the collation's UCA
    order, and, where the UCA weighs them alike, by code point (PAD SPACE again where it applies). So every
    collation a name of rule 3 names is **deterministic**, as PostgreSQL's ICU collations are unless created
    otherwise: it changes the order of strings and never which strings are equal, `eq`,
@@ -861,10 +862,22 @@ These are named in the catalog (`ddl.md` §2.8).
    a collated key by an `eq` under any collation, binary order included, since every collation of rule 3
    has the same equality, and by `lt`, `le`, `gt` or `ge` only under that key's own collation (names of one
    locale in any case, `unicode` and `und` alike); any other ordering reads the key's rows unnarrowed, and
-   the filter decides. An ordering never narrows a primary key's `char(n)` column under a collation: its key
-   holds the sort key of the value padded to `n`, which the pairwise padding of rule 4 may order otherwise
-   where a character weighs below U+0020.
-7. *Required by:* ISO/IEC 9075-2:2023 `<collate clause>`, `<collation definition>`; PostgreSQL 17
+   the filter decides. A `char(n)` column is no exception: its key holds the value padded to `n`, as rule 4
+   pads it. Under a nondeterministic collation (rule 7) an equality narrows only under that collation; a
+   primary-key character-string component under one is narrowed by the value's sort key alone, which every
+   equal key begins with (DISK §4.6 rule 4), and no later component narrows further; an array component
+   under one reads its rows unnarrowed.
+7. **Nondeterministic collations.** A collation created with `deterministic = false` (`ddl.md` §2.14) leaves
+   strings the UCA weighs alike unordered and equal: under it `eq`, `ne` and `same` compare the sort keys
+   alone, with no code-point tie-break; the hash is of the sort key (§3.4), so equal strings hash alike; an
+   ordering's ties stay unbroken and a sort keeps them in input order; and a primary key or unique index whose
+   key orders by it is unique by its equality (`T3001`), so `'a'` and `'A'` under `und-u-ks-level2` are duplicates. Its keys
+   hold the sort key, then the string, as any collated key does (DISK §4.6 rule 4); a secondary index compares
+   its entries through their values under the collation, so the string is payload to order and uniqueness.
+   `like` and `position` under one are `Q3002`, as PostgreSQL 17 refuses LIKE and substring searches under
+   one. Before a tree runs, each created collation it names is resolved to its locale, behind `~` for a
+   nondeterministic one (`~und-u-ks-level2`); that spelling is the resolved name, and a tree may use it.
+8. *Required by:* ISO/IEC 9075-2:2023 `<collate clause>`, `<collation definition>`; PostgreSQL 17
    §24.2.
 
 ## 3. Value semantics: equality, ordering, hashing
