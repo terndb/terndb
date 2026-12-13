@@ -1,0 +1,1385 @@
+module sh.sysl.terndb
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.math.Float
+import sysl.text.{StrBuilder, parse_real, str_builder}
+
+// `numeric` (`query-tree.md` §2.10): an exact decimal of any magnitude up to 131,072 digits before the
+// point and 16,383 after, or one of the special values NaN, Infinity and -Infinity.
+//
+// A finite value is a sign, base-10,000 digits most significant first, the weight of the first digit
+// (the power of 10,000 it stands for) and a display scale. The digits are normalised: no leading or
+// trailing zero digit; zero has no digits, weight 0 and no sign, so `numeric` has no negative zero. A
+// value never holds a digit past its display scale. Read as an integer, the digits are the value's
+// magnitude in units of 10,000^(weight - ndigits + 1), its limb exponent; the arithmetic below works
+// on those integers.
+//
+// Every result scale is PostgreSQL 17's (`numeric.c`), so a result prints as PostgreSQL prints it:
+// `add` and `sub` take the larger operand scale, `mul` their sum, `div` `select_div_scale`'s (at most
+// 16,383, `query-tree.md` §2.10 rule 8), and `sqrt`, `exp`, `ln`, `log` and `power` at least 16
+// significant digits and no fewer than an operand's scale, at most 1,000. Rounding is half away from
+// zero. `add`, `sub`, `mul`, `div`, `mod`, `round` and `trunc` are exact before their one rounding; the
+// transcendental functions compute with guard digits and then round once.
+
+/** The largest display scale a value may have: 16,383 digits after the point. */
+const NumericMaxScale: i32 = 16383
+
+/** The largest weight a value may have: 32,767, so at most 131,072 digits before the point. */
+const NumericMaxWeight: i32 = 32767
+
+/** The largest scale `sqrt`, `exp`, `ln`, `log` and `power` choose for a result. */
+const NumericMaxDisplayScale: i32 = 1000
+
+/** The fewest significant digits `div`, `sqrt`, `exp`, `ln`, `log` and `power` aim for. */
+const NumericMinSigDigits: i32 = 16
+
+/** Which of its four kinds a `Numeric` is. */
+enum NumericKind derives Eq
+    NumFinite
+    NumNaN
+    NumPosInf
+    NumNegInf
+
+/** A `numeric` value. `digits`, `weight` and `negative` mean something only for a finite value; see
+ * the module comment for the normal form. Values are immutable: no operation changes a value's digits.
+ */
+struct Numeric
+    kind: NumericKind
+    negative: bool
+    weight: i32
+    dscale: i32
+    digits: Buf[i32]
+
+    is_nan(self) -> bool = self.kind == NumNaN
+    is_finite(self) -> bool = self.kind == NumFinite
+    is_infinite(self) -> bool = self.kind == NumPosInf || self.kind == NumNegInf
+    is_zero(self) -> bool = self.kind == NumFinite && self.digits.len() == 0
+
+    /** The text form (`query-tree.md` §3.5): `-`, the whole part, and `.` with exactly the display
+     * scale's digits when it is above 0; `NaN`, `Infinity`, `-Infinity`.
+     */
+    to_text(self) -> string = nm_text(self)
+
+    /** -1, 0 or 1 as this value is below, `same` as or above `other`, ordering `-Infinity` < finite <
+     * `Infinity` < `NaN`, every NaN alike (§2.10 rule 7). The display scale plays no part.
+     */
+    compare(self, other: Numeric) -> i32
+        val a = nm_rank(self)
+        val b = nm_rank(other)
+
+        if a != b then return if a < b then -1 else 1
+        if a != 1 then return 0
+
+        nm_cmp(self, other)
+
+    /** Whether the two are the same number, whatever their display scales; NaN is `same` as NaN. */
+    same(self, other: Numeric) -> bool = self.compare(other) == 0
+
+    /** The display scale of a finite value; none for a special value. */
+    scale(self) -> Option[i32] = if self.is_finite() then Some(self.dscale) else None
+
+    /** The fewest digits after the point that hold a finite value exactly; none for a special value. */
+    min_scale(self) -> Option[i32] = if self.is_finite() then Some(nm_min_scale(self)) else None
+
+    /** The same number with its display scale cut to `min_scale`; a special value as it is. */
+    trim_scale(self) -> Numeric = if self.is_finite() then nm_with_dscale(self, nm_min_scale(self)) else self
+
+    neg(self) -> Numeric = self.kind match
+        NumNaN -> self
+        NumPosInf -> numeric_neg_inf()
+        NumNegInf -> numeric_pos_inf()
+        NumFinite -> nm_negate(self)
+
+    abs(self) -> Numeric = self.kind match
+        NumNaN -> self
+        NumPosInf -> self
+        NumNegInf -> numeric_pos_inf()
+        NumFinite -> nm_abs(self)
+
+    /** -1, 0 or 1 at display scale 0; NaN for NaN. */
+    sign(self) -> Numeric = if self.is_nan() then self else numeric_from_long(long(nm_signum(self)))
+
+    /** The sum, at the larger display scale. `Infinity + -Infinity` is NaN; past the digit limits,
+     * `R0001`.
+     */
+    add(self, other: Numeric) -> Result[Numeric, CodecError]
+        if self.is_nan() || other.is_nan() then return Ok(numeric_nan())
+
+        if self.is_infinite()
+            if other.is_infinite() && other.kind != self.kind then return Ok(numeric_nan())
+
+            return Ok(self)
+
+        if other.is_infinite() then return Ok(other)
+
+        nm_checked(nm_add(self, other))
+
+    /** The difference, at the larger display scale. `Infinity - Infinity` is NaN. */
+    sub(self, other: Numeric) -> Result[Numeric, CodecError] = self.add(other.neg())
+
+    /** The product, at the sum of the display scales (rounded to 16,383 where that is more).
+     * `0 × Infinity` is NaN.
+     */
+    mul(self, other: Numeric) -> Result[Numeric, CodecError]
+        if self.is_nan() || other.is_nan() then return Ok(numeric_nan())
+
+        if self.is_infinite() || other.is_infinite()
+            val s = nm_signum(self) * nm_signum(other)
+
+            if s == 0 then return Ok(numeric_nan())
+
+            return Ok(if s > 0 then numeric_pos_inf() else numeric_neg_inf())
+
+        var r = nm_mul(self, other)
+
+        if r.dscale > NumericMaxScale then r = nm_round_to(r, NumericMaxScale, NumericMaxScale)
+
+        nm_checked(r)
+
+    /** The quotient at PostgreSQL's `select_div_scale`, rounded half away from zero. Division by zero
+     * is `R0002`, except that NaN divided by anything is NaN; a finite value over an infinity is 0.
+     */
+    div(self, other: Numeric) -> Result[Numeric, CodecError]
+        if self.is_nan() || other.is_nan() then return Ok(numeric_nan())
+        if other.is_zero() then return nm_division_by_zero()
+        if self.is_infinite() then return Ok(nm_infinite_quotient(self, other))
+        if other.is_infinite() then return Ok(numeric_zero())
+
+        nm_checked(nm_div_scaled(self, other, nm_select_div_scale(self, other), true))
+
+    /** The quotient truncated toward zero to an integer (PostgreSQL's `div`). */
+    div_trunc(self, other: Numeric) -> Result[Numeric, CodecError]
+        if self.is_nan() || other.is_nan() then return Ok(numeric_nan())
+        if other.is_zero() then return nm_division_by_zero()
+        if self.is_infinite() then return Ok(nm_infinite_quotient(self, other))
+        if other.is_infinite() then return Ok(numeric_zero())
+
+        nm_checked(nm_div_scaled(self, other, 0, false))
+
+    /** The remainder of the truncated quotient: its sign follows the dividend, its display scale is
+     * the larger operand scale. An infinite dividend gives NaN; an infinite divisor gives the dividend.
+     */
+    mod(self, other: Numeric) -> Result[Numeric, CodecError]
+        if self.is_nan() || other.is_nan() then return Ok(numeric_nan())
+        if other.is_zero() then return nm_division_by_zero()
+        if self.is_infinite() then return Ok(numeric_nan())
+        if other.is_infinite() then return Ok(self)
+
+        val q = nm_div_scaled(self, other, 0, false)
+
+        nm_checked(nm_add(self, nm_negate(nm_mul(q, other))))
+
+    /** Rounded half away from zero to `scale` digits after the point (before it, when negative), at
+     * display scale `max(scale, 0)`. `scale` is held to −131,073 … 16,383 first, as PostgreSQL holds it.
+     */
+    round(self, scale: i32) -> Result[Numeric, CodecError]
+        if !self.is_finite() then return Ok(self)
+
+        val s = nm_round_scale(scale)
+
+        nm_checked(nm_round_to(self, s, nm_max(s, 0)))
+
+    /** Truncated toward zero to `scale` digits after the point, as `round` places them. */
+    trunc(self, scale: i32) -> Result[Numeric, CodecError]
+        if !self.is_finite() then return Ok(self)
+
+        val s = nm_round_scale(scale)
+
+        nm_checked(nm_trunc_to(self, s, nm_max(s, 0)))
+
+    /** The least integer not below this value, at display scale 0. */
+    ceil(self) -> Result[Numeric, CodecError]
+        if !self.is_finite() then return Ok(self)
+
+        nm_checked(nm_integral(self, !self.negative))
+
+    /** The greatest integer not above this value, at display scale 0. */
+    floor(self) -> Result[Numeric, CodecError]
+        if !self.is_finite() then return Ok(self)
+
+        nm_checked(nm_integral(self, self.negative))
+
+    /** The square root. A negative value, `-Infinity` included, is `R0006`. */
+    sqrt(self) -> Result[Numeric, CodecError]
+        if self.is_nan() || self.kind == NumPosInf then return Ok(self)
+        if self.kind == NumNegInf || self.negative then return fail("R0006", "cannot take square root of a negative number")
+
+        val sweight = self.weight * 4 / 2 + 1
+        val rscale = nm_display_scale(nm_max(NumericMinSigDigits - sweight, self.dscale))
+
+        nm_checked(nm_sqrt_round(self, rscale))
+
+    /** e raised to this value. `exp(-Infinity)` is 0; a result past the digit limits is `R0001`. */
+    exp(self) -> Result[Numeric, CodecError]
+        if self.is_nan() || self.kind == NumPosInf then return Ok(self)
+        if self.kind == NumNegInf then return Ok(numeric_zero())
+
+        var v = nm_to_real(self) * 0.434294481903252
+
+        if v > 2000.0 then v = 2000.0
+        if v < -2000.0 then v = -2000.0
+
+        nm_exp_var(self, nm_display_scale(nm_max(NumericMinSigDigits - i32(v), self.dscale)))
+
+    /** The natural logarithm. Zero and negative values, `-Infinity` included, are `R0006`. */
+    ln(self) -> Result[Numeric, CodecError]
+        if self.is_nan() || self.kind == NumPosInf then return Ok(self)
+        if self.is_zero() then return nm_log_of_zero()
+        if self.kind == NumNegInf || self.negative then return nm_log_of_negative()
+
+        val rscale = nm_display_scale(nm_max(NumericMinSigDigits - nm_estimate_ln_dweight(self), self.dscale))
+
+        nm_checked(nm_ln_var(self, rscale))
+
+    /** The base-10 logarithm: `log_base(10)`. */
+    log10(self) -> Result[Numeric, CodecError] = self.log_base(numeric_from_long(10))
+
+    /** The logarithm to base `base` (PostgreSQL's `log(base, x)` with this value as `x`). A zero or
+     * negative operand is `R0006`; base 1 is `R0002`. `log_base(Infinity)` of a finite value is 0, of
+     * `Infinity` NaN; `Infinity.log_base(b)` of a finite base is `Infinity`.
+     */
+    log_base(self, base: Numeric) -> Result[Numeric, CodecError]
+        if base.is_nan() || self.is_nan() then return Ok(numeric_nan())
+        if nm_signum(base) < 0 || nm_signum(self) < 0 then return nm_log_of_negative()
+        if nm_signum(base) == 0 || nm_signum(self) == 0 then return nm_log_of_zero()
+        if base.kind == NumPosInf then return Ok(if self.kind == NumPosInf then numeric_nan() else numeric_zero())
+        if self.kind == NumPosInf then return Ok(numeric_pos_inf())
+
+        nm_log_var(base, self)
+
+    /** This value raised to `exponent`. NaN to the power 0 and 1 to the power NaN are 1, as POSIX
+     * `pow` has them; zero to a negative power and a negative value to a non-integer power are
+     * `R0006`; a result past the digit limits is `R0001`.
+     */
+    power(self, exponent: Numeric) -> Result[Numeric, CodecError]
+        if self.is_nan()
+            if exponent.is_zero() then return Ok(numeric_one())
+
+            return Ok(numeric_nan())
+
+        if exponent.is_nan()
+            if self.is_finite() && nm_cmp(self, numeric_one()) == 0 then return Ok(numeric_one())
+
+            return Ok(numeric_nan())
+
+        if !self.is_finite() || !exponent.is_finite() then return nm_power_special(self, exponent)
+        if self.is_zero() && exponent.negative then return nm_zero_to_negative()
+
+        nm_power_var(self, exponent)
+
+numeric_nan() -> Numeric = Numeric(NumNaN, false, 0, 0, buf[i32]())
+numeric_pos_inf() -> Numeric = Numeric(NumPosInf, false, 0, 0, buf[i32]())
+numeric_neg_inf() -> Numeric = Numeric(NumNegInf, true, 0, 0, buf[i32]())
+numeric_zero() -> Numeric = Numeric(NumFinite, false, 0, 0, buf[i32]())
+numeric_one() -> Numeric = numeric_from_long(1)
+
+/** `v` at display scale 0. */
+numeric_from_long(v: long) -> Numeric
+    val m: ulong = if v < 0 then ulong(-(v + 1)) + 1 else ulong(v)
+
+    nm_make(v < 0, nm_limbs_of(m), 0, 0)
+
+/** Reads `numeric`'s text form (`query-tree.md` §3.5 rule 2): an optional sign, a whole part with no
+ * redundant leading zero, optionally `.` and at least one digit, optionally an exponent (`1.5e3`);
+ * the display scale is the fraction's digit count less the exponent, and never below 0. `NaN`, `inf`
+ * and `infinity` are read in any case, the infinities with a sign. Anything else, and a value past the
+ * digit limits, is `R0006`.
+ */
+parse_numeric(text: string) -> Result[Numeric, CodecError]
+    val b = text.bytes
+    val n = text.len
+    var i: usize = 0
+    var negative = false
+    var signed = false
+
+    if i < n && (b[i] == u8('+') || b[i] == u8('-'))
+        negative = b[i] == u8('-')
+        signed = true
+        i += 1
+
+    if nm_rest_is(text, i, "nan")
+        if signed then return nm_bad_input()
+
+        return Ok(numeric_nan())
+
+    if nm_rest_is(text, i, "inf") || nm_rest_is(text, i, "infinity")
+        return Ok(if negative then numeric_neg_inf() else numeric_pos_inf())
+
+    val ds = buf[u8]()
+
+    if i >= n || !nm_is_digit(b[i]) then return nm_bad_input()
+
+    if b[i] == u8('0')
+        ds.push(0)
+        i += 1
+
+        if i < n && nm_is_digit(b[i]) then return nm_bad_input()
+    else
+        while i < n && nm_is_digit(b[i])
+            ds.push(b[i] - u8('0'))
+            i += 1
+
+    var frac: long = 0
+
+    if i < n && b[i] == u8('.')
+        i += 1
+
+        if i >= n || !nm_is_digit(b[i]) then return nm_bad_input()
+
+        while i < n && nm_is_digit(b[i])
+            ds.push(b[i] - u8('0'))
+            frac += 1
+            i += 1
+
+    var expo: long = 0
+
+    if i < n && (b[i] == u8('e') || b[i] == u8('E'))
+        i += 1
+
+        var eneg = false
+
+        if i < n && (b[i] == u8('+') || b[i] == u8('-'))
+            eneg = b[i] == u8('-')
+            i += 1
+
+        if i >= n || !nm_is_digit(b[i]) then return nm_bad_input()
+
+        while i < n && nm_is_digit(b[i])
+            if expo < 100000000 then expo = expo * 10 + long(b[i] - u8('0'))
+
+            i += 1
+
+        if eneg then expo = -expo
+
+    if i != n then return nm_bad_input()
+
+    val scale = frac - expo
+    val dscale: long = if scale > 0 then scale else 0
+
+    if dscale > long(NumericMaxScale) then return nm_input_out_of_range()
+
+    var lead: usize = 0
+
+    while lead < ds.len() && ds[lead] == 0
+        lead += 1
+
+    if lead == ds.len() then return Ok(Numeric(NumFinite, false, 0, i32(dscale), buf[i32]()))
+
+    // The decimal exponent of the leading digit decides whether the value fits before it is built.
+    val top = long(ds.len() - lead) - 1 - scale
+
+    if top >= long(NumericMaxWeight + 1) * 4 then return nm_input_out_of_range()
+
+    Ok(nm_from_scaled(negative, nm_limbs_of_digits(ds, lead), i32(scale), i32(dscale)))
+end parse_numeric
+
+// ---- refusals
+
+private nm_bad_input() -> Result[Numeric, CodecError] = fail("R0006", "invalid input syntax for type numeric")
+
+private nm_input_out_of_range() -> Result[Numeric, CodecError] = fail("R0006", "value overflows numeric format")
+
+private nm_division_by_zero() -> Result[Numeric, CodecError] = fail("R0002", "division by zero")
+
+private nm_overflow() -> Result[Numeric, CodecError] = fail("R0001", "value overflows numeric format")
+
+private nm_log_of_zero() -> Result[Numeric, CodecError] = fail("R0006", "cannot take logarithm of zero")
+
+private nm_log_of_negative() -> Result[Numeric, CodecError] = fail("R0006", "cannot take logarithm of a negative number")
+
+private nm_zero_to_negative() -> Result[Numeric, CodecError] = fail("R0006", "zero raised to a negative power is undefined")
+
+/** `x` where it is within the digit limits, else `R0001`. */
+private nm_checked(x: Numeric) -> Result[Numeric, CodecError]
+    if x.kind == NumFinite && (x.dscale > NumericMaxScale || (x.digits.len() > 0 && x.weight > NumericMaxWeight))
+        return nm_overflow()
+
+    Ok(x)
+
+// ---- small helpers
+
+private nm_max(a: i32, b: i32) -> i32 = if a > b then a else b
+
+private nm_min(a: i32, b: i32) -> i32 = if a < b then a else b
+
+/** A result scale held to 0 … 1,000. */
+private nm_display_scale(s: i32) -> i32 = nm_min(nm_max(s, 0), NumericMaxDisplayScale)
+
+/** A `round`/`trunc` scale held to the range PostgreSQL 17 holds it to. */
+private nm_round_scale(s: i32) -> i32 = nm_min(nm_max(s, -((NumericMaxWeight + 1) * 4) - 1), NumericMaxScale)
+
+private nm_pow10(m: i32) -> long = if m == 0 then 1 else if m == 1 then 10 else if m == 2 then 100 else 1000
+
+private nm_is_digit(c: u8) -> bool = c >= u8('0') && c <= u8('9')
+
+/** Whether `text` from `at` on is `word` (lower case) in any case. */
+private nm_rest_is(text: string, at: usize, word: string) -> bool
+    if text.len - at != word.len then return false
+
+    for k in 0..<word.len
+        var c = text.bytes[at + k]
+
+        if c >= u8('A') && c <= u8('Z') then c = c + 32
+        if c != word.bytes[k] then return false
+
+    true
+
+/** The rank of a value's kind in the order `-Infinity` < finite < `Infinity` < `NaN`. */
+private nm_rank(x: Numeric) -> i32 = x.kind match
+    NumNegInf -> 0
+    NumFinite -> 1
+    NumPosInf -> 2
+    NumNaN -> 3
+
+/** -1, 0 or 1 for the sign; 0 for NaN. */
+private nm_signum(x: Numeric) -> i32 = x.kind match
+    NumNaN -> 0
+    NumPosInf -> 1
+    NumNegInf -> -1
+    NumFinite -> if x.digits.len() == 0 then 0 else if x.negative then -1 else 1
+
+/** The power of 10,000 the last digit of a finite value stands for. */
+private nm_lexp(x: Numeric) -> i32 = x.weight - i32(x.digits.len()) + 1
+
+/** The digit at weight `w`, 0 where the value has none. */
+private nm_digit_at(x: Numeric, w: i32) -> i32
+    val i = x.weight - w
+
+    if i < 0 || i >= i32(x.digits.len()) then 0 else x.digits[usize(i)]
+
+/** The decimal digits in one base-10,000 digit, at least 1. */
+private nm_ndig(d: i32) -> i32 = if d >= 1000 then 4 else if d >= 100 then 3 else if d >= 10 then 2 else 1
+
+/** The power of ten of a nonzero finite value's leading decimal digit. */
+private nm_dec_exp(x: Numeric) -> i32 = 4 * x.weight + nm_ndig(x.digits[0]) - 1
+
+private nm_with_dscale(x: Numeric, dscale: i32) -> Numeric = Numeric(x.kind, x.negative, x.weight, dscale, x.digits)
+
+private nm_negate(x: Numeric) -> Numeric =
+    if x.digits.len() == 0 then x else Numeric(NumFinite, !x.negative, x.weight, x.dscale, x.digits)
+
+private nm_abs(x: Numeric) -> Numeric = Numeric(x.kind, false, x.weight, x.dscale, x.digits)
+
+private nm_infinite_quotient(inf: Numeric, d: Numeric) -> Numeric =
+    if d.is_infinite() then numeric_nan() else if nm_signum(inf) * nm_signum(d) > 0 then numeric_pos_inf() else numeric_neg_inf()
+
+private nm_min_scale(x: Numeric) -> i32
+    if x.digits.len() == 0 then return 0
+
+    val le = nm_lexp(x)
+
+    if le >= 0 then return 0
+
+    var last = x.digits[x.digits.len() - 1]
+    var s = -le * 4
+
+    while last % 10 == 0
+        last = last / 10
+        s -= 1
+
+    s
+
+// ---- magnitudes: integers as base-10,000 digits, most significant first, no leading zero
+
+/** The integer 1. */
+private nm_unit() -> Buf[i32]
+    val r = buf[i32]()
+
+    r.push(1)
+    r
+
+private nm_limbs_of(m: ulong) -> Buf[i32]
+    val rev = buf[i32]()
+    var x = m
+
+    while x > 0
+        rev.push(i32(x % 10000))
+        x = x / 10000
+
+    val r = buf[i32]()
+    var k = rev.len()
+
+    while k > 0
+        k -= 1
+        r.push(rev[k])
+
+    r
+
+/** The decimal digits `ds[lead..]` as an integer. */
+private nm_limbs_of_digits(ds: Buf[u8], lead: usize) -> Buf[i32]
+    val count = ds.len() - lead
+    val nl = (count + 3) / 4
+    val r: Buf[i32] = buf_filled(nl, 0)
+    var k = ds.len()
+    var li = nl
+
+    while k > lead
+        li -= 1
+
+        var v: i32 = 0
+        var p: i32 = 1
+        var j = 0
+
+        while j < 4 && k > lead
+            k -= 1
+            v = v + i32(ds[k]) * p
+            p = p * 10
+            j += 1
+
+        r[li] = v
+
+    r
+
+/** `a[lo..<hi]` with its leading zeros dropped, as a new buffer. */
+private nm_slice(a: Buf[i32], lo: usize, hi: usize) -> Buf[i32]
+    var i = lo
+
+    while i < hi && a[i] == 0
+        i += 1
+
+    val r = buf[i32]()
+
+    for j in i..<hi
+        r.push(a[j])
+
+    r
+
+private nm_trim(a: Buf[i32]) -> Buf[i32] = nm_slice(a, 0, a.len())
+
+private nm_cmp_int(a: Buf[i32], b: Buf[i32]) -> i32
+    if a.len() != b.len() then return if a.len() < b.len() then -1 else 1
+
+    for i in 0..<a.len()
+        if a[i] != b[i] then return if a[i] < b[i] then -1 else 1
+
+    0
+
+private nm_add_int(a: Buf[i32], b: Buf[i32]) -> Buf[i32]
+    val n = if a.len() > b.len() then a.len() else b.len()
+    val r: Buf[i32] = buf_filled(n + 1, 0)
+    var carry: i32 = 0
+
+    for k in 0..<n
+        val x = if k < a.len() then a[a.len() - 1 - k] else 0
+        val y = if k < b.len() then b[b.len() - 1 - k] else 0
+        val s = x + y + carry
+
+        if s >= 10000
+            r[n - k] = s - 10000
+            carry = 1
+        else
+            r[n - k] = s
+            carry = 0
+
+    r[0] = carry
+    nm_trim(r)
+
+/** `a - b` where `a >= b`. */
+private nm_sub_int(a: Buf[i32], b: Buf[i32]) -> Buf[i32]
+    val n = a.len()
+    val r: Buf[i32] = buf_filled(n, 0)
+    var borrow: i32 = 0
+
+    for k in 0..<n
+        val y = if k < b.len() then b[b.len() - 1 - k] else 0
+        var s = a[n - 1 - k] - y - borrow
+
+        if s < 0
+            s += 10000
+            borrow = 1
+        else
+            borrow = 0
+
+        r[n - 1 - k] = s
+
+    nm_trim(r)
+
+private nm_mul_int(a: Buf[i32], b: Buf[i32]) -> Buf[i32]
+    if a.len() == 0 || b.len() == 0 then return buf[i32]()
+
+    val acc: Buf[long] = buf_filled(a.len() + b.len(), 0)
+
+    for i in 0..<a.len()
+        val x = long(a[i])
+
+        if x != 0
+            for j in 0..<b.len()
+                acc[i + j + 1] = acc[i + j + 1] + x * long(b[j])
+
+    val r: Buf[i32] = buf_filled(acc.len(), 0)
+    var carry: long = 0
+    var k = acc.len()
+
+    while k > 0
+        k -= 1
+
+        val v = acc[k] + carry
+
+        r[k] = i32(v % 10000)
+        carry = v / 10000
+
+    nm_trim(r)
+
+/** `a × m` for `0 ≤ m ≤ 10,000`, always a new buffer. */
+private nm_mul_small(a: Buf[i32], m: long) -> Buf[i32]
+    val r: Buf[i32] = buf_filled(a.len() + 1, 0)
+    var carry: long = 0
+    var k = a.len()
+
+    while k > 0
+        val v = long(a[k - 1]) * m + carry
+
+        r[k] = i32(v % 10000)
+        carry = v / 10000
+        k -= 1
+
+    r[0] = i32(carry)
+    nm_trim(r)
+
+private struct NmShort
+    q: Buf[i32]
+    r: long
+
+/** `a` divided by `d`, `1 ≤ d ≤ 10,000`. */
+private nm_divmod_small(a: Buf[i32], d: long) -> NmShort
+    val q: Buf[i32] = buf_filled(a.len(), 0)
+    var rem: long = 0
+
+    for i in 0..<a.len()
+        val v = rem * 10000 + long(a[i])
+
+        q[i] = i32(v / d)
+        rem = v % d
+
+    NmShort(nm_trim(q), rem)
+
+private struct NmDivided
+    q: Buf[i32]
+    r: Buf[i32]
+
+/** Quotient and remainder of `a / b`, `b` not zero: Knuth's algorithm D in base 10,000. */
+private nm_divmod_int(a: Buf[i32], b: Buf[i32]) -> NmDivided
+    if nm_cmp_int(a, b) < 0 then return NmDivided(buf[i32](), a)
+
+    if b.len() == 1
+        val s = nm_divmod_small(a, long(b[0]))
+        val r = buf[i32]()
+
+        if s.r != 0 then r.push(i32(s.r))
+
+        return NmDivided(s.q, r)
+
+    // Scaling both by f puts the divisor's leading digit at 5,000 or more, which keeps each estimated
+    // quotient digit within two of the true one.
+    val f = 10000 / (long(b[0]) + 1)
+    val v = nm_mul_small(b, f)
+    val un = nm_mul_small(a, f)
+    val n = v.len()
+    val total = a.len() + 1
+    val u: Buf[i32] = buf_filled(total - un.len(), 0)
+
+    for x in un
+        u.push(x)
+
+    val m = a.len() - n
+    val q: Buf[i32] = buf_filled(m + 1, 0)
+    val v0 = long(v[0])
+    val v1 = long(v[1])
+
+    for j in 0..<(m + 1)
+        val num = long(u[j]) * 10000 + long(u[j + 1])
+        var qhat = num / v0
+        var rhat = num % v0
+
+        while qhat >= 10000 || qhat * v1 > rhat * 10000 + long(u[j + 2])
+            qhat -= 1
+            rhat += v0
+
+            if rhat >= 10000 then break
+
+        var borrow: long = 0
+        var carry: long = 0
+        var i = n
+
+        while i > 0
+            i -= 1
+
+            val p = qhat * long(v[i]) + carry
+
+            carry = p / 10000
+
+            var t = long(u[j + i + 1]) - p % 10000 - borrow
+
+            if t < 0
+                t += 10000
+                borrow = 1
+            else
+                borrow = 0
+
+            u[j + i + 1] = i32(t)
+
+        val top = long(u[j]) - carry - borrow
+
+        if top < 0
+            // The estimate was one too large: add the divisor back.
+            qhat -= 1
+
+            var c: long = 0
+            var i2 = n
+
+            while i2 > 0
+                i2 -= 1
+
+                var s = long(u[j + i2 + 1]) + long(v[i2]) + c
+
+                if s >= 10000
+                    s -= 10000
+                    c = 1
+                else
+                    c = 0
+
+                u[j + i2 + 1] = i32(s)
+
+            u[j] = i32(top + c)
+        else
+            u[j] = i32(top)
+
+        q[j] = i32(qhat)
+
+    val rem = nm_slice(u, m + 1, total)
+
+    NmDivided(nm_trim(q), nm_divmod_small(rem, f).q)
+end nm_divmod_int
+
+/** `a × 10^d`, `d ≥ 0`, always a new buffer. */
+private nm_mul_pow10(a: Buf[i32], d: i32) -> Buf[i32]
+    if a.len() == 0 then return buf[i32]()
+
+    val r = nm_mul_small(a, nm_pow10(d % 4))
+
+    for _ in 0..<(d / 4)
+        r.push(0)
+
+    r
+
+/** An integer cut by a power of ten: what is kept, and what the cut part was. */
+private struct NmCut
+    q: Buf[i32]
+    half: bool
+    inexact: bool
+
+/** `a / 10^d` toward zero, `d ≥ 0`; `half` when the cut part is at least half a unit of what is kept,
+ * `inexact` when it is not zero.
+ */
+private nm_div_pow10(a: Buf[i32], d: i32) -> NmCut
+    if d == 0 || a.len() == 0 then return NmCut(a, false, false)
+
+    val k = usize(d / 4)
+    val m = d % 4
+    val keep = if a.len() > k then a.len() - k else 0
+    var low = false
+
+    for i in keep..<a.len()
+        if a[i] != 0 then low = true
+
+    val hi = nm_slice(a, 0, keep)
+
+    if m == 0
+        val top = if k <= a.len() then a[keep] else 0
+
+        return NmCut(hi, top >= 5000, low)
+
+    val s = nm_divmod_small(hi, nm_pow10(m))
+
+    NmCut(s.q, s.r >= 5 * nm_pow10(m - 1), low || s.r != 0)
+
+// ---- finite values from magnitudes, and back
+
+/** The finite value `mag` × 10,000^`lexp`, normalised, at display scale `dscale`. */
+private nm_make(negative: bool, mag: Buf[i32], lexp: i32, dscale: i32) -> Numeric
+    var lo: usize = 0
+
+    while lo < mag.len() && mag[lo] == 0
+        lo += 1
+
+    var hi = mag.len()
+
+    while hi > lo && mag[hi - 1] == 0
+        hi -= 1
+
+    if lo == hi then return Numeric(NumFinite, false, 0, dscale, buf[i32]())
+
+    val digits = nm_slice(mag, lo, hi)
+    val e = lexp + i32(mag.len() - hi)
+
+    Numeric(NumFinite, negative, e + i32(hi - lo) - 1, dscale, digits)
+
+/** The finite value `mag` × 10^−`scale` at display scale `dscale`. */
+private nm_from_scaled(negative: bool, mag: Buf[i32], scale: i32, dscale: i32) -> Numeric
+    if scale <= 0 then return nm_make(negative, nm_mul_pow10(mag, -scale), 0, dscale)
+
+    val pad = (4 - scale % 4) % 4
+
+    nm_make(negative, nm_mul_pow10(mag, pad), -((scale + pad) / 4), dscale)
+
+/** |x| × 10^`s` cut toward zero, `x` finite. */
+private nm_scaled(x: Numeric, s: i32) -> NmCut
+    val t = 4 * nm_lexp(x) + s
+
+    if t >= 0 then NmCut(nm_mul_pow10(x.digits, t), false, false) else nm_div_pow10(x.digits, -t)
+
+/** `x` rounded half away from zero to `s` digits after the point, at display scale `dscale`. */
+private nm_round_to(x: Numeric, s: i32, dscale: i32) -> Numeric
+    val t = 4 * nm_lexp(x) + s
+
+    if t >= 0 then return nm_with_dscale(x, dscale)
+
+    val c = nm_div_pow10(x.digits, -t)
+
+    nm_from_scaled(x.negative, if c.half then nm_add_int(c.q, nm_unit()) else c.q, s, dscale)
+
+/** `x` truncated toward zero to `s` digits after the point, at display scale `dscale`. */
+private nm_trunc_to(x: Numeric, s: i32, dscale: i32) -> Numeric
+    val t = 4 * nm_lexp(x) + s
+
+    if t >= 0 then return nm_with_dscale(x, dscale)
+
+    nm_from_scaled(x.negative, nm_div_pow10(x.digits, -t).q, s, dscale)
+
+/** `x` rounded to `sig` significant digits. */
+private nm_round_sig(x: Numeric, sig: i32) -> Numeric
+    if x.digits.len() == 0 then return x
+
+    val s = sig - 1 - nm_dec_exp(x)
+
+    nm_round_to(x, s, nm_max(s, 0))
+
+/** The integer part of `x`, one further from zero when `away` and a fraction was cut. */
+private nm_integral(x: Numeric, away: bool) -> Numeric
+    val c = nm_scaled(x, 0)
+
+    nm_from_scaled(x.negative, if away && c.inexact then nm_add_int(c.q, nm_unit()) else c.q, 0, 0)
+
+/** `x` × 10^`p`, exactly. */
+private nm_shift_dec(x: Numeric, p: i32) -> Numeric =
+    nm_from_scaled(x.negative, x.digits, -(4 * nm_lexp(x) + p), nm_max(x.dscale - p, 0))
+
+/** The value as the nearest `real`, read from its leading 120 digits. */
+private nm_to_real(x: Numeric) -> real = x.kind match
+    NumNaN -> real.nan
+    NumPosInf -> real.infinity
+    NumNegInf -> -real.infinity
+    NumFinite -> nm_finite_to_real(x)
+
+private nm_finite_to_real(x: Numeric) -> real
+    if x.digits.len() == 0 then return 0.0
+
+    var sb = str_builder()
+
+    if x.negative then sb.push("-")
+
+    sb.push("0.")
+
+    val n = if x.digits.len() < 30 then x.digits.len() else 30
+
+    for i in 0..<n
+        nm_push_limb(&sb, x.digits[i], 4)
+
+    sb.push("e")
+    sb.push_int(long(4 * (x.weight + 1)))
+
+    parse_real(sb.finish()) match
+        Ok(v) -> v
+        Err(_) -> 0.0
+
+// ---- text
+
+/** The first `take` of the four decimal digits of `d`. */
+private nm_push_limb(sb: *StrBuilder, d: i32, take: i32)
+    var p: i32 = 1000
+
+    for _ in 0..<take
+        sb.push_int(long(d / p % 10))
+        p = p / 10
+
+private nm_text(x: Numeric) -> string = x.kind match
+    NumNaN -> "NaN"
+    NumPosInf -> "Infinity"
+    NumNegInf -> "-Infinity"
+    NumFinite -> nm_finite_text(x)
+
+private nm_finite_text(x: Numeric) -> string
+    var sb = str_builder()
+
+    if x.negative then sb.push("-")
+
+    if x.digits.len() == 0 || x.weight < 0
+        sb.push("0")
+    else
+        sb.push_int(long(x.digits[0]))
+
+        var wi = x.weight - 1
+
+        while wi >= 0
+            nm_push_limb(&sb, nm_digit_at(x, wi), 4)
+            wi -= 1
+
+    if x.dscale > 0
+        sb.push(".")
+
+        var left = x.dscale
+        var wf: i32 = -1
+
+        while left > 0
+            val take = nm_min(left, 4)
+
+            nm_push_limb(&sb, nm_digit_at(x, wf), take)
+            left -= take
+            wf -= 1
+
+    sb.finish()
+
+// ---- exact arithmetic on finite values
+
+private nm_cmp_abs(a: Numeric, b: Numeric) -> i32
+    if a.digits.len() == 0 then return if b.digits.len() == 0 then 0 else -1
+    if b.digits.len() == 0 then return 1
+    if a.weight != b.weight then return if a.weight < b.weight then -1 else 1
+
+    val n = if a.digits.len() < b.digits.len() then a.digits.len() else b.digits.len()
+
+    for i in 0..<n
+        if a.digits[i] != b.digits[i] then return if a.digits[i] < b.digits[i] then -1 else 1
+
+    if a.digits.len() == b.digits.len() then 0 else if a.digits.len() < b.digits.len() then -1 else 1
+
+private nm_cmp(a: Numeric, b: Numeric) -> i32
+    val sa = nm_signum(a)
+    val sb = nm_signum(b)
+
+    if sa != sb then return if sa < sb then -1 else 1
+    if sa == 0 then return 0
+
+    val c = nm_cmp_abs(a, b)
+
+    if sa < 0 then -c else c
+
+/** `a` with `k` zero digits appended, a new buffer. */
+private nm_shift_limbs(a: Buf[i32], k: i32) -> Buf[i32]
+    val r = buf[i32]()
+
+    for x in a
+        r.push(x)
+
+    for _ in 0..<k
+        r.push(0)
+
+    r
+
+/** The exact sum, at the larger display scale. */
+private nm_add(a: Numeric, b: Numeric) -> Numeric
+    val ds = nm_max(a.dscale, b.dscale)
+
+    if a.digits.len() == 0 then return nm_with_dscale(b, ds)
+    if b.digits.len() == 0 then return nm_with_dscale(a, ds)
+
+    val e = nm_min(nm_lexp(a), nm_lexp(b))
+    val am = nm_shift_limbs(a.digits, nm_lexp(a) - e)
+    val bm = nm_shift_limbs(b.digits, nm_lexp(b) - e)
+
+    if a.negative == b.negative then return nm_make(a.negative, nm_add_int(am, bm), e, ds)
+
+    val c = nm_cmp_int(am, bm)
+
+    if c == 0 then return Numeric(NumFinite, false, 0, ds, buf[i32]())
+    if c > 0 then nm_make(a.negative, nm_sub_int(am, bm), e, ds) else nm_make(b.negative, nm_sub_int(bm, am), e, ds)
+
+/** The exact product, at the sum of the display scales. */
+private nm_mul(a: Numeric, b: Numeric) -> Numeric =
+    nm_make(a.negative != b.negative, nm_mul_int(a.digits, b.digits), nm_lexp(a) + nm_lexp(b), a.dscale + b.dscale)
+
+/** `a / b` at `rscale` digits after the point, `b` not zero: rounded half away from zero when
+ * `rounded`, else truncated toward zero.
+ */
+private nm_div_scaled(a: Numeric, b: Numeric, rscale: i32, rounded: bool) -> Numeric
+    val t = 4 * (nm_lexp(a) - nm_lexp(b)) + rscale
+    val q = if t >= 0 then nm_quotient_widened(a.digits, t, b.digits, rounded) else nm_quotient_cut(a.digits, -t, b.digits, rounded)
+
+    nm_from_scaled(a.negative != b.negative, q, rscale, nm_max(rscale, 0))
+
+/** `n × 10^t / d`, rounded or truncated. */
+private nm_quotient_widened(n: Buf[i32], t: i32, d: Buf[i32], rounded: bool) -> Buf[i32]
+    val qr = nm_divmod_int(nm_mul_pow10(n, t), d)
+
+    if rounded && nm_cmp_int(nm_add_int(qr.r, qr.r), d) >= 0 then nm_add_int(qr.q, nm_unit()) else qr.q
+
+/** `n / 10^s / d`, rounded or truncated. With `n = n1 × 10^s + n0`, the quotient is that of `n1 / d`
+ * and its remainder `r` decides the rounding: up when `2r ≥ d`, or when `2r = d − 1` and `n0` is at
+ * least half of `10^s`.
+ */
+private nm_quotient_cut(n: Buf[i32], s: i32, d: Buf[i32], rounded: bool) -> Buf[i32]
+    val cut = nm_div_pow10(n, s)
+    val qr = nm_divmod_int(cut.q, d)
+
+    if !rounded then return qr.q
+
+    val twice = nm_add_int(qr.r, qr.r)
+
+    if nm_cmp_int(twice, d) >= 0 || (cut.half && nm_cmp_int(nm_add_int(twice, nm_unit()), d) == 0)
+        return nm_add_int(qr.q, nm_unit())
+
+    qr.q
+
+/** PostgreSQL's `select_div_scale`: at least 16 significant digits, no fewer digits after the point
+ * than either operand's display scale, at most 16,383.
+ */
+private nm_select_div_scale(a: Numeric, b: Numeric) -> i32
+    val w1 = if a.digits.len() > 0 then a.weight else 0
+    val f1 = if a.digits.len() > 0 then a.digits[0] else 0
+    val w2 = if b.digits.len() > 0 then b.weight else 0
+    val f2 = if b.digits.len() > 0 then b.digits[0] else 0
+    var qweight = w1 - w2
+
+    if f1 <= f2 then qweight -= 1
+
+    var rscale = NumericMinSigDigits - qweight * 4
+
+    rscale = nm_max(rscale, a.dscale)
+    rscale = nm_max(rscale, b.dscale)
+    nm_min(nm_max(rscale, 0), NumericMaxScale)
+
+// ---- square root
+
+/** The integer square root, cut toward zero: Newton's iteration from the leading digits' estimate. */
+private nm_isqrt(n: Buf[i32]) -> Buf[i32]
+    if n.len() == 0 then return n
+
+    var lead: long = long(n[0])
+    var rest = n.len() - 1
+
+    if n.len() % 2 == 0
+        lead = lead * 10000 + long(n[1])
+        rest = n.len() - 2
+    else if n.len() >= 3
+        lead = (lead * 10000 + long(n[1])) * 10000 + long(n[2])
+        rest = n.len() - 3
+
+    val g = long(real(lead).sqrt())
+    val guess = nm_shift_limbs(nm_limbs_of(ulong(if g < 1 then 1 else g)), i32(rest / 2))
+
+    // One step from any positive guess lands on or above the root; from there each step falls
+    // until it would rise.
+    var x = nm_newton_step(n, guess)
+
+    loop
+        val y = nm_newton_step(n, x)
+
+        if nm_cmp_int(y, x) >= 0 then return x
+
+        x = y
+
+private nm_newton_step(n: Buf[i32], x: Buf[i32]) -> Buf[i32] =
+    nm_divmod_small(nm_add_int(x, nm_divmod_int(n, x).q), 2).q
+
+/** √x at `rscale` digits after the point, rounded half away from zero; `x ≥ 0`. The root is taken
+ * to one digit more and cut, and that digit decides the rounding, which is exact since the cut
+ * root is below the true one by less than a unit of its last place.
+ */
+private nm_sqrt_round(x: Numeric, rscale: i32) -> Numeric
+    val c = nm_scaled(x, 2 * (rscale + 1))
+    val cut = nm_div_pow10(nm_isqrt(c.q), 1)
+
+    nm_from_scaled(false, if cut.half then nm_add_int(cut.q, nm_unit()) else cut.q, rscale, rscale)
+
+// ---- exp, ln, log
+
+/** PostgreSQL's estimate of the power of ten of `ln(x)`'s leading digit, which sets result scales. */
+private nm_estimate_ln_dweight(x: Numeric) -> i32
+    if x.negative || x.digits.len() == 0 then return 0
+
+    val point_nine = nm_make(false, nm_limbs_of(9000), -1, 1)
+    val one_point_one = nm_make(false, nm_limbs_of(11000), -1, 1)
+
+    if nm_cmp(x, point_nine) >= 0 && nm_cmp(x, one_point_one) <= 0
+        val d = nm_add(x, nm_negate(numeric_one()))
+
+        if d.digits.len() == 0 then return 0
+
+        return d.weight * 4 + i32(real(d.digits[0]).log10())
+
+    var digits: long = long(x.digits[0])
+    var dweight = x.weight * 4
+
+    if x.digits.len() > 1
+        digits = digits * 10000 + long(x.digits[1])
+        dweight -= 4
+
+    val lnv = real(digits).ln() + real(dweight) * 2.302585092994046
+
+    i32(lnv.abs().log10())
+
+/** 2^`k` as a value. */
+private nm_pow2(k: i32) -> Numeric
+    var m = nm_unit()
+
+    for _ in 0..<k
+        m = nm_mul_small(m, 2)
+
+    nm_make(false, m, 0, 0)
+
+/** e^x for `x > 0`, to `sig` significant digits less a few units in the last place. `x` is halved
+ * `k` times to below 10^−c, the Taylor series sums e^(x / 2^k), and `k` squarings undo the halving;
+ * the working precision carries the digits the squarings lose.
+ */
+private nm_exp_abs(x: Numeric, sig: i32) -> Numeric
+    val v = nm_to_real(x)
+    val c = nm_max(2, i32((real(sig) / 3.0).sqrt()))
+    val ten: real = 10.0
+    val target = ten.pow(-real(c))
+    var k: i32 = 0
+    var bound = v
+
+    while bound > target
+        bound = bound / 2.0
+        k += 1
+
+    val w = sig + i32(real(k) * 0.302) + 6
+    val t = nm_div_scaled(x, nm_pow2(k), w, true)
+    var sum = numeric_one()
+    var term = numeric_one()
+    var n: long = 1
+
+    loop
+        term = nm_div_scaled(nm_mul(term, t), numeric_from_long(n), w, true)
+
+        if term.digits.len() == 0 then break
+
+        sum = nm_add(sum, term)
+        n += 1
+
+    var y = sum
+
+    for _ in 0..<k
+        y = nm_round_sig(nm_mul(y, y), w)
+
+    y
+
+/** e^x at `rscale` digits after the point. Where |x| ≥ 6,000 the result overflows (`R0001`) or is 0,
+ * as PostgreSQL's `exp_var` has it.
+ */
+private nm_exp_var(x: Numeric, rscale: i32) -> Result[Numeric, CodecError]
+    val v = nm_to_real(x)
+
+    if v.abs() >= 6000.0
+        if v > 0.0 then return nm_overflow()
+
+        return Ok(Numeric(NumFinite, false, 0, rscale, buf[i32]()))
+
+    if x.digits.len() == 0 then return Ok(nm_with_dscale(numeric_one(), rscale))
+
+    val dweight = i32(v * 0.434294481903252)
+    val y = nm_exp_abs(nm_abs(x), nm_max(rscale + dweight, 0) + 12)
+
+    if x.negative then nm_checked(nm_div_scaled(numeric_one(), y, rscale, true)) else nm_checked(nm_round_to(y, rscale, rscale))
+
+/** ln x for `0.1 ≤ x ≤ 10`, with an error below 10^−`ws`: square roots bring x within 0.9 … 1.1,
+ * then ln x = 2^(k+1) · atanh((x − 1) / (x + 1)) by its series.
+ */
+private nm_ln_reduced(x: Numeric, ws: i32) -> Numeric
+    val w = ws + 6
+    val lo = nm_make(false, nm_limbs_of(9000), -1, 1)
+    val hi = nm_make(false, nm_limbs_of(11000), -1, 1)
+    val one = numeric_one()
+    var y = x
+    var k: i32 = 0
+
+    while nm_cmp(y, lo) < 0 || nm_cmp(y, hi) > 0
+        y = nm_sqrt_round(y, w)
+        k += 1
+
+    val z = nm_div_scaled(nm_add(y, nm_negate(one)), nm_add(y, one), w, true)
+    val z2 = nm_round_to(nm_mul(z, z), w, w)
+    var sum = z
+    var term = z
+    var n: long = 1
+
+    loop
+        term = nm_round_to(nm_mul(term, z2), w, w)
+
+        if term.digits.len() == 0 then break
+
+        n += 2
+        sum = nm_add(sum, nm_div_scaled(term, numeric_from_long(n), w, true))
+
+    nm_mul(sum, numeric_from_long(long(1) << long(k + 1)))
+
+/** ln x for `x > 0`, with an error below 10^−`ws`. Outside 0.1 … 10 the decimal exponent comes off
+ * first: ln x = ln m + e · ln 10.
+ */
+private nm_ln_approx(x: Numeric, ws: i32) -> Numeric
+    val e = nm_dec_exp(x)
+
+    if e == 0 || e == -1 then return nm_ln_reduced(x, ws)
+
+    val ed = nm_ndig(if e < 0 then -e else e) + 1
+    val lm = nm_ln_reduced(nm_shift_dec(x, -e), ws + 1)
+    val l10 = nm_ln_reduced(numeric_from_long(10), ws + ed + 1)
+
+    nm_add(lm, nm_mul(l10, numeric_from_long(long(e))))
+
+/** ln x at `rscale` digits after the point; `x > 0`. */
+private nm_ln_var(x: Numeric, rscale: i32) -> Numeric
+    if nm_cmp(x, numeric_one()) == 0 then return Numeric(NumFinite, false, 0, rscale, buf[i32]())
+
+    nm_round_to(nm_ln_approx(x, rscale + 8), rscale, rscale)
+
+/** PostgreSQL's `log_var`: the scales of the result and of the two logarithms it divides. */
+private nm_log_var(base: Numeric, num: Numeric) -> Result[Numeric, CodecError]
+    val lbd = nm_estimate_ln_dweight(base)
+    val lnd = nm_estimate_ln_dweight(num)
+    val rd = lnd - lbd
+    val rscale = nm_display_scale(nm_max(nm_max(NumericMinSigDigits - rd, base.dscale), num.dscale))
+    val lb = nm_ln_var(base, nm_max(rscale + rd - lbd + 8, 0))
+    val ln = nm_ln_var(num, nm_max(rscale + rd - lnd + 8, 0))
+
+    if lb.digits.len() == 0 then return nm_division_by_zero()
+
+    nm_checked(nm_div_scaled(ln, lb, rscale, true))
+
+// ---- power
+
+private nm_is_integer(x: Numeric) -> bool = x.digits.len() == 0 || i32(x.digits.len()) <= x.weight + 1
+
+private nm_is_odd_integer(x: Numeric) -> bool =
+    x.digits.len() > 0 && i32(x.digits.len()) == x.weight + 1 && x.digits[x.digits.len() - 1] % 2 == 1
+
+/** Whether an integer value lies in −2^31 … 2^31 − 1. */
+private nm_fits_int32(x: Numeric) -> bool
+    if x.digits.len() == 0 then return true
+    if x.weight > 2 then return false
+
+    val v = nm_long_value(x)
+
+    v >= -2147483648 && v <= 2147483647
+
+/** An integer value of weight at most 2 as a `long`. */
+private nm_long_value(x: Numeric) -> long
+    var v: long = 0
+    var w = x.weight
+
+    while w >= 0
+        v = v * 10000 + long(nm_digit_at(x, w))
+        w -= 1
+
+    if x.negative then -v else v
+
+/** The infinite cases of `power`, as POSIX `pow` has them, with zero to `-Infinity` refused. */
+private nm_power_special(x: Numeric, y: Numeric) -> Result[Numeric, CodecError]
+    val sx = nm_signum(x)
+    val sy = nm_signum(y)
+
+    if y.is_infinite()
+        if x.is_infinite() then return Ok(if sy > 0 then numeric_pos_inf() else numeric_zero())
+
+        if sx == 0
+            if sy < 0 then return nm_zero_to_negative()
+
+            return Ok(numeric_zero())
+
+        val c = nm_cmp_abs(x, numeric_one())
+
+        if c == 0 then return Ok(numeric_one())
+
+        return Ok(if (c > 0) == (sy > 0) then numeric_pos_inf() else numeric_zero())
+
+    if sy == 0 then return Ok(numeric_one())
+    if sy < 0 then return Ok(numeric_zero())
+    if x.kind == NumPosInf then return Ok(numeric_pos_inf())
+
+    Ok(if nm_is_odd_integer(y) then numeric_neg_inf() else numeric_pos_inf())
+
+/** PostgreSQL's `power_var`: an integer exponent in `int32` range goes to `nm_power_int`; any other
+ * exponent is e^(y · ln x), with the result's scale chosen from a low-precision first pass.
+ */
+private nm_power_var(base: Numeric, e: Numeric) -> Result[Numeric, CodecError]
+    if nm_is_integer(e) && nm_fits_int32(e) then return nm_power_int(base, nm_long_value(e), e.dscale)
+    if base.digits.len() == 0 then return Ok(Numeric(NumFinite, false, 0, NumericMinSigDigits, buf[i32]()))
+
+    var b = base
+    var negres = false
+
+    if base.negative
+        if !nm_is_integer(e) then return fail("R0006", "a negative number raised to a non-integer power yields a complex result")
+
+        negres = nm_is_odd_integer(e)
+        b = nm_abs(base)
+
+    val ldw = nm_estimate_ln_dweight(b)
+    val lr = nm_max(8 - ldw, 0)
+    var v = nm_to_real(nm_round_to(nm_mul(nm_ln_var(b, lr), e), lr, lr))
+
+    if v.abs() > 6020.0
+        if v > 0.0 then return nm_overflow()
+
+        return Ok(Numeric(NumFinite, false, 0, NumericMaxDisplayScale, buf[i32]()))
+
+    v = v * 0.434294481903252
+
+    val rscale = nm_display_scale(nm_max(nm_max(NumericMinSigDigits - i32(v), b.dscale), e.dscale))
+    val sig = nm_max(rscale + i32(v), 0)
+    val lr2 = nm_max(sig - ldw + 8, 0)
+    val lnum = nm_round_to(nm_mul(nm_ln_var(b, lr2), e), lr2, lr2)
+    val r = nm_exp_var(lnum, rscale)?
+
+    nm_checked(if negres then nm_negate(r) else r)
+
+/** PostgreSQL's `power_var_int`: the result scale from a `real` estimate of its weight, then
+ * repeated squaring keeping enough significant digits for that scale.
+ */
+private nm_power_int(base: Numeric, n: long, exp_dscale: i32) -> Result[Numeric, CodecError]
+    var f: real = 0.0
+
+    if base.digits.len() > 0
+        var fr = real(base.digits[0])
+        var p = base.weight * 4
+        var i: usize = 1
+
+        while i < base.digits.len() && i * 4 < 16
+            fr = fr * 10000.0 + real(base.digits[i])
+            p -= 4
+            i += 1
+
+        f = real(n) * (fr.log10() + real(p))
+
+    if f > real((NumericMaxWeight + 1) * 4) then return nm_overflow()
+    if f + 1.0 < -real(NumericMaxDisplayScale) then return Ok(Numeric(NumFinite, false, 0, NumericMaxDisplayScale, buf[i32]()))
+
+    val rscale = nm_display_scale(nm_max(nm_max(NumericMinSigDigits - i32(f), base.dscale), exp_dscale))
+
+    if n == 0 then return Ok(nm_with_dscale(numeric_one(), rscale))
+    if n == 1 then return nm_checked(nm_round_to(base, rscale, rscale))
+    if base.digits.len() == 0
+        if n < 0 then return nm_division_by_zero()
+
+        return Ok(Numeric(NumFinite, false, 0, rscale, buf[i32]()))
+
+    if n == -1 then return nm_checked(nm_div_scaled(numeric_one(), base, rscale, true))
+    if n == 2 then return nm_checked(nm_round_to(nm_mul(base, base), rscale, rscale))
+
+    val mag: long = if n < 0 then -n else n
+    val sig = nm_max(1 + rscale + i32(f) + i32(real(mag).ln()) + 8, 8)
+    var y = numeric_one()
+    var sq = nm_abs(base)
+    var bits = mag
+
+    while bits > 0
+        if bits % 2 == 1 then y = nm_round_sig(nm_mul(y, sq), sig)
+
+        bits = bits / 2
+
+        if bits > 0 then sq = nm_round_sig(nm_mul(sq, sq), sig)
+
+    if base.negative && mag % 2 == 1 then y = nm_negate(y)
+
+    if n < 0 then nm_checked(nm_div_scaled(numeric_one(), y, rscale, true)) else nm_checked(nm_round_to(y, rscale, rscale))
+end nm_power_int
