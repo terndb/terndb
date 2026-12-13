@@ -80,9 +80,9 @@ says so.
 
 ### 2.3 Operators and punctuation
 
-The tokens are `( ) , ; . + - * / % = < > <= >= <> != || :: [ ] : @> <@ << <<= >> >>= && & | ~`, each taking its
-longest spelling (`a<<<b` is `a << < b`); `!=` is `<>`. Any other character outside a string, identifier or comment
-(`^ ! ? { } # ` and the like, and a lone `@`) is `Q8003`.
+The tokens are `( ) , ; . + - * / % = < > <= >= <> != || :: [ ] : @> <@ << <<= >> >>= && & | # ~`, each taking
+its longest spelling (`a<<<b` is `a << < b`); `!=` is `<>`. Any other character outside a string, identifier or
+comment (`^ ! ? { } ` and the like, and a lone `@`) is `Q8003`.
 
 ### 2.4 String constants
 
@@ -120,7 +120,8 @@ PostgreSQL's: an unqualified interval is written `P1D`, not `1 day`. It is
    past the type's range ([QT] §2.12 rule 1).
 3. `X'…'` (an even number of hexadecimal digits in either case, white space between pairs allowed) is a `bytes`
    constant, as ISO reads it (PostgreSQL reads it as a bit string); an odd count, white space inside a pair or any
-   other character is `Q8003`. `B'…'` (binary digits) is a `varbit` constant.
+   other character is `Q8003`. `B'…'` (or `b'…'`) is a `varbit` constant: only the digits `0` and `1`, no white
+   space (any other character is `Q8003`), and `B''` is the empty bit string ([QT] §2.18 rule 3).
 4. `N'…'` is a national character constant, the same as `'…'`. `U&'…'` reads `\XXXX` and `\+XXXXXX` escapes
    (Unicode scalar values) and `\\`; `UESCAPE 'c'` names another escape character. A bad escape is `Q8003`.
 5. `ARRAY[e, …]` is `array_of(e, …)`, its elements typed as `CASE` results are (§5.9 rule 2); `ARRAY[]` needs a
@@ -631,7 +632,7 @@ From lowest to highest; all binary operators are left-associative except the com
 | 4 | `IS [NOT] NULL`, `IS [NOT] DISTINCT FROM` | `is_null`, `is_not_null` (rule 12); `not(same)`, `same` |
 | 5 | `= <> < <= > >=` | `eq ne lt le gt ge` |
 | 6 | `[NOT] BETWEEN a AND b`, `[NOT] IN (…)`, `[NOT] LIKE p [ESCAPE e]` | see below |
-| 7 | `\|\|`, `@>`, `<@`, `<<`, `<<=`, `>>`, `>>=`, `&&`, `&`, `\|` | `concat`, `contains_all`, `contained_by`; the others by operand type (rule 10) |
+| 7 | `\|\|`, `@>`, `<@`, `<<`, `<<=`, `>>`, `>>=`, `&&`, `&`, `\|`, `#` | `concat`, `contains_all`, `contained_by`; the others by operand type (rule 10) |
 | 8 | `+ -` | `add sub` |
 | 9 | `* / %` | `mul div mod` |
 | 10 | unary `-`, `+`, `~` | `neg` (a negated number is a constant, §2.6) ; `+` is nothing; `~` is `bitnot` |
@@ -691,26 +692,39 @@ From lowest to highest; all binary operators are left-associative except the com
    `1::int64` and `j` left out `2147483647::int64`. Subscripts follow a primary, any number of them, as `::` does.
 10. **An operator token can name several functions; its operands' types pick one**, as PostgreSQL picks an
    operator by its operands' types. After the constants are typed (§5.9 rule 2, so `c >>= '10.1.2.3'` reads the
-   string as `c`'s type), with each operand's type known as in rule 7.1:
-   1. Beside an `inet` or `cidr` operand (and, for `&`, `|` and `~`, a `macaddr` or `macaddr8` one) the tokens
-      are the network functions of [QT] §2.18: `a << b` is `strictly_contained_by(a, b)`, `<<=`
-      `contained_by`, `>>` `strictly_contains`, `>>=` `contains`, `&&` `overlaps`, `&` `bitand`, `|` `bitor`,
-      and prefix `~x` is `bitnot(x)`. The call is the tree's to check, so `inet << macaddr` or `inet << 1` is
-      `Q3002`.
-   2. `&&` beside anything else is `overlaps` too, the tree's overlap of arrays (and of ranges when they have
-      values). `@>` and `<@` are always `contains_all` and `contained_by`; the tree's `contained_by` is an
-      array function when an argument is an array and the network one otherwise, so `inet <@ cidr` is `<<=`.
-   3. With neither operand's type known, the reading is the network one, and validation decides.
-   4. Otherwise (both types known, neither a network type) the token has no reading and the statement is
-      refused with `Q3002`, at the operator. PostgreSQL reads `<<` and `>>` on integers and bit strings as
-      shifts, `&` and `|` as bitwise and/or and `<<`, `>>` on ranges as strictly left/right; the tree has no
-      such functions, so `1 << 2` and `1 & 3` are `Q3002`.
-   5. `~x` is `bitnot(x)` whatever `x` is; the tree refuses a `bitnot` it has no overload for (`Q3002`).
+   string as `c`'s type, and `b << 1` with `b` a bit string reads `1` as `int32`), with each operand's type known
+   as in rule 7.1, the first column of the table that applies gives the function:
+
+   | Token | A network operand | Else a bit string or integer operand | Neither type known | Otherwise |
+   |---|---|---|---|---|
+   | `a << b` | `strictly_contained_by` | `shiftleft` | `strictly_contained_by` | `Q3002` |
+   | `a >> b` | `strictly_contains` | `shiftright` | `strictly_contains` | `Q3002` |
+   | `a <<= b` | `contained_by` | `Q3002` | `contained_by` | `Q3002` |
+   | `a >>= b` | `contains` | `Q3002` | `contains` | `Q3002` |
+   | `a && b` | `overlaps` | `overlaps` | `overlaps` | `overlaps` |
+   | `a & b` | `bitand` | `bitand` | `bitand` | `Q3002` |
+   | `a \| b` | `bitor` | `bitor` | `bitor` | `Q3002` |
+   | `a # b` | `Q3002` | `bitxor` | `bitxor` | `Q3002` |
+   | `~a` | `bitnot` | `bitnot` | `bitnot` | `bitnot` |
+
+   1. A **network operand** is one of type `inet`, `cidr`, `macaddr` or `macaddr8`; the network functions are
+      [QT] §2.18's, the bit string ones [QT] §2.18 rule 3's, and the integer ones [QT] §7.12's integer bitwise
+      functions. The call is the tree's to check, so `inet << macaddr`, `inet << 1`, `B'1' & 1` and
+      `macaddr << 1` are `Q3002`; a `Q3002` in the table is the front end's, at the operator.
+   2. `&&` is always `overlaps`: the tree's overlap of addresses, of arrays, and of ranges when they have values.
+      `@>` and `<@` are always `contains_all` and `contained_by`; the tree's `contained_by` is an array function
+      when an argument is an array and the network one otherwise, so `inet <@ cidr` is `<<=`.
+   3. Nothing is widened (rule 7): `bitand`, `bitor` and `bitxor` of two integers of different widths give their
+      common type in the tree, as PostgreSQL's implicit casts do (`int16 & int64` is `int64`), and a shift count
+      is an `int32` (an `int64` count is `Q3002`, as PostgreSQL's `integer << bigint`).
+   4. PostgreSQL also reads `<<` and `>>` on ranges as strictly left/right; the tree has no such functions, so
+      they are `Q3002`.
    The binary tokens are one precedence level with `||` (level 7), left-associative, so `a & b << c` is
-   `(a & b) << c` and `a + 1 << c` is `(a + 1) << c`; prefix `~` binds as unary minus (level 10). The printer
-   writes each of these functions with two arguments as its operator (`contained_by` as `<<=` beside an operand
-   it knows to be a network value, else `<@`), and `bitnot(x)` as `~x`. A row is an operand of a known type
-   that is no network type, so `(a, b) && x` reads `&&` as `overlaps`, which the tree refuses on a record, and
+   `(a & b) << c` and `a + 1 << c` is `(a + 1) << c`; prefix `~` binds as unary minus (level 10), tighter than
+   PostgreSQL's. The printer writes each of these functions with two arguments as its operator (`contained_by`
+   as `<<=` beside an operand it knows to be a network value, else `<@`), and `bitnot(x)` as `~x`; each tree
+   name has one token, so every reading prints back as itself. A row is an operand of a known type that is no
+   network, bit string or integer type, so `(a, b) && x` reads `&&` as `overlaps`, which the tree refuses on a record, and
    `(a, b) << x` is refused at the operator (both `Q3002`).
 11. **Rows** ([QT] §2.15). `ROW(e, …)`, with any number of items, and `(e₁, e₂, …)`, with two or more, are
     `Record`s with fields `f1`, `f2`, …; `(e)` is `e` parenthesised, so a row of one item is written `ROW(e)`. Where
@@ -747,7 +761,9 @@ it is written as a value of `T` rather than of its own type (§2.6):
 3. `NULL` is `Null(T)`; without context it is `Q8007`. A string without context is `text`, and so is a string
    whose context is `varchar(n)` or `char(n)`: the store assignment, cast or PAD SPACE comparison it meets
    decides what its length does ([QT] §2.8 rules 2–4), so `INSERT` of `'abcdef'` into a `varchar(3)` is
-   `R0009`, never a cut made here.
+   `R0009`, never a cut made here. Likewise a string whose context is `bit(n)` or `varbit(n)`, outside a cast, is
+   the `varbit` it writes, so `INSERT` of `'10'` into a `bit(3)` is `R0010` and `WHERE b = '10'` compares every
+   bit ([QT] §2.18 rule 3), as PostgreSQL's `bit_in` refuses a wrong length.
 4. **A boolean context** gives `NULL` the type `bool`: written as the whole condition of `WHERE` (of a `SELECT`,
    `UPDATE`, `DELETE` or `ON CONFLICT … DO UPDATE`), `HAVING`, `JOIN … ON`, a searched `CASE`'s `WHEN`, an
    aggregate's `FILTER (WHERE …)`, or as an operand of `AND`, `OR` or `NOT`, it is `Null(bool)`. A filter keeps no
