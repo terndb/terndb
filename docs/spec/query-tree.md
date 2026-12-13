@@ -1553,7 +1553,8 @@ be evaluated, so their runtime errors do not occur.
 `strict` raises `R0006` on a value that does not convert; `try` yields null. Permitted casts: between
 any two numeric types (range-checked; rounding half away from zero into decimal and integer targets);
 between `text` and every scalar (parsing and printing the forms of §3.5); `bytes` ↔ `uuid` (16 octets); records, unions and relations
-componentwise where shapes match; `list<E> → bag<E>`; and the casts each section of §2.8–§2.21
+componentwise where shapes match (field and tag names equal in position), a record target also holding **nullable fields
+appended after the source's**, which the value reads as null, at any depth; `list<E> → bag<E>`; and the casts each section of §2.8–§2.21
 lists under **Casts** (lengths truncate, precisions round, `date ↔ timestamp`, intervals, arrays,
 `jsonb`, `xml`, the network and bit types, enums from text, a distinct type and its source). Anything
 else, including `bag → list`, `timestamp ↔ timestamptz` and `T? → T`, is `Q3012`. Nullability is
