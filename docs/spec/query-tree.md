@@ -599,9 +599,19 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    key-encodable may be a key component (DISK §4.6).
 3. **Text form.** PostgreSQL's composite form: `(`, the fields' text forms separated by `,`, `)`; a null field is
    empty; a field is double-quoted, with `"` doubled and `\` before `\`, when it is the empty string or contains
-   `(`, `)`, `,`, `"`, `\` or white space.
-4. **Operators.** `Field` (SQL `x.f` and `(x).f`), `Record`, comparisons, and SQL's `IS [NOT] DISTINCT FROM`
-   (`not(same(…))`, `same`).
+   `(`, `)`, `,`, `"`, `\` or white space. An enum field is its tag; a nested record or an array field is its own
+   form, quoted by this rule. Parsing skips white space outside quotes, before and after each field and around
+   the parentheses; inside quotes `""` and `\` before any character stand for that character. An unquoted
+   field runs to `,` or `)`, less its trailing white space, and may not hold `(`, `"` or `\`; an empty field is
+   null. A record of no fields is `()`, and `()` is one null field where the type has one. Fewer or more fields
+   than the type's, a null in a field that is not nullable, and anything after `)` are `R0006`. *PostgreSQL keeps
+   unquoted white space as part of a field and reads `\` and quotes anywhere in one; TernDB reads each field
+   whole, quoted or not, so a text has one reading.* A record whose fields all have a text form has one; a
+   record holding a union other than an enum, or a relation, has none (`Q3012`).
+4. **Operators.** `Field` (SQL `(x).f`; `Field` of a null record is null), `Record`, comparisons, and SQL's
+   `IS [NOT] DISTINCT FROM` (`not(same(…))`, `same`). `is_null` and `is_not_null` test the value itself, so a
+   record of null fields is not null in the tree; SQL's `IS [NOT] NULL` on a row is ISO's fieldwise test, which
+   the front end writes out (`sql.md` §5.8 rule 12).
 5. *Required by:* ISO/IEC 9075-2:2023 §6.1 `<row type>` (feature T051); PostgreSQL 17 §8.16.
 
 ### 2.16 JSON
@@ -712,11 +722,30 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
       the third; `macaddr8_set7bit(macaddr8)` sets bit `0x02` of the first octet. All are strict.
 3. **`bit(n)`** holds exactly `n` bits and **`varbit(n)`** at most `n` (`1 ≤ n ≤ 2³¹ − 1`; `varbit` without a
    length is unbounded). Storing a `bit(n)` value of another length is `R0010` (SQLSTATE 22026, *string data,
-   length mismatch*), and a `varbit(n)` value longer than `n` is `R0009`; a `Cast` truncates or zero-pads on the
-   right. Text is the bits as `0` and `1`. Ordered bitwise, a proper prefix first. Operators: `&`, `|`, `#`
-   (exclusive or) and `~` (operands of different lengths are `R0010`), `<<`, `>>` (length kept), `||`, `length`,
-   `octet_length`, `position`, `substring`, `overlay`, `get_bit`, `set_bit`, `bit_count`, and casts to and from
-   `int32` and `int64`.
+   length mismatch*), and a `varbit(n)` value longer than `n` is `R0009`: store assignment never cuts or pads a
+   bit string, trailing zeros included, as PostgreSQL. A `Cast` truncates or zero-pads on the right (to
+   `varbit(n)` it only truncates). Text is the bits as `0` and `1`, nothing else (no white space, no
+   PostgreSQL `x` hex form); from text to `bit(n)` or `varbit(n)` it is cut or padded as a `Cast` is. Ordered
+   bitwise, a proper prefix first (`B'1' < B'10'`); equality, hashing and grouping see every bit and no padding.
+   Operators and functions (PostgreSQL 17 §9.6), all strict, bits numbered from 0 at the left and positions
+   from 1:
+   - `bitand`, `bitor`, `bitxor` (SQL `&`, `|`, `#`) of two bit strings of one length, typed as their common
+     type; operands of different lengths are `R0010`. `bitnot` (SQL `~`) keeps its operand's type.
+   - `shiftleft`, `shiftright` (SQL `<<`, `>>`) of a bit string and an `int32`, keeping its type and length:
+     bits shifted out are lost, zeros come in, a negative count shifts the other way, and a count of the
+     length or more gives zeros.
+   - `concat` (`||`): `bit(n)` with `bit(m)` is `bit(n + m)`, bounded `varbit(n)` with `varbit(m)` is
+     `varbit(n + m)` (each `varbit` past 2³¹ − 1), any other pair of bit strings `varbit`.
+   - `length`, `bit_length`, `octet_length` (⌈bits/8⌉), `bit_count` (the ones) `→ int64`; `position(s, t)
+     → int64` is 1-based, 0 when absent, 1 for an empty `s`; `substring` and `overlay` are §2.8's on bits,
+     with its `R0006` cases, and give `varbit`.
+   - `get_bit(b, n: int32) → int32` and `set_bit(b, n: int32, v: int32)`, which keeps `b`'s type; an index
+     outside the string, and `v` other than 0 or 1, are `R0006`.
+   - Casts between every two bit string types, and to and from `int32` and `int64`: an integer to `bit(n)`
+     gives its low `n` bits, its sign repeated past its width (`Cast(-1 → bit(40))` is forty ones); to
+     `varbit(n)` it gives `bit(min(n, w))`'s, all `w` bits of its width `w` for `varbit`. A bit string to an
+     integer reads its bits as an unsigned number wrapped into the type (32 ones are `-1` as `int32`); more
+     bits than the type's width is `R0006`.
 4. **Encoding.** `inet`/`cidr`: 18 octets (family 4 or 6, prefix length, 16 address octets, an IPv4 address in
    the first 4); `macaddr`/`macaddr8`: their octets; `bit`/`varbit`: a `uint32` bit count, then the bits packed
    most significant first, the last octet zero-padded (§12.6).
@@ -1047,7 +1076,7 @@ MUST raise `R0006` (or yield null under `try`) on anything else, including surro
 | `timetz` | the `time` form, then `±HH:MM`, and `:SS` when the offset has seconds | `Z` |
 | `interval_ym`, `interval_dt` | §2.12 rule 4 | — |
 | arrays | §2.13 rule 4 | white space around elements and braces; `NULL` in any case; any element double-quoted, with `\` before any character in it standing for that character |
-| records | §2.15 rule 3 | white space outside quotes |
+| records | §2.15 rule 3 | white space outside quotes; `\` in a quoted field before any character |
 | enums | the tag | — |
 | `jsonb` | §2.16 rule 2 | any RFC 8259 JSON text |
 | `xml` | the value | any well-formed content (§2.17) |
@@ -1149,7 +1178,9 @@ arithmetic and comparison operands), the **common type** is the least type every
 
 The least type is unique for the types of §2.7, which makes it, for example: `varchar(n)` and
 `varchar(m)` → `varchar(max(n, m))`; `char(n)` and `char(m)` → `char(max(n, m))`; `char(n)` and
-`varchar(m)` → `varchar(max(n, m))`; any character string type and `text` → `text`; `decimal` and
+`varchar(m)` → `varchar(max(n, m))`; any character string type and `text` → `text`; `bit(n)` and `bit(m)`
+(`n ≠ m`), `bit(n)` and `varbit(m)`, or `varbit(n)` and `varbit(m)` → `varbit(max(n, m))`, `varbit` when either
+is unbounded; `decimal` and
 `numeric` → `numeric`; `time(p)` and `time(q)` → `time(max(p, q))`; `interval_dt` qualifiers → the
 one spanning both, with the larger precisions. Assignment (§4.1 rule 15) does not take part: the
 common type of `text` and `varchar(3)` is `text`. A comparison of which an operand, or a field of one at
@@ -1717,6 +1748,15 @@ the core operators' names and typing:
   (non-strict, `bool`);
 - logic: `and or not` (three-valued, non-strict; `and` is `false` if either side is `false`);
 - arithmetic: `add sub mul div mod neg abs` (§4.4);
+- integer bitwise (PostgreSQL 17 §9.3, SQL `& | # ~ << >>`), all strict, on every integer type, signed and
+  unsigned, as two's complement: `bitand`, `bitor`, `bitxor` of two integers give their common type (§4.2;
+  `int16` with `int64` is `int64`, and a pair with no integer common type is `Q3002`); `bitnot` keeps its
+  operand's type (`bitnot(0::uint8)` is 255); `shiftleft`, `shiftright` of an integer and an `int32` count
+  keep the integer's type. A shift is computed in `w` bits, `w` being 32 for a type of 32 bits or fewer and
+  the type's width above that, on the count modulo `w` (taken non-negative: `-1` shifts by `w − 1`), and the
+  result wraps to the type, never failing: `1 << 31` is `-2147483648`, `1 << 32` is `1`, `8 >> -1` is `0`,
+  `1::int16 << 16` is `0`, `1::int64 << 64` is `1`. `shiftright` is arithmetic on a signed type and logical
+  on an unsigned one. This is what PostgreSQL 17 computes, where C leaves the shift undefined;
 - `coalesce(x₁…xₙ)`: common type, nullable iff every argument is nullable;
 - `assert_not_null`, `at_zone`, `from_zone` (§7.6);
 - text: `concat length lower upper contains starts_with like` (`like` takes its escape character as an
