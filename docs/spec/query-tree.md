@@ -210,7 +210,7 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
      substring(s, from + for)`, `for` defaulting to `length(r)`; so `from` below 1 is `R0006`, a negative `for`
      re-includes the characters before `from`.
    - `trim`'s `side` is the text `both`, `leading` or `trailing`, any other `R0006`; `chars` is a set of code
-     points, the empty set trimming nothing. `ltrim`, `rtrim` and `btrim` take an optional set, U+0020 by default.
+     points, the empty set trimming nothing; `trim(s, side)`, SQL's `TRIM(side FROM s)`, trims U+0020. `ltrim`, `rtrim` and `btrim` take an optional set, U+0020 by default.
    - `replace(s, from, to)` replaces left to right without overlap; an empty `from` leaves `s`.
      `split_part(s, d, n)` is the `n`th field (from the end when `n < 0`), the empty text past the last, the whole
      of `s` for an empty `d`; `n` = 0 is `R0006`.
@@ -239,12 +239,33 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
 2. **Assignment, casts.** As §2.8 rules 2 and 3 with octets for code points and X'00' for U+0020: storing a longer
    value is `R0009` unless the excess octets are all X'00'; `binary(n)` pads with X'00'; a `Cast` truncates or
    pads. `bytes ↔ uuid` stays (§7.6); every binary type casts to and from `text` through the `\x` hex form.
-3. **Comparison.** Unsigned octet-lexicographic, a proper prefix first, no padding for any of the three.
-4. **Encoding.** As `bytes` everywhere; a row stores `binary(n)` as its `n` octets in the variable area.
+   A binary string does not compare with, coerce to or concatenate with a character string.
+3. **Comparison.** Unsigned octet-lexicographic, a proper prefix first, no padding for any of the three: a
+   trailing X'00' is part of the value (`X'01' < X'0100'`), and `binary(n)` values carry their padding into
+   every comparison, hash and join.
+4. **Encoding.** As `bytes` everywhere; a row stores `binary(n)` as its `n` octets in the variable area, and a
+   key holds every binary string as its octets.
 5. **Operators.** `concat` (`||`), `octet_length` (and `length`, the same), `position`, `substring`, `overlay`,
    `trim` (of X'00' unless given octets), and the PostgreSQL `get_byte`, `set_byte`, `get_bit`, `set_bit`,
    `encode(bytes, text)`/`decode(text, text)` for `hex`, `base64` and `escape`, `md5`, `sha224`, `sha256`, `sha384`,
-   `sha512` (PostgreSQL 17 §9.5). Strict.
+   `sha512` (PostgreSQL 17 §9.5). Strict. Their rules (positions and lengths count octets, from 1):
+   - `concat`: `varbinary(n)` with `varbinary(m)` is `varbinary(n + m)`, `binary(n)` with `binary(m)` is
+     `binary(n + m)` (each `bytes` when the sum exceeds 2³¹ − 1), any other pair of binary strings `bytes`.
+   - `octet_length`, `length → int64`; `position(s, t) → int64` is 1-based, 0 when absent, 1 for an empty `s`.
+     `substring` and `overlay` are §2.8's on octets, with its `R0006` cases. `trim(s, octets, side)` and
+     `trim(s, side)` (which trims X'00') take §2.8's sides.
+   - `get_byte(b, n: int32) → int32` and `set_byte(b, n: int32, v: int32)` number octets from 0; `set_byte`
+     stores `v`'s low eight bits. `get_bit(b, n: int64) → int32` and `set_bit(b, n: int64, v: int32)` number
+     bits from 0, bit `n` being bit `n mod 8` (from the least significant) of octet `n / 8`; `v` other than 0
+     or 1 is `R0006`. An index outside the string is `R0006`.
+   - `encode → text`, `decode → bytes`; the format name is matched in any case, another is `R0006`. `hex`
+     writes lowercase digit pairs and reads either case, with white space between pairs. `base64` writes
+     RFC 2045's alphabet with `=` padding and a line feed after each group that completes 76 characters; it
+     reads white space anywhere, and from the first `=` (allowed only as a group's third or fourth character)
+     each group yields as many octets as that one did. `escape` writes X'00', octets from X'80' and the
+     backslash as `\ooo` octal and `\\`, every other octet as itself, and reads those two forms. Malformed
+     input to `decode` is `R0006`.
+   - `md5 → text` is the digest's lowercase hex; `sha224` … `sha512 → bytes` the digest itself.
 6. *Required by:* ISO/IEC 9075-2:2023 §6.1 `<binary string type>` (`BINARY`, `BINARY VARYING`,
    `BINARY LARGE OBJECT`; features T021, T022, T041); PostgreSQL 17 §8.4 (`bytea`).
 

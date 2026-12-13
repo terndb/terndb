@@ -111,8 +111,9 @@ PostgreSQL's: an unqualified interval is written `P1D`, not `1 day`. It is
 2. `INTERVAL 'text' qualifier` reads ISO's interval string for the qualifier ([QT] §2.12): `'[-]Y-M'` for `YEAR
    TO MONTH`, `'[-]D H:M:S.F'` for `DAY TO SECOND`, the fields the qualifier names and no others, the leading one
    at most its precision's digits (`INTERVAL '100' DAY(3)`). The qualifier's leading precision defaults to 9.
-3. `X'…'` (an even number of hexadecimal digits, white space between pairs allowed) is a `bytes` constant, as ISO
-   reads it (PostgreSQL reads it as a bit string); `B'…'` (binary digits) is a `varbit` constant.
+3. `X'…'` (an even number of hexadecimal digits in either case, white space between pairs allowed) is a `bytes`
+   constant, as ISO reads it (PostgreSQL reads it as a bit string); an odd count, white space inside a pair or any
+   other character is `Q8003`. `B'…'` (binary digits) is a `varbit` constant.
 4. `N'…'` is a national character constant, the same as `'…'`. `U&'…'` reads `\XXXX` and `\+XXXXXX` escapes
    (Unicode scalar values) and `\\`; `UESCAPE 'c'` names another escape character. A bad escape is `Q8003`.
 5. `ARRAY[e, …]` is `array_of(e, …)`, its elements typed as `CASE` results are (§5.9 rule 2); `ARRAY[]` needs a
@@ -375,8 +376,8 @@ alter_type  = ALTER TYPE qname ( ADD VALUE [IF NOT EXISTS] string [(BEFORE | AFT
 | `text`; `varchar`, `character varying`, `clob`, `character large object`, `nclob`, `national character large object` without a length | `text` |
 | `varchar(n)`, `character varying(n)`, `char varying(n)`, `nvarchar(n)`, `national character varying(n)`, `nchar varying(n)`, `clob(n)` and the other large-object spellings with a length | `varchar(n)` |
 | `char(n)`, `character(n)`, `nchar(n)`, `national character(n)`, `bpchar(n)`; without `(n)`, `n` is 1 | `char(n)` |
-| `bytes`, `bytea`, `blob`, `binary large object` without a length | `bytes` |
-| `varbinary(n)`, `binary varying(n)`, `blob(n)` | `varbinary(n)` |
+| `bytes`, `bytea`; `blob`, `binary large object`, `varbinary`, `binary varying` without a length | `bytes` |
+| `varbinary(n)`, `binary varying(n)`, `blob(n)`, `binary large object(n)` | `varbinary(n)` |
 | `binary(n)`; `binary` is `binary(1)` | `binary(n)` |
 | `json`, `jsonb`, `xml`, `uuid`, `inet`, `cidr`, `macaddr`, `macaddr8` | the type of that name |
 | `date` | `date` |
