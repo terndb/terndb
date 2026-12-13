@@ -1190,7 +1190,9 @@ that record rolls it back like any write.
 **Row limit:** a retype leaves the table within the smallest-row limit of §2.13 rule 10 both with the column at
 its old type and at its new one (`Q6022`, nothing recorded), whether the retype is metadata-only or `converting`.
 
-1. **Lossless** (§5.3 rule 3, with no `using`), and either not used by any index key, index predicate or the
+1. **Lossless** (§5.3 rule 3, with no `using`; a record that gains nullable fields at its end, at any depth, is
+   lossless and is a cast [QT] §7.6 permits, so rule 3's `Q6008` never refuses it; one that gains a `NOT NULL` field,
+   or has a field reordered, renamed or removed, is refused with `Q6008`), and either not used by any index key, index predicate or the
    primary key, or one that leaves the key encoding unchanged ([DISK] §4.6): appending variants to an enum, or
    renaming a tag:
    - **Kind:** metadata-only. A new schema version with the new type.
