@@ -36,12 +36,17 @@ struct IndexRow derives Eq
     primary: Buf[Value]
 
 /** `t` may be a key component (§4.6 rule 4): every scalar but `json`, an enum, which is a union whose
- * payloads are all `{}`, and an array of any of these. Nullability does not matter.
+ * payloads are all `{}`, and an array or a record of any of these. Nullability does not matter.
  */
 key_able(t: Type) -> bool = t.base() match
-    Json | Record(_) | Bag(_) | List(_) | Named(_, _) | Nullable(_) -> false
+    Json | Bag(_) | List(_) | Named(_, _) | Nullable(_) -> false
     Union(vs) -> is_enum(vs)
     ArrayOf(e, _) -> key_able(*e)
+    Record(fs) ->
+        for f in fs
+            if !key_able(f.ty) then return false
+
+        true
     _ -> true
 
 private is_enum(vs: Buf[Field]) -> bool
@@ -72,7 +77,7 @@ encode_key(cols: []const KeyColumn, vals: []const Value) -> Result[Buf[u8], Code
 /** Appends one key component: the 0x00 (null) or 0x01 prefix when the component is nullable (rule 1),
  * the value's encoding, and every one of those octets inverted when it is descending (rule 2).
  */
-push_key_component(out: Buf[u8], col: KeyColumn, v: Value) -> Result[unit, CodecError]
+push_key_component(out: Buf[u8], col: KeyColumn, v: Value, weights: bool = false) -> Result[unit, CodecError]
     val t = col.ty.base()
 
     if !key_able(t) then return fail("Q6005", "a key component must be a scalar other than json, or an enum")
@@ -84,7 +89,7 @@ push_key_component(out: Buf[u8], col: KeyColumn, v: Value) -> Result[unit, Codec
     elif v.is_null()
         return wrong_value("a key component that is not nullable holds a null")
 
-    if !v.is_null() then put_key_value(out, t, v, key_collation(col.collation))?
+    if !v.is_null() then put_key_value(out, t, v, key_collation(col.collation), weights)?
 
     if col.descending
         for i in start..<out.len()
@@ -92,6 +97,55 @@ push_key_component(out: Buf[u8], col: KeyColumn, v: Value) -> Result[unit, Codec
 
     Ok(())
 end push_key_component
+
+/** Whether some component of `cols` compares under a nondeterministic collation (§4.6 rule 4), so
+ * that keys of different octets can be equal.
+ */
+nondeterministic_key(cols: []const KeyColumn) -> bool
+    for c in cols
+        if nondeterministic_opt(key_collation(c.collation)) then return true
+
+    false
+
+/** Whether component `col` is a character string under a nondeterministic collation: one whose
+ * sort key alone is a prefix of its encoding that every equal value's encoding shares.
+ */
+weighed_string(col: KeyColumn) -> bool =
+    nondeterministic_opt(key_collation(col.collation)) && is_char_string(col.ty.base())
+
+/** The equality key of `vals` under `cols`: their key with every character string under a
+ * nondeterministic collation encoded as its sort key alone, so two keys are equal under their
+ * components' collations exactly when their equality keys are the same octets (§4.6 rule 4).
+ */
+equality_key(cols: []const KeyColumn, vals: []const Value) -> Result[Buf[u8], CodecError]
+    if cols.len != vals.len then return wrong_value(s"${cols.len} key values were expected, not ${vals.len}")
+
+    val out = buf[u8]()
+
+    for i in 0..<cols.len
+        push_key_component(out, cols[i], vals[i], true)?
+
+    Ok(out)
+
+/** The longest prefix that the key of `vals` under `cols` shares with the key of every value equal
+ * to it under the components' collations: every component up to the first under a nondeterministic
+ * collation, and that one's sort key when it is a character string. Whether the prefix is the
+ * whole equality key, so that every key beginning with it is equal to `vals`', is returned with it.
+ */
+equality_prefix(cols: []const KeyColumn, vals: []const Value) -> Result[(Buf[u8], bool), CodecError]
+    if cols.len != vals.len then return wrong_value(s"${cols.len} key values were expected, not ${vals.len}")
+
+    val out = buf[u8]()
+
+    for i in 0..<cols.len
+        if nondeterministic_opt(key_collation(cols[i].collation))
+            if !weighed_string(cols[i]) then return Ok((out, false))
+            push_key_component(out, cols[i], vals[i], true)?
+            return Ok((out, i + 1 == cols.len))
+
+        push_key_component(out, cols[i], vals[i])?
+
+    Ok((out, true))
 
 /** A float64's key bits: −0 as +0, every NaN as the canonical quiet NaN, then the sign bit inverted
  * for a non-negative value and every bit for a negative one.
@@ -111,9 +165,11 @@ private float32_key(x: real) -> u32
 // A character string under collation `coll` is its UCA sort key, then the string itself, each escaped
 // and terminated as `text` (§4.6 rule 4): keys order by the collation, strings it weighs alike by code
 // point, so `memcmp` is the collation's deterministic order (`query-tree.md` §2.21 rule 4), and the
-// string reads back from the key.
-private put_key_value(out: Buf[u8], t: Type, v: Value, coll: Option[string] = None) -> Result[unit, CodecError]
+// string reads back from the key. Under `weights`, a string under a nondeterministic collation is its
+// sort key alone, which two strings the collation makes equal share.
+private put_key_value(out: Buf[u8], t: Type, v: Value, coll: Option[string] = None, weights: bool = false) -> Result[unit, CodecError]
     val w = row_width(t)
+    val bare = weights && nondeterministic_opt(coll)
 
     stored_datetime_fault(t, v) match
         Some(why) -> return wrong_value(why)
@@ -145,13 +201,19 @@ private put_key_value(out: Buf[u8], t: Type, v: Value, coll: Option[string] = No
         Uuid -> v match
             Uuid(bits) -> push_be(out, bits, 16)
             _ -> return wrong_value("a uuid was expected")
+        Inet | Cidr | MacAddr | MacAddr8 -> v match
+            Bytes(b) ->
+                network_fault(t, b.view()) match
+                    Some(why) -> return wrong_value(why)
+                    None -> push_network_key(out, t, b.view())
+            _ -> return wrong_value("a network address's octets were expected")
         Text | Varchar(_) -> v match
             Text(s) ->
                 coll match
                     Some(name) -> push_escaped(out, collated_key(name, s).view())
                     None -> ()
 
-                push_escaped(out, s.bytes)
+                if !bare then push_escaped(out, s.bytes)
             _ -> return wrong_value("text was expected")
         // Padded values of one length order by code point exactly as PAD SPACE compares them (§4.6).
         Char(n) -> v match
@@ -162,7 +224,7 @@ private put_key_value(out: Buf[u8], t: Type, v: Value, coll: Option[string] = No
                     Some(name) -> push_escaped(out, collated_key(name, padded).view())
                     None -> ()
 
-                push_escaped(out, padded.bytes)
+                if !bare then push_escaped(out, padded.bytes)
             _ -> return wrong_value("text was expected")
         // Every binary string keys as its octets, unpadded: binary strings compare without padding
         // (`query-tree.md` §2.9 rule 3), so `memcmp` of the escaped octets is their order.
@@ -194,10 +256,26 @@ private put_key_value(out: Buf[u8], t: Type, v: Value, coll: Option[string] = No
                     elif x.is_null()
                         return wrong_value("a null element in an array whose element is not nullable")
 
-                    if !x.is_null() then put_key_value(out, e.base(), x, coll)?
+                    if !x.is_null() then put_key_value(out, e.base(), x, coll, weights)?
 
                 out.push(0)
             _ -> return wrong_value("an array was expected")
+        // Each field in order, a nullable field behind 0x00 for null or 0x01, so that a null field
+        // sorts below any value and the fields compare lexicographically (§4.6, `query-tree.md` §3.3
+        // rule 6). The count is the type's, so no terminator is needed: every field's encoding is
+        // prefix-free. A collation applies to each character string inside.
+        Record(fs) -> v match
+            Record(xs) ->
+                if xs.len() != fs.len() then return wrong_value(s"a record of ${xs.len()} fields where its type has ${fs.len()}")
+
+                for i in 0..<fs.len()
+                    if fs[i].ty.is_nullable()
+                        out.push(if xs[i].is_null() then 0 else 1)
+                    elif xs[i].is_null()
+                        return wrong_value("a null in a record field that is not nullable")
+
+                    if !xs[i].is_null() then put_key_value(out, fs[i].ty.base(), xs[i], coll)?
+            _ -> return wrong_value("a record was expected")
         Decimal(p, _) -> v match
             Int(n) ->
                 if !within_precision(n, p) then return wrong_value("a decimal has more digits than its precision")
@@ -232,13 +310,19 @@ private push_escaped(out: Buf[u8], octets: []const u8)
 
 /** Whether `t`'s key encoding can lose part of a value that equality ignores: a `numeric`'s display
  * scale, a float's negative zero or NaN bits, a `decfloat`'s cohort, a `jsonb` number's display scale,
- * or such a part of an array element or a range bound. A primary-key column of such a type has a copy
+ * or such a part of an array element, a record field or a range bound. A primary-key column of such a
+ * type has a copy
  * in its row, which holds the value wherever the key alone would not give it back
  * (`on-disk-format.md` §4.2).
  */
 key_drops(t: Type) -> bool = t.base() match
     UnboundedNumeric | Float32 | Float64 | DecFloat(_) | Jsonb -> true
     ArrayOf(e, _) | RangeOf(e) | MultirangeOf(e) -> key_drops(*e)
+    Record(fs) ->
+        for f in fs
+            if key_drops(f.ty) then return true
+
+        false
     _ -> false
 
 /** The value that the key of `v`, a non-null value of `t`, gives back alone. */
@@ -353,6 +437,7 @@ private read_key_value(c: *ByteCursor, t: Type, coll: Option[string] = None) -> 
             val micros = i64.wrap(u64(c.be(8)?) ^ 0x8000000000000000)
             Ok(Value.Interval(months, days, micros))
         Uuid -> Ok(Value.Uuid(c.be(16)?))
+        Inet | Cidr | MacAddr | MacAddr8 -> network_from_key(c, t)
         Text | Varchar(_) | Char(_) ->
             val sk = if coll.is_some() then Some(read_escaped(c)?) else None
             val raw = read_escaped(c)?
@@ -384,6 +469,15 @@ private read_key_value(c: *ByteCursor, t: Type, coll: Option[string] = None) -> 
                 xs.push(if present then read_key_value(c, e.base(), coll)? else Value.Null)
 
             Ok(Relation(xs))
+        Record(fs) ->
+            val xs = buf[Value]()
+
+            for f in fs
+                val present = if f.ty.is_nullable() then c.flag()? else true
+
+                xs.push(if present then read_key_value(c, f.ty.base(), coll)? else Value.Null)
+
+            Ok(Value.Record(xs))
         Decimal(p, _) ->
             val n = read_signed_key(c, w)?
             if within_precision(n, p) then Ok(Int(n)) else corrupt("a decimal key has more digits than its precision")
@@ -403,6 +497,9 @@ private read_key_value(c: *ByteCursor, t: Type, coll: Option[string] = None) -> 
         TimeP(_) | TimestampP(_) | TimestampTzP(_) | TimeTz(_) ->
             val v = Int(read_signed_key(c, w)?)
             if datetime_fault(t, v) == None then Ok(v) else corrupt("a datetime key is out of its type's range")
+        IntervalYm(_, _) | IntervalDt(_, _, _) ->
+            val v = Int(read_signed_key(c, w)?)
+            if interval_fault(t, v) == None then Ok(v) else corrupt("an interval key is not a value of its type")
         _ -> Ok(Int(read_signed_key(c, w)?))
 end read_key_value
 

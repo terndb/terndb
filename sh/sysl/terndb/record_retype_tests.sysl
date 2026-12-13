@@ -1,0 +1,494 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.rand.{Rng, rng}
+
+// Retyping a column to a record type that gains nullable fields at its end (`ddl.md` §5.3 rule 3, §8.5
+// rule 1; `query-tree.md` §7.6): metadata-only where no key reads the column, a job where one does;
+// the field appended once and twice, and at every depth (a record, an array, a bag, a union payload);
+// old rows reading the new fields as null; new rows writing them; a unique index over the column; a
+// retype with a NOT NULL field appended, or a field reordered, renamed or removed, refused with `Q6008`;
+// the retype in the transaction that wrote rows, and rolled back; and random values read back identical.
+
+private rr_q() -> Type = record([Field("q", Int32)])
+
+private rr_qn() -> Type = record([Field("q", Int32), Field("n", nullable(Int32))])
+
+private rr_qnm() -> Type = record([Field("q", Int32), Field("n", nullable(Int32)), Field("m", nullable(Text))])
+
+/** `app.t(id int64, a <ty>, b int64?)`, keyed by `id`. */
+private rr_store(ty: Type) -> &Store
+    var c = cat_ok(mem_catalog(), CreateNamespace("app", false))
+    c = cat_ok(c, cat_table("t", [cat_col("id", Int64), cat_col("a", ty), cat_col("b", nullable(Int64))], ["id"]))
+    mem_store(c)
+
+private rr_catalog(ty: Type) -> MemCatalog
+    val c = cat_ok(mem_catalog(), CreateNamespace("app", false))
+    cat_ok(c, cat_table("t", [cat_col("id", Int64), cat_col("a", ty)], ["id"]))
+
+private rr_t(s: &Store) -> u64 = st_oid(s, "t")
+
+private rr_unique() -> Statement
+    val keys = buf[IndexKey]()
+    keys.push(IndexKey(KeyColumn("a"), false))
+    CreateIndex("t_a", IndexDef(cat_q("t"), true, keys, None), false)
+
+private rr_ddls(s: &Store, sts: []const Statement, file: string = __FILE__, line: long = __LINE__) -> u64
+    val t = s.begin(Snapshot)
+    s.enter(t).unwrap()
+
+    for st in sts
+        s.ddl(t, envelope([], st), BootstrapRole) match
+            Ok(Done(_)) -> ()
+            Ok(Wait(h)) -> assert(false, s"the statement waits for $h", file, line)
+            Err(e) -> assert(false, s"the statement is refused with ${e.code}: ${e.message}", file, line)
+
+    st_commit(s, t, file, line)
+    t.id
+
+private rr_retype(s: &Store, to: Type, file: string = __FILE__, line: long = __LINE__) -> u64 =
+    rr_ddls(s, [cat_alter("t", [RetypeColumn("a", to, None)])], file, line)
+
+private rr_job(s: &Store, txid: u64) -> string
+    for j in s.jobs_of(txid)
+        if j.kind == "convert_column"
+            return j.end match
+                JobSucceeded -> "succeeded"
+                JobFailed(code, _) -> code
+
+    "none"
+
+private rr_col(s: &Store) -> CatColumn = cat_table_of(s.latest_catalog(), "t").column_named("a").unwrap()
+
+private rr_put(s: &Store, id: i128, a: Value) -> string = rr_put_b(s, id, a, Null)
+
+private rr_put_b(s: &Store, id: i128, a: Value, b: Value) -> string
+    val t = s.begin(Snapshot)
+    s.enter(t).unwrap()
+    val r = st_code(s.insert(t, rr_t(s), store_row(s, rr_t(s), rec([Int(id), a, b]))))
+    if r != "ok" then return r
+    st_code(s.commit(t))
+
+private rr_a(s: &Store, id: i128) -> Value
+    val t = s.begin(Snapshot)
+    s.enter(t).unwrap()
+
+    s.get(t, rr_t(s), st_key(id)) match
+        Ok(Some(r)) ->
+            return r.value match
+                Record(fs) -> fs[1]
+                _ -> Null
+        _ -> Null
+
+private rr_scan_a(s: &Store) -> Buf[Value]
+    val t = s.begin(Snapshot)
+    s.enter(t).unwrap()
+    val out = buf[Value]()
+
+    for h in s.scan(t, rr_t(s), all_rows()).unwrap()
+        out.push(h.row.at(1))
+
+    out
+
+/** The column `a` of `from` retyped to `to` by `AlterTable`, with no using: its code, "ok" when accepted. */
+private rr_code(from: Type, to: Type) -> string = cat_code(rr_catalog(from), cat_alter("t", [RetypeColumn("a", to, None)]))
+
+/** Every value of `values`, written under `from` and read after the retype to `to` (through a job when
+ * `indexed`), reads back as the corresponding `want`.
+ */
+private rr_reads(from: Type, to: Type, values: []const Value, want: []const Value, indexed: bool, file: string = __FILE__, line: long = __LINE__)
+    val s = rr_store(from)
+    if indexed then rr_ddls(s, [rr_unique()], file, line)
+
+    for i in 0..<values.len
+        assert_eq(rr_put(s, i128(i) + 1, values[i]), "ok", "the row is written", file, line)
+
+    val txid = rr_retype(s, to, file, line)
+    assert_eq(rr_job(s, txid), if indexed then "succeeded" else "none", "the job", file, line)
+    assert(rr_col(s).ty == to && rr_col(s).state == ColumnReady, "the column is ready in the new type", file, line)
+
+    for i in 0..<values.len
+        assert(rr_a(s, i128(i) + 1) == want[i], s"row ${i + 1} reads with the fields appended", file, line)
+
+    val scanned = rr_scan_a(s)
+    assert_eq(scanned.len(), want.len, "a scan reads every row", file, line)
+
+    for i in 0..<want.len
+        assert(scanned[i] == want[i], s"scanned row ${i + 1}", file, line)
+
+// -- appending one and two fields -----------------------------------------------------------------
+
+@test
+appending_a_nullable_field_is_a_metadata_only_retype()
+    val c = cat_ok(rr_catalog(rr_q()), cat_alter("t", [RetypeColumn("a", rr_qn(), None)]))
+    val a = cat_table_of(c, "t").column_named("a").unwrap()
+    assert(a.state == ColumnReady && a.ty == rr_qn() && a.using.is_none(), "ready in the new type at once")
+    assert_eq(cat_table_of(c, "t").schema_version(), 2)
+
+@test
+appending_two_nullable_fields_at_once_is_metadata_only()
+    val c = cat_ok(rr_catalog(rr_q()), cat_alter("t", [RetypeColumn("a", rr_qnm(), None)]))
+    val a = cat_table_of(c, "t").column_named("a").unwrap()
+    assert(a.state == ColumnReady && a.ty == rr_qnm(), "ready in the new type at once")
+
+@test
+appending_a_field_and_then_another_composes()
+    val c = cat_ok(rr_catalog(rr_q()), cat_alter("t", [RetypeColumn("a", rr_qn(), None)]))
+    val d = cat_ok(c, cat_alter("t", [RetypeColumn("a", rr_qnm(), None)]))
+    assert(cat_table_of(d, "t").column_named("a").unwrap().ty == rr_qnm())
+    assert_eq(cat_table_of(d, "t").schema_version(), 3)
+
+@test
+appending_no_field_is_a_no_op_retype()
+    val c = cat_ok(rr_catalog(rr_q()), cat_alter("t", [RetypeColumn("a", rr_q(), None)]))
+    assert(cat_table_of(c, "t").column_named("a").unwrap().ty == rr_q())
+
+@test
+a_nullable_record_column_gains_a_field_too()
+    val c = cat_ok(rr_catalog(nullable(rr_q())), cat_alter("t", [RetypeColumn("a", nullable(rr_qn()), None)]))
+    assert(cat_table_of(c, "t").column_named("a").unwrap().ty == nullable(rr_qn()))
+
+@test
+a_record_column_becomes_nullable_while_gaining_a_field()
+    val c = cat_ok(rr_catalog(rr_q()), cat_alter("t", [RetypeColumn("a", nullable(rr_qn()), None)]))
+    assert(cat_table_of(c, "t").column_named("a").unwrap().state == ColumnReady)
+
+@test
+a_cast_of_a_record_to_one_with_appended_nullable_fields_is_permitted()
+    val v = cast_value(rec([Int(7)]), rr_q(), rr_qnm())
+    assert(v == Ok(rec([Int(7), Null, Null])), "the appended fields read null")
+
+// -- reading old rows and writing new ones --------------------------------------------------------------
+
+@test
+old_rows_read_the_appended_field_as_null()
+    rr_reads(rr_q(), rr_qn(), [rec([Int(1)]), rec([Int(-5)])], [rec([Int(1), Null]), rec([Int(-5), Null])], false)
+
+@test
+old_rows_read_two_appended_fields_as_null()
+    rr_reads(rr_q(), rr_qnm(), [rec([Int(2147483647)])], [rec([Int(2147483647), Null, Null])], false)
+
+@test
+an_empty_table_retypes_and_takes_new_rows()
+    val s = rr_store(rr_q())
+    val txid = rr_retype(s, rr_qn())
+    assert_eq(rr_job(s, txid), "none")
+    assert_eq(rr_put(s, 1, rec([Int(3), Int(4)])), "ok")
+    assert(rr_a(s, 1) == rec([Int(3), Int(4)]), "the new row reads as written")
+
+@test
+new_rows_write_the_appended_field_and_old_rows_stay_null()
+    val s = rr_store(rr_q())
+    assert_eq(rr_put(s, 1, rec([Int(1)])), "ok")
+    val _ = rr_retype(s, rr_qn())
+    assert_eq(rr_put(s, 2, rec([Int(2), Int(20)])), "ok")
+    assert_eq(rr_put(s, 3, rec([Int(3), Null])), "ok")
+    assert(rr_a(s, 1) == rec([Int(1), Null]), "the old row reads null")
+    assert(rr_a(s, 2) == rec([Int(2), Int(20)]), "a new row keeps the field")
+    assert(rr_a(s, 3) == rec([Int(3), Null]), "a new row may leave it null")
+
+@test
+two_successive_appends_read_an_oldest_row_with_both_fields_null()
+    val s = rr_store(rr_q())
+    assert_eq(rr_put(s, 1, rec([Int(1)])), "ok")
+    val _ = rr_retype(s, rr_qn())
+    assert_eq(rr_put(s, 2, rec([Int(2), Int(5)])), "ok")
+    val _ = rr_retype(s, rr_qnm())
+    assert(rr_a(s, 1) == rec([Int(1), Null, Null]), "the oldest row reads both fields null")
+    assert(rr_a(s, 2) == rec([Int(2), Int(5), Null]), "the middle row reads the last null")
+
+@test
+a_row_updated_after_the_retype_is_rewritten_in_the_new_shape()
+    val s = rr_store(rr_q())
+    assert_eq(rr_put(s, 1, rec([Int(1)])), "ok")
+    val _ = rr_retype(s, rr_qn())
+    val t = s.begin(Snapshot)
+    s.enter(t).unwrap()
+    val changes = buf[RowChange]()
+    changes.push(Replace(st_key(1), store_row(s, rr_t(s), rec([Int(1), rec([Int(1), Int(9)]), Null]))))
+    assert_eq(st_code(s.write_rows(t, rr_t(s), changes)), "ok")
+    st_commit(s, t)
+    assert(rr_a(s, 1) == rec([Int(1), Int(9)]), "the rewritten row holds the new field")
+
+// -- nested at every depth ------------------------------------------------------------------------------
+
+@test
+a_record_inside_an_array_gains_a_field()
+    val from = ArrayOf(rr_q(), 0)
+    val to = ArrayOf(rr_qn(), 0)
+    assert_eq(rr_code(from, to), "ok")
+    rr_reads(from, to, [rel([rec([Int(1)]), rec([Int(2)])]), rel([])], [rel([rec([Int(1), Null]), rec([Int(2), Null])]), rel([])], false)
+
+@test
+a_record_inside_a_bag_gains_a_field()
+    val from = bag(rr_q())
+    val to = bag(rr_qn())
+    assert_eq(rr_code(from, to), "ok")
+    rr_reads(from, to, [rel([rec([Int(1)])]), rel([])], [rel([rec([Int(1), Null])]), rel([])], false)
+
+@test
+a_record_inside_a_list_gains_a_field()
+    val from = list(rr_q())
+    val to = list(rr_qn())
+    assert_eq(rr_code(from, to), "ok")
+    rr_reads(from, to, [rel([rec([Int(4)]), rec([Int(3)])])], [rel([rec([Int(4), Null]), rec([Int(3), Null])])], false)
+
+@test
+a_record_inside_a_record_gains_a_field()
+    val from = record([Field("p", Int32), Field("r", rr_q())])
+    val to = record([Field("p", Int32), Field("r", rr_qn())])
+    assert_eq(rr_code(from, to), "ok")
+    rr_reads(from, to, [rec([Int(1), rec([Int(2)])])], [rec([Int(1), rec([Int(2), Null])])], false)
+
+@test
+the_outer_and_the_inner_record_may_both_gain_fields()
+    val from = record([Field("p", Int32), Field("r", rr_q())])
+    val to = record([Field("p", Int32), Field("r", rr_qn()), Field("z", nullable(Int64))])
+    assert_eq(rr_code(from, to), "ok")
+    rr_reads(from, to, [rec([Int(1), rec([Int(2)])])], [rec([Int(1), rec([Int(2), Null]), Null])], false)
+
+@test
+a_union_payload_gains_a_field()
+    val from = union_of([Field("a", rr_q()), Field("b", record([]))])
+    val to = union_of([Field("a", rr_qn()), Field("b", record([]))])
+    assert_eq(rr_code(from, to), "ok")
+    rr_reads(from, to, [variant(0, rec([Int(1)])), variant(1, rec([]))], [variant(0, rec([Int(1), Null])), variant(1, rec([]))], false)
+
+@test
+a_record_inside_a_nullable_array_of_nullable_records_gains_a_field()
+    val from = nullable(ArrayOf(nullable(rr_q()), 0))
+    val to = nullable(ArrayOf(nullable(rr_qn()), 0))
+    assert_eq(rr_code(from, to), "ok")
+    rr_reads(from, to, [rel([rec([Int(1)]), Null]), Null], [rel([rec([Int(1), Null]), Null]), Null], false)
+
+@test
+a_record_in_a_record_in_an_array_gains_fields_at_both_depths()
+    val from = ArrayOf(record([Field("r", rr_q())]), 0)
+    val to = ArrayOf(record([Field("r", rr_qn()), Field("k", nullable(Int32))]), 0)
+    assert_eq(rr_code(from, to), "ok")
+    rr_reads(from, to, [rel([rec([rec([Int(1)])])])], [rel([rec([rec([Int(1), Null]), Null])])], false)
+
+// -- keys -----------------------------------------------------------------------------------------------
+
+@test
+a_record_column_of_key_fields_may_be_a_key()
+    assert_eq(cat_code(rr_catalog(rr_q()), rr_unique()), "ok")
+    val c = cat_ok(mem_catalog(), CreateNamespace("app", false))
+    assert_eq(cat_code(c, cat_table("t", [cat_col("a", rr_q()), cat_col("b", Int64)], ["a"])), "ok")
+    assert_eq(cat_code(c, cat_table("t", [cat_col("a", record([Field("j", Json)])), cat_col("b", Int64)], ["a"])), "Q6005")
+
+// Appending a nullable field to a record key component adds its null prefix to every key ([DISK] §4.6),
+// so the retype of an indexed record column is a job that rebuilds the index (`ddl.md` §8.5 rule 2).
+@test
+appending_a_field_to_a_uniquely_indexed_record_is_a_job_that_rebuilds_the_index()
+    rr_reads(rr_q(), rr_qn(), [rec([Int(1)]), rec([Int(2)])], [rec([Int(1), Null]), rec([Int(2), Null])], true)
+
+@test
+the_rebuilt_record_index_keeps_unique_and_takes_the_new_field()
+    val s = rr_store(rr_q())
+    val _ = rr_ddls(s, [rr_unique()])
+    assert_eq(rr_put(s, 1, rec([Int(1)])), "ok")
+    assert_eq(rr_put(s, 2, rec([Int(2)])), "ok")
+    val txid = rr_retype(s, rr_qn())
+    assert_eq(rr_job(s, txid), "succeeded")
+    assert_eq(rr_put(s, 3, rec([Int(1), Null])), "T3001")
+    assert_eq(rr_put(s, 4, rec([Int(1), Int(5)])), "ok")
+    assert_eq(rr_put(s, 5, rec([Int(1), Int(5)])), "T3001")
+    assert(rr_a(s, 4) == rec([Int(1), Int(5)]), "the new row")
+
+@test
+appending_two_fields_to_a_uniquely_indexed_record()
+    rr_reads(rr_q(), rr_qnm(), [rec([Int(7)])], [rec([Int(7), Null, Null])], true)
+    rr_reads(rr_qn(), rr_qnm(), [rec([Int(7), Int(8)]), rec([Int(7), Null])], [rec([Int(7), Int(8), Null]), rec([Int(7), Null, Null])], true)
+
+@test
+appending_a_field_to_a_record_primary_key_is_a_rebuild()
+    val c = cat_ok(mem_catalog(), CreateNamespace("app", false))
+    val k = cat_ok(c, cat_table("t", [cat_col("a", rr_q()), cat_col("b", Int64)], ["a"]))
+    assert_eq(cat_code(k, cat_alter("t", [RetypeColumn("a", rr_qn(), None)])), "ok")
+
+@test
+a_unique_index_on_another_column_keeps_working_across_a_record_retype()
+    val s = rr_store(rr_q())
+    val keys = buf[IndexKey]()
+    keys.push(IndexKey(KeyColumn("b"), false))
+    val _ = rr_ddls(s, [CreateIndex("t_b", IndexDef(cat_q("t"), true, keys, None), false)])
+    assert_eq(rr_put_b(s, 1, rec([Int(1)]), Int(10)), "ok")
+    val txid = rr_retype(s, rr_qn())
+    assert_eq(rr_job(s, txid), "none")
+    assert_eq(rr_put_b(s, 2, rec([Int(2), Int(3)]), Int(10)), "T3001")
+    assert_eq(rr_put_b(s, 3, rec([Int(2), Int(3)]), Int(11)), "ok")
+    assert(rr_a(s, 1) == rec([Int(1), Null]), "the old row reads null")
+
+// -- refusals -------------------------------------------------------------------------------------------
+
+@test
+appending_a_not_null_field_is_refused()
+    assert_eq(rr_code(rr_q(), record([Field("q", Int32), Field("n", Int32)])), "Q6008")
+
+@test
+appending_a_nullable_and_then_a_not_null_field_is_refused()
+    assert_eq(rr_code(rr_q(), record([Field("q", Int32), Field("n", nullable(Int32)), Field("m", Int32)])), "Q6008")
+
+@test
+appending_a_not_null_field_inside_an_array_is_refused()
+    assert_eq(rr_code(ArrayOf(rr_q(), 0), ArrayOf(record([Field("q", Int32), Field("n", Int32)]), 0)), "Q6008")
+
+@test
+appending_a_not_null_field_to_a_union_payload_is_refused()
+    assert_eq(rr_code(union_of([Field("a", rr_q())]), union_of([Field("a", record([Field("q", Int32), Field("n", Int32)]))])), "Q6008")
+
+@test
+reordering_fields_is_refused()
+    val from = record([Field("p", Int32), Field("q", Int32)])
+    assert_eq(rr_code(from, record([Field("q", Int32), Field("p", Int32)])), "Q6008")
+
+@test
+reordering_while_appending_is_refused()
+    val from = record([Field("p", Int32), Field("q", Int32)])
+    assert_eq(rr_code(from, record([Field("q", Int32), Field("p", Int32), Field("n", nullable(Int32))])), "Q6008")
+
+@test
+renaming_a_field_is_refused()
+    assert_eq(rr_code(rr_q(), record([Field("z", Int32)])), "Q6008")
+
+@test
+renaming_a_field_while_appending_is_refused()
+    assert_eq(rr_code(rr_q(), record([Field("z", Int32), Field("n", nullable(Int32))])), "Q6008")
+
+@test
+removing_a_field_is_refused()
+    assert_eq(rr_code(rr_qn(), rr_q()), "Q6008")
+
+@test
+removing_the_only_field_is_refused()
+    assert_eq(rr_code(rr_q(), record([])), "Q6008")
+
+@test
+removing_a_field_inside_an_array_is_refused()
+    assert_eq(rr_code(ArrayOf(rr_qn(), 0), ArrayOf(rr_q(), 0)), "Q6008")
+
+@test
+retyping_back_after_an_append_is_refused()
+    val c = cat_ok(rr_catalog(rr_q()), cat_alter("t", [RetypeColumn("a", rr_qn(), None)]))
+    assert_eq(cat_code(c, cat_alter("t", [RetypeColumn("a", rr_q(), None)])), "Q6008")
+    assert(cat_table_of(c, "t").column_named("a").unwrap().ty == rr_qn(), "the column keeps the appended type")
+
+@test
+a_refused_retype_changes_nothing_and_a_stored_row_still_reads()
+    val s = rr_store(rr_q())
+    assert_eq(rr_put(s, 1, rec([Int(1)])), "ok")
+    val t = s.begin(Snapshot)
+    s.enter(t).unwrap()
+    val refused = s.ddl(t, envelope([], cat_alter("t", [RetypeColumn("a", record([Field("q", Int32), Field("n", Int32)]), None)])), BootstrapRole)
+    assert_eq(st_code(refused), "Q6008")
+    s.abort(t).unwrap()
+    assert(rr_col(s).ty == rr_q(), "unchanged")
+    assert(rr_a(s, 1) == rec([Int(1)]), "the row reads as it was")
+
+// -- transactions ---------------------------------------------------------------------------------------
+
+@test
+rows_written_in_the_retyping_transaction_read_with_the_field_null()
+    val s = rr_store(rr_q())
+    val t = s.begin(Snapshot)
+    s.enter(t).unwrap()
+    assert_eq(st_code(s.insert(t, rr_t(s), store_row(s, rr_t(s), rec([Int(1), rec([Int(7)]), Null])))), "ok")
+    st_done(s.ddl(t, envelope([], cat_alter("t", [RetypeColumn("a", rr_qn(), None)])), BootstrapRole))
+    st_commit(s, t)
+    assert(rr_col(s).ty == rr_qn(), "retyped")
+    assert(rr_a(s, 1) == rec([Int(7), Null]), "the row reads with the field null")
+
+@test
+a_retype_rolled_back_leaves_the_type_and_the_rows_as_they_were()
+    val s = rr_store(rr_q())
+    assert_eq(rr_put(s, 1, rec([Int(1)])), "ok")
+    val versions = cat_table_of(s.latest_catalog(), "t").versions.len()
+    val t = s.begin(Snapshot)
+    s.enter(t).unwrap()
+    assert_eq(st_code(s.insert(t, rr_t(s), store_row(s, rr_t(s), rec([Int(2), rec([Int(2)]), Null])))), "ok")
+    st_done(s.ddl(t, envelope([], cat_alter("t", [RetypeColumn("a", rr_qn(), None)])), BootstrapRole))
+    s.abort(t).unwrap()
+    assert(rr_col(s).ty == rr_q(), "the column is as it was")
+    assert_eq(cat_table_of(s.latest_catalog(), "t").versions.len(), versions)
+    assert(rr_a(s, 1) == rec([Int(1)]), "the committed row reads as written")
+    assert(rr_a(s, 2) == Null, "the rolled-back row is gone")
+    assert_eq(s.jobs.len(), 0)
+
+@test
+a_reader_that_began_before_the_retype_commits_still_reads_the_old_shape()
+    val s = rr_store(rr_q())
+    assert_eq(rr_put(s, 1, rec([Int(1)])), "ok")
+    val r = s.begin(Snapshot)
+    s.enter(r).unwrap()
+    val _ = rr_retype(s, rr_qn())
+
+    s.get(r, rr_t(s), st_key(1)) match
+        Ok(Some(row)) ->
+            row.value match
+                Record(fs) -> assert(fs[1] == rec([Int(1)]) || fs[1] == rec([Int(1), Null]), "the earlier reader reads the row")
+                _ -> assert(false, "a record row")
+        _ -> assert(false, "the row is there")
+
+// -- properties -----------------------------------------------------------------------------------------
+
+private rr_rng(seed: u64) -> Rng = rng(0x7265_6300 + seed, 13)
+
+private rr_edge(r: *Rng) -> Value
+    val edges: []const i128 = [0, 1, -1, 2147483647, -2147483648, 42]
+    Int(edges[usize(r.below(u64(edges.len)))])
+
+@test
+random_records_written_before_an_append_read_back_identical_with_nulls_appended()
+    for seed in 0..<4
+        var r = rr_rng(u64(seed))
+        val values = buf[Value]()
+
+        for _ in 0..<30
+            values.push(rec([rr_edge(&r)]))
+
+        val s = rr_store(rr_q())
+
+        for i in 0..<values.len()
+            assert_eq(rr_put(s, i128(i) + 1, values[i]), "ok")
+
+        val before = rr_scan_a(s)
+        assert_eq(before.len(), values.len(), s"seed $seed: the rows are written")
+        val _ = rr_retype(s, rr_qn())
+        val _ = rr_retype(s, rr_qnm())
+        val after = rr_scan_a(s)
+        assert_eq(after.len(), before.len(), s"seed $seed: no row lost")
+
+        for i in 0..<before.len()
+            val fs = before[i] match
+                Record(x) -> x
+                _ -> buf[Value]()
+
+            assert(after[i] == rec([fs[0], Null, Null]), s"seed $seed: row $i reads identical with nulls appended")
+
+@test
+random_arrays_of_records_read_back_identical_with_nulls_appended()
+    for seed in 0..<4
+        var r = rr_rng(100 + u64(seed))
+        val values = buf[Value]()
+        val want = buf[Value]()
+
+        for _ in 0..<30
+            if r.below(6) == 0
+                values.push(Null)
+                want.push(Null)
+            else
+                val n = r.below(6)
+                val old = buf[Value]()
+                val new = buf[Value]()
+
+                for _ in 0..<n
+                    val q = rr_edge(&r)
+                    old.push(rec([q]))
+                    new.push(rec([q, Null]))
+
+                values.push(Relation(old))
+                want.push(Relation(new))
+
+        rr_reads(nullable(bag(rr_q())), nullable(bag(rr_qn())), values.view(), want.view(), false)

@@ -462,6 +462,10 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
      `day to second`, `hour to minute`, `hour to second`, `minute to second`: a signed number of µs, a day being
      exactly 86,400 s; a multiple of `q`'s last field (one hour for `day to hour`), and of 10^(6 − p) µs when the
      last field is `second`, `0 ≤ p ≤ 6` (`p` is 0 otherwise); its leading field has at most `l` digits.
+   - Each is further held to its encoding (rule 6): at most 2^31 − 1 months and at most 2^63 − 1 µs in
+     magnitude, rounded down to a multiple of the type's step, whichever bound is smaller (so `interval_ym(year,
+     9)` stops at 178,956,970 years and `interval_dt(day, 9, 0)` at 106,751,991 days). The range is symmetric,
+     so negation and `abs` never overflow; a value past it is `R0001` wherever it is computed.
 2. **Comparison.** `interval_ym` and `interval_dt` are totally ordered by their one number, so they are
    orderable and may be keys, unlike `interval` (§3.2 rule 4). The two families never meet: no common type,
    coercion or cast joins them (`Q3001`, `Q3012`), as ISO/IEC 9075-2 makes year-month and day-time
@@ -471,17 +475,29 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    µs)), lossless. `Cast` from `interval` to `interval_ym` needs zero days and µs, and to `interval_dt` zero
    months, else `R0006`. `Cast` to a qualifier with a coarser last field truncates toward zero (ISO/IEC 9075-2
    §6.13); a leading field beyond `l` digits is `R0001` (SQLSTATE 22015, *interval field overflow*). An exact
-   number casts to and from a single-field qualifier (`CAST(5 AS INTERVAL DAY)`). Text both ways.
+   number — an integer, a `decimal` of any precision or `numeric` — casts to and from a single-field qualifier
+   (`CAST(5 AS INTERVAL DAY)`), counting that field's units: to the interval its fraction truncates toward zero
+   and a `numeric` NaN or infinity is `R0006`; from it the count is exact (scale `p` for `second(l, p)`, else
+   0) and is fitted to a `decimal` as an assignment is. Text both ways.
 4. **Text forms.** `interval_ym`: `P`, then `<n>Y` and `<n>M` for each non-zero part, `P0M` for zero, with a
    leading `-` when negative (`-P1Y2M`). `interval_dt`: `P`, `<n>D` when there are days, then `T` and `<n>H`,
    `<n>M`, `<s>S` for each non-zero part (`s` with the `time` fraction rule), `PT0S` for zero, a leading `-` when
-   negative (`P1DT2H0.5S`). SQL's literals use ISO's interval strings with the qualifier written
+   negative (`P1DT2H0.5S`). The text depends on the value alone, not on the qualifier: an `interval day to
+   second` of 25 hours prints `P1DT1H`, an `interval hour` of the same value too, and an `interval month` of 14
+   months `P1Y2M`. Reading text takes only the printed form (`P14M`, `PT24H`, `P0D` and `-PT0S` are `R0006`),
+   whose value the type must hold (`R0006` for one off its step or past its leading precision). SQL's literals use ISO's interval strings with the qualifier written
    (`INTERVAL '1-2' YEAR TO MONTH`, `INTERVAL '3 04:05:06.5' DAY TO SECOND`; `sql.md` §2.5).
 5. **Arithmetic** (§4.4 rule 8). `add`/`sub`/`neg`/`abs` within a family give the family with the wider qualifier
-   and precisions; `mul` and `div` by an exact number or a float round half away from zero to the type's last
-   field. Overflow of `l` digits is `R0001`.
+   and precisions; `mul` (either way round) and `div` (interval first) by an exact number — an integer, a
+   `decimal` of any precision or `numeric` — or a float round the exact product or quotient once, half away from
+   zero, to the type's step. Overflow of `l` digits or of the encoding is `R0001`, and so is a NaN factor or a
+   product with an infinity; division by zero is `R0002`, by an infinity 0.
 6. **Encoding.** `interval_ym` is an `int32` of months, `interval_dt` an `int64` of µs (§12.6).
-7. **Nulls and edges.** Strict. `extract` reads the fields of a qualified interval as the qualifier names them.
+7. **Nulls and edges.** Strict. `extract` reads the fields of a qualified interval as the qualifier names them:
+   `year`, `month`, `day`, `hour`, `minute` and `second` where the qualifier spans the field, the leading field
+   holding every unit above it (`extract('hour', x)` of 25 hours of `hour to second` is 25), each with the
+   value's sign, `second` with its fraction at scale 6; `epoch` of an `interval_dt` is its seconds at scale 6.
+   Any other field is `R0006`. `date_part` gives the same value as `float64`.
 8. *Required by:* ISO/IEC 9075-2:2023 §6.1 `<interval type>`, §10.1 `<interval qualifier>` (feature F052);
    PostgreSQL 17 §8.5.4, whose `INTERVAL` with fields TernDB reads as these types.
 
@@ -502,7 +518,11 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    form (`Cast` from `text`: the tree has no array literal, §7.3).
 3. **Assignment and casts.** Storing an array of more than `m` elements is `R0012` (SQLSTATE 2202F, *array data,
    right truncation*), and so is a `Cast` to `array<T, m>`. Casts are elementwise (`array<T> → array<U>` when
-   `T` casts to `U`), `array<T> ↔ list<T>` (order kept), and to and from `text`.
+   `T` casts to `U`), `array<T> ↔ list<T>` (order kept), and to and from `text`. The bound is checked before
+   any element converts, at every level: an array both longer than `m` and holding an element that does not
+   convert (or a nested array that does not fit its own bound) is `R0012`, from an array, a `list` or the text
+   form alike; within the bound, the first element that does not convert gives its own error. Text that does
+   not spell an array at all is `R0006`, whatever the bound.
 4. **Text form.** PostgreSQL's: `{`, the elements' text forms separated by `,`, `}`; null is `NULL`; an element
    is double-quoted, with `\` before `"` and `\`, when it is empty, equals `NULL` in any case, or contains
    `{`, `}`, `,`, `"`, `\` or white space. A nested array is a nested `{…}` (`{{1,2},{3}}`; nested arrays need
@@ -579,9 +599,19 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    key-encodable may be a key component (DISK §4.6).
 3. **Text form.** PostgreSQL's composite form: `(`, the fields' text forms separated by `,`, `)`; a null field is
    empty; a field is double-quoted, with `"` doubled and `\` before `\`, when it is the empty string or contains
-   `(`, `)`, `,`, `"`, `\` or white space.
-4. **Operators.** `Field` (SQL `x.f` and `(x).f`), `Record`, comparisons, and SQL's `IS [NOT] DISTINCT FROM`
-   (`not(same(…))`, `same`).
+   `(`, `)`, `,`, `"`, `\` or white space. An enum field is its tag; a nested record or an array field is its own
+   form, quoted by this rule. Parsing skips white space outside quotes, before and after each field and around
+   the parentheses; inside quotes `""` and `\` before any character stand for that character. An unquoted
+   field runs to `,` or `)`, less its trailing white space, and may not hold `(`, `"` or `\`; an empty field is
+   null. A record of no fields is `()`, and `()` is one null field where the type has one. Fewer or more fields
+   than the type's, a null in a field that is not nullable, and anything after `)` are `R0006`. *PostgreSQL keeps
+   unquoted white space as part of a field and reads `\` and quotes anywhere in one; TernDB reads each field
+   whole, quoted or not, so a text has one reading.* A record whose fields all have a text form has one; a
+   record holding a union other than an enum, or a relation, has none (`Q3012`).
+4. **Operators.** `Field` (SQL `(x).f`; `Field` of a null record is null), `Record`, comparisons, and SQL's
+   `IS [NOT] DISTINCT FROM` (`not(same(…))`, `same`). `is_null` and `is_not_null` test the value itself, so a
+   record of null fields is not null in the tree; SQL's `IS [NOT] NULL` on a row is ISO's fieldwise test, which
+   the front end writes out (`sql.md` §5.8 rule 12).
 5. *Required by:* ISO/IEC 9075-2:2023 §6.1 `<row type>` (feature T051); PostgreSQL 17 §8.16.
 
 ### 2.16 JSON
@@ -647,10 +677,49 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    Operators: `<<`, `<<=`, `>>`, `>>=`, `&&`, `~`, `&`, `|`, `add`/`sub` of an `int64`, `sub(inet, inet) → int64`,
    `host`, `hostmask`, `masklen`, `netmask`, `network`, `broadcast`, `family`, `set_masklen`, `abbrev`,
    `inet_same_family`, `inet_merge` (PostgreSQL 17 §9.12).
+   1. **Text in.** An IPv4 address is four decimal octets of one to three digits each (leading zeros allowed,
+      `010.1.2.3` is `10.1.2.3`), each 0–255; a prefix length is one to three decimal digits. An IPv6 address
+      is eight groups of one to four hex digits in either case, one run of one or more groups written `::`,
+      and its last two groups optionally a dotted quad (`::ffff:1.2.3.4`). An abbreviated `cidr` has one to
+      three octets, the rest zero; written without a prefix it takes PostgreSQL's classful length, by its first
+      octet `a`: 8 for `a < 128`, 16 for `a < 192`, 24 for `a < 224`, 8 for `a < 240` (4 when the text is
+      `224` alone), 32 otherwise, widened to cover the octets written (`10` is `10.0.0.0/8`, `10.1` is
+      `10.1.0.0/16`, `192.168` is `192.168.0.0/24`). An `inet` is never abbreviated. A zone (`%eth0`) is
+      refused.
+   2. **Text out.** The IPv6 form is RFC 5952's: lower-case groups without leading zeros, the longest run of
+      two or more zero groups (the first of equal runs) written `::`. As PostgreSQL does, an address whose
+      first six groups are zero, or whose first five are zero and sixth `ffff`, ends in a dotted quad
+      (`::1.2.3.4`, `::ffff:1.2.3.4`), but `::` and `::1`-like runs of seven never do (`::100`).
+   3. **Tree names.** The operators are the functions `strictly_contained_by` (`<<`), `contained_by` (`<<=`),
+      `strictly_contains` (`>>`), `contains` (`>>=`), `overlaps` (`&&`), `bitnot` (`~`), `bitand` (`&`) and
+      `bitor` (`|`), all strict. The containment five take two `inet`s (a `cidr` coerces) and are `bool`;
+      across families they are `false`. `a << b` is `masklen(a) > masklen(b)` with `a`'s address agreeing
+      with `b`'s on `b`'s prefix, `<<=` the same with `≥`, `>>` and `>>=` the converse, and `a && b` that
+      the addresses agree on the shorter prefix.
+   4. **Typing.** `bitnot(inet) → inet` keeps the prefix length; `bitand` and `bitor` of two `inet`s are
+      `inet` with the longer of the two prefixes, two families being `R0006`. `add(inet, n)`, `add(n, inet)`
+      and `sub(inet, n)`, for an integer `n` that coerces to `int64`, are `inet` with the prefix kept, `R0001`
+      when the address passes either end of its family's; `sub(inet, inet) → int64` is the difference of the
+      addresses, `R0001` outside `int64` and `R0006` across families. `host(inet) → text` is the address
+      without its prefix; `hostmask`, `netmask(inet) → inet` have the full prefix; `broadcast(inet) → inet`
+      sets the host bits; `network(inet) → cidr` clears them; `masklen`, `family(inet) → int32`;
+      `set_masklen(inet, int32) → inet` and `set_masklen(cidr, int32) → cidr` (which clears the host bits)
+      take 0 to the family's length, or −1 for the whole length, anything else being `R0006`;
+      `abbrev(inet) → text` is the text form and `abbrev(cidr) → text` writes an IPv4 network as only the
+      octets its prefix reaches, at least one (`10.1/16`, `0/0`) and an IPv6 one in its text form;
+      `inet_same_family(inet, inet) → bool`; `inet_merge(inet, inet) → cidr` is the least network holding
+      both, `R0006` across families.
 2. **`macaddr`** (6 octets) and **`macaddr8`** (8 octets, EUI-64): text is lower-case hex pairs separated by `:`;
    input also takes PostgreSQL's other separators. Ordered by octets. `macaddr → macaddr8` is implicit (FF:FE
    inserted); `Cast(macaddr8 → macaddr)` needs octets 4–5 to be FF:FE (else `R0006`). Operators `~`, `&`, `|`,
    `trunc`, `macaddr8_set7bit`.
+   1. **Text in.** Every octet is two hex digits in either case. A `macaddr` is PostgreSQL's seven forms: six
+      pairs separated by `:` or by `-`, two runs of three pairs separated by `:` or `-`, three runs of two
+      separated by `.` or `-`, or twelve digits. A `macaddr8` is eight pairs, or six (widened with FF:FE),
+      with one separator — `:`, `-` or `.`, the same throughout — between any two pairs or none.
+   2. **Typing.** `bitnot`, `bitand` and `bitor` (the tree names of `~`, `&` and `|`) act octet by octet on
+      two values of one MAC type (a `macaddr` beside a `macaddr8` widens); `trunc` zeroes every octet after
+      the third; `macaddr8_set7bit(macaddr8)` sets bit `0x02` of the first octet. All are strict.
 3. **`bit(n)`** holds exactly `n` bits and **`varbit(n)`** at most `n` (`1 ≤ n ≤ 2³¹ − 1`; `varbit` without a
    length is unbounded). Storing a `bit(n)` value of another length is `R0010` (SQLSTATE 22026, *string data,
    length mismatch*), and a `varbit(n)` value longer than `n` is `R0009`; a `Cast` truncates or zero-pads on the
@@ -712,8 +781,9 @@ These are named in the catalog (`ddl.md` §2.8).
    values are `T`'s and it is identical to `T`, but a reference to it (kind 32) is kept in the tree, and every
    value **assigned** to something declared with it — a column, a field, a parameter, a `Cast` target — must
    pass its constraints (`T3004`, `T3002`), checked after the value is stored into `T` (§4.1 rule 15) or cast
-   to it (§7.6), so a domain over `varchar(n)` checks the value as cut. `T` may be any type, another domain
-   included.
+   to it (§7.6), so a domain over `varchar(n)` checks the value as cut. A null is checked against the domain's
+   checks too, each passing when it is true or null (ISO's rule; [DDL] §2.8 rule 8). `T` may be any type,
+   another domain included.
 3. **Distinct type.** ISO's `CREATE TYPE d AS T FINAL`, `T` a predefined type: **nominal** (§2.6), referenced by
    kind 33. Its values and every encoding are `T`'s, and a result column of type `d` is sent as `T`. No implicit
    coercion joins `d` and `T` (§4.1), nor `d` and another distinct type over `T`: comparing or unifying them is
@@ -801,8 +871,9 @@ These are named in the catalog (`ddl.md` §2.8).
    `Literal` (`Q3002`), and the call's operands (a comparison's common type, `min`'s and `max`'s argument)
    MUST hold a character string (`Q3002`); so MUST a `SortKey`'s expression that names a collation. A
    function the list above does not name takes no collation argument: an extra argument is an arity error.
-4. **Order of operations.** A comparison under a collation first pads a `char(n)` operand's shorter side with
-   U+0020 to the longer's length in code points (§2.8 rule 4), then compares the two by the collation's UCA
+4. **Order of operations.** A comparison under a collation first pads a `char(n)` operand with U+0020 to its
+   declared length `n` in code points, the value ISO stores, or to the other operand's length where that is
+   longer (§2.8 rule 4), then compares the two by the collation's UCA
    order, and, where the UCA weighs them alike, by code point (PAD SPACE again where it applies). So every
    collation a name of rule 3 names is **deterministic**, as PostgreSQL's ICU collations are unless created
    otherwise: it changes the order of strings and never which strings are equal, `eq`,
@@ -817,10 +888,22 @@ These are named in the catalog (`ddl.md` §2.8).
    a collated key by an `eq` under any collation, binary order included, since every collation of rule 3
    has the same equality, and by `lt`, `le`, `gt` or `ge` only under that key's own collation (names of one
    locale in any case, `unicode` and `und` alike); any other ordering reads the key's rows unnarrowed, and
-   the filter decides. An ordering never narrows a primary key's `char(n)` column under a collation: its key
-   holds the sort key of the value padded to `n`, which the pairwise padding of rule 4 may order otherwise
-   where a character weighs below U+0020.
-7. *Required by:* ISO/IEC 9075-2:2023 `<collate clause>`, `<collation definition>`; PostgreSQL 17
+   the filter decides. A `char(n)` column is no exception: its key holds the value padded to `n`, as rule 4
+   pads it. Under a nondeterministic collation (rule 7) an equality narrows only under that collation; a
+   primary-key character-string component under one is narrowed by the value's sort key alone, which every
+   equal key begins with (DISK §4.6 rule 4), and no later component narrows further; an array component
+   under one reads its rows unnarrowed.
+7. **Nondeterministic collations.** A collation created with `deterministic = false` (`ddl.md` §2.14) leaves
+   strings the UCA weighs alike unordered and equal: under it `eq`, `ne` and `same` compare the sort keys
+   alone, with no code-point tie-break; the hash is of the sort key (§3.4), so equal strings hash alike; an
+   ordering's ties stay unbroken and a sort keeps them in input order; and a primary key or unique index whose
+   key orders by it is unique by its equality (`T3001`), so `'a'` and `'A'` under `und-u-ks-level2` are duplicates. Its keys
+   hold the sort key, then the string, as any collated key does (DISK §4.6 rule 4); a secondary index compares
+   its entries through their values under the collation, so the string is payload to order and uniqueness.
+   `like` and `position` under one are `Q3002`, as PostgreSQL 17 refuses LIKE and substring searches under
+   one. Before a tree runs, each created collation it names is resolved to its locale, behind `~` for a
+   nondeterministic one (`~und-u-ks-level2`); that spelling is the resolved name, and a tree may use it.
+8. *Required by:* ISO/IEC 9075-2:2023 `<collate clause>`, `<collation definition>`; PostgreSQL 17
    §24.2.
 
 ## 3. Value semantics: equality, ordering, hashing
@@ -945,7 +1028,7 @@ MUST raise `R0006` (or yield null under `try`) on anything else, including surro
 | `timetz` | the `time` form, then `±HH:MM`, and `:SS` when the offset has seconds | `Z` |
 | `interval_ym`, `interval_dt` | §2.12 rule 4 | — |
 | arrays | §2.13 rule 4 | white space around elements and braces; `NULL` in any case; any element double-quoted, with `\` before any character in it standing for that character |
-| records | §2.15 rule 3 | white space outside quotes |
+| records | §2.15 rule 3 | white space outside quotes; `\` in a quoted field before any character |
 | enums | the tag | — |
 | `jsonb` | §2.16 rule 2 | any RFC 8259 JSON text |
 | `xml` | the value | any well-formed content (§2.17) |
@@ -1097,8 +1180,11 @@ Operators are functions with stable names (§7.12). A call `f(a₁…aₙ)` reso
    is `R0001`, §2.11 rule 9); `date` and `interval_ym` →
    `date` (day clamped, §7.12 rule 4); `date` and `interval_dt` or `interval` → `timestamp`;
    `timestamp(p)` or `timestamptz(p)` and any interval → the same type, with precision `max(p,
-   interval p)`; `time(p)` or `timetz(p)` and `interval_dt` → the same type, wrapping modulo 24 hours;
-   and the differences of §2.11 rule 7. `timestamptz` and `interval_dt` add exact µs; `timestamptz`
+   interval p)`; `time(p)` or `timetz(p)` and `interval_dt` → the same type, with precision `max(p,
+   interval p)`, wrapping modulo 24 hours (a `time` and an `interval_ym` is `Q3002`); and the differences of
+   §2.11 rule 7. An interval's `p` is its fraction precision when its last field is `second` and 0
+   otherwise; `add` takes the datetime and the interval either way round, `sub` only with the datetime
+   first. An infinite `date`, `timestamp` or `timestamptz` plus or minus any interval is itself. `timestamptz` and `interval_dt` add exact µs; `timestamptz`
    and `interval_ym` add calendar months in UTC.
 
 ## 5. Statements
@@ -1345,8 +1431,8 @@ following | unbounded_following, offset: Expr? }`. An invalid frame (start after
 the kinds are listed; a start of `unbounded_following` or an end of `unbounded_preceding`; an offset
 absent from a `preceding` or `following` bound or present on another; `range` with an offset and not
 exactly one order key) is `Q5008`. A `rows` or `groups` offset is `int64`; a `range` offset coerces
-to a numeric key's type, or is an `interval` for a `date`, `time`, `timestamp` or `timestamptz` key
-of any precision, or an interval of the key's own family for an `interval_ym` or `interval_dt` key
+to a numeric key's type, or is an `interval`, `interval_ym` or `interval_dt` (any qualifier) for a `date`,
+`time`, `timestamp` or `timestamptz` key of any precision, or an interval of the key's own family for an `interval_ym` or `interval_dt` key
 (`Q3001`). A frame's offsets see no binder (they MAY be parameters or literals).
 
 1. **Partitions, order and peers.** A call's `partition` and `order` expressions are evaluated on
@@ -1389,7 +1475,8 @@ of any precision, or an interval of the key's own family for an `interval_ym` or
      `unbounded_following` its last. A start after the end leaves the frame empty.
    - The offsets of a frame a call uses (not one rule 2 ignores) are each evaluated once, before any
      row, also over an empty input. A null offset, a negative or NaN number, and an
-     interval with a negative part are `R0006`.
+     interval with a negative part (a qualified interval below zero) are `R0006`. A calendar key moved by an
+     `interval_ym` or `interval_dt` offset moves as `add` and `sub` move it (§4.4 rule 9).
    - `exclude current` removes the current row from the frame, `group` the current row and its peers,
      `ties` its peers but not the current row; the rest stay in order.
 5. **Values over a frame.** `first_value(x)` and `last_value(x)` are `x` on the frame's first and last
@@ -1548,7 +1635,8 @@ be evaluated, so their runtime errors do not occur.
 `strict` raises `R0006` on a value that does not convert; `try` yields null. Permitted casts: between
 any two numeric types (range-checked; rounding half away from zero into decimal and integer targets);
 between `text` and every scalar (parsing and printing the forms of §3.5); `bytes` ↔ `uuid` (16 octets); records, unions and relations
-componentwise where shapes match; `list<E> → bag<E>`; and the casts each section of §2.8–§2.21
+componentwise where shapes match (field and tag names equal in position), a record target also holding **nullable fields
+appended after the source's**, which the value reads as null, at any depth; `list<E> → bag<E>`; and the casts each section of §2.8–§2.21
 lists under **Casts** (lengths truncate, precisions round, `date ↔ timestamp`, intervals, arrays,
 `jsonb`, `xml`, the network and bit types, enums from text, a distinct type and its source). Anything
 else, including `bag → list`, `timestamp ↔ timestamptz` and `T? → T`, is `Q3012`. Nullability is
