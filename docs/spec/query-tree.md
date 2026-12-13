@@ -188,8 +188,10 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    ignores trailing spaces, and `'a'::char(1) < 'a' || U&'\0009'` is false (the pad space sorts above a tab).
    Only U+0020 pads: a tab or U+00A0 is part of the value. The hash of a `char(n)` value is that of its text
    without trailing U+0020, so values PAD SPACE makes equal hash alike whatever their lengths; a join of a
-   `char(n)` operand with a `varchar` or `text` one matches PAD SPACE too. Inside a record or union the
-   comparison is PAD SPACE where the common type's field is `char(n)`.
+   `char(n)` operand with a `varchar` or `text` one matches PAD SPACE too, and so does `In`. Inside a record,
+   a union's payload or a relation's element the same holds field by field: a field is compared PAD SPACE
+   where either operand's field in that place is `char(n)`, whatever the common type's field is (§4.2), in
+   `eq` … `ge`, `same`, `cmp`, the hash and join keys alike, so values PAD SPACE makes equal hash alike.
 5. **Encoding.** Parameters, literals and results carry the value's UTF-8 (`char(n)` padded to `n` code points).
    A row stores `char(n)` without its trailing U+0020, and a key holds it padded (DISK §4.4, §4.6).
 6. **Operators.** `concat` (`||`): `varchar(n)` with `varchar(m)` is `varchar(n + m)`, `char(n)` with `char(m)`
@@ -252,7 +254,8 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    one of the three special values `NaN`, `Infinity` and `-Infinity`. A finite value also carries its **display
    scale**, the number of digits after the point it was written or computed with: `1.50` prints `1.50`.
    Equality, order and hashing ignore the display scale (`same(1.5, 1.50)` is true); which of two `same` values
-   with different display scales a `Distinct` or grouping keeps is unspecified.
+   with different display scales a `Distinct` or grouping keeps is unspecified, and a key holds none, so a
+   `numeric` value read from a key reads at the least scale that holds its digits (`on-disk-format.md` §4.6).
 2. **`decimal(p, s)` with `39 ≤ p ≤ 1000`** holds what its `p, s` allow, as `numeric` holds it (no special
    values, display scale `s`). `p ≤ 38` keeps its fixed-width `int128` form.
 3. **`decfloat(p)`**, `p` 16 or 34: an IEEE 754-2008 decimal64 (`p = 16`) or decimal128 (`p = 34`) value: a
@@ -466,8 +469,9 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    type, and is usually nullable: SQL's `T ARRAY` is `array<T?>`. An array is a value, not a relation: it is
    compared with `eq`, has a text form and may be a key, and it is a relation only after `Unnest` (§6.14) or a
    `Cast` to `list<T>`.
-2. **Construction.** `array_of(x₁, …, xₙ)` (the common type of its arguments, `n ≥ 0`, an empty call needs a
-   `Cast`), and in SQL `ARRAY[…]`, `ARRAY(query)` (a `Cast` of the query's `list` or `bag`; a bag gives an
+2. **Construction.** `array_of(x₁, …, xₙ) → array<T>` (`T` the common type of its arguments, `n ≥ 0`; never
+   null, a null argument being a null element; an empty call is typed only as the operand of a `Cast` to an
+   array type, whose target it takes, and is `Q3002` anywhere else), and in SQL `ARRAY[…]`, `ARRAY(query)` (a `Cast` of the query's `list` or `bag`; a bag gives an
    unspecified order) and the text form.
 3. **Assignment and casts.** Storing an array of more than `m` elements is `R0012` (SQLSTATE 2202F, *array data,
    right truncation*), and so is a `Cast` to `array<T, m>`. Casts are elementwise (`array<T> → array<U>` when
@@ -482,12 +486,19 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    one has decided makes `lt` null, as for records (§3.2 rule 2). `same` is elementwise `same`.
 6. **Operators.** `element(a, i)` (SQL `a[i]`; an index outside `1 … cardinality(a)` is `R0011`, SQLSTATE 2202E,
    *array element error*, and a null index gives null), `try_element(a, i)` (null outside the bounds, which is
-   PostgreSQL's `a[i]`), `slice(a, i, j)` (PostgreSQL's `a[i:j]`, clamped), `cardinality → int64`,
+   PostgreSQL's `a[i]`), `slice(a, i, j)` (PostgreSQL's `a[i:j]`, clamped: the elements from `max(i, 1)` to
+   `min(j, cardinality(a))`, none when those cross), `cardinality → int64`,
    `max_cardinality` (null when unbounded), `concat` (`||`; the bound is the sum, or none), `array_append`,
    `array_prepend`, `trim_array(a, n)`, `array_position`, `array_positions`, `array_remove`, `array_replace`,
    `array_to_string`, `string_to_array`, `array_length(a, 1)`, `array_lower`, `array_upper`, `array_ndims`,
    `contains_all` (`@>`), `contained_by` (`<@`), `overlaps` (`&&`), and the aggregate `array_agg`. SQL's
    `x = ANY (a)` and `x op ALL (a)` read an array as the relation `Unnest` gives (`sql.md` §5.8).
+   **Typing**, for `a: array<T, m>` and integer indexes: `element(a, i) → T`, made nullable when `a` or `i`
+   is; `try_element(a, i) → T?`; `slice(a, i, j) → array<T, m>`; `cardinality(a) → int64`; `concat(a, b)`
+   with `b: array<U, n>` `→ array<V, m + n>`, `V` the common type of `T` and `U`, with no bound when either
+   has none or the sum passes 2³¹ − 1. Each is strict: a null argument gives null, and the result is
+   nullable when an argument is. `concat` names this function when either argument is an array, and the
+   character-string one (§2.8 rule 6) otherwise.
 7. **Encoding.** As a relation of `T` (DISK §4.5, WIRE §6.2 relation node); the key form is in DISK §4.6.
 8. **Nulls and edges.** A null array and an empty array differ: `cardinality(null)` is null, of `{}` 0.
    PostgreSQL's multi-dimensional arrays (one value of fixed rank and rectangular shape) and its non-1 lower
@@ -561,8 +572,9 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
 
 1. **Values.** `xml` holds a well-formed XML 1.0 document or content (ISO's `XML(CONTENT(ANY))`, PostgreSQL's
    `xml`), as the text it was given, UTF-8; an encoding declaration naming another encoding is `R0006`.
-2. **Comparison.** None: `eq`/`ne` on `xml` is `Q3018`, ordering `Q3007`, and so is grouping, `Distinct`, a
-   set operation's comparison or a key on it (`Q6005`), as in ISO and PostgreSQL. `same` is octet equality.
+2. **Comparison.** None: `eq`, `ne` and the orderings on `xml` are `Q3018` (§3.2 rule 5), and so are
+   grouping, `Distinct`, a window partition and a set operation's comparison on it (§2.20 rule 4
+   names them), and a key on it is `Q6005`, as in ISO and PostgreSQL. `same` is octet equality.
 3. **Casts.** `text`, `varchar`, `char → xml` parse as `xmlparse(content …)`: text that is not well-formed is
    `R0014` (SQLSTATE 2200N, *invalid XML content*), and a document form that is not a document `R0013` (2200M).
    `xml → text` serialises.
@@ -697,8 +709,17 @@ These are named in the catalog (`ddl.md` §2.8).
    supertype only (`Q3012`); `treat` goes down. Comparison: none (`Q3018`) unless an ordering is defined;
    `CREATE ORDERING FOR t EQUALS ONLY BY STATE`, on the hierarchy's maximal supertype, gives `eq` and `ne` as
    the same most specific type with `eq` attributes (§3.2 rule 3 on the union), and still no ordering
-   (`Q3018`), `min` and `max` included. `same` is always structural. A structured type is no key component
-   ([DISK] §4.6). Methods, `REF` types and typed tables are deferred (decision Q95).
+   (`Q3018`), `min` and `max` included. The refusal is by type, at any depth (§3.2 rule 5): a record,
+   union or element holding several structured types needs the comparison of each, and the equality
+   of `EQUALS ONLY BY STATE` compares attributes by `eq`, so each attribute of each type of the
+   hierarchy needs equality too. Grouping (`Aggregate` keys, §6.7 rule 1), an aggregate call's
+   `distinct` (rule 6), a `Window` partition (§6.8 rule 1), `Distinct` (§6.11) and every set operation
+   but `union all` (§6.12) judge values equal, so each needs the type's equality (`Q3018` without
+   it), though they compare by `same`; `Sort` and a window's `order` need nothing, ordering by the
+   stored octets (§3.3 rule 9). `same` is always structural. A structured type is no key component
+   ([DISK] §4.6, `Q6005`), decided by the type, not its structure: one of no attributes is a union
+   of empty payloads, an enum's shape, and is still no enum, so it is no key and has no enum text
+   cast, `enum_first` or `enum_last`. Methods, `REF` types and typed tables are deferred (decision Q95).
 5. *Required by:* ISO/IEC 9075-2:2023 `<domain definition>` (feature F251), `<user-defined type
    definition>` (features S011 distinct types, S023 and S024 structured types), `<user-defined ordering
    definition>`; PostgreSQL 17 §8.7 (enums), §8.18 (domains).
@@ -868,7 +889,7 @@ MUST raise `R0006` (or yield null under `try`) on anything else, including surro
 | `time(p)`, `timestamp(p)`, `timestamptz(p)` | as the type without a precision | more fraction digits, rounded (§2.11) |
 | `timetz` | the `time` form, then `±HH:MM`, and `:SS` when the offset has seconds | `Z` |
 | `interval_ym`, `interval_dt` | §2.12 rule 4 | — |
-| arrays | §2.13 rule 4 | white space around elements and braces |
+| arrays | §2.13 rule 4 | white space around elements and braces; `NULL` in any case; any element double-quoted, with `\` before any character in it standing for that character |
 | records | §2.15 rule 3 | white space outside quotes |
 | enums | the tag | — |
 | `jsonb` | §2.16 rule 2 | any RFC 8259 JSON text |
@@ -974,8 +995,8 @@ The least type is unique for the types of §2.7, which makes it, for example: `v
 `varchar(m)` → `varchar(max(n, m))`; any character string type and `text` → `text`; `decimal` and
 `numeric` → `numeric`; `time(p)` and `time(q)` → `time(max(p, q))`; `interval_dt` qualifiers → the
 one spanning both, with the larger precisions. Assignment (§4.1 rule 15) does not take part: the
-common type of `text` and `varchar(3)` is `text`. A comparison of which an operand is `char(n)` keeps
-PAD SPACE after coercion (§2.8 rule 4).
+common type of `text` and `varchar(3)` is `text`. A comparison of which an operand, or a field of one at
+any depth, is `char(n)` keeps PAD SPACE after coercion, for that value or field (§2.8 rule 4).
 
 ### 4.3 Function and operator resolution
 
@@ -1015,7 +1036,10 @@ Operators are functions with stable names (§7.12). A call `f(a₁…aₙ)` reso
 8. Intervals: `add`, `sub`, `neg`, `abs` within `interval_ym` or within `interval_dt` (the result
    qualifier spans both operands', the precisions are the larger); `mul` and `div` of an interval by an
    exact number or a float (§2.12 rule 5). `interval` keeps its existing calendar rules (§7.12).
-9. Datetimes: `add`/`sub` of `date` and an `int32` of days → `date`; `date` and `interval_ym` →
+9. Datetimes: `add`/`sub` of `date` and an `int32` of days → `date` (any integer type that coerces to
+   `int32` counts days; `add` takes the operands either way round, `sub` only with the date first; a
+   wider integer is `Q3002`; an infinite date is itself and a finite result reaching a reserved integer
+   is `R0001`, §2.11 rule 9); `date` and `interval_ym` →
    `date` (day clamped, §7.12 rule 4); `date` and `interval_dt` or `interval` → `timestamp`;
    `timestamp(p)` or `timestamptz(p)` and any interval → the same type, with precision `max(p,
    interval p)`; `time(p)` or `timetz(p)` and `interval_dt` → the same type, wrapping modulo 24 hours;
@@ -1537,8 +1561,8 @@ the core operators' names and typing:
 The operands of the comparisons, `same` and `coalesce` meet at their common type (§4.2, `Q3001`);
 `eq`/`ne` then refuse a relation type anywhere in it (`Q3006`) and the orderings an unorderable one
 (`Q3007`). A comparison other than `same` is `bool?` when an operand is nullable **or when the common
-type holds a nullable type in a record field or a union payload at any depth**, since §3.2 rules 2
-and 3 make it null where a field pair is; otherwise it is `bool`. `and`, `or` and `not` take
+type holds a nullable type in a record field, a union payload or an array element at any depth**,
+since §3.2 rules 2, 3 and 6 make it null where a field or element pair is; otherwise it is `bool`. `and`, `or` and `not` take
 `bool`/`bool?` (`Q3002`) and are `bool?` when an argument is.
 
 How the functions evaluate, where the tables above leave it open:
@@ -1930,7 +1954,7 @@ A parameter value is encoded by its declared type, with no tags (the type is kno
 | `uuid` | 16 octets, RFC 9562 order |
 | `varchar`, `char`, `xml` | as `text` (`char(n)` padded to `n` code points) |
 | `varbinary`, `binary` | as `bytes` |
-| `numeric`, `decimal(p > 38)` | `uvar` length, then the value's text form (§3.5), ASCII |
+| `numeric`, `decimal(p > 38)` | `uvar` length, then the value's text form (§3.5), ASCII; any form §3.5 reads is accepted (a decimal's rounded half away from zero to its scale), text it does not read and a special value for a decimal are outside the domain (§2.7 rule 2), and a decimal with more digits than its precision is `Q3011` |
 | `jsonb` | `uvar` length, then its text form (§2.16 rule 2) |
 | `decfloat(16)`, `decfloat(34)` | 8 or 16 octets, IEEE 754-2008 BID encoding, LE |
 | `money` | `int64` LE hundredths |

@@ -619,7 +619,7 @@ Keys MUST compare correctly with `memcmp`, so that prefix compression, `head` an
 | `text`, `bytes` | the bytes with each 0x00 escaped as 0x00 0xFF, then the terminator 0x00 0x00 |
 | `varchar(n)`, `varbinary(n)`, `binary(n)` | as `text` and `bytes` |
 | `char(n)` | the value **padded** to `n` code points, as `text`: padded values of one length order by code points exactly as PAD SPACE compares them (`query-tree.md` §2.8 rule 4) |
-| `numeric`, `decimal` 39 ≤ p ≤ 1000, `decfloat` | a class byte: 0x00 −∞, 0x01 negative, 0x02 zero, 0x03 positive, 0x04 +∞, 0x05 NaN. A non-zero finite value, normalised to digits `d₁d₂…dₖ` (`d₁ ≠ 0`, no trailing zero) and exponent `E` with value `0.d₁…dₖ × 10^E`, follows with `E` as a big-endian `i32` with the sign bit inverted, then the digits in pairs, each pair `10a + b` (the last padded with 0) written as the byte `pair + 1`, then 0x00; for a negative value every byte after the class byte is inverted. Equal values of different scales or cohorts encode alike |
+| `numeric`, `decimal` 39 ≤ p ≤ 1000, `decfloat` | a class byte: 0x00 −∞, 0x01 negative, 0x02 zero, 0x03 positive, 0x04 +∞, 0x05 NaN. A non-zero finite value, normalised to digits `d₁d₂…dₖ` (`d₁ ≠ 0`, no trailing zero) and exponent `E` with value `0.d₁…dₖ × 10^E`, follows with `E` as a big-endian `i32` with the sign bit inverted, then the digits in pairs, each pair `10a + b` (the last padded with 0) written as the byte `pair + 1`, then 0x00; for a negative value every byte after the class byte is inverted. Equal values of different scales or cohorts encode alike, so a key holds no display scale: a `numeric` key reads back at the least scale that holds its digits, a `decimal` key at its type's scale |
 | `timetz` | the UTC time (µs minus offset × 10⁶) as a big-endian `i64`, then the offset as a big-endian `i32`, each with the sign bit inverted |
 | `inet`, `cidr` | the family byte, the address with the bits past the prefix zeroed (4 or 16 bytes), the prefix length, the whole address |
 | `macaddr`, `macaddr8` | the octets |
@@ -647,7 +647,8 @@ Keys MUST compare correctly with `memcmp`, so that prefix compression, `head` an
    does) for the root order and the locale tailorings. Changing any of the three is a format change: every
    collated index is rebuilt.
    Relation values (`bag`, `list`, so multisets), `json`, `xml`, structured types, and unions other than enums
-   MUST NOT be key components; a record is one only when every field could be. A bad component is refused
+   MUST NOT be key components; a record is one only when every field could be, and an array only when its
+   element could be. A bad component is refused
    when the index is defined (`Q6005`).
 5. A key component that is an expression (`ddl.md` §2.5) is encoded by its result type, as a column of that type
    would be.

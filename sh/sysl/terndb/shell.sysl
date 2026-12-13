@@ -66,6 +66,11 @@ struct KnownTable
     name: QualName
     answer: TableAnswer
 
+/** A catalog type looked up: its structure, or `None` when there is none or it could not be read. */
+struct KnownType
+    name: QualName
+    ty: Option[Type]
+
 /** The resolver the shell gives the front end for one statement: it answers from what the shell has
  * already read of the catalog, and notes every other name it was asked, for the shell to look up and
  * translate again.
@@ -74,11 +79,20 @@ struct ShellTables
     known: Buf[KnownTable]
     /** Every name asked, once each. */
     asked: Buf[QualName]
+    types: Buf[KnownType]
+    /** Every type name asked, once each. */
+    asked_types: Buf[QualName]
 
     /** What is known of `name`, if it was looked up. */
     answer(self, name: QualName) -> Option[TableAnswer]
         for k in self.known
             if k.name == name then return Some(k.answer)
+        None
+
+    /** What is known of type `name`, if it was looked up: its structure, or `None` for no type. */
+    type_answer(self, name: QualName) -> Option[Option[Type]]
+        for k in self.types
+            if k.name == name then return Some(k.ty)
         None
 
     /** The first name asked that is known not to exist. */
@@ -99,6 +113,16 @@ impl SqlTables for ShellTables
         self.answer(name) match
             Some(TableFound(t)) -> Some(t)
             _ -> None
+
+    /** Type `name`'s structure as the catalog holds it, once the shell has looked it up; the name is
+     * noted for the shell to look up, and the statement translated again, when it has not.
+     */
+    override sql_type(self, name: QualName) -> Option[Type]
+        var seen = false
+        for n in self.asked_types
+            if n == name then seen = true
+        if !seen then self.asked_types.push(name)
+        self.type_answer(name).unwrap_or(None)
 
 /** Where the shell's database is. */
 enum ShellPlace
@@ -153,6 +177,8 @@ struct Shell
     known: Buf[KnownTable]
     /** The transaction `known` belongs to. */
     known_txn: u64
+    /** The catalog types looked up in the open transaction, kept and forgotten as `known` is. */
+    known_types: Buf[KnownType]
 
     // -- output ----------------------------------------------------------------------------------
 
@@ -240,16 +266,14 @@ struct Shell
     translated(*self, text: string) -> Result[Buf[ShellRequest], SqlError]
         if self.txn == 0 || self.txn != self.known_txn
             self.known = buf()
+            self.known_types = buf()
             self.known_txn = self.txn
-        val tables: &ShellTables = ShellTables(if self.txn != 0 then self.known else buf(), buf())
+        val open = self.txn != 0
+        val tables: &ShellTables = ShellTables(if open then self.known else buf(), buf(), if open then self.known_types else buf(), buf())
 
         loop
             val got = self.sql.translate(text, tables)
-            var asked = false
-            for n in tables.asked
-                if tables.answer(n).is_none()
-                    tables.known.push(KnownTable(n, self.look_up(n)))
-                    asked = true
+            val asked = self.answer_asked(tables)
             if !asked || self.quit
                 return got match
                     Err(e) ->
@@ -259,6 +283,38 @@ struct Shell
                                 name_offset(text, n.name).unwrap_or(e.offset), 0, 0)))
                             None -> Err(e)
                     ok -> ok
+
+    /** Looks up every table and type `tables` was asked about and has no answer for; whether there
+     * was any, so the statement must be translated again.
+     */
+    private[terndb] answer_asked(*self, tables: &ShellTables) -> bool
+        var asked = false
+        for n in tables.asked
+            if tables.answer(n).is_none()
+                tables.known.push(KnownTable(n, self.look_up(n)))
+                asked = true
+        for n in tables.asked_types
+            if tables.type_answer(n).is_none()
+                tables.types.push(KnownType(n, self.look_up_type(n)))
+                asked = true
+        asked
+
+    /** What the catalog says of type `name`: its structure as `catalog.types` holds it (an enum's is
+     * its union of labels), or `None` when there is no such type or it could not be read. The
+     * namespace `catalog` holds no types. A failed transaction reads the committed catalog, as
+     * `look_up` does.
+     */
+    private[terndb] look_up_type(*self, name: QualName) -> Option[Type]
+        if name.schema == "catalog" then return None
+        val types = self.catalog_quietly(catalog_types_query(), self.mode == TxnFailed)?
+        for i in 0..<types.rows.len()
+            if cat_text(types.at(i, "namespace")) == name.schema && cat_text(types.at(i, "name")) == name.name
+                return types.at(i, "type") match
+                    Bytes(b) -> decode_type(b.view()) match
+                        Ok(t) -> Some(t)
+                        Err(_) -> None
+                    _ -> None
+        None
 
     /** What the catalog says of table or view `name`: its ready columns in order and its primary key.
      * The namespace `catalog` is answered without a query. A failed transaction can read nothing, so
@@ -300,8 +356,17 @@ struct Shell
                 val ty = columns.at(i, "type") match
                     Bytes(b) -> decode_type(b.view())
                     _ -> return TableUnknown
+                // A column declared with a catalog type keeps its name, as the catalog's own resolver
+                // gives it, so the front end reads an enum's labels through `sql_type`.
+                val named = columns.at(i, "type_name") match
+                    Record(q) -> Some(Named(cat_text(q[0]), cat_text(q[1])))
+                    _ -> None
                 ty match
-                    Ok(t) -> ordered.push((cat_u64(columns.at(i, "ordinal")), Field(cat_text(columns.at(i, "name")), t)))
+                    Ok(t) ->
+                        val declared = named match
+                            Some(n) -> if t.is_nullable() then nullable(n) else n
+                            None -> t
+                        ordered.push((cat_u64(columns.at(i, "ordinal")), Field(cat_text(columns.at(i, "name")), declared)))
                     Err(_) -> return TableUnknown
         sort_by(ordered.view_mut(), (a, b) -> a.0 < b.0)
         val fields = buf[Field]()
@@ -315,7 +380,9 @@ struct Shell
      */
     run_request(*self, source: string, r: ShellRequest) -> bool = r match
         RunTree(env) ->
-            if is_ddl(env.statement) then self.known.clear()
+            if is_ddl(env.statement)
+                self.known.clear()
+                self.known_types.clear()
             self.run_tree(source, env)
         BeginTxn(options) -> self.begin(options)
         CommitTxn -> self.commit()
@@ -323,6 +390,7 @@ struct Shell
         SavepointTxn(name) -> self.txn_call(Savepoint(self.txn, name), "SAVEPOINT", "SAVEPOINT")
         RollbackToTxn(name) ->
             self.known.clear()
+            self.known_types.clear()
             self.txn_call(RollbackToSavepoint(self.txn, name), "ROLLBACK", "ROLLBACK TO SAVEPOINT")
         ReleaseTxn(name) -> self.txn_call(ReleaseSavepoint(self.txn, name), "RELEASE", "RELEASE SAVEPOINT")
 
@@ -565,7 +633,7 @@ end Shell
  * SQL unless another front end is given.
  */
 shell(conn: ShellConn, place: ShellPlace, database: string, user: string, sql: &SqlFrontEnd = dialect_front_end()) -> Shell =
-    Shell(conn, sql, place, database, user, statement_buffer(), 0, TxnIdle, 1, false, false, 0, false, 0, buf(), buf(), 0)
+    Shell(conn, sql, place, database, user, statement_buffer(), 0, TxnIdle, 1, false, false, 0, false, 0, buf(), buf(), 0, buf())
 
 /** The lines of `text`, a last line without a line break included, a `\r` before a line break
  * dropped.
