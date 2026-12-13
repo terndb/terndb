@@ -166,9 +166,12 @@ tests give one only to see the exact text handed over, or to run a tree SQL cann
   (`catalog.tables`, `catalog.views` and `catalog.columns`, `ddl.md` §4), read over its own connection in its open
   transaction, so a table created earlier in the transaction is known. It translates, looks up every table the
   front end asked about and did not know, and translates again, until nothing new is asked. A column's type is
-  read structurally (`catalog.columns.type`) and only ready columns count; the primary key is
+  read structurally (`catalog.columns.type`), except that a column declared with a catalog type keeps that name
+  (`catalog.columns.type_name`), and only ready columns count; the primary key is
   `catalog.tables.primary_key`. Names in the namespace `catalog` are answered from the catalog's own column
-  lists, without a query.
+  lists, without a query. A catalog type name (an enum, `sql.md` §4.1) is resolved the same way, from
+  `catalog.types.type`, its structure as the catalog holds it; a name `catalog.types` does not hold is `Q8006`.
+  Types are remembered and forgotten as tables are.
 - **What it remembers.** Outside a transaction every statement looks its tables up afresh, so DDL by another
   session is seen at once. Inside one, answers are kept until the transaction ends, until it runs DDL, or until a
   rollback to a savepoint. In a failed transaction, which can read nothing, the committed catalog is read in a
