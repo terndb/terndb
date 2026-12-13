@@ -196,6 +196,10 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    `replace`, `split_part`, `left`, `right`, `lpad`, `rpad`, `repeat`, `reverse`, `ltrim`, `rtrim`, `btrim`,
    `initcap`, `ascii`, `chr`, `strpos`, `starts_with`, `regexp_like`, `regexp_replace`, `regexp_substr`,
    `regexp_count`, `regexp_split_to_array` (PostgreSQL 17 §9.4, §9.7). Results are `text` unless stated.
+   A `regexp_*` pattern is a PostgreSQL advanced regular expression without back references and
+   lookaround constraints, matched by code point in time linear in the text; its flags are PostgreSQL's
+   but `b` and `e`. A bound counts to at most 255, and a pattern whose expansion passes 100 000 NFA
+   instructions is refused. An invalid pattern is `R0017`; an unknown flag is `R0006`.
 7. **Nulls and edges.** The empty string is a value, never null. `char(n)` of the empty string is `n` spaces.
    `position('', t)` is 1. `substring` with a start below 1 counts the missing positions against `for`
    (`substring('abc', 0, 2)` is `'a'`); a negative `for` is `R0006`. Every function is strict.
