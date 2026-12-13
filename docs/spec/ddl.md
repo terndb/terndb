@@ -820,6 +820,26 @@ uint32}?`. The current value is not reported, since it is not transactional.
 `progress: {done: uint64, total: uint64?}` (rows), `started: timestamptz?`, `finished: timestamptz?`. A finished job's
 row is kept for at least 7 days (`job_retention`).
 
+**`catalog.statistics`** — the optimizer's statistics in readable form (`optimizer.md` §6.2; Postgres's `pg_stats`
+and `pg_class` counters), one row per column of each table and per component of an expression index, and one row
+per table and per index with `column_id` null. Columns: `object_oid`, `table_oid`, `column_id: uint32?`,
+`column: text?`, `path: text` (empty for the column itself; a record or union column also has a row per field path
+a query has read, `optimizer.md` §6.9), `type_epoch: uint32?`; the counters `rows: int64?`, `slots: int64?`,
+`mods: int64?`, `pages: int64?`, `avg_row_width: uint32?` (table rows), `entries: int64?`, `distinct_rows: int64?`,
+`unindexed: int64?` (index rows); and, for column rows, `nulls: int64`, `n_distinct: float64` (the sketch's estimate;
+a negative value is minus the fraction of rows, as Postgres reports it, when the estimate exceeds 10% of `rows`),
+`min: text?`, `max: text?` (the SQL text of the values), `avg_width: uint32`, `correlation: float64?`,
+`most_common_vals: list<text>`, `most_common_freqs: list<float64>`, `histogram_bounds: list<text>` (the
+equi-depth bounds), `prefix_ndv: list<float64>` (the NDV of each leading prefix of the index components, for an
+index's column rows, else empty), `analyzed_at: timestamptz?`, `rows_at_analyze: int64?`, `epoch: uint64`,
+`stale: float64` (`mods / max(rows_at_analyze, 1)`, `optimizer.md` §6.6). A statistic absent from
+`sys.statistics`, or one the optimizer ignores (`on-disk-format.md` §3.9), reads as null or empty. Declared
+statistics objects (kinds 9–11 of `sys.statistics`) are reported by the section that defines them. The relation
+reads the newest committed statistics (`optimizer.md` §6.7), not the statement's snapshot: statistics are not part
+of the catalog's definitions, so a read of it is not part of the statement's catalog read either (§4.1 rule 1),
+and a commit's counters may show in it before they show in the rows they count. Raw sketches and samples are not
+exposed.
+
 **`catalog.schema_versions`** — `table_oid`, `schema_version: uint16`, `committed: uint64` (the commit sequence
 number that created it), `live: bool` (whether any stored row or undo record may still carry it, §5.5), `columns:
 list<{column_id: uint32, name: text, type: bytes, type_text: text}>`.
