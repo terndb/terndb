@@ -1,0 +1,616 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.rand.{Rng, rng}
+
+// The memo (`opt_memo.sysl`, `docs/design/optimizer.md` §3.3, §3.6, §4.1–§4.3). The round trip tree →
+// memo → tree is the identity for every relational node kind, over hand-built trees and over SQL queries
+// as `unnest_plan` leaves them (correlated subqueries included); equal subtrees share one group and
+// commuted forms do not; column ids do not depend on column order and survive renames by `as`.
+
+// -- fixtures --------------------------------------------------------------------------------------
+
+private om_cols(t: string) -> Buf[Field] = items_of([Field(t + "_id", Int64), Field(t + "_k", nullable(Int64)), Field(t + "_v", nullable(Text))])
+
+/** Tables `a`, `b`, `c` of schema `app`, each `(t_id, t_k, t_v)` keyed by `t_id`. */
+private om_catalog() -> MemCatalog
+    var c = cat_ok(mem_catalog(), CreateNamespace("app", false))
+
+    for t in ["a", "b", "c"]
+        val cs = buf[ColumnDef]()
+
+        for f in om_cols(t)
+            cs.push(cat_col(f.name, f.ty))
+
+        c = cat_ok(c, cat_table(t, cs.view(), [t + "_id"]))
+
+    c
+
+private om_int(i: i128) -> Expr = Literal(Int64, Int(i))
+
+/** `{x: int64?, y: text}` under `binder`, holding `n` rows. */
+private om_values(binder: string, n: i128) -> Rel
+    val rows = buf[Buf[Expr]]()
+
+    for i in 0..<n
+        rows.push(items_of([om_int(i), Literal(Text, Text(s"r$i"))]))
+
+    Values(binder, items_of([Field("x", nullable(Int64)), Field("y", Text)]), rows)
+
+private om_gt(a: Expr, b: Expr) -> Expr = call("gt", [a, b])
+
+private om_eq(a: Expr, b: Expr) -> Expr = call("eq", [a, b])
+
+private om_scan(t: string, binder: string) -> Rel = scan("app", t, binder)
+
+/** The types of `r` as a query over `om_catalog()`, with `params` declared. */
+private om_typing(r: Rel, params: []const ParamDecl = [], file: string = __FILE__, line: long = __LINE__) -> Typing
+    type_envelope(envelope(params, Query(r)), om_catalog()) match
+        Ok(t) -> return t
+        Err(e) -> if e.code != "Q2005" then println(s"\n${rel_text(r)}\n  -> ${e.code} ${e.message}\n")
+
+    // A relation whose output names repeat (a join of two inputs with the same column names) is not a
+    // statement's root (§5 rule 5); it is typed under a count over it, and its own types taken out.
+    val root = Aggregate(r, "__count", buf[Item](), items_of([om_count("n")]))
+
+    type_envelope(envelope(params, Query(root)), om_catalog()) match
+        Ok(t) ->
+            val nodes = buf[Type]()
+
+            for i in 1..<1 + un_count(r)
+                nodes.push(t.nodes[i])
+
+            return Typing(Some(t.nodes[1]), nodes)
+        Err(e) -> println(s"\n${rel_text(r)}\n  -> ${e.code} ${e.message}\n")
+
+    assert(false, "the tree types", file, line)
+    panic("untyped")
+
+/** Asserts that `r` comes back unchanged through a memo, and returns the memo and its root group. */
+private om_round(r: Rel, params: []const ParamDecl = [], file: string = __FILE__, line: long = __LINE__) -> (Memo, usize)
+    val (m, g) = memo_build(r, om_typing(r, params, file, line))
+    val back = m.extract(g)
+    if back != r then println(s"\n${rel_text(r)}\n  came back as\n${rel_text(back)}\n")
+    assert(back == r, "the round trip is the identity", file, line)
+    (m, g)
+
+/** The tree of SQL query `text` over `om_catalog()`. */
+private om_sql(text: string, file: string, line: long) -> Envelope
+    sql_statements(text, "app", om_catalog()) match
+        Ok(sts) -> sts[0].action match
+            SqlTree(env) -> return env
+            SqlControl(_) -> ()
+        Err(e) -> println(s"\n$text\n  -> ${e.code} ${e.message}\n")
+
+    assert(false, "the query translates", file, line)
+    panic("untranslated")
+
+/** Asserts that SQL query `text`, as written and as `unnest_plan` leaves it, comes back unchanged
+ * through a memo; returns how many fallbacks unnesting reported.
+ */
+private om_sql_round(text: string, file: string = __FILE__, line: long = __LINE__) -> usize
+    val catalog = om_catalog()
+    val env = om_sql(text, file, line)
+    val typing = type_envelope(env, catalog).unwrap()
+    val plan = unnest_plan(env, typing, catalog, buf[Value]())
+
+    for (e, t, what) in [(env, typing, "as written"), (plan.env, plan.typing, "unnested")]
+        val (m, g) = memo_query(e, t).unwrap()
+        val want = e.statement match
+            Query(r) -> r
+            _ -> panic("a query")
+
+        val back = m.extract(g)
+        if back != want then println(s"\n$text ($what)\n${rel_text(want)}\n  came back as\n${rel_text(back)}\n")
+        assert(back == want, s"$text: the round trip is the identity ($what)", file, line)
+
+    plan.fallbacks.len()
+
+/** The number of `Apply` nodes in the tree `text` is unnested to. */
+private om_applies(text: string, file: string = __FILE__, line: long = __LINE__) -> usize
+    val catalog = om_catalog()
+    val env = om_sql(text, file, line)
+    val plan = unnest_plan(env, type_envelope(env, catalog).unwrap(), catalog, buf[Value]())
+    val (m, _) = memo_query(plan.env, plan.typing).unwrap()
+    var n: usize = 0
+
+    for x in m.exprs
+        if x.kind() == 7 then n += 1
+
+    n
+
+private om_count(name: string) -> NamedAgg = NamedAgg(name, AggCall("count", buf[Expr](), false, None, buf[SortKey]()))
+
+private om_key(e: Expr) -> SortKey = SortKey(e, false, false)
+
+// -- the round trip over every node kind -------------------------------------------------------------
+
+@test
+a_scan_round_trips()
+    om_round(om_scan("a", "t"))
+
+@test
+values_round_trip()
+    om_round(om_values("v", 3))
+
+@test
+a_param_scan_round_trips()
+    val ty = Bag(Type.Record(items_of([Field("x", Int64)])))
+    om_round(ParamScan("p", 0), [ParamDecl(Some("rows"), ty)])
+
+@test
+a_filter_round_trips()
+    om_round(Filter(om_values("v", 3), om_gt(col("v", "x"), om_int(1))))
+
+@test
+a_project_round_trips()
+    om_round(Project(om_values("v", 3), "p", items_of([item("y", col("v", "y")), item("z", call("add", [col("v", "x"), om_int(1)]))])))
+
+@test
+every_join_kind_round_trips()
+    for k in [Inner, Left, Right, Full, Semi, Anti, SingleJoin]
+        om_round(Join(k, om_values("l", 2), om_values("r", 2), Some(om_eq(col("l", "x"), col("r", "x"))), None, None))
+
+    om_round(Join(MarkJoin, om_values("l", 2), om_values("r", 2), Some(om_eq(col("l", "x"), col("r", "x"))), Some("m"), Some("mk")))
+    om_round(Join(Inner, om_values("l", 2), om_values("r", 2), None, None, None))
+
+@test
+every_apply_kind_round_trips()
+    val corr = Filter(om_values("r", 2), om_eq(col("r", "x"), col("l", "x")))
+
+    for k in [Cross, Outer, SemiApply, AntiApply, SingleApply]
+        om_round(Apply(k, om_values("l", 2), corr, None, None, None))
+
+    om_round(Apply(MarkApply, om_values("l", 2), corr, None, Some("m"), Some("mk")))
+
+@test
+an_aggregate_round_trips()
+    om_round(Aggregate(om_values("v", 3), "g", items_of([item("x", col("v", "x"))]), items_of([om_count("n")])))
+    om_round(Aggregate(om_values("v", 0), "g", buf[Item](), items_of([om_count("n")])))
+
+@test
+a_window_round_trips()
+    val w = NamedWin("rn", WinCall("row_number", buf[Expr](), buf[Expr](), items_of([om_key(col("v", "x"))]), None))
+    om_round(Window(om_values("v", 3), "w", items_of([w])))
+
+@test
+a_sort_round_trips()
+    om_round(Sort(om_values("v", 3), items_of([SortKey(col("v", "x"), true, true), om_key(col("v", "y"))])))
+
+@test
+a_limit_round_trips()
+    om_round(Limit(om_values("v", 3), Some(om_int(2)), Some(om_int(1)), false, true))
+    om_round(Limit(om_values("v", 3), None, None, false, true))
+
+@test
+a_distinct_round_trips()
+    om_round(Distinct(om_values("v", 3)))
+
+@test
+every_set_op_round_trips()
+    for op in [SetOpKind.Union, Intersect, Except]
+        for all in [false, true]
+            om_round(SetOp(op, all, "u", items_of([om_values("a", 2), om_values("b", 3)])))
+
+    om_round(SetOp(Union, true, "u", items_of([om_values("a", 1), om_values("b", 1), om_values("c", 1)])))
+
+@test
+with_and_cte_ref_round_trip()
+    val cte = CteDef("c", None, om_values("v", 2))
+    om_round(With(false, items_of([cte]), CteRef("c", "r")))
+    val two = CteDef("d", None, Filter(CteRef("c", "r1"), om_gt(col("r1", "x"), om_int(0))))
+    om_round(With(false, items_of([cte, two]), Join(Inner, CteRef("d", "r2"), CteRef("c", "r3"), None, None, None)))
+
+/** `v` nested by `x` into `ys`, a list ordered by `y` when `ordered`, else a bag. */
+private om_nest(ordered: bool) -> Rel =
+    Nest(om_values("v", 3), "n", items_of([item("x", col("v", "x"))]), "ys", items_of([item("y", col("v", "y"))]),
+        if ordered then items_of([om_key(col("v", "y"))]) else buf[SortKey]())
+
+@test
+nest_and_unnest_round_trip()
+    om_round(om_nest(false))
+    om_round(om_nest(true))
+    om_round(Unnest(om_nest(false), "u", col("n", "ys"), false, None))
+    om_round(Unnest(om_nest(true), "u", col("n", "ys"), true, Some("i")))
+
+@test
+a_recursive_with_round_trips()
+    val step = Project(Filter(CteRef("c", "r"), call("lt", [col("r", "x"), om_int(3)])), "p",
+        items_of([item("x", call("add", [col("r", "x"), om_int(1)])), item("y", col("r", "y"))]))
+    val body = SetOp(Union, true, "u", items_of([om_values("v", 1), step]))
+    val columns = items_of([Field("x", nullable(Int64)), Field("y", Text)])
+    om_round(With(true, items_of([CteDef("c", Some(columns), body)]), CteRef("c", "out")))
+
+@test
+a_tag_round_trips()
+    val ty = Type.Union(items_of([Field("a", Type.Record(items_of([Field("x", nullable(Int64)), Field("y", Text)]))),
+        Field("b", Type.Record(items_of([Field("z", Int64)])))]))
+    om_round(Tag(om_values("v", 2), "t", ty, "a"))
+
+@test
+a_tree_of_every_core_operator_round_trips()
+    val j = Join(Left, Filter(om_scan("a", "a"), om_gt(col("a", "a_k"), om_int(1))), om_scan("b", "b"), Some(om_eq(col("a", "a_id"), col("b", "b_k"))), None, None)
+    val g = Aggregate(j, "g", items_of([item("k", col("a", "a_k"))]), items_of([om_count("n")]))
+    val p = Project(g, "p", items_of([item("k", col("g", "k")), item("n", col("g", "n"))]))
+    om_round(Limit(Sort(Distinct(p), items_of([om_key(col("p", "n"))])), Some(om_int(10)), None, false, false))
+
+// -- the round trip over SQL, as written and unnested ------------------------------------------------
+
+@test
+sql_scans_filters_and_projections_round_trip()
+    om_sql_round("SELECT * FROM a")
+    om_sql_round("SELECT a_id, a_k + 1 AS k1 FROM a WHERE a_k > 1 AND a_v IS NOT NULL")
+    om_sql_round("SELECT 1")
+
+@test
+sql_joins_round_trip()
+    om_sql_round("SELECT * FROM a JOIN b ON a_id = b_k")
+    om_sql_round("SELECT * FROM a LEFT JOIN b ON a_id = b_k WHERE b_v IS NULL")
+    om_sql_round("SELECT * FROM a RIGHT JOIN b ON a_id = b_k")
+    om_sql_round("SELECT * FROM a FULL JOIN b ON a_id = b_k")
+    om_sql_round("SELECT * FROM a, b, c WHERE a_id = b_k AND b_id = c_k")
+
+@test
+sql_aggregates_sorts_and_limits_round_trip()
+    om_sql_round("SELECT a_k, count(*) AS n, sum(a_id) AS s FROM a GROUP BY a_k HAVING count(*) > 1")
+    om_sql_round("SELECT a_id FROM a ORDER BY a_k DESC, a_id LIMIT 3 OFFSET 1")
+    om_sql_round("SELECT DISTINCT a_k FROM a")
+    om_sql_round("SELECT a_k, count(DISTINCT a_v) AS n FROM a WHERE a_id > 0 GROUP BY a_k ORDER BY n LIMIT 2")
+
+@test
+sql_set_ops_and_ctes_round_trip()
+    om_sql_round("SELECT a_id FROM a UNION SELECT b_id FROM b INTERSECT SELECT c_id FROM c")
+    om_sql_round("SELECT a_id FROM a EXCEPT ALL SELECT b_k FROM b")
+    om_sql_round("WITH x AS (SELECT a_id FROM a WHERE a_k > 2) SELECT * FROM x")
+    om_sql_round("WITH x AS (SELECT a_id FROM a), y AS (SELECT a_id AS i FROM x WHERE a_id > 1) SELECT * FROM x JOIN y ON a_id = i")
+
+@test
+sql_correlated_subqueries_round_trip_after_unnesting()
+    om_sql_round("SELECT a_id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b_k = a_id)")
+    om_sql_round("SELECT a_id FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b_k = a_id AND b_v IS NULL)")
+    om_sql_round("SELECT a_id FROM a WHERE a_k IN (SELECT b_k FROM b WHERE b_id > a_id)")
+    om_sql_round("SELECT a_id, (SELECT max(b_id) FROM b WHERE b_k = a_id) AS m FROM a")
+    om_sql_round("SELECT a_k FROM a GROUP BY a_k HAVING EXISTS (SELECT 1 FROM b WHERE b_k = a_k)")
+    om_sql_round("SELECT a_id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b_k = a_id AND EXISTS (SELECT 1 FROM c WHERE c_k = b_id AND c_v = a_v))")
+
+@test
+unnesting_leaves_no_apply_in_the_memo_of_a_correlated_exists()
+    assert_eq(om_applies("SELECT a_id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b_k = a_id)"), 0)
+
+// -- hash-consing --------------------------------------------------------------------------------------
+
+@test
+inserting_a_tree_twice_adds_nothing()
+    val r = Filter(om_values("v", 3), om_gt(col("v", "x"), om_int(1)))
+    val t = om_typing(r)
+    var m = memo()
+    val g1 = m.insert(r, t)
+    val (gs, es) = (m.groups.len(), m.exprs.len())
+    val g2 = m.insert(r, t)
+    assert_eq(g1, g2)
+    assert_eq(m.groups.len(), gs)
+    assert_eq(m.exprs.len(), es)
+    assert_eq(gs, 2)
+
+@test
+a_duplicated_subtree_is_one_group()
+    // Binders are unique in a typed statement, so the duplicate is spliced under a `SetOp` with the
+    // duplicated subtree's types repeated.
+    val x = Filter(om_values("v", 3), om_gt(col("v", "x"), om_int(1)))
+    val tx = om_typing(x)
+    val nodes = buf[Type]()
+    nodes.push(tx.nodes[0])
+    nodes.extend(tx.nodes.view())
+    nodes.extend(tx.nodes.view())
+    val u = SetOp(Union, true, "u", items_of([x, x]))
+    val (m, g) = memo_build(u, Typing(None, nodes))
+    assert_eq(m.groups.len(), 3)
+    assert_eq(m.exprs[m.groups[g].exprs[0]].children[0], m.exprs[m.groups[g].exprs[0]].children[1])
+    assert(m.extract(g) == u, "the duplicate comes back twice")
+
+@test
+commuted_joins_are_not_merged()
+    val ab = Join(Inner, om_values("a", 2), om_values("b", 2), None, None, None)
+    val ba = Join(Inner, om_values("b", 2), om_values("a", 2), None, None, None)
+    var m = memo()
+    val g1 = m.insert(ab, om_typing(ab))
+    val g2 = m.insert(ba, om_typing(ba))
+    assert(g1 != g2, "a ⋈ b and b ⋈ a are different groups")
+    assert_eq(m.groups.len(), 4)
+    assert(m.extract(g1) == ab, "a ⋈ b comes back")
+    assert(m.extract(g2) == ba, "b ⋈ a comes back")
+
+@test
+commuted_conjuncts_are_not_merged()
+    val v = om_values("v", 3)
+    val p = om_gt(col("v", "x"), om_int(1))
+    val q = om_eq(col("v", "y"), Literal(Text, Text("r1")))
+    var m = memo()
+    val g1 = m.insert(Filter(v, call("and", [p, q])), om_typing(Filter(v, call("and", [p, q]))))
+    val g2 = m.insert(Filter(v, call("and", [q, p])), om_typing(Filter(v, call("and", [q, p]))))
+    assert(g1 != g2, "the two filters stay apart")
+    val c1 = m.exprs[m.groups[g1].exprs[0]].conjuncts
+    val c2 = m.exprs[m.groups[g2].exprs[0]].conjuncts
+    assert_eq(c1.len(), 2)
+    assert_eq(c1[0], c2[1])
+    assert_eq(c1[1], c2[0])
+
+@test
+equal_conjuncts_are_one_scalar()
+    val p = om_gt(col("v", "x"), om_int(1))
+    val r = Filter(Filter(om_values("v", 3), p), call("and", [om_gt(col("v", "x"), om_int(1)), p]))
+    val (m, g) = om_round(r)
+    val top = m.exprs[m.groups[g].exprs[0]]
+    assert_eq(top.conjuncts.len(), 2)
+    assert_eq(top.conjuncts[0], top.conjuncts[1])
+    assert_eq(m.exprs[m.groups[top.children[0]].exprs[0]].conjuncts[0], top.conjuncts[0])
+    assert_eq(m.scalars.len(), 1)
+
+@test
+nested_ands_split_into_their_conjuncts_in_order()
+    val a = om_gt(col("v", "x"), om_int(1))
+    val b = om_gt(col("v", "x"), om_int(2))
+    val c = om_gt(col("v", "x"), om_int(3))
+    val got = memo_conjuncts(call("and", [call("and", [a, b]), c]))
+    assert_eq(got.len(), 3)
+    assert(got[0] == a && got[1] == b && got[2] == c, "left to right")
+    assert_eq(memo_conjuncts(call("or", [a, b])).len(), 1)
+
+@test
+a_join_without_on_has_no_conjuncts()
+    val (m, g) = om_round(Join(Inner, om_values("l", 1), om_values("r", 1), None, None, None))
+    assert_eq(m.exprs[m.groups[g].exprs[0]].conjuncts.len(), 0)
+
+@test
+an_expression_added_to_a_group_is_extracted_when_chosen()
+    val v = om_values("v", 3)
+    val r = Filter(v, om_gt(col("v", "x"), om_int(1)))
+    var (m, g) = memo_build(r, om_typing(r))
+    val leaf = m.exprs[m.groups[g].exprs[0]].children[0]
+    val alt = Filter(memo_hole(leaf), om_gt(om_int(5), om_int(1)))
+    val (e, at) = m.add(alt, items_of([leaf]), Some(g), m.groups[g].ty)
+    assert_eq(at, g)
+    assert_eq(m.groups[g].exprs.len(), 2)
+    val chosen = m.first_choice()
+    chosen[g] = e
+    assert(m.extract_with(g, chosen) == Filter(v, om_gt(om_int(5), om_int(1))), "the chosen expression comes back")
+    assert(m.extract(g) == r, "the first expression is still the default")
+    // Adding it again returns it and adds nothing.
+    val (e2, at2) = m.add(alt, items_of([leaf]), Some(g), m.groups[g].ty)
+    assert_eq(e2, e)
+    assert_eq(at2, g)
+    assert_eq(m.groups[g].exprs.len(), 2)
+
+@test
+a_group_keeps_the_binders_of_its_first_expression()
+    val r = Filter(om_values("v", 3), om_gt(col("v", "x"), om_int(1)))
+    var (m, g) = memo_build(r, om_typing(r))
+    val before = m.groups[g].binders.len()
+    val other = Join(Inner, om_values("w", 1), om_values("z", 1), None, None, None)
+    val (mo, go) = memo_build(other, om_typing(other))
+    assert_eq(mo.groups[go].binders.len(), 2)
+    val leaf = m.exprs[m.groups[g].exprs[0]].children[0]
+    m.add(Distinct(memo_hole(leaf)), items_of([leaf]), Some(g), mo.groups[go].ty)
+    assert_eq(m.groups[g].binders.len(), before)
+
+// -- column ids --------------------------------------------------------------------------------------
+
+@test
+column_ids_do_not_depend_on_column_order()
+    val xy = Project(om_values("v", 2), "p", items_of([item("x", col("v", "x")), item("y", col("v", "y"))]))
+    val yx = Project(om_values("v", 2), "p", items_of([item("y", col("v", "y")), item("x", col("v", "x"))]))
+    var m = memo()
+    val g1 = m.insert(xy, om_typing(xy))
+    val g2 = m.insert(yx, om_typing(yx))
+    assert(g1 != g2, "the projections are different expressions")
+    val c1 = m.group_cols(g1)
+    val c2 = m.group_cols(g2)
+    assert_eq(c1[0], c2[1])
+    assert_eq(c1[1], c2[0])
+    assert_eq(m.resolve("p", "x").unwrap(), c1[0])
+    assert_eq(m.cols[c1[0]].name, "x")
+
+@test
+reordered_values_columns_keep_their_ids()
+    val a = Values("v", items_of([Field("x", Int64), Field("y", Text)]), buf[Buf[Expr]]())
+    val b = Values("v", items_of([Field("y", Text), Field("x", Int64)]), buf[Buf[Expr]]())
+    var m = memo()
+    val ga = m.insert(a, om_typing(a))
+    val gb = m.insert(b, om_typing(b))
+    assert(ga != gb, "different column orders are different expressions")
+    assert_eq(m.group_cols(ga)[0], m.group_cols(gb)[1])
+    assert_eq(m.cols.len(), 2)
+
+@test
+a_rename_by_as_keeps_the_origin()
+    val p = Project(om_values("v", 2), "p", items_of([item("renamed", col("v", "x")), item("z", call("add", [col("v", "x"), om_int(1)]))]))
+    val q = Project(p, "q", items_of([item("again", col("p", "renamed"))]))
+    val (m, _) = om_round(q)
+    val vx = m.resolve("v", "x").unwrap()
+    assert_eq(m.cols[m.resolve("p", "renamed").unwrap()].origin, vx)
+    assert_eq(m.cols[m.resolve("q", "again").unwrap()].origin, vx)
+    val z = m.resolve("p", "z").unwrap()
+    assert_eq(m.cols[z].origin, z)
+    assert_eq(m.cols[vx].origin, vx)
+
+@test
+a_grouping_key_that_renames_keeps_the_origin()
+    val (m, _) = om_round(Aggregate(om_values("v", 3), "g", items_of([item("k", col("v", "x"))]), items_of([om_count("n")])))
+    assert_eq(m.cols[m.resolve("g", "k").unwrap()].origin, m.resolve("v", "x").unwrap())
+    val n = m.resolve("g", "n").unwrap()
+    assert_eq(m.cols[n].origin, n)
+
+@test
+a_predicate_references_columns_by_id()
+    val r = Filter(Project(om_values("v", 2), "p", items_of([item("y", col("v", "y")), item("x", col("v", "x"))])), om_gt(col("p", "x"), om_int(0)))
+    val (m, g) = om_round(r)
+    val refs = m.expr_cols(m.scalars[m.exprs[m.groups[g].exprs[0]].conjuncts[0]])
+    assert_eq(refs.len(), 1)
+    assert_eq(refs[0], m.resolve("p", "x").unwrap())
+    assert(m.resolve("p", "nope").is_none(), "an unknown column has no id")
+    assert(m.resolve("nobody", "x").is_none(), "an unknown binder has no id")
+
+@test
+a_row_reference_names_every_column_of_its_binder()
+    val (m, _) = om_round(om_values("v", 1))
+    val refs = m.expr_cols(call("f", [Row("v"), col("v", "x")]))
+    assert_eq(refs.len(), 2)
+
+@test
+the_columns_a_group_exposes_follow_the_join_kind()
+    val on = Some(om_eq(col("l", "x"), col("r", "x")))
+    val (mi, gi) = om_round(Join(Left, om_values("l", 1), om_values("r", 1), on, None, None))
+    assert_eq(mi.group_cols(gi).len(), 4)
+    assert_eq(mi.groups[gi].binders[1].binder, "r")
+    val (ms, gs) = om_round(Join(Semi, om_values("l", 1), om_values("r", 1), on, None, None))
+    assert_eq(ms.group_cols(gs).len(), 2)
+    val (mm, gm) = om_round(Join(MarkJoin, om_values("l", 1), om_values("r", 1), on, Some("m"), Some("mk")))
+    assert_eq(mm.group_cols(gm).len(), 3)
+    assert_eq(mm.groups[gm].binders[1].binder, "mk")
+    assert_eq(mm.cols[mm.resolve("mk", "m").unwrap()].ty.base(), Bool)
+
+@test
+window_and_unnest_add_their_binder_to_the_inputs()
+    val w = NamedWin("rn", WinCall("row_number", buf[Expr](), buf[Expr](), buf[SortKey](), None))
+    val (m, g) = om_round(Window(om_values("v", 2), "w", items_of([w])))
+    assert_eq(m.groups[g].binders.len(), 2)
+    assert_eq(m.group_cols(g).len(), 3)
+    assert(m.resolve("w", "rn").is_some(), "the window column has an id")
+    val (mu, gu) = om_round(Unnest(om_nest(true), "u", col("n", "ys"), false, Some("i")))
+    assert_eq(mu.groups[gu].binders.len(), 2)
+    assert(mu.resolve("u", "y").is_some(), "the unnested column has an id")
+    assert(mu.resolve("u", "i").is_some(), "the ordinality has an id")
+
+@test
+correlated_references_resolve_to_the_outer_columns()
+    val corr = Filter(om_values("r", 2), om_eq(col("r", "x"), col("l", "x")))
+    val (m, _) = om_round(Apply(Cross, om_values("l", 2), corr, None, None, None))
+    // Groups are made bottom-up, left before right: `l`, `r`, the filter over `r`, the apply.
+    val inner = m.groups[2]
+    assert_eq(m.exprs[inner.exprs[0]].kind(), 4)
+    val refs = m.expr_cols(m.scalars[m.exprs[inner.exprs[0]].conjuncts[0]])
+    assert_eq(refs.len(), 2)
+    assert_eq(refs[1], m.resolve("l", "x").unwrap())
+
+// -- edge cases --------------------------------------------------------------------------------------
+
+@test
+a_single_scan_is_one_group_of_one_expression()
+    val (m, g) = om_round(om_scan("a", "t"))
+    assert_eq(g, 0)
+    assert_eq(m.groups.len(), 1)
+    assert_eq(m.exprs.len(), 1)
+    assert_eq(m.exprs[0].children.len(), 0)
+    assert_eq(m.exprs[0].kind(), 1)
+    assert_eq(m.group_cols(g).len(), 3)
+    assert_eq(m.cols[m.resolve("t", "a_v").unwrap()].ty, nullable(Text))
+
+@test
+empty_values_keep_their_columns()
+    val (m, g) = om_round(om_values("v", 0))
+    assert_eq(m.group_cols(g).len(), 2)
+    val (m1, _) = om_round(om_values("v", 1))
+    assert_eq(m1.groups.len(), 1)
+
+@test
+a_deep_tree_round_trips()
+    var r = om_values("v", 1)
+
+    for i in 0..<200
+        r = if i % 2 == 0 then Filter(r, om_gt(col("v", "x"), om_int(i))) else Limit(r, Some(om_int(i)), None, false, false)
+
+    val (m, g) = om_round(r)
+    assert_eq(m.groups.len(), 201)
+    assert_eq(g, 200)
+    assert_eq(m.group_cols(g).len(), 2)
+
+@test
+a_wide_projection_round_trips()
+    val items = buf[Item]()
+
+    for i in 0..<300
+        items.push(item(s"c$i", if i % 2 == 0 then col("v", "x") else call("add", [col("v", "x"), om_int(i)])))
+
+    val (m, g) = om_round(Project(om_values("v", 2), "p", items))
+    assert_eq(m.group_cols(g).len(), 300)
+    assert_eq(m.cols[m.resolve("p", "c298").unwrap()].origin, m.resolve("v", "x").unwrap())
+    assert_eq(m.cols[m.resolve("p", "c299").unwrap()].origin, m.resolve("p", "c299").unwrap())
+
+@test
+a_self_join_keeps_each_scan_its_own_group()
+    val r = Join(Inner, om_scan("a", "x"), om_scan("a", "y"), Some(om_eq(col("x", "a_id"), col("y", "a_k"))), None, None)
+    val (m, g) = om_round(r)
+    val kids = m.exprs[m.groups[g].exprs[0]].children
+    assert(kids[0] != kids[1], "the two scans are different groups")
+    assert_eq(m.groups.len(), 3)
+    assert(m.resolve("x", "a_id").unwrap() != m.resolve("y", "a_id").unwrap(), "each scan's columns have their own ids")
+    assert_eq(m.group_cols(g).len(), 6)
+    om_sql_round("SELECT x.a_id, y.a_k FROM a x JOIN a y ON x.a_id = y.a_k")
+
+@test
+equal_subtrees_under_different_binders_are_different_groups()
+    val r = SetOp(Union, true, "u", items_of([om_values("a", 2), om_values("b", 2)]))
+    val (m, _) = om_round(r)
+    assert_eq(m.groups.len(), 3)
+
+@test
+a_with_whose_cte_is_unused_round_trips()
+    om_round(With(false, items_of([CteDef("c", None, om_values("v", 1))]), om_values("w", 1)))
+
+/** A random chain of `depth` single-input operators over `om_values(base)`, its binders `base`-prefixed
+ * so two chains can be joined; returns the chain and the binder its columns are read through.
+ */
+private om_chain(r: *Rng, base: string, depth: u64) -> (Rel, string)
+    var t = om_values(base, i128(r.below(3)))
+    var b = base
+
+    for i in 0..<depth
+        val x = col(b, "x")
+
+        t = r.below(6) match
+            0 -> Filter(t, om_gt(x, om_int(i128(r.below(4)))))
+            1 -> Limit(t, Some(om_int(i128(r.below(5)))), None, false, true)
+            2 -> Distinct(t)
+            3 -> Sort(t, items_of([SortKey(x, r.below(2) == 0, r.below(2) == 0)]))
+            4 ->
+                val p = s"${base}p$i"
+                val out = Project(t, p, items_of([item("x", x), item("y", col(b, "y"))]))
+                b = p
+                out
+            _ ->
+                val g = s"${base}g$i"
+                val out = Aggregate(t, g, items_of([item("x", x)]), items_of([NamedAgg("y", AggCall("max", items_of([col(b, "y")]), false, None, buf[SortKey]()))]))
+                b = g
+                out
+
+    (t, b)
+
+@test
+random_trees_round_trip_and_each_node_is_one_group()
+    var r = rng(20261212, 1)
+    val kinds = [Inner, Left, Right, Full, Semi, Anti]
+
+    for _ in 0..<200
+        val (l, lb) = om_chain(&r, "l", r.below(8))
+        val (rt, rb) = om_chain(&r, "r", r.below(8))
+        val j = Join(kinds[usize(r.below(6))], l, rt, Some(om_eq(col(lb, "x"), col(rb, "x"))), None, None)
+        val (m, g) = om_round(j)
+        // Binders are unique, so no two nodes are equal and every node is its own group.
+        assert_eq(m.groups.len(), rel_children_count(j))
+        assert_eq(m.exprs.len(), m.groups.len())
+        assert_eq(g, m.groups.len() - 1)
+
+/** How many relational nodes `r` holds, itself included: the reference count of groups. */
+private rel_children_count(r: Rel) -> usize
+    var n: usize = 1
+
+    for k in rel_children(r)
+        n += rel_children_count(k)
+
+    n
+
+@test
+a_statement_that_is_not_a_query_has_no_memo()
+    val env = envelope([], CreateNamespace("zz", false))
+    assert(memo_query(env, Typing(None, buf[Type]())).is_none(), "DDL has no memo")
