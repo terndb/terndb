@@ -1,6 +1,7 @@
 module sh.sysl.terndb
 
 import sysl.buf.{Buf, buf}
+import sysl.checksum.hash64
 
 // Joins (`query-tree.md` §6.5, `docs/design/executor.md` §4.1).
 //
@@ -127,6 +128,10 @@ private struct EquiKey
     right: TExpr
     ty: Type
     nulls_match: bool
+    /** The nondeterministic collation the conjunct compares under (§2.21 rule 9), whose sort keys
+     * the key hashes and matches by; `None` where its equality is binary.
+     */
+    coll: Option[string] = None
 
 /** The binders `x` reads. */
 private binders_in(x: TExpr, out: Buf[string])
@@ -163,7 +168,7 @@ private reads_within(x: TExpr, names: Buf[string]) -> bool
  */
 private split_on(x: TExpr, left: Buf[string], right: Buf[string], keys: Buf[EquiKey], rest: Buf[TExpr])
     x.e match
-        Call(f, _) ->
+        Call(f, args) ->
             if f == "and"
                 split_on(x.kids[0], left, right, keys, rest)
                 split_on(x.kids[1], left, right, keys, rest)
@@ -172,16 +177,24 @@ private split_on(x: TExpr, left: Buf[string], right: Buf[string], keys: Buf[Equi
             if f == "eq" || f == "same"
                 val (a, b) = (x.kids[0], x.kids[1])
                 val t = common_type(a.ty, b.ty).unwrap()
+                // A deterministic collation's equality is binary; a nondeterministic one's is its own.
+                val c = call_collation(f, args.view())
+                val coll = if nondeterministic_opt(c) && is_char_string(t.base()) then c else None
+
+                // A collated key of any other shape is tested on each pair, as `on` holds it.
+                if nondeterministic_opt(c) && coll.is_none()
+                    rest.push(x)
+                    return
 
                 // One side may read no binder at all (a constant, or a parameter), which is the same
                 // value on every row of either side: `same(true, d.k)`, joining an uncorrelated
                 // subquery back to its one-row domain, is such a key.
                 if reads_within(a, left) && reads_within(b, right) && (reads_only(a, left) || reads_only(b, right))
-                    keys.push(EquiKey(a, b, t, f == "same"))
+                    keys.push(EquiKey(a, b, t, f == "same", coll))
                     return
 
                 if reads_within(b, left) && reads_within(a, right) && (reads_only(b, left) || reads_only(a, right))
-                    keys.push(EquiKey(b, a, t, f == "same"))
+                    keys.push(EquiKey(b, a, t, f == "same", coll))
                     return
         _ -> ()
 
@@ -260,8 +273,12 @@ private struct SideKeys
     hashes: Buf[Buf[u64]]
     masks: Buf[u64]
     nulls: Buf[bool]
+    /** Per key, the UCA sort key of each slot under the key's nondeterministic collation, which the
+     * key matches by; empty for a key without one.
+     */
+    sort_keys: Buf[Buf[Buf[u8]]]
 
-private no_side_keys() -> SideKeys = SideKeys(buf[ColumnVector](), buf[Buf[u64]](), buf[u64](), buf[bool]())
+private no_side_keys() -> SideKeys = SideKeys(buf[ColumnVector](), buf[Buf[u64]](), buf[u64](), buf[bool](), buf[Buf[Buf[u8]]]())
 
 /** The hash of row `i`'s keys `keys`, in that order, masked by `h.mask`. */
 private row_hash(h: KeyHash, s: SideKeys, keys: Buf[usize], i: usize) -> u64
@@ -275,7 +292,11 @@ private row_hash(h: KeyHash, s: SideKeys, keys: Buf[usize], i: usize) -> u64
 /** Whether row `i` of `a` and row `j` of `b` are `same` (§3.1) on each key of `keys`. */
 private keys_same(keys: Buf[usize], a: SideKeys, i: usize, b: SideKeys, j: usize) -> bool
     for k in keys
-        if !same_slots(a.vecs[k], i, b.vecs[k], j) then return false
+        if a.sort_keys[k].len() > 0
+            if a.vecs[k].is_valid(i) != b.vecs[k].is_valid(j) then return false
+            if sort_key_order(a.sort_keys[k][i].view(), b.sort_keys[k][j].view()) != 0 then return false
+        elif !same_slots(a.vecs[k], i, b.vecs[k], j)
+            return false
 
     true
 
@@ -468,6 +489,7 @@ private side_keys(spec: JoinSpec, left: bool, rows: ColumnVector) -> Result[Side
     val hashes = buf[Buf[u64]]()
     val masks = zeros(n)
     val nulls = falses(n)
+    val sort_keys = buf[Buf[Buf[u8]]]()
     var e: usize = 0
 
     for k in spec.keys
@@ -480,7 +502,28 @@ private side_keys(spec: JoinSpec, left: bool, rows: ColumnVector) -> Result[Side
         val keyed = if is_scalar_type(k.ty) then k.ty else pad_type(k.ty, k.left.ty, k.right.ty)
         val v = if keyed != k.ty then c.as_type(keyed) elif pad_compared(k.left.ty, k.right.ty) then unpadded_vector(c) else c
         vecs.push(v)
-        hashes.push(hash_column(h, v))
+
+        k.coll match
+            Some(name) ->
+                // Under a nondeterministic collation the key hashes and matches by its sort key.
+                val texts = buf[Option[string]]()
+
+                for x in values_of(v)
+                    texts.push(x match
+                        Text(s) -> Some(s)
+                        _ -> None)
+
+                val sks = collated_keys(name, texts.view())
+                val hs = buf[u64]()
+
+                for i in 0..<n
+                    hs.push(if v.is_valid(i) then hash64(sks[i].view(), h.seed) else 0)
+
+                hashes.push(hs)
+                sort_keys.push(sks)
+            None ->
+                hashes.push(hash_column(h, v))
+                sort_keys.push(buf[Buf[u8]]())
 
         if !k.nulls_match
             val bit: u64 = if e < 64 then u64(1) << u64(e) else 0
@@ -491,7 +534,7 @@ private side_keys(spec: JoinSpec, left: bool, rows: ColumnVector) -> Result[Side
                     nulls[i] = true
                     masks[i] = masks[i] | bit
 
-    Ok(SideKeys(vecs, hashes, masks, nulls))
+    Ok(SideKeys(vecs, hashes, masks, nulls, sort_keys))
 end side_keys
 
 /** A join. The right input is read whole on the first call. A nested-loop join then takes the left

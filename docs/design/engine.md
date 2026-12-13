@@ -146,8 +146,9 @@ connection against a server in the same process, turning its loop by hand on a `
   (or a generated or filling column), or a foreign key referencing a table it removed or changed rows of, aborts
   with `schema_changed` instead of being reconciled. An added unique key is reconciled whatever its kind: over
   columns, partial, or over expressions, which the store evaluates as definition expressions (`store.md`).
-- **Jobs other than `build_index`, `validate_constraint` and `convert_column`** do not run (`store.md` § Jobs):
-  `fill_column` and `rebuild_table` (below and §8.2, §8.11). Jobs run to their end before the commit that started
+- **`rebuild_table`** does not run (`store.md` § Jobs; below and `ddl.md` §8.11). `build_index`,
+  `validate_constraint`, `convert_column` and `fill_column` do; the engine's commit runs a commit's `fill_column`
+  jobs right after the store's commit answers, since they evaluate definitions as statements do. Jobs run to their end before the commit that started
   them returns (`ddl.md` §7 rule 7), so `CancelJob` finds none to cancel (`Q6003`), and `catalog.jobs` is not
   served.
 - **A retype of a primary-key column** (`ddl.md` §8.5 rule 3) is a table rebuild (§8.11), which does not run: the

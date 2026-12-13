@@ -9,8 +9,9 @@ import sysl.slices.{contains, sort_by}
 // statement of another transaction runs while a job does (Q71). The kinds it runs are `build_index`
 // (§8.9), for a created index and for the index of a `unique` constraint being validated (§8.7), and
 // `validate_constraint` (§8.7), for a check or foreign-key constraint, for the check `set_nullable`
-// false adds (§8.6) and for a domain's added check or `not_null` (§2.8 rule 8), and `convert_column` (§8.5 rule 2), for a column left `converting`; the others
-// do not run yet (`docs/design/engine.md`).
+// false adds (§8.6) and for a domain's added check or `not_null` (§2.8 rule 8), `convert_column`
+// (§8.5 rule 2), for a column left `converting`, and `fill_column` (§8.2), for a column left
+// `filling`; `rebuild_table` does not run yet (`docs/design/engine.md`).
 
 /** How a job ended (`ddl.md` §3.2 rule 4): it succeeded, or failed with an error code and message. */
 enum JobEnd derives Eq
@@ -44,7 +45,8 @@ impl Store
      * and for the index of every `unique` constraint whose validation is due (§8.7); then a
      * `validate_constraint` for every check and foreign-key constraint whose validation is due; then a
      * `convert_column` for every column that is `converting`, except a primary-key column, whose
-     * retype is a table rebuild (§8.11) that does not run yet. A constraint added with
+     * retype is a table rebuild (§8.11) that does not run yet; then the domains' validations. The
+     * `fill_column` jobs, which evaluate definitions as statements do, are `run_fills`'. A constraint added with
      * `defer_validation` is not due, and a `unique` one's index stays `building`. A constraint the
      * transaction added and dropped again is not in the catalog, and has no job.
      */
@@ -338,6 +340,29 @@ private member_value(r: Value, k: usize) -> Value = r match
     Record(fs) -> if k < fs.len() then fs[k] else Null
     _ -> Null
 
+/** Runs the `fill_column` jobs (`ddl.md` §8.2) the commit of transaction `txid` started, right after
+ * it, before the commit returns to its client: one internal transaction per table with a column
+ * left `filling` (`Store.fill_columns`). The engine's commit runs them after the store's, since they
+ * evaluate defaults and generation expressions as statements do, through the store `s` itself.
+ */
+private[terndb] run_fills(s: &Store, txid: u64)
+    val filling = buf[u64]()
+
+    for t in s.latest_catalog().tables
+        for col in t.columns
+            if col.state == ColumnFilling && !contains(filling.view(), t.oid) then filling.push(t.oid)
+
+    for oid in filling
+        s.fill_columns(s, txid, oid)
+
+/** Row `r` with field `k` replaced by `v`. */
+private with_member(r: Value, k: usize, v: Value) -> Value = r match
+    Record(fs) ->
+        val out = fs.copy()
+        if k < out.len() then out[k] = v
+        Record(out)
+    _ -> r
+
 /** The type of the relation `AwaitJobs` returns (`ddl.md` §3.2 rule 4). */
 await_jobs_type() -> Type =
     val failed = record([Field("code", Text), Field("message", Text)])
@@ -434,6 +459,241 @@ impl Store
         self.retire(j)
         self.jobs.push(JobRecord(u64(self.jobs.len()) + 1, txid, "convert_column", oid, end))
     end convert_column
+
+    /** The `fill_column` jobs of table `oid` (`ddl.md` §8.2), one per column left `filling`, run
+     * together in one internal read committed transaction whose snapshot is the newest commit. First
+     * every live transaction holding a row lock in the table is rolled back with `schema_changed`:
+     * the job cannot wait for it, as §8.2 has a batch wait, since it runs before the commit that
+     * started it returns, and such a transaction wrote the table before the DDL committed, so its own
+     * commit would answer `schema_changed` (§6.4 rule 4 is not done by this store). Then every row
+     * whose version lacks a filling column is rewritten, in key order, in the current version with
+     * that column computed: its generation expression, its default evaluated per row, or the next
+     * identity value. A row already in a version holding the column, written by the transaction that
+     * added it, is skipped. A column whose computed values break its NOT NULL (`T3004`), its domain
+     * (`T3004`, `T3002`) or a check (`T3002`) fails its job, with a message naming the first such
+     * row's key. In its final transaction each column whose job succeeded becomes `ready` and each
+     * whose job failed is dropped, in one new schema version (§8.2 "Failure"). The jobs' object is
+     * the table. `s` is this store, as the statements' evaluation of definitions takes it.
+     */
+    private fill_columns(*self, s: &Store, txid: u64, oid: u64)
+        val before = self.latest_catalog()
+
+        val ti = before.table_by_oid(oid) match
+            Some(i) -> i
+            None -> return
+
+        val cols = buf[usize]()
+        val ids = buf[u32]()
+
+        for k in 0..<before.tables[ti].columns.len()
+            if before.tables[ti].columns[k].state == ColumnFilling
+                cols.push(k)
+                ids.push(before.tables[ti].columns[k].id)
+
+        if cols.len() == 0 then return
+        self.install(before, false)
+        val ends = buf[JobEnd]()
+
+        for _ in cols
+            ends.push(JobSucceeded)
+
+        var j = self.begin(ReadCommitted)
+
+        val wrote = self.release_rows(oid) match
+            Ok(_) ->
+                self.install(before, false)
+                j.snapshot = self.horizon
+                self.fill_rows(s, j, oid, cols, ids, ends)
+            Err(e) -> Err(e)
+
+        if wrote.is_err()
+            // A write the store refused fails every job of the table, and takes back the batch.
+            val e = wrote.unwrap_err()
+            if self.holds(j) then self.rollback(j, e.code)
+
+            for n in 0..<ends.len()
+                ends[n] = JobFailed(e.code, e.message)
+
+            self.install(before, false)
+            j = self.begin(ReadCommitted)
+
+        val ready = buf[u32]()
+        val dropped = buf[u32]()
+
+        for n in 0..<ids.len()
+            if ends[n] == JobSucceeded then ready.push(ids[n]) else dropped.push(ids[n])
+
+        // The catalog `before` stays as it committed: `m` is a copy, since a `Buf` is shared.
+        var m = before.clone()
+
+        m.end_fills(ti, ready, dropped) match
+            Ok(_) -> ()
+            Err(e) ->
+                m = before.clone()
+
+                for n in 0..<ends.len()
+                    ends[n] = JobFailed(e.code, e.message)
+
+        // The batch's writes change no value a statement can read until the column is ready, so they
+        // are not kept for validating serializable transactions (`history`).
+        val c = self.rows.commit(j.id).unwrap()
+        self.publish_job(before, m, c)
+        self.horizon = c
+        j.state = CommittedAt(c)
+        self.retire(j)
+
+        for end in ends
+            self.jobs.push(JobRecord(u64(self.jobs.len()) + 1, txid, "fill_column", oid, end))
+    end fill_columns
+
+    // Rolls back, with `schema_changed`, every live transaction holding a row lock in table `oid`.
+    private release_rows(*self, oid: u64) -> Result[unit, CodecError]
+        val d = self.table_data(oid)?
+        val holders = buf[u64]()
+
+        for s in self.slots_of(d)?
+            val h = self.lock_of(s)
+            if h != 0 && !contains(holders.view(), h) then holders.push(h)
+
+        for h in holders
+            val doomed = buf[&Txn]()
+
+            for a in self.active
+                if a.id == h then doomed.push(a)
+
+            for a in doomed
+                self.rollback(a, "T1004")
+
+        Ok(())
+
+    // The batch of `fill_columns`, in job `j`: the rows of table `oid` lacking a filling column (at
+    // positions `cols`, ids `ids`) rewritten with it computed, and `ends[n]` set to the failure of the
+    // column at `cols[n]` whose values break its constraints. A column that failed is not written.
+    private fill_rows(*self, s: &Store, j: &Txn, oid: u64, cols: Buf[usize], ids: Buf[u32], ends: Buf[JobEnd]) -> Result[unit, CodecError]
+        val d = self.table_data(oid)?
+        val keys = buf[Value]()
+        val rows = buf[Value]()
+        val schemas = buf[u64]()
+
+        for s in self.slots_of(d)?
+            self.visible(d, s, j.snapshot, j.id)? match
+                Some(r) ->
+                    keys.push(s.key)
+                    schemas.push(r.schema)
+                    rows.push(self.translated(oid, r)?.value)
+                None -> ()
+
+        val ti = self.catalog.table_by_oid(oid).unwrap()
+        val dues = buf[Buf[usize]]()
+
+        for n in 0..<cols.len()
+            val due = buf[usize]()
+
+            for i in 0..<rows.len()
+                if !self.has_column(oid, schemas[i], ids[n]) then due.push(i)
+
+            if due.len() > 0
+                val subset = buf[Value]()
+
+                for i in due
+                    subset.push(rows[i])
+
+                val one = buf[usize]()
+                one.push(cols[n])
+                val col = self.catalog.tables[ti].columns[cols[n]]
+
+                // An identity column, or a volatile default, draws as it is evaluated (a sequence
+                // is not rolled back), so it is evaluated once per row, in key order: a second
+                // evaluation to find the failing row would draw again and name the wrong row.
+                var draws = col.identity != NoIdentity
+
+                if !draws && col.generated.is_none()
+                    col.default match
+                        Some(e) -> draws = is_volatile_definition(self.catalog, buf[CatColumn](), e)?
+                        None -> ()
+
+                if draws
+                    for k in 0..<due.len()
+                        val alone = buf[Value]()
+                        alone.push(subset[k])
+
+                        filled_rows(s, self.now, oid, alone, one) match
+                            Ok(filled) -> rows[due[k]] = with_member(rows[due[k]], cols[n], member_value(filled[0], cols[n]))
+                            Err(x) ->
+                                ends[n] = JobFailed(x.code, s"the row keyed ${key_text(d, keys[due[k]])}: ${x.message}")
+                                break
+                else
+                    filled_rows(s, self.now, oid, subset, one) match
+                        Ok(filled) ->
+                            for k in 0..<due.len()
+                                rows[due[k]] = with_member(rows[due[k]], cols[n], member_value(filled[k], cols[n]))
+                        Err(e) ->
+                            // The column fails on its own: the first row whose evaluation raises the
+                            // error is named, evaluated alone again to find it, which a definition
+                            // that draws nothing allows.
+                            ends[n] = JobFailed(e.code, e.message)
+
+                            for k in 0..<due.len()
+                                val alone = buf[Value]()
+                                alone.push(subset[k])
+
+                                filled_rows(s, self.now, oid, alone, one) match
+                                    Ok(_) -> ()
+                                    Err(x) ->
+                                        ends[n] = JobFailed(x.code, s"the row keyed ${key_text(d, keys[due[k]])}: ${x.message}")
+                                        break
+
+            dues.push(due)
+
+        for n in 0..<cols.len()
+            if ends[n] != JobSucceeded then continue
+            val due = dues[n]
+            val subset = buf[Value]()
+
+            for i in due
+                subset.push(rows[i])
+
+            check_filled(s, self.now, oid, subset, cols[n]) match
+                Ok(_) -> ()
+                Err(_) ->
+                    for k in 0..<due.len()
+                        val one = buf[Value]()
+                        one.push(subset[k])
+
+                        check_filled(s, self.now, oid, one, cols[n]) match
+                            Ok(_) -> ()
+                            Err(x) ->
+                                if ends[n] == JobSucceeded then ends[n] = JobFailed(x.code, s"the row keyed ${key_text(d, keys[due[k]])}: ${x.message}")
+
+        // A failed column's values are not written: its rows hold a placeholder of its type, which
+        // no version after it is dropped reads.
+        val written = buf[bool]()
+
+        for _ in rows
+            written.push(false)
+
+        for n in 0..<cols.len()
+            if ends[n] == JobSucceeded
+                for i in dues[n]
+                    written[i] = true
+            else
+                val ty = resolve_type(self.catalog, self.catalog.tables[ti].columns[cols[n]].ty)?
+
+                for i in dues[n]
+                    rows[i] = with_member(rows[i], cols[n], placeholder(ty))
+
+        val version = self.current_version(oid)
+        val changes = buf[RowChange]()
+
+        for i in 0..<rows.len()
+            if written[i] then changes.push(Replace(keys[i], StoredRow(version, rows[i])))
+
+        if changes.len() == 0 then return Ok(())
+
+        self.write_rows(j, oid, changes)? match
+            Wait(_) -> fail("T1004", "a row the fill must rewrite is locked")
+            Done(_) -> Ok(())
+    end fill_rows
 
     // Whether table `oid`'s rows visible to job `j` read in `after`, the catalog with the column's
     // conversion complete: each translates (the guard), and no unique key of the table holds one

@@ -664,6 +664,40 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    (`&`, `<`, `>` in character data; `&`, `<`, `"`, tab, line feed and carriage return in attribute values),
    a childless element is written `<a/>`, attribute order is kept, and the namespace declarations a name needs
    are written where it is; `INDENT` puts the children of elements without text on their own lines.
+   In the tree (decision Q120):
+   - `xmlparse(kind: text, x: text) → xml`, `kind` `'document'` or `'content'` in any case (else `R0006`):
+     the value is `x` itself once it parses as that kind; the XML 1.0 it reads includes Namespaces in XML 1.0,
+     so an unbound prefix is not well-formed. SQL's `PRESERVE`/`STRIP WHITESPACE` change nothing, since the
+     value is the text as given.
+   - `xmlserialize(kind: text, x: xml, indent: bool) → text`: without `indent`, `x`'s text unchanged (for
+     `'document'`, after `R0018` where it is not a document); with it, `x` written again by the rules above,
+     its XML declaration kept where it has one. `Cast(xml → text)` is `x`'s text.
+   - `is_document(xml) → bool`: at the top level one element and otherwise only comments, processing
+     instructions and whitespace. `xml_is_well_formed(text) → bool` reads content.
+   - `xmlelement(name: text, attributes: record, content…) → xml`: `name` is `text`, never nullable
+     (`Q3002`); `attributes` a `Record` whose field names name the attributes, in order; each content
+     argument `xml` or a scalar with a text form (an enum by its label), never a record, union, relation,
+     array or range (`Q3002`). A null attribute or content value is left out, so the result is never null.
+     An attribute named `xmlns` or `xmlns:p` declares a namespace, which the element's prefix and the other
+     attributes' are resolved against (the `xml` prefix is always bound); a prefix nothing binds, or a name
+     with an empty part, is `R0014`. Two attributes of one name are `Q2005` (decision Q122). A childless
+     element is written `<a/>`: an empty text adds no node.
+   - **Names.** The names of `xmlelement`, its attributes, `xmlforest`'s elements and `xmlpi`'s target are
+     SQL identifiers, mapped to XML names when the operator runs by ISO/IEC 9075-14's mapping (decision
+     Q123): a character that cannot stand where it is in an XML 1.0 name (`NameStartChar` first, `NameChar`
+     after) is written `_xHHHH_`, its code point in upper-case hex, eight digits above U+FFFF; a leading `:`
+     is `_x003A_`; the `_` of a `_x` already in the name is `_x005F_`; a leading `xml`, in any case, is kept.
+   - `xmlforest(items: record) → xml`: an element for each non-null field, named by it; null where every
+     field is (`xml?` when every field is nullable). Two fields of one name are `Q2005`.
+   - A bare `NULL` or parameter as a constructor's content, attribute or item has no type to take, so it
+     is `Q8007` (decision Q121).
+   - `xmlconcat(xml…) → xml`, null where every argument is; the aggregate `xmlagg(xml) → xml?`, which honours
+     `order`, null over no non-null values. `xmlcomment(text)`, `xmltext(text)` and `xmlpi(target: text
+     [, data: text]) → xml` are strict in their text, `target` never nullable; `xmlpi` drops the
+     whitespace that starts its data.
+   - A constructor's content of type `xml` contributes its nodes, its XML declaration and DOCTYPE left out
+     and entities expanded; any other value its text form (§3.5), a binary string in base64. Every
+     constructor's result is the serializer's text, so it parses and serialises back to itself.
 5. **Encoding.** Its text everywhere.
 6. *Required by:* ISO/IEC 9075-14:2023 (SQL/XML) `<XML type>` (features X010 onward); PostgreSQL 17 §8.13.
 
@@ -876,8 +910,10 @@ These are named in the catalog (`ddl.md` §2.8).
      CLDR tailorings itself, in sysl, at the Unicode and CLDR versions the on-disk format pins; it uses no
      host collation library (decision Q92);
    - an optional trailing `collation: text` argument on `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `same`, `like`,
-     `position`, `min`, `max`, and an optional `collation` field on `SortKey`, on `Aggregate` and `Distinct`
-     keys, on `SetOp` and on `Join` keys, appended in a minor version (§13.2) whose absence means binary;
+     `position`, `min`, `max`, an optional `collation` field on `SortKey`, and optional `collations` on
+     `Aggregate` (one per key), `Distinct` and `SetOp` (one per column) and on a window call's partition
+     (`partition_collations`, one per value), all of tree 1.1 (§13.2), whose absence means binary; a
+     `Join`'s keys are its `on` equalities, which carry their collation argument (rule 9);
    - a column's declared collation in the catalog (`ddl.md` §2.3), which the SQL front end applies by ISO's
      derivation rules (`sql.md` §4.2); the tree itself never applies a collation it is not given;
    - a **nondeterministic** collation makes different strings `same`, so its `same`, hash and keys use the UCA
@@ -925,7 +961,34 @@ These are named in the catalog (`ddl.md` §2.8).
    `like` and `position` under one are `Q3002`, as PostgreSQL 17 refuses LIKE and substring searches under
    one. Before a tree runs, each created collation it names is resolved to its locale, behind `~` for a
    nondeterministic one (`~und-u-ks-level2`); that spelling is the resolved name, and a tree may use it.
-8. *Required by:* ISO/IEC 9075-2:2023 `<collate clause>`, `<collation definition>`; PostgreSQL 17
+9. **Grouping and matching.** Every operator that groups or matches equal values does so by the equality
+   of the collation it is given, so under a nondeterministic one the strings the collation makes equal
+   (case or accent variants, composed and decomposed forms) are one value to it:
+   - **Fields.** `Aggregate.collations` holds no entry or one per key, `Distinct.collations` and
+     `SetOp.collations` none or one per column of the rows (§8.4; a `Distinct` with any reads one
+     binder), a window call's `partition_collations` none or one per partition value; an entry is a
+     collation name or null for binary. The wrong count, or a `Distinct` with collations over more than
+     one binder, is `Q5009`; a name that names no collation is `Q3021`; a name on a column that holds no
+     character string is `Q3002`. Under a deterministic collation each groups as binary (rule 4).
+   - **Grouping.** An `Aggregate`'s keys, a `Distinct`'s rows and a window's partitions group by each
+     column's collation: nulls form one group of their own, and the empty string another. A group's
+     value is its **first row in input order**; where the input's order is unspecified (a bag), it is
+     one of the group's values, which only an order the input has fixes. DISTINCT aggregates
+     (`count(distinct x)`) compare as binary unless the operand is grouped by a collated `Aggregate`
+     beneath.
+   - **Set operations.** `union`, `intersect` and `except`, with and without `all`, judge rows equal by
+     each column's collation; a row kept is the **leftmost input's**: of `union`, the first of the run
+     from the leftmost input holding it; of `intersect` and `except`, the first input's (`intersect
+     all` and `except all` keep the first input's first rows of the run, as many as §6.12 rule 2
+     counts). `union all` keeps every row.
+   - **Joins.** An equi-join key `eq(a, b, c)` or `same(a, b, c)` under a nondeterministic collation
+     `c` hashes and matches by the operands' sort keys, so a hash join pairs every variant; a key of a
+     type other than a character string under one is tested on each pair. A nested-loop join tests
+     `on` as written, with the same result. TernDB has no merge join (`docs/design/executor.md` §4).
+   - **Mixed collations.** The tree names one collation per comparison, key and column, so it holds no
+     mixture; deciding one from columns of different collations, and refusing two different implicit
+     ones (`Q8014`, as PostgreSQL 17 refuses with 42P21/42P22), is the SQL front end's (`sql.md` §4.2).
+10. *Required by:* ISO/IEC 9075-2:2023 `<collate clause>`, `<collation definition>`; PostgreSQL 17
    §24.2.
 
 ## 3. Value semantics: equality, ordering, hashing
@@ -1407,7 +1470,9 @@ conceptually. Output columns follow §6.5 with `cross` as `inner` and `outer` as
    `decimal(p > 38, s)`, `numeric` for `numeric`, `float64` for floats; `avg` → `decimal(38, 6)` for
    integer inputs, `decimal(38, max(s, 6))` for `decimal(p ≤ 38, s)`, `decimal(1000, max(s, 6))` for
    `decimal(p > 38, s)`, `numeric` for `numeric`, `float64` for floats, and any other argument
-   (`decfloat`, `money` among them) is `Q3002`; `min`, `max` (any type
+   (`decfloat`, `money` among them) is `Q3002`; the statistical aggregates `var_samp`, `var_pop`,
+   `stddev_samp` and `stddev_pop` → `numeric` for integer, `decimal` and `numeric` inputs and `float64`
+   for floats, any other argument being `Q3002`; `min`, `max` (any type
    with `cmp`); `bool_and`, `bool_or`; `collect(x)` where `x` is a record, union or scalar (§2.5) → `bag<X>`, or
    `list<X>` when `order` is non-empty; `array_agg(x)` → `array<X>?` (§2.13 rule 6). Over an empty set every core aggregate except `count` and
    `collect` (empty relation) yields null, so its result type is nullable.
@@ -1438,6 +1503,25 @@ conceptually. Output columns follow §6.5 with `cross` as `inner` and `outer` as
    above divided by the count in `float64`. *Rationale*: a scale of 6 is decimal `div`'s least scale,
    so `avg(x)` of a decimal equals `div(sum(x), count(x))` in type and value wherever the sum fits,
    and it leaves 32 integer digits, room for the mean of any `int64` or `uint64` column.
+   The statistical aggregates are PostgreSQL 17's. Over no non-null values each is null, and over
+   one `var_samp` and `stddev_samp` are null while `var_pop` and `stddev_pop` are 0. Over exact
+   inputs (an integer being its `decimal(p, 0)`, a `decimal` read at its scale) the count `n`, `Σx`
+   and `Σx²` are kept exactly, so the result never depends on the order of the rows: a NaN or an
+   infinity among the values makes it NaN; else, with `d` the largest display scale among the
+   values, `N = n·Σx² − (Σx)²` at display scale `2d` is divided by `n·(n − 1)` (`_samp`) or `n²`
+   (`_pop`) at `div`'s display scale for those operands (§2.10 rule 8, PostgreSQL's
+   `select_div_scale`), rounded half away from zero, and `stddev_*` is the square root of that
+   variance at the same scale, rounded half away from zero; where `N` is 0 the result is `0` at
+   display scale 0. It is `R0001` only past `numeric`'s digit limits. Over floats, read as
+   `float64`, the count, the sum and the sum of squared deviations are updated in reading order by
+   the Youngs-Cramer step PostgreSQL's `float8_accum` takes, which does not cancel where `Σx²` and
+   `(Σx)²` would: a NaN or an infinity among the values makes the result NaN, and so does a sum or
+   sum of squares that overflows (where PostgreSQL raises an error, since float arithmetic never
+   raises, §4.4 rule 3); the variance is the sum of squares over `n − 1` or `n`, and the deviation
+   its IEEE square root. *Rationale*: an exact argument's variance squares its magnitude (the
+   variance of two `int64` extremes needs 38 integer digits) and its deviation is irrational, so no
+   fixed `decimal(38, s)` holds either as `avg`'s does; `numeric` grows its scale with the value
+   as PostgreSQL's does, and every digit agrees with it.
    `min` and `max` keep the first of values equal under `cmp`. `string_agg(v, sep)` joins the non-null
    values in reading order, each after the first preceded by its own row's `sep` (nothing where `sep`
    is null), and is null where there is no non-null value.
@@ -2102,7 +2186,10 @@ Rel kinds: 1 `Scan`, 2 `Values`, 3 `ParamScan`, 4 `Filter`, 5 `Project`, 6 `Join
 16 `Action`, 17 `Literal` (payload `Type`, then the value's §12.6 encoding). The auxiliary records `AggCall`, `WinCall`, `Frame`, `Bound`, `SortKey`, `CteDef`,
 `OnConflict` are encoded inline as their fields in order (not as nodes); `SortKey.collation` (`opt<str>`)
 is of tree 1.1, and so is a call's trailing collation argument (§2.21), encoded as any argument is: an
-envelope of minor 0 that holds either is `Q1002`, and an encoder refuses to write one there. A choice inside them
+envelope of minor 0 that holds either is `Q1002`, and an encoder refuses to write one there. The
+grouping collations of §2.21 rule 9 are of tree 1.1 too, each a `list<opt<str>>` after the node's other
+fields (`Aggregate`, `Distinct`, `SetOp`) or after a window call's frame; under minor 0 they are absent,
+and an encoder refuses a non-empty one there (`Q1002`). A choice inside them
 (`OnConflict.target`, `action`) is an `enum` followed by the chosen alternative's fields (`target`: 0
 `columns`, then `list<str>`, 1 `constraint`, then `str`; `action`: 0 `nothing`, 1 `update`, then `set`
 and `where`). An optional list (`CteDef.columns`) is `opt<list<…>>`; `Values.rows` is

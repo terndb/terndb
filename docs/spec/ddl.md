@@ -83,7 +83,8 @@ in the same statement, in dependency order (§2.11).
 3. A column is in one of three **states**: `ready`, `filling` (being backfilled, §8.2) or `converting` (being
    retyped, §8.5). Only a `ready` column is visible to statements: a `Scan` does not output a column in another
    state, and naming one is `Q2003`. A writer still writes every column of its schema version, whatever its state
-   (§5.4). That rule is for queries and definition expressions; what an `AlterTable` action may do to a column
+   (§5.4). That rule is for queries and definition expressions, and for the columns a primary key, a constraint
+   or an index names, where a `filling` column is `Q2003` too; what an `AlterTable` action may do to a column
    that is not `ready` is §2.13 rule 11.
 4. A column of a character string type, or of a record, array or domain holding one, MAY declare a **collation**
    ([QT] §2.21), kept in `sys.columns.collation` (`ucs_basic` when none is declared). The tree does not apply it:
@@ -1131,6 +1132,10 @@ updates with `UPDATE` undo records), so a crash before `T`'s commit record undoe
    one batch, after the commit that started it is published and before that commit returns; its final transaction
    then commits under a number of its own, and no statement of another transaction runs while it does. The
    interleavings of §8 then reduce to writers that did not see the DDL, which reconcile at their commit (§6.4).
+   Such a job cannot wait, so where a job of §8 would wait for a row's lock, it first rolls back with
+   `schema_changed` (`T1004`) every live transaction holding a row lock in its table. It has no `resume_key`: a
+   job ends at the commit that started it, so a crash before that commit returns loses the job with the commit's
+   publication, and there is nothing to restart or recover (rule 4 does not apply).
 8. On a replica, jobs do not run: their effects arrive by WAL replay, like all writes.
 
 ## 8. Online operations
@@ -1167,10 +1172,20 @@ that record rolls it back like any write.
   row whose newest committed version is already in a version that has the column. The column is invisible to all
   statements, including the adding transaction's own, until it is `ready`.
 - **Crash:** the job row and its committed batches; it resumes from `resume_key`.
-- **Failure or cancellation:** a new schema version drops the column. Rows already filled keep its bytes, which are
-  never read (§5.3 rule 4).
+- **Failure or cancellation:** a new schema version drops the column, and its identity sequence with it. Rows
+  already filled keep its bytes, which are never read (§5.3 rule 4). A column fails when a value it computes breaks
+  NOT NULL (`T3004`), the domain its type names (`T3004`, `T3002`), or a check constraint reading it (`T3002`), or
+  when evaluating it raises an error; the failure names the first failing row's key.
 - **Old rows:** after the job, none remain without the column, other than in undo, which old snapshots read in their
   own version.
+- **Run at the commit** (§7 rule 7): all of a table's `filling` columns are filled in one batch, one internal read
+  committed transaction at the newest snapshot, after first rolling back with `T1004` every live transaction holding
+  a row lock in the table. There is one job per column, whose object is the table, and each column succeeds or fails
+  on its own: a failing column is not written, and the batch's final schema version makes the columns that held
+  `ready` and drops the ones that failed. A write the store refuses fails every job of the batch. The batch's
+  writes change no value a statement can read until the column is `ready`, so they are not recorded for the
+  validation of serializable transactions ([ISO] §4.3); a transaction that read the table before the commit is the
+  DDL's to abort (§6.3), not the job's.
 
 ### 8.3 Drop a column
 
@@ -1233,7 +1248,7 @@ its old type and at its new one (`Q6022`, nothing recorded), whether the retype 
      (§6.4 rules 1–2). Step 2 conflicts with transactions that resolved the column, as rule 1. A query never sees a
      half-converted column: before step 2 every reader sees the old type, after it every reader sees the new type.
    - **Crash:** step 1 and every committed batch are durable; the job resumes. Step 2 is one transaction.
-   - **Failure:** a value the guard refuses fails the job with the conversion's code (`R0006`, or `R0001`; for a
+   - **Failure:** a value the guard refuses fails the job with the conversion's code (`R0006`, `R0014`, or `R0001`; for a
      new type that names a domain, the value stored into it and refused by the domain, `T3004` or `T3002`), and
      its details name the row's key. The guard and the replacement indexes are dropped; the column is `ready` in
      its old type again.
@@ -1264,7 +1279,8 @@ its old type and at its new one (`Q6022`, nothing recorded), whether the retype 
      `m ≥ n` or `varbit` (a bit string keys as its bits and count, whatever its type); a larger precision of
      `time`, `timestamp`, `timestamptz` or `timetz`; a `decimal(p > 38)` to a wider one or to `numeric` (the key
      is the value's, whatever its scale); an interval qualifier widening within a family; a larger or no array
-     bound; `cidr → inet`; a domain to its base; and a type to a distinct type over it, or back (the
+     bound; `cidr → inet`; `xml → text` (the stored octets are the text, and `xml` is never a key); a domain
+     to its base; and a type to a distinct type over it, or back (the
      encodings are one).
    - **Metadata-only only when not indexed** (lossless, but the key changes): `char(n)` to a longer `char`, to
      `varchar` or to `text` (the key pads to the length); an integer or `decimal(p ≤ 38)` to `numeric` or a
@@ -1278,7 +1294,8 @@ its old type and at its new one (`Q6022`, nothing recorded), whether the retype 
      depth, so an element is refused, never cut, while the rest of the value converts by the cast; the bound is
      checked before the elements ([QT] §2.13 rule 3); a smaller datetime precision (the guard always passes, the
      values round); a type to a domain over it, or to another domain (the guard is the target domain's
-     constraints, `T3002`/`T3004`); and every retype with a `using`.
+     constraints, `T3002`/`T3004`); a character string to `xml` (the guard is the cast, `R0014` for a value
+     that is not well-formed content, [QT] §2.17 rule 3); and every retype with a `using`.
    - `timestamp ↔ timestamptz` has no conversion ([QT] §7.6): `Q6008` unless `using` names the zone
      (`from_zone(c, 'UTC')`).
 

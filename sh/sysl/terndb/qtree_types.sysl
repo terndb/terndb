@@ -316,6 +316,16 @@ private columns(b: Binding) -> Buf[Field]
     out.extend(b.extra.view())
     out
 
+/** The types of the columns bindings `bs` expose, binder by binder (§8.4). */
+private column_types(bs: Buf[Binding]) -> Buf[Type]
+    val out = buf[Type]()
+
+    for b in bs
+        for f in columns(b)
+            out.push(f.ty)
+
+    out
+
 private[terndb] element_columns(elem: Type) -> Buf[Field] = elem match
     Record(fs) -> fs
     Union(vs) -> shared_columns(vs)
@@ -398,7 +408,8 @@ private action_type() -> Type =
     union_of([Field("inserted", record([])), Field("updated", record([])), Field("deleted", record([]))])
 
 private is_aggregate(f: string) -> bool = f match
-    "count" | "sum" | "avg" | "min" | "max" | "bool_and" | "bool_or" | "collect" | "string_agg" | "array_agg" -> true
+    "count" | "sum" | "avg" | "min" | "max" | "bool_and" | "bool_or" | "collect" | "string_agg" | "array_agg" | "xmlagg" -> true
+    "var_samp" | "var_pop" | "stddev_samp" | "stddev_pop" -> true
     _ -> false
 
 private is_window_only(f: string) -> bool = f match
@@ -984,7 +995,7 @@ private struct Typer
                 SemiApply | AntiApply | MarkApply -> Combine(false, false, false)
 
             self.combine(l, r2, on, outer, kept, if kind == MarkApply then mark else None, binder)
-        Aggregate(input, binder, keys, aggs) ->
+        Aggregate(input, binder, keys, aggs, colls) ->
             val inner = self.rel(*input, outer)
             val sees = scope(inner, outer)
             val ks = self.item_fields(keys, sees)
@@ -1000,8 +1011,13 @@ private struct Typer
 
             if !ok then return None
 
+            val kts = buf[Type]()
+
             for k in ks?
                 self.equatable(k.ty, s"group key '${k.name}'")
+                kts.push(k.ty)
+
+            self.group_collations(colls, kts, "an Aggregate")
 
             val all = buf[Field]()
             all.extend(ks?.view())
@@ -1044,7 +1060,7 @@ private struct Typer
                     _ -> self.report("Q3008", "a Limit with ties needs a Sort as its input")
 
             Some(RelType(i.ordered, i.binders, false))
-        Distinct(input) ->
+        Distinct(input, colls) ->
             val bs = self.rel(*input, outer)?.binders
 
             for b in bs
@@ -1053,9 +1069,13 @@ private struct Typer
                 for f in b.extra
                     self.equatable(f.ty, "Distinct")
 
+            // Collations name columns by position, which only one binder's row fixes.
+            if colls.len() > 0 && bs.len() != 1 then self.report("Q5009", "a Distinct with collations reads more than one binder")
+            else self.group_collations(colls, column_types(bs), "a Distinct")
             Some(RelType(false, bs, false))
-        SetOp(op, all, binder, inputs) ->
+        SetOp(op, all, binder, inputs, colls) ->
             val out = self.set_op(binder, inputs, outer)?
+            self.group_collations(colls, column_types(out.binders), "a set operation")
 
             // Every set operation but `union all` judges duplicates (§6.12).
             val judges = op match
@@ -1281,7 +1301,7 @@ private struct Typer
         val f = c.function
 
         if !is_aggregate(f) then return self.not_this_kind(f, "an aggregate")
-        if c.order.len() > 0 && f != "collect" && f != "string_agg" && f != "array_agg" then
+        if c.order.len() > 0 && f != "collect" && f != "string_agg" && f != "array_agg" && f != "xmlagg" then
             return self.refuse("Q3002", s"'$f' does not honour an order")
 
         self.collated_aggregate(f, args?, c.args, c.order.len() > 0)
@@ -1302,7 +1322,7 @@ private struct Typer
      * catalog, `Q2007` for no function at all.
      */
     not_this_kind(*self, f: string, what: string) -> Option[Type]
-        if is_aggregate(f) || is_window_only(f) || is_rule_typed(f) || is_datetime_function(f) || is_array_function(f) || core_overloads(f).len() > 0 || binary_overloads(f).len() > 0 || bit_overloads(f).len() > 0 || is_bit_only_function(f) || self.catalog.functions(f).len() > 0 then
+        if is_aggregate(f) || is_window_only(f) || is_rule_typed(f) || is_datetime_function(f) || is_xml_function(f) || is_array_function(f) || core_overloads(f).len() > 0 || binary_overloads(f).len() > 0 || bit_overloads(f).len() > 0 || is_bit_only_function(f) || self.catalog.functions(f).len() > 0 then
             return self.refuse("Q3002", s"'$f' is not $what")
 
         self.refuse_on("Q2007", s"no function '$f'", [Detail("function", f)])
@@ -1344,6 +1364,15 @@ private struct Typer
                     WideDecimal(_, s) -> Some(nullable(WideDecimal(1000, if s > 6 then s else 6)))
                     UnboundedNumeric -> Some(nullable(UnboundedNumeric))
                     _ -> self.refuse("Q3002", "avg takes a number")
+            // An exact argument's variance squares it and its deviation is irrational, so either
+            // is a `numeric`, whose display scale grows with the value (§6.7 rule 7).
+            "var_samp" | "var_pop" | "stddev_samp" | "stddev_pop" ->
+                if is_float(b) then return Some(nullable(Float64))
+                if is_integer(b) || is_numeric_family(b) then return Some(nullable(UnboundedNumeric))
+
+                b match
+                    Decimal(_, _) -> Some(nullable(UnboundedNumeric))
+                    _ -> self.refuse("Q3002", s"'$f' takes a number")
             "min" | "max" ->
                 check_comparable(self.catalog, x, true) match
                     Ok(()) -> Some(nullable(x))
@@ -1352,6 +1381,9 @@ private struct Typer
                 if b == Bool then Some(nullable(Bool)) else self.refuse("Q3002", s"'$f' takes a bool")
             // The values, nulls kept, as an array; null over no rows (§2.13 rule 6).
             "array_agg" -> Some(nullable(ArrayOf(x, 0)))
+            // The values' nodes in the call's order, nulls left out; null where there are none (§2.17
+            // rule 4).
+            "xmlagg" -> if b == Xml then Some(nullable(Xml)) else self.refuse("Q3002", "xmlagg takes xml")
             _ ->
                 if b.is_relation() then return self.refuse("Q3014", "collect of a relation would nest a relation in a relation")
 
@@ -1366,6 +1398,8 @@ private struct Typer
             Some(ts) ->
                 for t in ts
                     self.equatable(t, "a window partition")
+
+                self.group_collations(w.partition_collations, ts, "a window partition")
             None -> ()
 
         val keys = self.sort_keys(w.order, sees)
@@ -1461,6 +1495,28 @@ private struct Typer
                 None -> ok = false
 
         if ok then Some(out) else None
+
+    /** The collations `colls` a node groups its columns or keys of types `ts` by (§2.21 rule 9): none,
+     * or one per column (`Q5009`), each naming a collation (`Q3021`) of a column holding a character
+     * string (`Q3002`).
+     */
+    group_collations(*self, colls: Buf[Option[string]], ts: Buf[Type], what: string)
+        if colls.len() == 0 then return
+
+        if colls.len() != ts.len()
+            self.report("Q5009", s"$what has ${colls.len()} collations for ${ts.len()} columns")
+            return
+
+        for j in 0..<colls.len()
+            colls[j] match
+                Some(n) ->
+                    check_collation_in(self.catalog, n) match
+                        Err(err) -> self.report_on(err.code, err.message, [Detail("collation", n)])
+                        Ok(()) -> ()
+
+                    if !holds_character_string(structural_type(self.catalog, ts[j])) then
+                        self.report("Q3002", s"$what is given a collation for a column that holds no character string")
+                None -> ()
 
     sort_keys(*self, keys: Buf[SortKey], sees: Buf[Binding]) -> Buf[Option[Type]]
         val out = buf[Option[Type]]()
@@ -1869,6 +1925,11 @@ private struct Typer
         datetime_call_type(f, args, exprs) match
             Some(Ok(t)) -> return Some(t)
             Some(Err(r)) -> return self.refuse(r.code, r.message)
+            None -> ()
+
+        xml_call_type(f, args.view()) match
+            Some(Ok(t)) -> return Some(t)
+            Some(Err(e)) -> return self.refuse(e.code, e.message)
             None -> ()
 
         // The bitwise operators, and `concat` and `set_bit` of a bit string (§2.18 rule 3).
