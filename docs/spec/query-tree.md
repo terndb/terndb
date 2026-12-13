@@ -474,6 +474,12 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    `xmlattributes`, `xmlforest`, `xmlconcat`, `xmlagg`, `xmlcomment`, `xmlpi`, `xmltext`, `xmlexists`, `xmlquery`,
    `xmltable` and `is_document`, and PostgreSQL's `xpath`, `xpath_exists` and `xml_is_well_formed`. Path
    expressions are XPath 1.0, as PostgreSQL's are; ISO's full XQuery is **deferred** (decision Q95).
+   `xmlserialize(document …)` of a value that is not a document is `R0018` (SQLSTATE 2200L); a value that
+   cannot be written as well-formed XML (a character XML 1.0 cannot spell, a comment holding `--`, a processing
+   instruction's data holding `?>`) is `R0013` for the document form and `R0014` for content. Text is escaped
+   (`&`, `<`, `>` in character data; `&`, `<`, `"`, tab, line feed and carriage return in attribute values),
+   a childless element is written `<a/>`, attribute order is kept, and the namespace declarations a name needs
+   are written where it is; `INDENT` puts the children of elements without text on their own lines.
 5. **Encoding.** Its text everywhere.
 6. *Required by:* ISO/IEC 9075-14:2023 (SQL/XML) `<XML type>` (features X010 onward); PostgreSQL 17 §8.13.
 
