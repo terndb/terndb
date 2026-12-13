@@ -80,8 +80,9 @@ says so.
 
 ### 2.3 Operators and punctuation
 
-The tokens are `( ) , ; . + - * / % = < > <= >= <> != || ::`, each taking its longest spelling; `!=` is `<>`. Any
-other character outside a string, identifier or comment (`^ & | ! ? [ ] { } : @ # ~` and the like) is `Q8003`.
+The tokens are `( ) , ; . + - * / % = < > <= >= <> != || :: [ ] : @> <@ &&`, each taking its longest spelling; `!=`
+is `<>`. Any other character outside a string, identifier or comment (`^ & | ! ? { } @ # ~` and the like, and a
+lone `&`) is `Q8003`.
 
 ### 2.4 String constants
 
@@ -115,7 +116,12 @@ PostgreSQL's: an unqualified interval is written `P1D`, not `1 day`. It is
 4. `N'…'` is a national character constant, the same as `'…'`. `U&'…'` reads `\XXXX` and `\+XXXXXX` escapes
    (Unicode scalar values) and `\\`; `UESCAPE 'c'` names another escape character. A bad escape is `Q8003`.
 5. `ARRAY[e, …]` is `array_of(e, …)`, its elements typed as `CASE` results are (§5.9 rule 2); `ARRAY[]` needs a
-   cast. `MULTISET[e, …]` is a `bag` built from `Values`. `ROW(e, …)` is a `Record` with fields `f1`, `f2`, ….
+   cast (`CAST(ARRAY[] AS int[])`, `ARRAY[]::int[]`; `Q3002` without one), and `ARRAY[NULL]` a typed `NULL`
+   (`Q8007`). An element written `[…]` is a nested `ARRAY[…]`, so `ARRAY[[1, 2], [3]]` is an array of arrays.
+   `ARRAY(query)` is `array_from(Relation(rel))` ([QT] §2.13 rule 2): the rows' one column, in the query's order;
+   a query of more than one column is `Q5009`. A string where an array type is the context (§5.9 rule 1), or cast
+   to one, is the array's text form ([QT] §2.13 rule 4), read as `Cast(text, T, strict)`, since the tree has no
+   array literal; a text that is not one is `Q8004`. `MULTISET[e, …]` is a `bag` built from `Values`. `ROW(e, …)` is a `Record` with fields `f1`, `f2`, ….
 
 ### 2.6 Numbers
 
@@ -383,7 +389,7 @@ alter_type  = ALTER TYPE qname ( ADD VALUE [IF NOT EXISTS] string [(BEFORE | AFT
 | `bit(n)`; `bit` is `bit(1)` | `bit(n)` |
 | `bit varying(n)`, `varbit(n)`; without `(n)` | `varbit(n)`; unbounded |
 | `T array[m]`; `T array` | `array<T?, m>`; `array<T?>` |
-| `T[]`, `T[m]`, `T[][]` | `array<T?>`, as PostgreSQL ignores the size; `T[][]` is `array<array<T?>?>` |
+| `T[]`, `T[m]`, `T[][]` | `array<T?>`, as PostgreSQL ignores the size; `T[][]` is `array<array<T?>?>`; the suffixes mix (`int[] ARRAY[2]`), each taking the type so far as its element; a bound outside 1 to 2³¹ − 1 is `Q8006` |
 | `T multiset` | `bag<T?>` |
 | `row(f T, …)` | `{f: T?, …}` |
 | `int4range`, `int8range`, `numrange`, `tsrange`, `tstzrange`, `daterange`, and each with `multirange` in place of `range` | `range<int32>` … `range<date>`, `multirange<…>` |
@@ -456,6 +462,14 @@ A `SELECT` is the tree below, bottom to top; a part that is absent leaves its no
    and(eq(l.c, r.c), …)`, and makes `c` one column of the join: unqualified `c` reads `l.c` (`r.c` for `RIGHT`,
    `coalesce(l.c, r.c)` for `FULL`), and `*` lists it once, first. Without `FROM` the input is `Values(one, [], [[]])`,
    one row of no columns.
+   **`UNNEST(a) [WITH ORDINALITY] [[AS] alias [(names)]]`** is `Unnest(input, alias, a, false, ordinality)`
+   ([QT] §6.14) laid over the `FROM` items before it, so `a` may read them (`FROM t, UNNEST(t.a) AS x`); a first
+   item's input is `Values(one, [], [[]])`. `CROSS JOIN UNNEST(…)` and `JOIN UNNEST(…) ON c` are the same, the
+   latter under `Filter(…, c)`; `LEFT JOIN UNNEST(…) ON TRUE` is the outer `Unnest`. Any other join to an `UNNEST`,
+   `USING`, and more than one argument are `Q8005`. A scalar element is one column, named by the first of `names`,
+   else the alias, else `unnest` (the tree's column `value`); a record element's columns are its fields, renamed by
+   `names` in order. The ordinality follows, named by the next name, else `ordinality`. More names than columns is
+   `Q8012`. Without an alias the source is named `unnest`.
 2. `WHERE` is `Filter(input, predicate)`.
 3. **Grouping** (§5.5): `Aggregate(input, group, keys, aggs)`, then `HAVING` as a `Filter`.
 4. `ORDER BY` (§5.6) is a `Sort` here, **below** the select list, so it may read columns the list does not output.
@@ -556,11 +570,11 @@ From lowest to highest; all binary operators are left-associative except the com
 | 4 | `IS [NOT] NULL` | `is_null`, `is_not_null` |
 | 5 | `= <> < <= > >=` | `eq ne lt le gt ge` |
 | 6 | `[NOT] BETWEEN a AND b`, `[NOT] IN (…)`, `[NOT] LIKE p [ESCAPE e]` | see below |
-| 7 | `\|\|` | `concat` |
+| 7 | `\|\|`, `@>`, `<@`, `&&` | `concat`, `contains_all`, `contained_by`, `overlaps` |
 | 8 | `+ -` | `add sub` |
 | 9 | `* / %` | `mul div mod` |
 | 10 | unary `-`, `+` | `neg` (a negated number is a constant, §2.6) ; `+` is nothing |
-| 11 | `::` | `Cast` |
+| 11 | `::`, `a[i]`, `a[i:j]` | `Cast`, `element`, `slice` (rule 9) |
 
 1. `x BETWEEN a AND b` is `and(ge(x, a), le(x, b))`; `NOT BETWEEN` is `not` of that.
 2. `x IN (a, b, …)` is `or(or(eq(x, a), eq(x, b)), …)` (one item: `eq(x, a)`), which has SQL's three-valued
@@ -599,6 +613,21 @@ From lowest to highest; all binary operators are left-associative except the com
    3. Nothing else widens: every other mix the tree refuses (`text`, `bool` or a temporal type beside a float)
       stays `Q3002`; `||` is not arithmetic.
    *Rationale: the user chose PostgreSQL's reading on 2026-11-19 (Q73).*
+8. **Quantified comparisons.** `x op ANY (a)`, `x op SOME (a)` and `x op ALL (a)`, `op` one of `= <> < <= > >=`,
+   compare `x` with every element of the array `a`, or with every row of a one-column query when the parenthesis
+   opens one (`ANY (SELECT …)`; more than one column is `Q5009`). `ANY` is true when some comparison is true,
+   else null when some is null, else false (so false over no elements); `ALL` is false when some comparison is
+   false, else null when some is null, else true (so true over no elements); a null array gives null, as in
+   PostgreSQL. Each operand is written once in the tree: with `c` the comparison of `x` with a row's element,
+   `rows` the elements (`Unnest(Values(one, [], [[]]), u, Col(s, array))`, element `Row(u)`) or the query's rows,
+   the test is `Scalar(Project(Aggregate(Project(rows, q, [c: op(x, elem)]), g, [], [decided: bool_or(q.c)
+   (bool_and for ALL), nulls: count() FILTER is_null(q.c)]), p, [any: If([(g.decided, true), (gt(g.nulls, 0),
+   null)], false)]))`, the item `all` with `not(g.decided)`, `false` and `true` for `ALL`; an array is first held
+   as column `array` of one row: `Scalar(Project(Project(Values(one, [], [[]]), s, [array: a]), p,
+   [any: If([(is_null(s.array), null)], test)]))`.
+9. **Subscripts.** `a[i]` is `element(a, i)` ([QT] §2.13 rule 6: 1-based, `R0011` outside the bounds, not
+   PostgreSQL's null, which `try_element(a, i)` gives); `a[i:j]` is `slice(a, i, j)`, clamped, `i` left out being
+   `1::int64` and `j` left out `2147483647::int64`. Subscripts follow a primary, any number of them, as `::` does.
 
 ### 5.9 Constants take their type from context
 
@@ -633,7 +662,9 @@ column.*
 
 A call `f(args)` is `Call(f, args)` with `f` as written (folded), checked by validation ([QT] §7.12, `Q2007`), except:
 the aggregates of §5.5; `now()` and `current_timestamp` (no parentheses), which are `statement_timestamp()`; and
-`coalesce`, whose constants are typed by §5.9. `DISTINCT`, `ORDER BY` and `FILTER` on a function that is not an
+`coalesce`, whose constants are typed by §5.9. The array functions of [QT] §2.13 rule 6 (`cardinality`,
+`array_append`, `array_to_string`, …) are plain calls, and `array_agg` is an aggregate of §5.5 taking `DISTINCT`,
+`ORDER BY` and `FILTER`; `UNNEST` is a `FROM` item (§5.1 rule 1), not a function. `DISTINCT`, `ORDER BY` and `FILTER` on a function that is not an
 aggregate are `Q8001`. A schema-qualified function name, `OVER` (window functions) and `WITHIN GROUP` are `Q8005`.
 
 The datetime keywords of ISO/IEC 9075-2 read the front end's **session time zone** (`UTC` unless the caller sets
@@ -651,7 +682,7 @@ constant `x` as a `timestamptz` and an `x` of unknown type as `at_zone`'s. `(s1,
 and `float64` for the seconds. The ISO forms
 `POSITION(s IN t)`, `SUBSTRING(s FROM i FOR n)`, `OVERLAY(s PLACING r FROM i FOR n)`, `TRIM([LEADING | TRAILING |
 BOTH] [c] FROM s)`, `x IS [NOT] DOCUMENT`, `x IS [NOT] JSON …`, `x MEMBER OF m`, `m SUBMULTISET OF n`, `m IS A SET`,
-`CARDINALITY(a)`, `UNNEST(a)`, `TREAT(x AS t)`, `x IS OF (t)` and `NEW t(…)` are the [QT] §2.8–§2.20 functions of
+`TREAT(x AS t)`, `x IS OF (t)` and `NEW t(…)` are the [QT] §2.8–§2.20 functions of
 those names; each is `Q8005` until its plan item (`docs/design/sql-types-plan.md`) lands. `POSITION(s IN t)` is
 `position(s, t)`, `SUBSTRING(s FROM i [FOR n])` is `substring(s, i[, n])`, `OVERLAY(s PLACING r FROM i [FOR n])`
 is `overlay(s, r, i[, n])`, and `TRIM([side] [c] FROM s)` and `TRIM(s)` are `trim(s, c, side)`, `c` a space
@@ -717,11 +748,10 @@ where none may be), `Q5002` (a statement `EXPLAIN` may not describe, §3.7), `Q6
 Each of these is refused with `Q8005` (or `Q8006` for a type), so a script that uses one fails before it runs:
 
 - window functions (`OVER`, `WINDOW`), `WITHIN GROUP`, grouping sets (`ROLLUP`, `CUBE`, `GROUPING SETS`);
-- nested-relation syntax: records, unions, relation-valued columns, `collect`, `Nest`/`Unnest`, array types and
-  constructors, `ROW(…)`;
+- nested-relation syntax: records, unions, relation-valued columns, `collect`, `Nest`, `ROW(…)`;
 - `WITH RECURSIVE`, `MATERIALIZED`, `LATERAL`, `NATURAL JOIN`, aliases on a parenthesised join, column aliases on a
-  table, `ONLY`, table functions, `TABLE t`;
-- `SELECT DISTINCT ON`, `SELECT INTO`, `ANY`/`SOME`/`ALL` comparisons, `IS [NOT] DISTINCT FROM`, `IS TRUE` and
+  table, `ONLY`, table functions other than `UNNEST`, `TABLE t`;
+- `SELECT DISTINCT ON`, `SELECT INTO`, `IS [NOT] DISTINCT FROM`, `IS TRUE` and
   kin, `ILIKE`, `SIMILAR TO`, `BETWEEN SYMMETRIC`, `ORDER BY … USING`, `NULLIF`, the special syntax of
   `POSITION`, `SUBSTRING` and `TRIM`;
 - `DEFAULT` as a `VALUES` or `SET` value, row assignments in `SET`, data-modifying CTEs, `RETURNING` with `old`;
