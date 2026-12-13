@@ -258,7 +258,10 @@ Every constraint has a name unique in the table's namespace, and is one of:
    client generator can emit one named class per catalog type. A column declared with the structure written out
    has no type name, even if a named type with that structure exists.
 4. A named type MAY contain references to other named types, but not to itself, directly or through others
-   (`Q6005`).
+   (`Q6005`). A value of a structured type holds the attributes of its supertypes, its own and its
+   subtypes' (rule 11), so an attribute, created with a subtype or appended, MUST NOT hold at any depth a
+   value of a type whose values hold that attribute: the type it belongs to, a supertype or a subtype of
+   it (`Q6005`).
 5. **Changing a named type** (`AlterType`, §3.2) changes every column declared with it. The permitted changes are
    the lossless ones of §5.3 rule 3 — append variants to a union, append nullable fields (or fields with a constant
    fill) to a record, rename a tag or field — and they run as a metadata-only retype (§8.5) of every such column, in
