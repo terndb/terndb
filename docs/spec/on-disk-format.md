@@ -57,10 +57,16 @@ A database is a directory. Its contents:
    segment number 12 digits, WAL timeline 8 digits and WAL first-LSN 16 digits.
 2. A file not named here MUST be ignored on open, with one exception: a `data.<g>` or `undo.<g>` directory whose
    generation is not the one in CONTROL is garbage from an interrupted snapshot (§8.3) and MUST be deleted on open.
+   `<g>` is lowercase hexadecimal; a name that does not parse as one (`data.x`, `data.0.bak`) is not a generation.
 3. Every create, rename or delete of a file MUST be followed by a sync of its parent directory before the change is
    relied on.
 4. Only one process may open a database read-write. It MUST hold an exclusive advisory lock (`flock`) on `CONTROL`
-   for as long as it is open.
+   for as long as it is open. The lock is taken before any byte of `CONTROL` is read: an opener opens `CONTROL`,
+   creating it when missing but never truncating it, and takes the lock without waiting (a held lock is
+   `database_locked`). A zero-length `CONTROL` under the lock is a creation that did not finish, and the opener
+   creates the database again.
+5. A new database is created as generation 0: `CONTROL`, empty `data.0/` and `undo.0/`, and `wal/` holding its
+   first segment.
 
 ### 2.1 Page ids and the two page spaces
 
@@ -112,6 +118,12 @@ one with the higher `sequence`. If neither is valid, the open MUST fail.
 | 128 | 4  | `fence_term` | the highest term this node has accepted to exist (`replication.md` §10.1); at least `timeline` |
 | 132 | 16 | `fence_promotion_id` | the `promotion_id` of the term in `fence_term` |
 | 148 | 3948 | reserved | |
+
+A slot is valid when its CRC holds and its `magic` is `TERNCTL1`. Creation writes slot 0 with `sequence` 1 and
+leaves slot 1 all zeros. Neither slot valid is `data_corrupted`, as is a valid slot whose `format_min` exceeds its
+`format_current` or whose `mode`, `durability` or `state` is outside the values above. A `format_current` above the
+release's (§7.2), a `feature_flags` bit the release does not know, or a `page_size` other than 16,384 is
+`format_unsupported`.
 
 *Rationale:* the two alternating slots give an atomic control update without a rename, as in InnoDB's doublewritten
 header and SQLite's two-step journal header.
