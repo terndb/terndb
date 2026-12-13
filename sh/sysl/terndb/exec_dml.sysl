@@ -380,6 +380,118 @@ private with_generated(s: &Store, ctx: Ctx, tg: Target, rows: ColumnVector, chan
     Ok((out, names))
 end with_generated
 
+/** The value of `filling` column `j` of `tg` (`ddl.md` §8.2) for each of `rows`, as a writer lacking
+ * it computes it (§5.4 rule 2): its generation expression over the row, else its default evaluated
+ * per row, else the next value of its identity sequence per row, in row order.
+ */
+private fill_vector(s: &Store, ctx: Ctx, tg: Target, rows: ColumnVector, j: usize) -> Result[ColumnVector, CodecError]
+    val c = tg.table.columns[j]
+    val ty = fields_of_type(tg.row)[j].ty
+    if rows.len == 0 then return Ok(rows.member(j))
+    val def = if c.generated.is_some() then c.generated else column_default(s.catalog, c)
+
+    def match
+        Some(e) ->
+            val exprs = buf[Expr]()
+            exprs.push(e)
+            assign_vector(eval_defs(s, ctx, rows, exprs)?[0], ty)
+        None ->
+            if c.identity != NoIdentity then identity_values(s, c.sequence, ty, rows.len)
+            else Ok(rows.member(j))
+
+/** `rows`, about to replace the rows keyed `keys` (none for a row inserted, which `insert_rows`
+ * computes whole), with each `filling` column (`ddl.md` §8.2) computed for every row whose version
+ * `t` sees lacks it (§5.4 rule 2): a row the column's `fill_column` job has not reached, which the
+ * job then skips. Also the names of the columns computed.
+ */
+private with_fills(s: &Store, t: &Txn, ctx: Ctx, tg: Target, rows: ColumnVector, keys: Buf[Option[Value]]) -> Result[(ColumnVector, Buf[string]), CodecError]
+    val names = buf[string]()
+    val fs = fields_of_type(tg.row)
+    var out = rows
+
+    for j in 0..<tg.table.columns.len()
+        val c = tg.table.columns[j]
+
+        if c.state == ColumnFilling
+            val due = buf[usize]()
+
+            for i in 0..<keys.len()
+                keys[i] match
+                    Some(k) -> if !s.sees_column(t, tg.oid, k, c.id)? then due.push(i)
+                    None -> ()
+
+            if due.len() > 0
+                val v = fill_vector(s, ctx, tg, take(out, due.view()), j)?
+                val vals = buf[Value]()
+
+                for i in 0..<out.len
+                    vals.push(value_at(out.member(j), i))
+
+                for n in 0..<due.len()
+                    vals[due[n]] = value_at(v, n)
+
+                out = with_column(out, j, vector_of(fs[j].ty, vals.view()))
+                names.push(c.name)
+
+    Ok((out, names))
+end with_fills
+
+/** The rows `rows` of table `oid` (whole rows of its current version, in key order) with each column
+ * at `cols`, all `filling`, computed as a `fill_column` job computes them (`ddl.md` §8.2): per row,
+ * in row order, at statement timestamp `now`.
+ */
+private[terndb] filled_rows(s: &Store, now: i64, oid: u64, rows: Buf[Value], cols: Buf[usize]) -> Result[Buf[Value], CodecError]
+    val tg = target_by_oid(s, oid)?
+    val ctx = Ctx(buf[Value](), now, Some(Draws(s, None)), no_work())
+    var out = vector_of(tg.row, rows.view())
+
+    for j in cols
+        out = with_column(out, j, fill_vector(s, ctx, tg, out, j)?)
+
+    val vs = buf[Value]()
+
+    for i in 0..<out.len
+        vs.push(value_at(out, i))
+
+    Ok(vs)
+
+/** The constraints column `j` of table `oid` must meet in `rows` once a `fill_column` job has
+ * computed it (`ddl.md` §8.2, §2.6): NOT NULL (`T3004`), the domain its type names (`T3004`,
+ * `T3002`), and every check constraint reading it (`T3002`).
+ */
+private[terndb] check_filled(s: &Store, now: i64, oid: u64, rows: Buf[Value], j: usize) -> Result[unit, CodecError]
+    val tg = target_by_oid(s, oid)?
+    val ctx = Ctx(buf[Value](), now, Some(Draws(s, None)), no_work())
+    val v = vector_of(tg.row, rows.view())
+    val f = fields_of_type(tg.row)[j]
+    if !f.ty.is_nullable() && v.member(j).has_nulls() then return fail("T3004", s"a null is written to the NOT NULL column '${f.name}'")
+    check_domain_vector(s.catalog, tg.table.columns[j].ty, v.member(j))?
+    val checks = buf[Expr]()
+    val names = buf[string]()
+    val only = buf[string]()
+    only.push(f.name)
+
+    for c in s.catalog.constraints
+        if c.table == oid
+            c.kind match
+                ConCheck(e) ->
+                    if reads_any(e, only)
+                        checks.push(e)
+                        names.push(c.name)
+                _ -> ()
+
+    val vs = eval_defs(s, ctx, v, checks)?
+
+    for k in 0..<vs.len()
+        vs[k].lanes match
+            Bools(x) ->
+                for i in 0..<vs[k].len
+                    if vs[k].is_valid(i) && !x[i] then return fail("T3002", s"a row fails check constraint '${names[k]}'")
+            _ -> ()
+
+    Ok(())
+end check_filled
+
 /** The constraints `rows`, about to be written, must meet (`ddl.md` §2.6): every check constraint of
  * the table for inserted rows (`changed` absent), else those reading a column of `changed`, and NOT
  * NULL for every top-level column. Unique keys are the store's (`T3001`), foreign keys `fk_effects`'.
@@ -765,8 +877,10 @@ private fk_act(s: &Store, t: &Txn, c: Ctx, fk: ForeignKey, action: FkAction, old
         if has_default.len() > k && has_default[k] then d += 1
         rows = with_column(rows, j, vector_of(fs[j].ty, vals.view()))
 
-    val (after, regenerated) = with_generated(s, c, ctg, rows, Some(names))?
+    val (set_rows, regenerated) = with_generated(s, c, ctg, rows, Some(names))?
     names.extend(regenerated.view())
+    val (after, filled) = with_fills(s, t, c, ctg, set_rows, keys)?
+    names.extend(filled.view())
     check_rows(s, c, ctg, after, Some(names))?
 
     for i in 0..<hits.len()
@@ -1042,8 +1156,10 @@ private run_insert(s: &Store, t: &Txn, typing: Typing, d: DmlPlan, binder: strin
 
     // Generated columns reading a set column are computed again, and each row meets the constraints
     // its own kind of write must (`ddl.md` §2.6).
-    val (all, regenerated) = with_generated(s, c, tg, vector_of(tg.row, rows.view()), Some(names))?
+    val (set_rows, regenerated) = with_generated(s, c, tg, vector_of(tg.row, rows.view()), Some(names))?
     names.extend(regenerated.view())
+    val (all, filled) = with_fills(s, t, c, tg, set_rows, keys)?
+    names.extend(filled.view())
     val inserted = buf[usize]()
     val updated = buf[usize]()
 
@@ -1237,8 +1353,10 @@ private run_update(s: &Store, t: &Txn, typing: Typing, d: DmlPlan, binder: strin
     for it in set
         names.push(it.name)
 
-    val (after, regenerated) = with_generated(s, c, tg, apply_set(tg, rows, set, values, env)?, Some(names))?
+    val (set_rows, regenerated) = with_generated(s, c, tg, apply_set(tg, rows, set, values, env)?, Some(names))?
     names.extend(regenerated.view())
+    val (after, filled) = with_fills(s, t, c, tg, set_rows, keys)?
+    names.extend(filled.view())
     check_rows(s, c, tg, after, Some(names))?
 
     val ret = returning_rows(typing.result, rets, returning_env(c, binder, after, old, olds, composite), d.action, acts)?

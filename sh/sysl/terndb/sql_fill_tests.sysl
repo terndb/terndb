@@ -1,0 +1,518 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf}
+
+// The `fill_column` job end to end (`ddl.md` §8.2): SQL run over the wire against an in-memory engine,
+// the job running at the commit of the `ALTER TABLE` that added a column with a volatile default, a
+// generated column or an identity column. The values it computes, the rows it skips, the writes of the
+// adding transaction meanwhile, a writer it does not wait for, the column's visibility, a failing fill,
+// and the DDL that meets a filling column.
+
+/** A connection to a new engine holding `public.t(id int64 PRIMARY KEY, b int64)`. */
+private fl_db() -> SqSession
+    val e = ew_engine()
+    var s = SqSession(e, ew_duo(e), 0)
+    s.ok("CREATE SCHEMA public; CREATE TABLE t (id int64 PRIMARY KEY, b int64)")
+    s
+
+/** `fl_db` holding rows (1, 10), (2, NULL), (3, 30). */
+private fl_three() -> SqSession
+    var s = fl_db()
+    s.ok("INSERT INTO t VALUES (1, 10), (2, NULL), (3, 30)")
+    s
+
+/** How each `fill_column` job the engine ran ended, oldest first: "succeeded", or its code. */
+private fl_jobs(s: SqSession) -> Buf[string]
+    val out = buf[string]()
+
+    for j in s.e.store.jobs
+        if j.kind == "fill_column"
+            out.push(j.end match
+                JobSucceeded -> "succeeded"
+                JobFailed(code, _) -> code)
+
+    out
+
+/** The message of the newest `fill_column` job that failed, or "". */
+private fl_message(s: SqSession) -> string
+    var out = ""
+
+    for j in s.e.store.jobs
+        if j.kind == "fill_column"
+            j.end match
+                JobFailed(_, m) -> out = m
+                JobSucceeded -> ()
+
+    out
+
+private fl_texts(xs: []const string) -> Buf[string]
+    val b = buf[string]()
+    b.extend(xs)
+    b
+
+/** The first column of each of `rows` as an integer: -999 for null, -998 for another value. */
+private fl_ints(rows: Buf[Value]) -> Buf[i128]
+    val out = buf[i128]()
+
+    for r in rows
+        out.push(r match
+            Record(fs) -> fs[0] match
+                Value.Int(n) -> n
+                Value.Null -> -999
+                _ -> -998
+            _ -> -997)
+
+    out
+
+private fl_is(xs: []const i128) -> Buf[i128]
+    val b = buf[i128]()
+    b.extend(xs)
+    b
+
+/** The first column of each of `rows`. */
+private fl_firsts(rows: Buf[Value]) -> Buf[Value]
+    val out = buf[Value]()
+
+    for r in rows
+        out.push(r match
+            Record(fs) -> fs[0]
+            _ -> Value.Null)
+
+    out
+
+/** How many columns the rows of `SELECT * FROM t` have. */
+private fl_width(s: SqSession) -> usize
+    val rows = s.rows("SELECT * FROM t")
+    if rows.len() == 0 then return 0
+
+    rows[0] match
+        Record(fs) -> fs.len()
+        _ -> 0
+
+/** Creates, through the query tree, domain `public.pos`, an `int64` whose values are positive, or with
+ * `under` set, domain `public.small`, an `int64` whose values are under 3.
+ */
+private fl_domain(s: SqSession, under: bool = false)
+    val name = if under then "small" else "pos"
+    val test = if under then call("lt", [Row("value"), Literal(Int64, Int(3))]) else call("gt", [Row("value"), Literal(Int64, Int(0))])
+    val stmt = CreateType(QualName("public", name), Int64, false, DomainType(None, false, items_of([DomainCheck(s"${name}_check", test)])))
+    val r = s.d.seen(s.d.send(ew_exec(0, envelope([], stmt), [])))
+    assert_eq(ew_kinds(r).contains("Error"), false)
+
+// -- what the job computes --------------------------------------------------------------------------
+
+@test
+a_generated_column_added_to_existing_rows_is_computed_from_each()
+    var s = fl_three()
+    s.ok("ALTER TABLE t ADD COLUMN g int64 GENERATED ALWAYS AS (b * 2) STORED")
+    assert(fl_jobs(s) == fl_texts(["succeeded"]), "one fill job, succeeded")
+    assert(fl_ints(s.rows("SELECT g FROM t ORDER BY id")) == fl_is([20, -999, 60]), "computed per row, null from null")
+
+@test
+a_generated_column_keeps_following_its_row_after_the_fill()
+    var s = fl_three()
+    s.ok("ALTER TABLE t ADD COLUMN g int64 GENERATED ALWAYS AS (b + 1) STORED")
+    s.ok("UPDATE t SET b = 7 WHERE id = 2")
+    s.ok("INSERT INTO t (id, b) VALUES (4, 40)")
+    assert(fl_ints(s.rows("SELECT g FROM t ORDER BY id")) == fl_is([11, 8, 31, 41]), "updated and inserted rows recompute it")
+
+@test
+an_identity_column_numbers_existing_rows_in_key_order()
+    var s = fl_db()
+    s.ok("INSERT INTO t VALUES (30, 1)")
+    s.ok("INSERT INTO t VALUES (10, 2)")
+    s.ok("INSERT INTO t VALUES (20, 3)")
+    s.ok("ALTER TABLE t ADD COLUMN n int64 GENERATED ALWAYS AS IDENTITY")
+    assert(fl_jobs(s) == fl_texts(["succeeded"]), "succeeded")
+    assert(fl_ints(s.rows("SELECT n FROM t ORDER BY id")) == fl_is([1, 2, 3]), "numbered in key order, not insert order")
+
+@test
+an_identity_column_draws_on_after_the_fill()
+    var s = fl_three()
+    s.ok("ALTER TABLE t ADD COLUMN n int64 GENERATED ALWAYS AS IDENTITY")
+    s.ok("INSERT INTO t (id, b) VALUES (4, 0)")
+    assert(fl_ints(s.rows("SELECT n FROM t ORDER BY id")) == fl_is([1, 2, 3, 4]), "the next insert takes the next value")
+
+@test
+a_by_default_identity_column_is_filled_like_an_always_one()
+    var s = fl_three()
+    s.ok("ALTER TABLE t ADD COLUMN n int16 GENERATED BY DEFAULT AS IDENTITY")
+    assert(fl_ints(s.rows("SELECT n FROM t ORDER BY id")) == fl_is([1, 2, 3]), "numbered")
+    s.ok("INSERT INTO t (id, b, n) VALUES (4, 0, 99)")
+    assert(fl_ints(s.rows("SELECT n FROM t WHERE id = 4")) == fl_is([99]), "a named value wins")
+
+@test
+a_volatile_default_is_evaluated_once_per_row()
+    var s = fl_three()
+    s.ok("CREATE TABLE src (k int64 GENERATED ALWAYS AS IDENTITY PRIMARY KEY)")
+    s.ok("ALTER TABLE t ADD COLUMN v int64 DEFAULT next_value('public', 'src_k_seq')")
+    assert(fl_jobs(s) == fl_texts(["succeeded"]), "succeeded")
+    assert(fl_ints(s.rows("SELECT v FROM t ORDER BY id")) == fl_is([1, 2, 3]), "one draw per row, in key order")
+    s.ok("INSERT INTO t (id) VALUES (4)")
+    assert(fl_ints(s.rows("SELECT v FROM t WHERE id = 4")) == fl_is([4]), "a later insert draws the next")
+
+@test
+a_statement_time_default_reads_the_committing_statement_s_timestamp()
+    var s = fl_three()
+    s.ok("ALTER TABLE t ADD COLUMN at timestamptz DEFAULT now()")
+    assert(fl_jobs(s) == fl_texts(["succeeded"]), "succeeded")
+    val now = fl_firsts(s.rows("SELECT now()"))[0]
+    val got = fl_firsts(s.rows("SELECT at FROM t ORDER BY id"))
+    assert_eq(got.len(), 3)
+
+    for v in got
+        assert(v == now, "every row holds the statement timestamp")
+
+@test
+a_timetz_at_zone_default_is_filled()
+    var s = fl_three()
+    s.ok("ALTER TABLE t ADD COLUMN z timetz DEFAULT (TIMETZ '12:00:00+02' AT TIME ZONE 'UTC')")
+    assert(fl_jobs(s) == fl_texts(["succeeded"]), "succeeded")
+    val got = fl_firsts(s.rows("SELECT z FROM t ORDER BY id"))
+    val want = fl_firsts(s.rows("SELECT TIMETZ '12:00:00+02' AT TIME ZONE 'UTC'"))[0]
+
+    for v in got
+        assert(v == want, "each row holds the default's value")
+
+// -- table sizes ----------------------------------------------------------------------------------
+
+@test
+a_fill_of_an_empty_table_makes_the_column_ready_at_once()
+    var s = fl_db()
+    s.ok("ALTER TABLE t ADD COLUMN n int64 GENERATED ALWAYS AS IDENTITY")
+    assert(fl_jobs(s) == fl_texts(["succeeded"]), "succeeded")
+    s.ok("INSERT INTO t (id, b) VALUES (1, 1)")
+    assert(fl_ints(s.rows("SELECT n FROM t")) == fl_is([1]), "the column is ready")
+
+@test
+a_fill_of_one_row()
+    var s = fl_db()
+    s.ok("INSERT INTO t VALUES (5, 21)")
+    s.ok("ALTER TABLE t ADD COLUMN g int64 GENERATED ALWAYS AS (b * 2) STORED")
+    assert(fl_ints(s.rows("SELECT g FROM t")) == fl_is([42]), "the one row")
+
+@test
+a_fill_of_many_rows_across_pages_reaches_every_row()
+    val e = ew_engine()
+    var s = SqSession(e, ew_duo(e), 0)
+    s.ok("CREATE SCHEMA public; CREATE TABLE t (id int64 PRIMARY KEY, b int64, pad text)")
+    val pad = "abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz"
+    var id = 0
+
+    for _ in 0..<12
+        var sql = "INSERT INTO t VALUES "
+
+        for k in 0..<100
+            if k > 0 then sql = s"$sql, "
+            sql = s"$sql(${id * 7 % 1201}, $id, '$pad')"
+            id += 1
+
+        s.ok(sql)
+
+    s.ok("ALTER TABLE t ADD COLUMN n int64 GENERATED ALWAYS AS IDENTITY, ADD COLUMN g int64 GENERATED ALWAYS AS (b + 1000) STORED")
+    assert(fl_jobs(s) == fl_texts(["succeeded", "succeeded"]), "both succeeded")
+    val ns = fl_ints(s.rows("SELECT n FROM t ORDER BY id"))
+    assert_eq(ns.len(), 1200)
+
+    for i in 0..<ns.len()
+        assert_eq(ns[i], i128(i) + 1)
+
+    assert_eq(s.count("SELECT id FROM t WHERE g = b + 1000"), 1200)
+
+// -- the adding transaction's own writes, and other writers ------------------------------------------
+
+@test
+a_row_the_adding_transaction_inserts_keeps_its_value()
+    var s = fl_three()
+    s.ok("BEGIN")
+    s.ok("ALTER TABLE t ADD COLUMN n int64 GENERATED ALWAYS AS IDENTITY")
+    s.ok("INSERT INTO t (id, b) VALUES (0, 0)")
+    s.ok("COMMIT")
+    assert(fl_ints(s.rows("SELECT n FROM t ORDER BY id")) == fl_is([1, 2, 3, 4]), "the insert drew 1, the job 2 to 4 in key order")
+
+@test
+a_row_the_adding_transaction_updates_is_computed_by_the_update()
+    var s = fl_three()
+    s.ok("BEGIN")
+    s.ok("ALTER TABLE t ADD COLUMN g int64 GENERATED ALWAYS AS (b * 2) STORED")
+    s.ok("UPDATE t SET b = 100 WHERE id = 1")
+    s.ok("COMMIT")
+    assert(fl_ints(s.rows("SELECT g FROM t ORDER BY id")) == fl_is([200, -999, 60]), "the update's row from its new value")
+
+@test
+an_old_row_the_adding_transaction_updates_draws_its_identity_then()
+    var s = fl_three()
+    s.ok("BEGIN")
+    s.ok("ALTER TABLE t ADD COLUMN n int64 GENERATED ALWAYS AS IDENTITY")
+    s.ok("UPDATE t SET b = 5 WHERE id = 3")
+    s.ok("COMMIT")
+    assert(fl_ints(s.rows("SELECT n FROM t ORDER BY id")) == fl_is([2, 3, 1]), "the update drew 1; the job skipped its row")
+
+@test
+an_old_row_updated_twice_by_the_adding_transaction_draws_once()
+    var s = fl_three()
+    s.ok("BEGIN")
+    s.ok("ALTER TABLE t ADD COLUMN n int64 GENERATED ALWAYS AS IDENTITY")
+    s.ok("UPDATE t SET b = 5 WHERE id = 2")
+    s.ok("UPDATE t SET b = 6 WHERE id = 2")
+    s.ok("COMMIT")
+    assert(fl_ints(s.rows("SELECT n FROM t ORDER BY id")) == fl_is([2, 1, 3]), "the second update kept the first's value")
+
+@test
+an_upsert_updating_an_old_row_computes_the_filling_column()
+    var s = fl_three()
+    s.ok("BEGIN")
+    s.ok("ALTER TABLE t ADD COLUMN g int64 GENERATED ALWAYS AS (b - 1) STORED")
+    s.ok("INSERT INTO t (id, b) VALUES (2, 50) ON CONFLICT (id) DO UPDATE SET b = excluded.b")
+    s.ok("COMMIT")
+    assert(fl_ints(s.rows("SELECT g FROM t ORDER BY id")) == fl_is([9, 49, 29]), "the upserted row and the rest")
+
+@test
+a_row_the_adding_transaction_deletes_is_not_filled()
+    var s = fl_three()
+    s.ok("BEGIN")
+    s.ok("ALTER TABLE t ADD COLUMN n int64 GENERATED ALWAYS AS IDENTITY")
+    s.ok("DELETE FROM t WHERE id = 2")
+    s.ok("COMMIT")
+    assert(fl_ints(s.rows("SELECT n FROM t ORDER BY id")) == fl_is([1, 2]), "the deleted row took no value")
+
+@test
+a_writer_holding_a_row_the_job_rewrites_is_rolled_back_with_schema_changed()
+    var s = fl_three()
+    var w = SqSession(s.e, ew_duo(s.e), 0)
+    w.ok("BEGIN")
+    w.ok("UPDATE t SET b = 99 WHERE id = 1")
+    s.ok("ALTER TABLE t ADD COLUMN g int64 GENERATED ALWAYS AS (b * 2) STORED")
+    assert(fl_jobs(s) == fl_texts(["succeeded"]), "the job did not wait")
+    assert_eq(w.code("COMMIT"), "T1004")
+    assert(fl_ints(s.rows("SELECT b FROM t ORDER BY id")) == fl_is([10, -999, 30]), "the writer's update is gone")
+    assert(fl_ints(s.rows("SELECT g FROM t ORDER BY id")) == fl_is([20, -999, 60]), "filled from the committed row")
+
+@test
+a_writer_with_an_uncommitted_insert_is_rolled_back_and_its_row_never_appears()
+    var s = fl_three()
+    var w = SqSession(s.e, ew_duo(s.e), 0)
+    w.ok("BEGIN")
+    w.ok("INSERT INTO t VALUES (9, 90)")
+    s.ok("ALTER TABLE t ADD COLUMN n int64 GENERATED ALWAYS AS IDENTITY")
+    assert_eq(w.code("COMMIT"), "T1004")
+    assert(fl_ints(s.rows("SELECT n FROM t ORDER BY id")) == fl_is([1, 2, 3]), "three rows, numbered")
+
+@test
+a_writer_of_another_table_is_left_alone()
+    var s = fl_three()
+    s.ok("CREATE TABLE u (id int64 PRIMARY KEY)")
+    var w = SqSession(s.e, ew_duo(s.e), 0)
+    w.ok("BEGIN")
+    w.ok("INSERT INTO u VALUES (1)")
+    s.ok("ALTER TABLE t ADD COLUMN n int64 GENERATED ALWAYS AS IDENTITY")
+    w.ok("COMMIT")
+    assert(fl_ints(s.rows("SELECT id FROM u")) == fl_is([1]), "committed")
+
+// -- visibility -----------------------------------------------------------------------------------
+
+@test
+a_filling_column_is_invisible_to_the_adding_transaction_and_visible_after()
+    var s = fl_three()
+    s.ok("BEGIN")
+    s.ok("ALTER TABLE t ADD COLUMN g int64 GENERATED ALWAYS AS (b * 2) STORED")
+    assert_eq(fl_width(s), 2)
+    assert_eq(s.code("SELECT g FROM t"), "Q2003")
+    s.ok("COMMIT")
+    assert_eq(fl_width(s), 3)
+    assert(fl_ints(s.rows("SELECT g FROM t ORDER BY id")) == fl_is([20, -999, 60]), "visible once ready")
+
+@test
+a_filling_column_cannot_be_named_by_an_insert_of_the_adding_transaction()
+    var s = fl_three()
+    s.ok("BEGIN")
+    s.ok("ALTER TABLE t ADD COLUMN n int64 GENERATED BY DEFAULT AS IDENTITY")
+    assert_eq(s.code("INSERT INTO t (id, b, n) VALUES (4, 0, 1)"), "Q2003")
+
+// -- failure --------------------------------------------------------------------------------------
+
+@test
+a_fill_breaking_not_null_fails_and_drops_the_column()
+    var s = fl_three()
+    s.ok("ALTER TABLE t ADD COLUMN g int64 NOT NULL GENERATED ALWAYS AS (b) STORED")
+    assert(fl_jobs(s) == fl_texts(["T3004"]), "the job failed with not_null_violation")
+    assert_eq(fl_message(s), "the row keyed (2): a null is written to the NOT NULL column 'g'")
+    assert_eq(fl_width(s), 2)
+    assert(fl_ints(s.rows("SELECT b FROM t ORDER BY id")) == fl_is([10, -999, 30]), "the rows intact")
+    s.ok("INSERT INTO t VALUES (4, NULL)")
+    s.ok("ALTER TABLE t ADD COLUMN g int64 GENERATED ALWAYS AS (b) STORED")
+    assert(fl_ints(s.rows("SELECT g FROM t ORDER BY id")) == fl_is([10, -999, 30, -999]), "the name is free again")
+
+@test
+a_fill_breaking_a_domain_check_fails_and_drops_the_column()
+    var s = fl_db()
+    s.ok("INSERT INTO t VALUES (1, 5), (2, -1), (3, -2)")
+    fl_domain(s)
+    s.ok("ALTER TABLE t ADD COLUMN g pos GENERATED ALWAYS AS (b) STORED")
+    assert(fl_jobs(s) == fl_texts(["T3002"]), "the job failed with check_violation")
+    assert(fl_message(s).starts_with("the row keyed (2): "), "naming the first row at fault")
+    assert_eq(fl_width(s), 2)
+
+@test
+a_fill_meeting_its_domain_succeeds()
+    var s = fl_db()
+    s.ok("INSERT INTO t VALUES (1, 5), (2, 6)")
+    fl_domain(s)
+    s.ok("ALTER TABLE t ADD COLUMN g pos GENERATED ALWAYS AS (b) STORED")
+    assert(fl_jobs(s) == fl_texts(["succeeded"]), "succeeded")
+    assert_eq(s.code("UPDATE t SET b = 0 WHERE id = 1"), "T3002")
+
+@test
+a_failed_identity_fill_drops_its_sequence_with_the_column()
+    var s = fl_three()
+    fl_domain(s, true)
+    s.ok("ALTER TABLE t ADD COLUMN n small GENERATED ALWAYS AS IDENTITY")
+    assert(fl_jobs(s) == fl_texts(["T3002"]), "the third value breaks the domain")
+    assert(fl_message(s).starts_with("the row keyed (3): "), "naming the third row")
+    assert_eq(fl_width(s), 2)
+    s.ok("ALTER TABLE t ADD COLUMN n int64 GENERATED ALWAYS AS IDENTITY")
+    assert(fl_ints(s.rows("SELECT n FROM t ORDER BY id")) == fl_is([1, 2, 3]), "a new sequence under the same name")
+
+@test
+one_failing_column_does_not_fail_its_sibling()
+    var s = fl_three()
+    s.ok("ALTER TABLE t ADD COLUMN g int64 GENERATED ALWAYS AS (b * 2) STORED, ADD COLUMN h int64 NOT NULL GENERATED ALWAYS AS (b) STORED")
+    assert(fl_jobs(s) == fl_texts(["succeeded", "T3004"]), "g filled, h failed")
+    assert_eq(fl_width(s), 3)
+    assert(fl_ints(s.rows("SELECT g FROM t ORDER BY id")) == fl_is([20, -999, 60]), "g kept")
+
+@test
+a_fill_on_a_table_without_rows_never_fails()
+    var s = fl_db()
+    s.ok("ALTER TABLE t ADD COLUMN h int64 NOT NULL GENERATED ALWAYS AS (b) STORED")
+    assert(fl_jobs(s) == fl_texts(["succeeded"]), "no row to break it")
+    assert_eq(s.code("INSERT INTO t (id) VALUES (1)"), "T3004")
+
+// -- DDL meeting a filling column -----------------------------------------------------------------
+
+@test
+a_filling_column_dropped_before_the_commit_has_no_job()
+    var s = fl_three()
+    s.ok("BEGIN")
+    s.ok("ALTER TABLE t ADD COLUMN n int64 GENERATED ALWAYS AS IDENTITY")
+    s.ok("ALTER TABLE t DROP COLUMN n")
+    s.ok("COMMIT")
+    assert_eq(fl_jobs(s).len(), 0)
+    assert_eq(fl_width(s), 2)
+
+@test
+a_table_dropped_while_its_column_is_filling_has_no_job()
+    var s = fl_three()
+    s.ok("BEGIN")
+    s.ok("ALTER TABLE t ADD COLUMN n int64 GENERATED ALWAYS AS IDENTITY")
+    s.ok("DROP TABLE t")
+    s.ok("COMMIT")
+    assert_eq(fl_jobs(s).len(), 0)
+    assert_eq(s.code("SELECT * FROM t"), "Q2001")
+
+@test
+a_second_alter_adding_another_filling_column_fills_both()
+    var s = fl_three()
+    s.ok("BEGIN")
+    s.ok("ALTER TABLE t ADD COLUMN g int64 GENERATED ALWAYS AS (b * 2) STORED")
+    s.ok("INSERT INTO t VALUES (4, 40)")
+    s.ok("ALTER TABLE t ADD COLUMN n int64 GENERATED ALWAYS AS IDENTITY")
+    s.ok("COMMIT")
+    assert(fl_jobs(s) == fl_texts(["succeeded", "succeeded"]), "two jobs")
+    assert(fl_ints(s.rows("SELECT g FROM t ORDER BY id")) == fl_is([20, -999, 60, 80]), "g from the insert and the job")
+    assert(fl_ints(s.rows("SELECT n FROM t ORDER BY id")) == fl_is([1, 2, 3, 4]), "n by the job, the inserted row too")
+
+@test
+a_rename_beside_a_filling_column_is_followed_by_its_fill()
+    var s = fl_three()
+    s.ok("BEGIN")
+    s.ok("ALTER TABLE t ADD COLUMN g int64 GENERATED ALWAYS AS (b * 2) STORED")
+    s.ok("ALTER TABLE t RENAME COLUMN b TO c")
+    s.ok("COMMIT")
+    assert(fl_ints(s.rows("SELECT g FROM t ORDER BY id")) == fl_is([20, -999, 60]), "a rename beside the fill")
+
+@test
+an_add_column_rolled_back_starts_no_job()
+    var s = fl_three()
+    s.ok("BEGIN")
+    s.ok("ALTER TABLE t ADD COLUMN n int64 GENERATED ALWAYS AS IDENTITY")
+    s.ok("ROLLBACK")
+    assert_eq(fl_jobs(s).len(), 0)
+    assert_eq(fl_width(s), 2)
+    s.ok("ALTER TABLE t ADD COLUMN n int64 GENERATED ALWAYS AS IDENTITY")
+    assert(fl_ints(s.rows("SELECT n FROM t ORDER BY id")) == fl_is([1, 2, 3]), "added again, numbered from 1")
+
+@test
+an_index_cannot_name_a_filling_column_and_serves_it_once_ready()
+    var s = fl_three()
+    s.ok("BEGIN")
+    s.ok("ALTER TABLE t ADD COLUMN g int64 GENERATED ALWAYS AS (b * 2) STORED")
+    assert_eq(s.code("CREATE INDEX t_g ON t (g)"), "Q2003")
+    s.ok("ROLLBACK")
+    s.ok("ALTER TABLE t ADD COLUMN g int64 GENERATED ALWAYS AS (b * 2) STORED")
+    s.ok("CREATE UNIQUE INDEX t_g ON t (g)")
+    assert(fl_ints(s.rows("SELECT id FROM t WHERE g = 60")) == fl_is([3]), "found through the index")
+    assert_eq(s.code("INSERT INTO t VALUES (4, 30)"), "T3001")
+
+@test
+an_index_on_another_column_keeps_serving_the_filled_rows()
+    var s = fl_three()
+    s.ok("CREATE INDEX t_b ON t (b)")
+    s.ok("ALTER TABLE t ADD COLUMN g int64 GENERATED ALWAYS AS (b * 2) STORED")
+    assert(fl_ints(s.rows("SELECT g FROM t WHERE b = 30")) == fl_is([60]), "read through the index")
+
+// -- a property: the fill equals a from-scratch evaluation ---------------------------------------------
+
+/** A step of a linear congruential generator. */
+private fl_next(x: u64) -> u64 = x * 6364136223846793005 + 1442695040888963407
+
+@test
+a_generated_fill_equals_the_reference_evaluation_after_random_writes()
+    for seed in 1..<6
+        var s = fl_db()
+        var x: u64 = u64(seed) * 7919
+        val bs = buf[i128]()
+
+        for _ in 0..<64
+            bs.push(-1000)
+
+        var sql = "INSERT INTO t VALUES "
+        var first = true
+
+        for id in 0..<64
+            x = fl_next(x)
+
+            if x >> 61 != 0
+                val b = i128((x >> 20) % 2001) - 1000
+                bs[id] = b
+                sql = if first then s"$sql($id, $b)" else s"$sql, ($id, $b)"
+                first = false
+
+        if !first then s.ok(sql)
+        s.ok("BEGIN")
+        s.ok("ALTER TABLE t ADD COLUMN g int64 GENERATED ALWAYS AS (b * 3 + 1) STORED")
+
+        for _ in 0..<20
+            x = fl_next(x)
+            val id = (x >> 33) % 64
+            val b = i128((x >> 10) % 2001) - 1000
+
+            if bs[id] == -1000
+                s.ok(s"INSERT INTO t VALUES ($id, $b)")
+                bs[id] = b
+            else if (x >> 5) % 3 == 0
+                s.ok(s"DELETE FROM t WHERE id = $id")
+                bs[id] = -1000
+            else
+                s.ok(s"UPDATE t SET b = $b WHERE id = $id")
+                bs[id] = b
+
+        s.ok("COMMIT")
+        assert(fl_jobs(s) == fl_texts(["succeeded"]), "succeeded")
+        val want = buf[i128]()
+
+        for id in 0..<64
+            if bs[id] != -1000 then want.push(bs[id] * 3 + 1)
+
+        assert(fl_ints(s.rows("SELECT g FROM t ORDER BY id")) == want, "every row equals b * 3 + 1")
