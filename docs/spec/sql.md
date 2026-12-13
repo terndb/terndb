@@ -757,13 +757,24 @@ constant `x` as a `timestamptz` and an `x` of unknown type as `at_zone`'s. `(s1,
 `extract`, `date_part`, `date_trunc` (the unit and zone) and `make_*` takes the parameter's type: `text`, `int32`,
 and `float64` for the seconds. The ISO forms
 `POSITION(s IN t)`, `SUBSTRING(s FROM i FOR n)`, `OVERLAY(s PLACING r FROM i FOR n)`, `TRIM([LEADING | TRAILING |
-BOTH] [c] FROM s)`, `x IS [NOT] DOCUMENT`, `x IS [NOT] JSON …`, `x MEMBER OF m`, `m SUBMULTISET OF n`, `m IS A SET`,
+BOTH] [c] FROM s)`, `x IS [NOT] JSON …`, `x MEMBER OF m`, `m SUBMULTISET OF n`, `m IS A SET`,
 `TREAT(x AS t)`, `x IS OF (t)` and `NEW t(…)` are the [QT] §2.8–§2.20 functions of
 those names; each is `Q8005` until its plan item (`docs/design/sql-types-plan.md`) lands. `POSITION(s IN t)` is
 `position(s, t)`, `SUBSTRING(s FROM i [FOR n])` is `substring(s, i[, n])`, `OVERLAY(s PLACING r FROM i [FOR n])`
 is `overlay(s, r, i[, n])`, and `TRIM([side] [c] FROM s)` and `TRIM(s)` are `trim(s, c, side)`, `c` a space
 and `side` `'both'` when left out; each is also callable with commas. `left(…)` and `right(…)` are the
 functions of those names although `LEFT` and `RIGHT` are join words.
+
+The ISO/IEC 9075-14 forms of the `xml` operators ([QT] §2.17 rule 4): `XMLPARSE(DOCUMENT | CONTENT x
+[PRESERVE | STRIP WHITESPACE])` is `xmlparse('document' | 'content', x)` (either whitespace option, since the
+value is the text as given); `XMLSERIALIZE(DOCUMENT | CONTENT x AS t [[NO] INDENT])` is `xmlserialize(kind,
+x, indent)`, under `Cast(…, t)` unless `t` is `text`; both are also callable with commas. `XMLELEMENT(NAME
+n [, XMLATTRIBUTES(v [AS a], …)] [, c, …])` is `xmlelement('n', Record(a: v, …), c, …)`, the record empty
+without `XMLATTRIBUTES`; `XMLFOREST(v [AS a], …)` is `xmlforest(Record(a: v, …))`; a `v` without `AS` is
+named by its column, and any other `v` without one is `Q8001`, as is `XMLATTRIBUTES` anywhere else.
+`XMLPI(NAME t [, d])` is `xmlpi('t'[, d])`. `x IS [NOT] DOCUMENT` is `is_document(x)` (under `not`).
+`xmlconcat`, `xmlcomment`, `xmltext` and `xml_is_well_formed` are plain calls and `xmlagg` an aggregate
+taking `ORDER BY`. Names are identifiers, folded unless quoted.
 
 ### 5.11 Set operations and WITH
 

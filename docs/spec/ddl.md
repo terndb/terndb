@@ -1212,7 +1212,7 @@ its old type and at its new one (`Q6022`, nothing recorded), whether the retype 
      (§6.4 rules 1–2). Step 2 conflicts with transactions that resolved the column, as rule 1. A query never sees a
      half-converted column: before step 2 every reader sees the old type, after it every reader sees the new type.
    - **Crash:** step 1 and every committed batch are durable; the job resumes. Step 2 is one transaction.
-   - **Failure:** a value the guard refuses fails the job with the conversion's code (`R0006`, or `R0001`; for a
+   - **Failure:** a value the guard refuses fails the job with the conversion's code (`R0006`, `R0014`, or `R0001`; for a
      new type that names a domain, the value stored into it and refused by the domain, `T3004` or `T3002`), and
      its details name the row's key. The guard and the replacement indexes are dropped; the column is `ready` in
      its old type again.
@@ -1242,7 +1242,8 @@ its old type and at its new one (`Q6022`, nothing recorded), whether the retype 
      (its padding stays in the value); `varbit(n)` to a longer one; a larger precision of
      `time`, `timestamp`, `timestamptz` or `timetz`; a `decimal(p > 38)` to a wider one or to `numeric` (the key
      is the value's, whatever its scale); an interval qualifier widening within a family; a larger or no array
-     bound; `cidr → inet`; a domain to its base; and a type to a distinct type over it, or back (the
+     bound; `cidr → inet`; `xml → text` (the stored octets are the text, and `xml` is never a key); a domain
+     to its base; and a type to a distinct type over it, or back (the
      encodings are one).
    - **Metadata-only only when not indexed** (lossless, but the key changes): `char(n)` to a longer `char`, to
      `varchar` or to `text` (the key pads to the length); an integer or `decimal(p ≤ 38)` to `numeric` or a
@@ -1255,7 +1256,8 @@ its old type and at its new one (`Q6022`, nothing recorded), whether the retype 
      rest of the value converts by the cast; the bound is checked before the elements ([QT] §2.13 rule 3); a
      smaller datetime precision (the guard always passes, the
      values round); a type to a domain over it, or to another domain (the guard is the target domain's
-     constraints, `T3002`/`T3004`); and every retype with a `using`.
+     constraints, `T3002`/`T3004`); a character string to `xml` (the guard is the cast, `R0014` for a value
+     that is not well-formed content, [QT] §2.17 rule 3); and every retype with a `using`.
    - `timestamp ↔ timestamptz` has no conversion ([QT] §7.6): `Q6008` unless `using` names the zone
      (`from_zone(c, 'UTC')`).
 

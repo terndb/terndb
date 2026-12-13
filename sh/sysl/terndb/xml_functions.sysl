@@ -1,0 +1,379 @@
+module sh.sysl.terndb
+
+import sysl.buf.{Buf, buf}
+import sysl.text.from_utf8
+import sh.sysl.xml.{Attr, Name, NodeKind as XmlNodeKind, NsDecl, SerializeOptions, Tree, XML_NS, empty_tree, name_of, parse_options,
+                    serialize_options}
+
+// The `xml` operators of `query-tree.md` §2.17 rule 4: parsing and serialising, `is_document`, the ISO
+// constructors and `xml_is_well_formed`, typed for the type checker and run over column vectors. An
+// `xml` value is its text (rule 1), so `xmlparse` keeps the text it was given and `xmlserialize`
+// without `indent` gives it back unchanged; every constructor builds a tree and writes it through the
+// `xml` package's serializer as content, so what it writes is escaped and well-formed or refused with
+// `R0014`.
+
+/** Whether `f` names one of §2.17's scalar `xml` operators (`xmlagg` is an aggregate, `exec_agg.sysl`). */
+private[terndb] is_xml_function(f: string) -> bool = f match
+    "xmlparse" | "xmlserialize" | "is_document" | "xmlelement" | "xmlforest" | "xmlconcat" | "xmlcomment" | "xmlpi" -> true
+    "xmltext" | "xml_is_well_formed" -> true
+    else false
+
+/** The type of a call of the `xml` operator `f` on arguments of types `args` (§2.17 rule 4), or `None`
+ * when `f` is not one. A refusal is `Q3002`.
+ */
+private[terndb] xml_call_type(f: string, args: []const Type) -> Option[Result[Type, CodecError]]
+    if !is_xml_function(f) then return None
+
+    val n = args.len
+    var nulls = false
+
+    for a in args
+        if a.is_nullable() then nulls = true
+
+    val bad = s"no overload of '$f' takes these arguments"
+
+    Some(f match
+        // `xmlparse(kind, text)` and `xmlserialize(kind, value, indent)`: `kind` is `'document'` or
+        // `'content'`.
+        "xmlparse" ->
+            if n != 2 || args[0].base() != Text || !is_char_string(args[1].base()) then return Some(fail("Q3002", bad))
+
+            Ok(null_when(nulls, Xml))
+        "xmlserialize" ->
+            if n != 3 || args[0].base() != Text || args[1].base() != Xml || args[2].base() != Bool then return Some(fail("Q3002", bad))
+
+            Ok(null_when(nulls, Text))
+        "is_document" ->
+            if n != 1 || args[0].base() != Xml then return Some(fail("Q3002", bad))
+
+            Ok(null_when(nulls, Bool))
+        "xml_is_well_formed" ->
+            if n != 1 || !is_char_string(args[0].base()) then return Some(fail("Q3002", bad))
+
+            Ok(null_when(nulls, Bool))
+        "xmlcomment" | "xmltext" ->
+            if n != 1 || !is_char_string(args[0].base()) then return Some(fail("Q3002", bad))
+
+            Ok(null_when(nulls, Xml))
+        // `xmlpi(target[, data])`: the target is a name, never null; null data is a null result.
+        "xmlpi" ->
+            if (n != 1 && n != 2) || args[0] != Text then return Some(fail("Q3002", "xmlpi takes a target of text, never null, and text data"))
+            if n == 2 && !is_char_string(args[1].base()) then return Some(fail("Q3002", bad))
+
+            Ok(null_when(nulls, Xml))
+        // `xmlelement(name, attributes, content…)`: the name is text, never null; the attributes a
+        // record whose fields name them; each content argument `xml` or a scalar.
+        "xmlelement" ->
+            if n < 2 || args[0] != Text then return Some(fail("Q3002", "xmlelement takes a name of text, never null"))
+
+            val fields = args[1] match
+                Record(fs) -> fs
+                _ -> return Some(fail("Q3002", "xmlelement's second argument is a record of its attributes"))
+
+            for fd in fields
+                if !xml_scalar(fd.ty) then return Some(fail("Q3002", s"the attribute '${fd.name}' is not a scalar"))
+
+            for i in 2..<n
+                if !xml_scalar(args[i]) then return Some(fail("Q3002", "xmlelement's content is xml or a scalar"))
+
+            Ok(Xml)
+        // `xmlforest(items)`: an element for each field of a record, named by it; null where every
+        // field is.
+        "xmlforest" ->
+            if n != 1 then return Some(fail("Q3002", "xmlforest takes one record of its elements"))
+
+            val fields = args[0] match
+                Record(fs) -> fs
+                _ -> return Some(fail("Q3002", "xmlforest takes one record of its elements"))
+
+            if fields.len() == 0 then return Some(fail("Q3002", "xmlforest takes at least one element"))
+
+            var all = true
+
+            for fd in fields
+                if !xml_scalar(fd.ty) then return Some(fail("Q3002", s"the element '${fd.name}' is not a scalar"))
+                if !fd.ty.is_nullable() then all = false
+
+            Ok(null_when(all, Xml))
+        // `xmlconcat(x…)`: null where every argument is.
+        _ ->
+            if n == 0 then return Some(fail("Q3002", "xmlconcat takes at least one argument"))
+
+            var all = true
+
+            for a in args
+                if a.base() != Xml then return Some(fail("Q3002", "xmlconcat takes xml arguments"))
+                if !a.is_nullable() then all = false
+
+            Ok(null_when(all, Xml)))
+end xml_call_type
+
+private null_when(is_null: bool, t: Type) -> Type = if is_null then nullable(t) else t
+
+/** Whether a value of `t` may be an element's content or an attribute's value: `xml`, or a scalar with
+ * a text form (an enum by its label); not a record, a union, a relation, an array or a range.
+ */
+private xml_scalar(t: Type) -> bool = t.base() match
+    Record(_) | Bag(_) | List(_) | ArrayOf(_, _) | RangeOf(_) | MultirangeOf(_) | StructuredRef(_, _) -> false
+    Union(_) -> is_enum(t.base())
+    _ -> true
+
+/** The `xml` operator `f` of `args`, typed `result`, over `rows` rows. */
+private[terndb] xml_vector(f: string, args: []const ColumnVector, result: Type, rows: usize) -> Result[ColumnVector, CodecError]
+    val out = buf[Value]()
+    val vals = buf[Value]()
+
+    for i in 0..<rows
+        vals.clear()
+
+        for a in args
+            vals.push(value_at(a, i))
+
+        out.push(xml_apply(f, vals.view(), args)?)
+
+    Ok(vector_of(result, out.view()))
+
+private xml_apply(f: string, v: []const Value, args: []const ColumnVector) -> Result[Value, CodecError]
+    f match
+        "xmlelement" -> return xml_element(text_of_value(v[0]), v[1], args[1].ty, v[2..<v.len], args[2..<args.len])
+        "xmlforest" -> return xml_forest(v[0], args[0].ty)
+        "xmlconcat" ->
+            val parts = buf[string]()
+
+            for x in v
+                if !x.is_null() then parts.push(text_of_value(x))
+
+            return if parts.len() == 0 then Ok(Null) else xml_concat(parts.view()).map(s -> Value.Text(s))
+        _ -> ()
+
+    // The rest are strict but for `xmlpi`'s missing data.
+    for x in v
+        if x.is_null() then return Ok(Null)
+
+    f match
+        "xmlparse" ->
+            val kind = xml_kind(text_of_value(v[0]))?
+            val s = text_of_value(v[1])
+
+            (if kind then xml_parse_document(s) else xml_parse_content(s))?
+            Ok(Text(s))
+        "xmlserialize" ->
+            val kind = xml_kind(text_of_value(v[0]))?
+            val indent = v[2] match
+                Bool(b) -> b
+                _ -> panic("xmlserialize: indent is a bool")
+
+            xml_serialize_text(text_of_value(v[1]), kind, indent).map(s -> Value.Text(s))
+        "is_document" -> Ok(Bool(xml_parse_content(text_of_value(v[0]))?.is_document()))
+        "xml_is_well_formed" -> Ok(Bool(xml_is_well_formed(text_of_value(v[0]), false)))
+        "xmlcomment" ->
+            var t = empty_tree()
+            t.add_comment(0, text_of_value(v[0]))
+            xml_written(t)
+        "xmltext" ->
+            var t = empty_tree()
+            t.add_text(0, text_of_value(v[0]))
+            xml_written(t)
+        "xmlpi" ->
+            var t = empty_tree()
+            t.add_pi(0, text_of_value(v[0]), if v.len > 1 then without_leading_space(text_of_value(v[1])) else "")
+            xml_written(t)
+        _ -> panic(s"xml_apply: '$f' is not an xml operator")
+
+/** `'document'` (true) or `'content'` (false), in any case; anything else is `R0006`. */
+private xml_kind(s: string) -> Result[bool, CodecError] = s.to_lower() match
+    "document" -> Ok(true)
+    "content" -> Ok(false)
+    else fail("R0006", s"'$s' is neither document nor content")
+
+private text_of_value(v: Value) -> string = v match
+    Text(s) -> s
+    _ -> panic("text_of_value: text was expected")
+
+/** `s` without the XML whitespace it starts with, as `xmlpi` writes its data. */
+private without_leading_space(s: string) -> string
+    var i: usize = 0
+
+    while i < s.bytes.len && (s.bytes[i] == 0x20 || s.bytes[i] == 0x09 || s.bytes[i] == 0x0A || s.bytes[i] == 0x0D)
+        i += 1
+
+    s[i..<s.bytes.len]
+
+/** `tree` written as content: `R0014` where it cannot be written as well-formed XML. */
+private xml_written(tree: Tree) -> Result[Value, CodecError] = xml_serialize(tree, 0, serialize_options()).map(s -> Value.Text(s))
+
+/** The value `text` as `xmlserialize` writes it: the text itself, after checking it is a document for
+ * `document` (`R0018`); with `indent`, written again with the children of elements without text on
+ * lines of their own, keeping its XML declaration where it has one.
+ */
+private[terndb] xml_serialize_text(text: string, document: bool, indent: bool) -> Result[string, CodecError]
+    var opts = parse_options()
+    opts.keep_cdata = true
+    val tree = xml_parse(text, false, opts)?
+
+    if !indent
+        if document && !tree.is_document() then return fail("R0018", "the value is not an XML document")
+
+        return Ok(text)
+
+    xml_serialize(tree, 0, SerializeOptions(document, !tree.version.is_empty(), true))
+
+/** The texts `parts`, each well-formed content, as one value: their nodes in order, their XML
+ * declarations and DOCTYPEs left out (`xmlconcat`, `xmlagg`).
+ */
+private[terndb] xml_concat(parts: []const string) -> Result[string, CodecError]
+    var t = empty_tree()
+
+    for p in parts
+        xml_graft(&t, 0, p)?
+
+    xml_serialize(t, 0, serialize_options())
+
+/** The nodes of content `text` appended under node `to` of `t`, CDATA sections kept. */
+private xml_graft(t: *Tree, to: usize, text: string) -> Result[(), CodecError]
+    var opts = parse_options()
+    opts.keep_cdata = true
+    val src = xml_parse(text, false, opts)?
+
+    copy_children(t, to, src, 0)
+    Ok(())
+
+private copy_children(t: *Tree, to: usize, src: Tree, from: usize)
+    for c in src.children(from)
+        val node = src.nodes[c]
+
+        node.kind match
+            XmlNodeKind.ElementNode ->
+                val e = t.add_element(to, node.name)
+
+                for d in node.ns
+                    t.add_ns(e, d.prefix, d.uri)
+
+                for a in node.attrs
+                    t.add_attr(e, a)
+
+                copy_children(t, e, src, c)
+            XmlNodeKind.TextNode -> t.add_text(to, node.value)
+            XmlNodeKind.CDataNode -> t.add_cdata(to, node.value)
+            XmlNodeKind.CommentNode -> t.add_comment(to, node.value)
+            XmlNodeKind.PiNode -> t.add_pi(to, node.name.local, node.value)
+            XmlNodeKind.DocumentNode -> ()
+
+/** `xmlelement`: element `name` with the non-null fields of record `attrs` (of type `attrs_ty`) as its
+ * attributes, in order, and the non-null `content` (of the types of `content_vs`) inside it. An
+ * attribute named `xmlns` or `xmlns:p` declares a namespace, which the element's name and the other
+ * attributes' prefixes are resolved against, as is the `xml` prefix.
+ */
+private xml_element(name: string, attrs: Value, attrs_ty: Type, content: []const Value, content_vs: []const ColumnVector) -> Result[Value, CodecError]
+    val fields = attrs_ty.base() match
+        Record(fs) -> fs
+        _ -> panic("xml_element: the attributes are a record")
+    val values = attrs match
+        Record(xs) -> xs
+        _ -> panic("xml_element: the attributes are a record")
+
+    val decls = buf[NsDecl]()
+    val plain = buf[Attr]()
+
+    for j in 0..<fields.len()
+        if values[j].is_null() then continue
+
+        val value = xml_attribute_text(values[j], fields[j].ty)?
+        val an = fields[j].name
+
+        if an == "xmlns"
+            decls.push(NsDecl("", value))
+        else if an.bytes.len > 6 && an[0..<6] == "xmlns:"
+            decls.push(NsDecl(an[6..<an.bytes.len], value))
+        else
+            plain.push(Attr(xml_name(an, decls.view(), false), value))
+
+    var t = empty_tree()
+    val el = t.add_element(0, xml_name(name, decls.view(), true))
+
+    for d in decls
+        t.add_ns(el, d.prefix, d.uri)
+
+    for a in plain
+        t.add_attr(el, a)
+
+    for k in 0..<content.len
+        xml_content(&t, el, content[k], content_vs[k].ty)?
+
+    xml_written(t)
+
+/** `xmlforest`: for each non-null field of record `items` (of type `ty`), an element named by the
+ * field holding its value; null where every field is.
+ */
+private xml_forest(items: Value, ty: Type) -> Result[Value, CodecError]
+    val fields = ty.base() match
+        Record(fs) -> fs
+        _ -> panic("xml_forest: the items are a record")
+    val values = items match
+        Record(xs) -> xs
+        _ -> panic("xml_forest: the items are a record")
+
+    var t = empty_tree()
+    var any = false
+
+    for j in 0..<fields.len()
+        if values[j].is_null() then continue
+
+        val el = t.add_element(0, xml_name(fields[j].name, buf[NsDecl]().view(), true))
+        xml_content(&t, el, values[j], fields[j].ty)?
+        any = true
+
+    if any then xml_written(t) else Ok(Null)
+
+/** Value `v` of type `ty` appended under node `to` of `t`: an `xml` value's nodes, or any other value's
+ * text, escaped when written; null adds nothing.
+ */
+private xml_content(t: *Tree, to: usize, v: Value, ty: Type) -> Result[(), CodecError]
+    if v.is_null() then return Ok(())
+    if ty.base() == Xml then return xml_graft(t, to, text_of_value(v))
+
+    t.add_text(to, xml_value_text(v, ty)?)
+    Ok(())
+
+/** An attribute's value: an `xml` value's text, any other value's text as content writes it. */
+private xml_attribute_text(v: Value, ty: Type) -> Result[string, CodecError] =
+    if ty.base() == Xml then Ok(text_of_value(v)) else xml_value_text(v, ty)
+
+/** A non-xml value as text for XML (ISO/IEC 9075-14's mapping of SQL values): a binary string in
+ * base64 without line breaks, any other value its `text` cast.
+ */
+private xml_value_text(v: Value, ty: Type) -> Result[string, CodecError] = ty.base() match
+    Bytes | Varbinary(_) | Binary(_) -> v match
+        Bytes(b) ->
+            val out = buf[u8]()
+
+            for c in base64_text(b.view()).bytes
+                if c != 0x0A then out.push(c)
+
+            Ok(string_of_ascii(out.view()))
+        _ -> panic("xml_value_text: bytes were expected")
+    _ -> cast_value(v, ty, Text).map(x -> text_of_value(x))
+
+private string_of_ascii(b: []const u8) -> string = from_utf8(b).unwrap()
+
+/** Name `q` of an element (`element`) or attribute, its prefix resolved: `xml` to its namespace, any
+ * other against `decls`, and an element's unprefixed name against the default declaration there. A
+ * prefix nothing declares is left unbound, which the serializer refuses (`R0014`).
+ */
+private xml_name(q: string, decls: []const NsDecl, element: bool) -> Name
+    var colon: usize = q.bytes.len
+
+    for i in 0..<q.bytes.len
+        if q.bytes[i] == u8(':')
+            colon = i
+            break
+
+    val (prefix, local) = if colon < q.bytes.len then (q[0..<colon], q[colon + 1..<q.bytes.len]) else ("", q)
+
+    if prefix == "xml" then return name_of(prefix, local, XML_NS)
+    if prefix.is_empty() && !element then return name_of("", local, "")
+
+    for d in decls
+        if d.prefix == prefix then return name_of(prefix, local, d.uri)
+
+    name_of(prefix, local, "")
