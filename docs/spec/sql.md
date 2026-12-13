@@ -101,7 +101,11 @@ PostgreSQL's: an unqualified interval is written `P1D`, not `1 day`. It is
 
 1. A `TIME` or `TIMESTAMP` literal whose text ends in an offset (`±HH:MM`) or `Z` is `WITH TIME ZONE`:
    `TIMESTAMP '2024-01-01T00:00:00Z'` is a `timestamptz`, `TIMESTAMP '2024-01-01 00:00:00'` a `timestamp`. Its
-   precision is the number of fraction digits written (`TIME '10:00:00.25'` is a `time(2)`).
+   precision is the number of fraction digits written (`TIME '10:00:00.25'` is a `time(2)`), unless the type
+   name gives one (`TIME(0) '10:00:00.5'` is a `time(0)`, rounded to `10:00:01`). `WITH` or `WITHOUT TIME ZONE`,
+   when written, decides the zone instead of the text. `TIMESTAMPTZ`, `TIMETZ` and `DATETIME` constants are of
+   the type they name, precision 6 when none is written; so a printed constant of `time` or `timestamp`
+   (precision 6) that writes fewer digits names its precision, `time(6) '10:00:00'`.
 2. `INTERVAL 'text' qualifier` reads ISO's interval string for the qualifier ([QT] §2.12): `'[-]Y-M'` for `YEAR
    TO MONTH`, `'[-]D H:M:S.F'` for `DAY TO SECOND`, the fields the qualifier names and no others, the leading one
    at most its precision's digits (`INTERVAL '100' DAY(3)`). The qualifier's leading precision defaults to 9.
