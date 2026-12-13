@@ -73,7 +73,7 @@ during the handshake.
 | `Q3015` | `duplicate_member_name` | Duplicate or empty field or tag name in a type (`query-tree.md` §2.3, §2.4). |
 | `Q3016` | `union_too_wide` | A union with no variants or more than 65,536 (`query-tree.md` §2.4: `1 ≤ k ≤ 65,536`). |
 | `Q3017` | `invalid_literal` | A `Literal` whose type is not a non-null scalar (`query-tree.md` §7.3). |
-| `Q3018` | `incomparable_type` | `eq`, `ne` or an ordering, grouping, `Distinct` or set-operation comparison on `xml`, or on a structured type without an ordering (`query-tree.md` §3.2 rule 5, §2.17, §2.20). SQLSTATE 42883. |
+| `Q3018` | `incomparable_type` | `eq`, `ne` or an ordering, grouping, an aggregate's `distinct`, a window partition, `Distinct` or set-operation comparison on `xml`, or on a structured type without an ordering, at any depth of the type (`query-tree.md` §3.2 rule 5, §2.17, §2.20). SQLSTATE 42883. |
 | `Q3019` | `invalid_type_parameter` | A type parameter out of its range: a string or bit length, a datetime or `decfloat` precision, an interval qualifier or precision, an array bound (`query-tree.md` §2.7 rule 1). |
 | `Q3020` | `literal_out_of_domain` | A `Literal` value that is not a value of its type (`query-tree.md` §2.7 rule 2). |
 | `Q3021` | `unknown_collation` | A collation name that names no collation (`query-tree.md` §2.21). SQLSTATE 42704. |
