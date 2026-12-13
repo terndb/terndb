@@ -155,7 +155,7 @@ upper case (any case is accepted), `name` an identifier of §2.2, `qname` = `[na
 ```
 script    = [statement] { ";" [statement] }
 statement = query | insert | update | delete | create_table | drop | alter_table | create_index
-          | create_schema | create_view | transaction
+          | create_schema | create_view | explain | transaction
 ```
 
 A `query` statement is `Query { rel }` ([QT] §5) with `rel` per §5.
@@ -299,6 +299,20 @@ It is `AlterTable { table, actions }` with one `AlterAction` per action, in orde
 
 `ADD COLUMN … PRIMARY KEY`, `ADD COLUMN IF NOT EXISTS`, `DROP COLUMN IF EXISTS`, `DROP CONSTRAINT … CASCADE`
 and `ALTER TABLE IF EXISTS` are `Q8005`.
+
+### 3.7 EXPLAIN
+
+```
+explain = EXPLAIN [ANALYZE] [VERBOSE] (query | insert | update | delete)
+```
+
+1. → `Explain { statement, analyze, verbose }` ([QT] §5 rule 6), `statement` the translation of the statement
+   written, `analyze` and `verbose` whether those words are. Its parameters are the explained statement's.
+2. The words come in this order, each at most once; `ANALYZE` after `VERBOSE`, a word twice, or `EXPLAIN`
+   with no statement is `Q8001`. A parenthesised option list (`EXPLAIN (ANALYZE, TIMING) …`) is `Q8005`.
+3. Any other statement after the words — `EXPLAIN` itself, DDL, a transaction statement — is `Q5002` at that
+   statement, the code validation gives the same tree ([QT] §5 rule 6).
+4. A client prints the result with the text rendering of [QT] §15.1.
 
 ## 4. Types
 
@@ -625,7 +639,7 @@ those names; each is `Q8005` until its plan item (`docs/design/sql-types-plan.md
 The front end's own codes are the `Q8…` group of `errors.md` §2. It also reports, before validation would, the
 validation codes `Q2002` (no such table or alias in scope), `Q2003` (a known table has no such column), `Q2004`
 (a name twice in one `FROM` or `WITH`), `Q3001` (a `VALUES` column without a common type) and `Q3013` (an aggregate
-where none may be), and the tree's `Q1006` (nesting past the limit, §1 rule 8). Everything else is found by validation, with [QT] §11's codes.
+where none may be), `Q5002` (a statement `EXPLAIN` may not describe, §3.7), and the tree's `Q1006` (nesting past the limit, §1 rule 8). Everything else is found by validation, with [QT] §11's codes.
 
 | Code | When |
 |---|---|
@@ -659,7 +673,7 @@ Each of these is refused with `Q8005` (or `Q8006` for a type), so a script that 
 - `CREATE TABLE AS`, `LIKE`/`EXCLUDE` in `CREATE TABLE`, identity options, `CREATE INDEX CONCURRENTLY`, index
   `NULLS`, view column lists, sequences, named types, roles and privileges (`GRANT`, `REVOKE`), `DROP` of several
   objects, `ALTER` of anything but a table, `IF [NOT] EXISTS` on columns;
-- `COMMIT AND CHAIN`, `DEFERRABLE` transactions, `SET`, `SHOW`, `EXPLAIN`, `COPY`, `PREPARE`, dollar-quoted
+- `COMMIT AND CHAIN`, `DEFERRABLE` transactions, `SET`, `SHOW`, `COPY`, `PREPARE`, dollar-quoted
   strings, typed parameters other than by a cast or context, and source spans in envelopes (§1 rule 7).
 
 These are features the tree or engine has (or will have) that the dialect does not spell yet; none needs a change
