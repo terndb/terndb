@@ -507,6 +507,21 @@ These settle what §2 leaves to the catalog; each is checked when the statement 
     A refused action leaves the catalog unchanged and the statement's other actions unapplied. A column that is
     `filling` takes `drop_column`, `rename_column` and `set_default` as a `ready` one does.
 
+### 2.14 Collations
+
+1. `CreateCollation` defines collation `name` over `locale`, a name of [QT] §2.21 rule 3 other than `ucs_basic`
+   (`Q3021`), read as a tag and never as another created collation's name, and `deterministic`. Collation names
+   are one namespace for the database, not in a schema; `name` taken by another created collation, or `ucs_basic`
+   or `unicode` in any case, is `Q6002` unless `if_not_exists`, which then changes nothing. Any role may create
+   one, and owns it.
+2. A name in a tree — a call's collation argument, a `SortKey`, a column or index key — resolves against the
+   created collations first, then as a name of [QT] §2.21 rule 3 (`Q3021` where neither matches). A created
+   collation with `deterministic` true behaves exactly as its locale does; one with `deterministic` false is
+   nondeterministic ([QT] §2.21 rule 7).
+3. `DropCollation` removes it; an unknown name is `Q6003` unless `if_exists`. Its owner or a superuser drops it
+   (`Q6015`). A collation a column or an index key declares is not dropped (`Q6007`).
+4. `catalog.collations` (§4.2) lists them.
+
 ## 3. DDL statement trees
 
 ### 3.1 Common rules
@@ -566,7 +581,9 @@ These settle what §2 leaves to the catalog; each is checked when the statement 
 | 51 | `Revoke` | `privileges: [Privilege], object: ObjectRef, grantee: str` |
 | 52 | `AwaitJobs` | `txid: uvar` |
 | 53 | `CancelJob` | `job: uvar` |
-| 54–63 | reserved | |
+| 54 | `CreateCollation` | `name: str, locale: str, deterministic: bool, if_not_exists: bool` |
+| 55 | `DropCollation` | `name: str, if_exists: bool` |
+| 56–63 | reserved | |
 
 1. `CreateIndex.name` is in the namespace of `def.table`. A `CreateTable` creates the table with every constraint
    validated (the table is empty) and every index ready.
@@ -873,6 +890,8 @@ uint32}?`. The current value is not reported, since it is not transactional.
 {}>`, `grantee: text`, `privilege: text`, `grantable: bool`.
 
 **`catalog.depends`** — `oid`, `ref_oid` (§2.11).
+
+**`catalog.collations`** — `oid`, `name`, `owner` (a role name), `locale`, `deterministic: bool` (§2.14).
 
 **`catalog.jobs`** — `job: uint64`, `txid: uint64` (the transaction whose DDL started it), `kind: text` (one of
 `build_index`, `validate_constraint`, `fill_column`, `convert_column`, `rebuild_table`), `object_oid`, `table_oid`,
@@ -1194,7 +1213,9 @@ its old type and at its new one (`Q6022`, nothing recorded), whether the retype 
    lossless and is a cast [QT] §7.6 permits, so rule 3's `Q6008` never refuses it; one that gains a `NOT NULL` field,
    or has a field reordered, renamed or removed, is refused with `Q6008`), and either not used by any index key, index predicate or the
    primary key, or one that leaves the key encoding unchanged ([DISK] §4.6): appending variants to an enum, or
-   renaming a tag:
+   renaming a tag. Appending fields to a record that is a key component, or holds one in a field, changes every
+   key (each appended nullable field adds its null prefix, a constant fill its value's encoding), so it is rule
+   2's job for an index and rule 3's rebuild for the primary key:
    - **Kind:** metadata-only. A new schema version with the new type.
    - **Running transactions:** a transaction that resolved the column, or read the whole column list, conflicts.
    - **Crash:** the catalog rows only.
@@ -1239,7 +1260,8 @@ its old type and at its new one (`Q6022`, nothing recorded), whether the retype 
    encodings of [DISK] §4.6:
    - **Metadata-only even when indexed** (the key encoding is unchanged): `varchar(n)` to a longer `varchar` or
      `text`; `varbinary(n)` to a longer one or `bytes`; `binary(n)` to a `varbinary(m)` with `m ≥ n` or `bytes`
-     (its padding stays in the value); `varbit(n)` to a longer one; a larger precision of
+     (its padding stays in the value); `varbit(n)` to a longer one or `varbit`; `bit(n)` to a `varbit(m)` with
+     `m ≥ n` or `varbit` (a bit string keys as its bits and count, whatever its type); a larger precision of
      `time`, `timestamp`, `timestamptz` or `timetz`; a `decimal(p > 38)` to a wider one or to `numeric` (the key
      is the value's, whatever its scale); an interval qualifier widening within a family; a larger or no array
      bound; `cidr → inet`; `xml → text` (the stored octets are the text, and `xml` is never a key); a domain
@@ -1250,11 +1272,12 @@ its old type and at its new one (`Q6022`, nothing recorded), whether the retype 
      `decimal(p > 38)`; the `decfloat` widenings; `macaddr → macaddr8`; an interval family to `interval`.
    - **Rule 2, a `convert_column` job**: every narrowing — a shorter `varchar(n)`, `char(n)`, `varbinary(n)`,
      `binary(n)` or `varbit(n)`, or a smaller array bound — and every retype to `binary(n)` from another type
-     (a longer `binary` included, which pads each value with X'00'), whose guard is the store assignment of [QT] §4.1 rule
-     15 and fails with `R0009`, `R0010` or `R0012` — a string narrowed as a field, variant payload or element of
-     a record, union, relation or array included, at any depth, so an element is refused, never cut, while the
-     rest of the value converts by the cast; the bound is checked before the elements ([QT] §2.13 rule 3); a
-     smaller datetime precision (the guard always passes, the
+     (a longer `binary` included, which pads each value with X'00'), and every retype to `bit(n)` from another
+     type (a bit string is never padded or cut, so any value of another length fails with `R0010`), whose
+     guard is the store assignment of [QT] §4.1 rule 15 and fails with `R0009`, `R0010` or `R0012` — a string
+     narrowed as a field, variant payload or element of a record, union, relation or array included, at any
+     depth, so an element is refused, never cut, while the rest of the value converts by the cast; the bound is
+     checked before the elements ([QT] §2.13 rule 3); a smaller datetime precision (the guard always passes, the
      values round); a type to a domain over it, or to another domain (the guard is the target domain's
      constraints, `T3002`/`T3004`); a character string to `xml` (the guard is the cast, `R0014` for a value
      that is not well-formed content, [QT] §2.17 rule 3); and every retype with a `using`.

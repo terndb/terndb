@@ -62,11 +62,15 @@ private struct ColBound
     enc: Buf[u8]
     inclusive: bool
 
-/** What the conjuncts say of one key column: the encoding it equals, and its bounds. */
+/** What the conjuncts say of one key column: the encoding it equals, and its bounds. Under `open`
+ * (a character string under a nondeterministic collation) each encoding is the value's sort key
+ * alone, the prefix of every key holding a value equal to it, so no later column narrows the range.
+ */
 private struct ColLimits
     eq: Option[Buf[u8]]
     lo: Option[ColBound]
     hi: Option[ColBound]
+    open: bool = false
 
 /** The access path of a scan of `table` through `binder` whose rows are filtered by `filter`, by one
  * rule (`docs/design/executor.md` §4.6):
@@ -158,7 +162,12 @@ private key_path(d: Db, ct: CatTable, binder: string, conjuncts: Buf[TExpr], ctx
             None -> continue
 
         if spec[i].descending then continue
-        if !narrows(f, comparison_collation(c), spec[i].collation, spec[i].ty, true) then continue
+        // A character string under a nondeterministic collation is bounded by its sort key alone,
+        // which every value the collation makes equal shares; any other component under one (an
+        // array of such strings) reads its rows unnarrowed.
+        val open = weighed_string(spec[i])
+        if nondeterministic_opt(spec[i].collation) && !open then continue
+        if !narrows(f, comparison_collation(c), spec[i].collation) then continue
 
         val v = constant_value(other, ctx) match
             Some(v) -> v
@@ -167,16 +176,16 @@ private key_path(d: Db, ct: CatTable, binder: string, conjuncts: Buf[TExpr], ctx
         // A comparison with null is never true, so neither is the filter.
         if v.is_null() then return (no_rows(), Rank(0, false))
 
-        val enc = key_component(d.store.catalog, spec[i], types[i], other.ty, v) match
+        val enc = key_component(d.store.catalog, spec[i], types[i], other.ty, v, open) match
             Some(e) -> e
             None -> continue
 
         val l = limits[i]
 
         f match
-            "eq" -> if l.eq.is_none() then limits[i] = ColLimits(Some(enc), l.lo, l.hi)
-            "gt" | "ge" -> limits[i] = ColLimits(l.eq, Some(higher_lo(l.lo, ColBound(enc, f == "ge"))), l.hi)
-            _ -> limits[i] = ColLimits(l.eq, l.lo, Some(lower_hi(l.hi, ColBound(enc, f == "le"))))
+            "eq" -> if l.eq.is_none() then limits[i] = ColLimits(Some(enc), l.lo, l.hi, open)
+            "gt" | "ge" -> limits[i] = ColLimits(l.eq, Some(higher_lo(l.lo, ColBound(enc, f == "ge"))), l.hi, open)
+            _ -> limits[i] = ColLimits(l.eq, l.lo, Some(lower_hi(l.hi, ColBound(enc, f == "le"))), open)
 
     bounds_of(limits)
 end key_path
@@ -194,6 +203,9 @@ private bounds_of(limits: Buf[ColLimits]) -> (Access, Rank)
             None -> break
 
         k += 1
+
+        // An open column's equality is a sort key that keys of several equal values begin with.
+        if limits[k - 1].open then return (key_access(KeyRange, KeyIncl(prefix.copy()), above_all(prefix)), Rank(k, false))
 
     if k == limits.len() then return (key_access(KeyLookup, KeyIncl(prefix), above_all(prefix)), Rank(k, false))
 
@@ -255,7 +267,7 @@ private index_path(d: Db, ct: CatTable, x: CatIndex, binder: string, conjuncts: 
             Some(i) -> i
             None -> continue
 
-        if !narrows(f, comparison_collation(c), colls[i], side.ty, false) then continue
+        if !narrows(f, comparison_collation(c), colls[i]) then continue
 
         val v = constant_value(other, ctx) match
             Some(v) -> v
@@ -585,18 +597,16 @@ private comparison_collation(c: TExpr) -> Option[string] = c.e match
     Call(f, es) -> call_collation(f, es.view())
     _ -> None
 
-/** Whether comparison `f`, under collation `coll`, of a key component of type `t` that orders by
- * collation `key` can narrow a range of that component's keys. An equality always can: every
- * collation is deterministic, so equal under one is equal under every other (§2.21 rule 4). An
- * ordering can only when it orders by the component's own collation, and, for a primary-key
- * component (`encoded`) of a `char(n)` under a collation, not at all: its key holds the sort key of
- * the value padded to `n`, which a comparison padding only to the longer operand may order otherwise
- * where a character weighs below U+0020.
+/** Whether comparison `f`, under resolved collation `coll`, of a key component that orders by
+ * resolved collation `key` can narrow a range of that component's keys (§2.21 rule 6). An equality
+ * can when both collations are deterministic, since equal under one is then equal under every other
+ * (rule 4), or when it is the component's own collation; an ordering only in the latter case. A
+ * `char(n)` component is no exception: its key holds the value padded to `n`, as a comparison under
+ * a collation pads it (rule 4).
  */
-private narrows(f: string, coll: Option[string], key: Option[string], t: Type, encoded: bool) -> bool
-    if f == "eq" then return true
-    if !same_collation(coll, key) then return false
-    !(encoded && key_collation(key).is_some() && is_char_type(t))
+private narrows(f: string, coll: Option[string], key: Option[string]) -> bool
+    if same_collation(coll, key) then return true
+    f == "eq" && !nondeterministic_opt(key_collation(coll)) && !nondeterministic_opt(key_collation(key))
 
 private is_col_of(x: TExpr, binder: string) -> bool = x.e match
     Col(b, _) -> b == binder
@@ -644,7 +654,7 @@ private is_constant(x: TExpr) -> bool
  * integer when both are integers (§4.2: integers compare by value). None for any other pair, and
  * for a value the column cannot hold.
  */
-private key_component(c: MemCatalog, key: KeyColumn, col: Type, ty: Type, v: Value) -> Option[Buf[u8]]
+private key_component(c: MemCatalog, key: KeyColumn, col: Type, ty: Type, v: Value, weights: bool = false) -> Option[Buf[u8]]
     val ct = resolve_type(c, col) match
         Ok(t) -> t.base()
         Err(_) -> return None
@@ -662,7 +672,7 @@ private key_component(c: MemCatalog, key: KeyColumn, col: Type, ty: Type, v: Val
 
     val out = buf[u8]()
 
-    push_key_component(out, KeyColumn(ct, false, key.collation), kv.unwrap()) match
+    push_key_component(out, KeyColumn(ct, false, key.collation), kv.unwrap(), weights) match
         Ok(_) -> Some(out)
         Err(_) -> None
 

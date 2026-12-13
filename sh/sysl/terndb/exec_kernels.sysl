@@ -53,9 +53,9 @@ private[terndb] wide_of(l: Lanes) -> Buf[i128] = l match
 private[terndb] lane_from_wide(t: Type, x: Buf[i128]) -> Lanes = t match
     Int8 -> I8s(narrow_lane(x))
     Int16 -> I16s(narrow_lane(x))
-    Int32 | Date -> I32s(narrow_lane(x))
+    Int32 | Date | IntervalYm(_, _) -> I32s(narrow_lane(x))
     Int64 | Time | Timestamp | TimestampTz -> I64s(narrow_lane(x))
-    TimeP(_) | TimestampP(_) | TimestampTzP(_) -> I64s(narrow_lane(x))
+    TimeP(_) | TimestampP(_) | TimestampTzP(_) | IntervalDt(_, _, _) -> I64s(narrow_lane(x))
     Int128 | Decimal(_, _) | TimeTz(_) -> I128s(x)
     UInt8 -> U8s(narrow_lane(x))
     UInt16 -> U16s(narrow_lane(x))
@@ -161,8 +161,16 @@ coerce_vector(v: ColumnVector, to: Type) -> Result[ColumnVector, CodecError]
     // Binary widening keeps every value as it is (§4.1 rule 9).
     if is_binary_string(f) && is_binary_string(t) then return Ok(v.as_type(to))
 
+    // So does bit string widening: every bit string is held as its count and bits.
+    if is_bit_string(f) && is_bit_string(t) then return Ok(v.as_type(to))
+
     // A datetime widens its precision with its values unchanged (§4.1 rule 12).
     if datetime_precision(t).is_some() then return Ok(ColumnVector(to, v.len, v.validity, v.lanes))
+
+    // A qualified interval keeps its number under a wider qualifier of its family, and widens to
+    // `interval` as its (months, days, µs) triple (§2.12 rule 3).
+    if is_qualified_interval(t) then return Ok(ColumnVector(to, v.len, v.validity, v.lanes))
+    if t == Interval && is_qualified_interval(f) then return Ok(pg_interval_vector(v, to))
 
     // Network widening (§4.1 rule 14): a `cidr` is the `inet` of its octets; a `macaddr` gains FF:FE.
     if t == Inet then return Ok(v.as_type(to))
@@ -466,6 +474,7 @@ arith_vectors(f: string, a: ColumnVector, b: ColumnVector, result: Type) -> Resu
     val t = result.base()
     val validity = and_validity(a, b)
 
+    if is_interval_arith(a.ty.base(), b.ty.base()) then return interval_arith(f, a, b, result)
     if b.ty.base() == Interval then return calendar_add(a, if f == "sub" then negated_intervals(b, validity)? else b, result, validity)
     if f == "sub" && a.ty.base() == Date && b.ty.base() == Date then return date_difference(a, b, result, validity)
     if a.ty.base() == Date then return date_add_days(a, coerce_vector(b, Int32)?, f == "sub", result, validity)
@@ -606,12 +615,13 @@ private cmp_lanes(x: ColumnVector, y: ColumnVector, pad: bool) -> Buf[i8] = (x.l
         val out = buf[i8]()
         val inet = is_inet_type(x.ty)
         val num = is_numeric_family(x.ty)
+        val bits = is_bit_string(x.ty.base())
 
         for i in 0..<x.len
             val p = da.view()[usize(oa[i])..<usize(oa[i + 1])]
             val q = db.view()[usize(ob[i])..<usize(ob[i + 1])]
             // A null slot holds no octets; its entry is unspecified.
-            out.push(if num then numeric_octets_order(p, q) elif pad then pad_order(p, q) elif inet && p.len > 0 && q.len > 0 then inet_order(p, q) else octet_order(p, q))
+            out.push(if num then numeric_octets_order(p, q) elif bits && p.len > 0 && q.len > 0 then bits_order(p, q) elif pad then pad_order(p, q) elif inet && p.len > 0 && q.len > 0 then inet_order(p, q) else octet_order(p, q))
 
         out
     _ -> panic("cmp_scalars: two scalar lanes of one type were expected")
@@ -623,7 +633,8 @@ end cmp_lanes
  * `char(n)` operand, or a `char(n)` field of one, makes the comparison of that value or field PAD
  * SPACE whatever the common type (§4.2). An ordering compares character strings, at any depth,
  * under collation `coll` where there is one (§2.21), a padded field padded first; `eq`, `ne` and
- * `same` are the same under every collation, which breaks its ties by code point.
+ * `same` are binary under a deterministic collation, which breaks its ties by code point, and are
+ * the collation's equality on scalar strings under a nondeterministic one.
  */
 compare_vectors(f: string, a: ColumnVector, b: ColumnVector, coll: Option[string] = None) -> Result[ColumnVector, CodecError]
     val common = common_type(a.ty, b.ty)?
@@ -636,10 +647,21 @@ compare_vectors(f: string, a: ColumnVector, b: ColumnVector, coll: Option[string
     val n = x.len
     val out = buf[bool]()
     val ordering = f != "eq" && f != "ne" && f != "same"
-    val collated = if ordering then coll else None
+    // A deterministic collation leaves `eq`, `ne` and `same` binary; a nondeterministic one makes
+    // them its own equality (§2.21 rule 7).
+    val collated = if ordering || nondeterministic_opt(coll) then coll else None
+    // A `char(n)` operand pads to its declared length (§2.21 rule 4).
+    val width = if char_width(a.ty) > char_width(b.ty) then char_width(a.ty) else char_width(b.ty)
 
     if f == "same"
-        if is_scalar_type(t)
+        // Under a nondeterministic collation, `same` is the collation's equality (§2.21 rule 7).
+        if collated.is_some() && is_char_string(t.base()) && is_nondeterministic(collated.unwrap())
+            val name = collated.unwrap()
+
+            for i in 0..<n
+                val (u, w) = (x.is_valid(i), y.is_valid(i))
+                out.push(if u && w then collated_order(name, text_at(x, i), text_at(y, i), pad, width) == 0 else u == w)
+        elif is_scalar_type(t)
             val c = cmp_lanes(x, y, pad)
 
             for i in 0..<n
@@ -658,7 +680,7 @@ compare_vectors(f: string, a: ColumnVector, b: ColumnVector, coll: Option[string
         val name = collated.unwrap()
 
         for i in 0..<n
-            val c = if x.is_valid(i) && y.is_valid(i) then collated_order(name, text_at(x, i), text_at(y, i), pad) else 0
+            val c = if x.is_valid(i) && y.is_valid(i) then collated_order(name, text_at(x, i), text_at(y, i), pad, width) else 0
             out.push(holds(f, i8(c)))
     elif is_scalar_type(t)
         val c = cmp_lanes(x, y, pad)
