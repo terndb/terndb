@@ -712,8 +712,9 @@ These are named in the catalog (`ddl.md` §2.8).
    values are `T`'s and it is identical to `T`, but a reference to it (kind 32) is kept in the tree, and every
    value **assigned** to something declared with it — a column, a field, a parameter, a `Cast` target — must
    pass its constraints (`T3004`, `T3002`), checked after the value is stored into `T` (§4.1 rule 15) or cast
-   to it (§7.6), so a domain over `varchar(n)` checks the value as cut. `T` may be any type, another domain
-   included.
+   to it (§7.6), so a domain over `varchar(n)` checks the value as cut. A null is checked against the domain's
+   checks too, each passing when it is true or null (ISO's rule; [DDL] §2.8 rule 8). `T` may be any type,
+   another domain included.
 3. **Distinct type.** ISO's `CREATE TYPE d AS T FINAL`, `T` a predefined type: **nominal** (§2.6), referenced by
    kind 33. Its values and every encoding are `T`'s, and a result column of type `d` is sent as `T`. No implicit
    coercion joins `d` and `T` (§4.1), nor `d` and another distinct type over `T`: comparing or unifying them is
