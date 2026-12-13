@@ -55,7 +55,7 @@ Parallel with the libraries. Contended: none.
 
 **A2. The type model of §2.7.** Kinds 27–34 and 64–82 with their parameters: the type model, §12.3 encoding and
 decoding (the canonical-form rules: precision 6 only as kinds 11–13, `decimal` to `p ≤ 1000`, `Q1003`), tree minor
-version 1.1 (a kind of 1.1 in a 1.0 envelope is `Q1002`), type identity with parameters and nominal kinds (§2.6),
+version 1.1 (a kind of 1.1 in a 1.0 envelope is `Q1002`; kind 32 stays 1.0), type identity with parameters and nominal kinds (§2.6),
 `Q3019` for every parameter range, the descriptor tags 0x18–0x1F and 0x24–0x34 (`on-disk-format.md` §4.3, read and
 written, unknown tags `data_corrupted`), the type text of the text tree, the C ABI kind constants, and the error
 rows `Q3018`–`Q3021`, `Q4006`. No type gets values here: a `Literal`, parameter or column value of a new type is

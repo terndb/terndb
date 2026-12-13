@@ -1708,8 +1708,9 @@ after its `end`, is `Q1001`.
 
 The precision-6 forms of `time`, `timestamp` and `timestamptz` are kinds 11–13, never kinds 69–71
 (`Q1003`), so one type has one encoding; `timetz` has kind 72 at every precision. `decimal` (kind 7)
-takes `1 ≤ p ≤ 1000`. A parameter out of its range is `Q3019` (§2.7 rule 1). Kinds 27–34 and 64–82
-are tree schema 1.1 (§13.2): an envelope of minor 0 that uses one is `Q1002`.
+takes `1 ≤ p ≤ 1000`. A parameter out of its range is `Q3019` (§2.7 rule 1). Kinds 27–31, 33, 34 and
+64–82 are tree schema 1.1 (§13.2): an envelope of minor 0 that uses one is `Q1002`, and an encoder
+refuses to write one there with the same code. Kind 32, the named type reference, is of tree 1.0.
 
 A named type reference denotes the structure its catalog type defines, resolved at validation against
 the statement's catalog snapshot (an unknown name is `Q6004`); it is an alias, so type identity (§2.6)
