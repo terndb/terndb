@@ -869,7 +869,7 @@ A tree on the wire or across the C ABI is an **envelope**:
 ```
 Envelope  = { version: (major, minor), params: [ParamDecl], statement: Statement, spans: Spans? }
 ParamDecl = { name: text?, type: Type }
-Statement = Query | Insert | Update | Delete | DDL statement (ddl.md §3)
+Statement = Query | Insert | Update | Delete | Explain | DDL statement (ddl.md §3)
 ```
 
 1. `Query { rel: Rel }` returns `rel`'s value. Its result type is `rel`'s relation type.
@@ -890,6 +890,18 @@ Statement = Query | Insert | Update | Delete | DDL statement (ddl.md §3)
    It is metadata: it changes neither meaning nor shape, and it lets errors point at source.
 5. The output columns of the root `Rel`, of every `Relation`/`Scalar` subquery and of every `SetOp`
    input and `Insert` source MUST have unique names (`Q2005`).
+6. `Explain { statement: Statement, analyze: bool, verbose: bool }` describes how `statement` runs.
+   `statement` MUST be a `Query`, `Insert`, `Update` or `Delete`; an `Explain` or a DDL statement there
+   is `Q5002`, with the path `/statement/statement`. `statement` is validated as the statement of an
+   envelope with the same `params` would be, its nodes keeping their paths under
+   `/statement/statement`; a parameter it reads is a parameter the envelope uses. The result type of
+   every `Explain` is `bag` of the one record
+   `{tree: text, digest: bytes, plan: list<{id: int32, parent: int32?, depth: int32, op: text,
+   detail: text, est_rows: float64?, est_cost: float64?, confidence: text?, actual: {rows: int64,
+   batches: int64, loops: int64, time_us: int64?, q_error: float64, counters: list<{name: text, est:
+   float64, actual: int64}>}?}>, notes: list<text>}`: `tree` is `statement` in the §15 text form,
+   `digest` its shape digest (§10.2), `plan` its operators in pre-order. A server MAY leave the
+   estimates and `actual` null where it has none.
 
 ## 6. Relational nodes
 
@@ -1714,7 +1726,9 @@ decode phase (§11.2) raises.
 
 ### 12.5 Statement kinds
 
-1 `Query`, 2 `Insert`, 3 `Update`, 4 `Delete`; 32–63 DDL, assigned and encoded by `ddl.md` §3.
+1 `Query`, 2 `Insert`, 3 `Update`, 4 `Delete`, 5 `Explain` (payload: `node statement, bool analyze,
+bool verbose`; the inner statement is one level deeper for `Q1006`); 32–63 DDL, assigned and encoded
+by `ddl.md` §3.
 
 ### 12.6 Parameter and literal values
 
