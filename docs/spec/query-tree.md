@@ -554,7 +554,14 @@ These are named in the catalog (`ddl.md` §2.8).
 
 1. **Enum.** PostgreSQL's `CREATE TYPE … AS ENUM` is a named union whose payloads are all `{}` (§2.4 rule 1). Its
    text form is the tag; `Cast` from text takes a tag (`R0006` for any other text); it orders by declaration
-   (§3.3 rule 6) and may be a key. Functions `enum_first`, `enum_last`, `enum_range`.
+   (§3.3 rule 6), the orderings and `min`/`max` included (§3.2 rule 4), and may be a key. **Casts**: an enum to
+   `text` gives its tag; `text` to an enum takes the tag it equals octet for octet — no case folding, no
+   trimming — and is `R0006` for any other text. **Functions**: `enum_first(x: E?) → E` and `enum_last(x: E?) →
+   E`, `E` an enum (`Q3002` otherwise), are its first and last tag in declaration order; only the argument's
+   type is read, so they are not strict and a null argument names the enum as well as a value does.
+   `enum_range(x: E?) → array<E>` is every tag in order; `enum_range(a: E?, b: E?) → array<E>` the tags from `a`
+   to `b` inclusive, a null bound standing for the first or the last tag, and empty when `a` is after `b`.
+   An enum of no tags is a union of no variants, `Q3016` (§2.4 rule 1), so `enum_first` always has a result.
 2. **Domain.** ISO's `CREATE DOMAIN d AS T` names `T` with a default, `NOT NULL` and checks. It is an **alias**: its
    values are `T`'s and it is identical to `T`, but a reference to it (kind 32) is kept in the tree, and every
    value **assigned** to something declared with it — a column, a field, a parameter, a `Cast` target — must

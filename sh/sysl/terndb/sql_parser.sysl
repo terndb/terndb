@@ -206,6 +206,22 @@ struct SqlIndexKey derives Eq
     expr: Option[SqlExpr]
     desc: bool
 
+/** What `ALTER TYPE` changes (`sql.md` §3.8). */
+enum SqlTypeChange derives Eq
+    /** `ADD VALUE [IF NOT EXISTS] 'label'`. */
+    TcAddValue(label: string, if_not_exists: bool, at: u64)
+    /** `RENAME VALUE 'old' TO 'new'`. */
+    TcRenameValue(old: string, new: string, at: u64)
+    /** `RENAME TO name`. */
+    TcRename(to: string, at: u64)
+
+/** A catalog type a type name names, qualified by the default schema when written without one, and
+ * where it is written: the translator refuses one the resolver does not know (`Q8006`, `sql.md` §4.1).
+ */
+struct SqlTypeRef derives Eq
+    name: QualName
+    at: u64
+
 /** A transaction-control statement (`sql.md` §6): what a shell sends as the wire's own requests. */
 enum SqlTxn derives Eq
     SqlBegin(options: TxnOptions)
@@ -230,15 +246,22 @@ enum SqlStmt derives Eq
     StDropSchema(name: string, if_exists: bool, cascade: bool, at: u64)
     StCreateView(view: SqlName, query: SqlQuery, replace: bool, at: u64)
     StDropView(view: SqlName, if_exists: bool, cascade: bool, at: u64)
+    /** `CREATE TYPE name AS ENUM ('label', …)`. */
+    StCreateEnum(name: SqlName, labels: Buf[string], at: u64)
+    StAlterType(name: SqlName, change: SqlTypeChange, at: u64)
+    StDropType(name: SqlName, if_exists: bool, at: u64)
     StTxn(control: SqlTxn, at: u64)
     /** `EXPLAIN [ANALYZE] [VERBOSE] stmt`; `stmt` is a query, `INSERT`, `UPDATE` or `DELETE`. */
     StExplain(stmt: &SqlStmt, analyze: bool, verbose: bool, at: u64)
 
-/** A parsed statement and the bytes `start ..< end` of the text it was read from, without its `;`. */
+/** A parsed statement, the bytes `start ..< end` of the text it was read from, without its `;`, and
+ * the catalog types its type names name, in the order written.
+ */
 struct SqlParsed derives Eq
     stmt: SqlStmt
     start: u64
     end: u64
+    types: Buf[SqlTypeRef]
 
 /** Whether `w` is a reserved word (`sql.md` §2.2): one that is an identifier only when quoted. */
 private[terndb] sql_reserved(w: string) -> bool = w match
@@ -277,6 +300,15 @@ private[terndb] sql_simple_type(w: string) -> Option[Type] = w match
     "uuid" -> Some(Uuid)
     else None
 
+/** Whether `w` is a type name `type_name` reads with modifiers or refuses itself, beside the one-word
+ * names of `sql_simple_type`; any other word is a catalog type's name.
+ */
+private sql_builtin_type_word(w: string) -> bool = w match
+    "double" | "decimal" | "numeric" | "timestamp" | "time" | "timestamptz" | "timetz" -> true
+    "varchar" | "char" | "character" | "nchar" | "bpchar" -> true
+    "serial" | "bigserial" | "smallserial" | "serial4" | "serial8" | "serial2" -> true
+    else false
+
 /** A token as an error message names it. */
 private sql_token_text(t: SqlTok) -> string = t match
     TkIdent(n, q) -> if q then s"\"$n\"" else n
@@ -298,6 +330,10 @@ struct SqlParser
     // How deep the expression or query being read nests: each expression, query and NOT or unary
     // minus a level, and each operator of a left-associative chain one more.
     depth: usize
+    /** The schema of a type name written without one. */
+    schema: string
+    /** The catalog types the statement being read names. */
+    type_refs: Buf[SqlTypeRef]
 
     /** One level deeper; past `SqlMaxDepth` the text is refused with `Q1006` (`sql.md` §1 rule 8). */
     deeper(*self) -> Result[unit, SqlError]
@@ -423,7 +459,9 @@ struct SqlParser
         val at = self.at()
         val word = self.tok() match
             TkIdent(n, false) -> n
+            TkIdent(_, true) -> return self.catalog_type(at)
             _ -> return self.unexpected("a type name")
+        if self.op_at(1, ".") || (sql_simple_type(word).is_none() && !sql_builtin_type_word(word)) then return self.catalog_type(at)
         self.advance()
 
         val ty = word match
@@ -476,6 +514,17 @@ struct SqlParser
         Ok(ty)
     end type_name
 
+    /** A type name that is no built-in type's: a catalog type's `[schema.]name`, a reference the
+     * translator checks with its resolver (`sql.md` §4.1).
+     */
+    catalog_type(*self, at: u64) -> Result[Type, SqlError]
+        val n = self.qual_name()?
+        val q = QualName(n.schema.unwrap_or(self.schema), n.name)
+        self.type_refs.push(SqlTypeRef(q, at))
+        if self.is_op("(") then return sql_fail("Q8006", s"the type ${n.name} takes no modifier", self.at())
+        if self.is_kw("array") then return sql_fail("Q8005", "array types are not supported", self.at())
+        Ok(Named(q.schema, q.name))
+
     /** A type modifier: a non-negative integer constant of at most nine digits, any other number
      * being a bad modifier (`Q8006`).
      */
@@ -494,10 +543,10 @@ struct SqlParser
 end SqlParser
 
 /** The statements of `text`, each with its source range (`sql.md` §3.1). Empty statements (`;` with
- * nothing before it) are skipped.
+ * nothing before it) are skipped. A catalog type named without a schema is in `schema`.
  */
-sql_parse(text: string) -> Result[Buf[SqlParsed], SqlError]
-    var p = SqlParser(sql_tokens(text)?, 0, 0)
+sql_parse(text: string, schema: string = SqlDefaultSchema) -> Result[Buf[SqlParsed], SqlError]
+    var p = SqlParser(sql_tokens(text)?, 0, 0, schema, buf())
     val out = buf[SqlParsed]()
 
     loop
@@ -506,11 +555,12 @@ sql_parse(text: string) -> Result[Buf[SqlParsed], SqlError]
         if p.tok() == TkEnd then break
 
         val start = p.at()
+        p.type_refs = buf()
         val stmt = sql_stmt(&p)?
         val end = p.last_end()
 
         if !p.eat_op(";") && p.tok() != TkEnd then return p.unexpected("';' or the end of the statement")
-        out.push(SqlParsed(stmt, start, end))
+        out.push(SqlParsed(stmt, start, end, p.type_refs))
 
     Ok(out)
 
@@ -770,6 +820,8 @@ private sql_create(p: *SqlParser, at: u64) -> Result[SqlStmt, SqlError]
         val ine = p.if_not_exists()?
         return Ok(StCreateSchema(p.name()?, ine, at))
 
+    if p.eat_kw("type") then return sql_create_type(p, at)
+
     var replace = false
     if p.eat_kw("or")
         p.expect_kw("replace")?
@@ -783,8 +835,59 @@ private sql_create(p: *SqlParser, at: u64) -> Result[SqlStmt, SqlError]
 
     p.tok() match
         TkIdent(n, false) -> sql_fail("Q8005", s"CREATE ${n.to_upper()} is not supported", p.at())
-        _ -> p.unexpected("TABLE, INDEX, SCHEMA or VIEW")
+        _ -> p.unexpected("TABLE, INDEX, SCHEMA, VIEW or TYPE")
 end sql_create
+
+/** `CREATE TYPE name AS ENUM ('label', …)` after its `CREATE TYPE` (`sql.md` §3.8); the other forms
+ * of `CREATE TYPE` are `Q8005`.
+ */
+private sql_create_type(p: *SqlParser, at: u64) -> Result[SqlStmt, SqlError]
+    val name = p.qual_name()?
+    p.expect_kw("as")?
+    if !p.is_kw("enum") then return sql_fail("Q8005", "only CREATE TYPE … AS ENUM is supported", p.at())
+    p.advance()
+    p.expect_op("(")?
+    val labels = buf[string]()
+    if !p.eat_op(")")
+        loop
+            labels.push(sql_label(p)?)
+            if !p.eat_op(",") then break
+        p.expect_op(")")?
+    Ok(StCreateEnum(name, labels, at))
+
+/** An enum label: a string constant. */
+private sql_label(p: *SqlParser) -> Result[string, SqlError]
+    p.tok() match
+        TkString(s) ->
+            p.advance()
+            Ok(s)
+        _ -> p.unexpected("a string constant")
+
+/** `ALTER TYPE name …` after its `ALTER TYPE` (`sql.md` §3.8): `ADD VALUE [IF NOT EXISTS] 'v'`, which
+ * with `BEFORE` or `AFTER` is `Q6018` (`ddl.md` §2.8 rule 7); `RENAME VALUE 'a' TO 'b'`; `RENAME TO n`.
+ */
+private sql_alter_enum(p: *SqlParser, at: u64) -> Result[SqlStmt, SqlError]
+    val name = p.qual_name()?
+    val here = p.at()
+
+    if p.eat_kw("add")
+        p.expect_kw("value")?
+        val ine = p.if_not_exists()?
+        val label = sql_label(p)?
+        if p.is_kw("before") || p.is_kw("after")
+            return sql_fail("Q6018", "a value is only appended: BEFORE and AFTER would renumber every stored value of the type", p.at())
+        return Ok(StAlterType(name, TcAddValue(label, ine, here), at))
+
+    if p.eat_kw("rename")
+        if p.eat_kw("to") then return Ok(StAlterType(name, TcRename(p.name()?, here), at))
+        p.expect_kw("value")?
+        val old = sql_label(p)?
+        p.expect_kw("to")?
+        return Ok(StAlterType(name, TcRenameValue(old, sql_label(p)?, here), at))
+
+    p.tok() match
+        TkIdent(n, false) -> sql_fail("Q8005", s"ALTER TYPE … ${n.to_upper()} is not supported", here)
+        _ -> p.unexpected("ADD VALUE, RENAME VALUE or RENAME TO")
 
 /** A `CREATE TABLE` element: a column definition or a table constraint. */
 private sql_element(p: *SqlParser) -> Result[SqlElement, SqlError]
@@ -955,8 +1058,8 @@ private sql_fk_action(p: *SqlParser) -> Result[FkAction, SqlError]
 private sql_drop(p: *SqlParser, at: u64) -> Result[SqlStmt, SqlError]
     val kind = p.tok() match
         TkIdent(n, false) -> n
-        _ -> return p.unexpected("TABLE, VIEW, INDEX or SCHEMA")
-    if kind != "table" && kind != "view" && kind != "index" && kind != "schema"
+        _ -> return p.unexpected("TABLE, VIEW, INDEX, SCHEMA or TYPE")
+    if kind != "table" && kind != "view" && kind != "index" && kind != "schema" && kind != "type"
         return sql_fail("Q8005", s"DROP ${kind.to_upper()} is not supported", p.at())
     p.advance()
 
@@ -971,12 +1074,17 @@ private sql_drop(p: *SqlParser, at: u64) -> Result[SqlStmt, SqlError]
             if p.is_kw("cascade") then return sql_fail("Q8005", "DROP INDEX takes no CASCADE", p.at())
             val _ = p.eat_kw("restrict")
             Ok(StDropIndex(name, ie, at))
+        "type" ->
+            if p.is_kw("cascade") then return sql_fail("Q8005", "DROP TYPE takes no CASCADE", p.at())
+            val _ = p.eat_kw("restrict")
+            Ok(StDropType(name, ie, at))
         else
             if name.schema.is_some() then return sql_fail("Q8001", "syntax error: a schema's name has one part", name.at)
             Ok(StDropSchema(name.name, ie, p.cascade(), at))
 
 /** `ALTER TABLE name action [, action]*` (`sql.md` §3.4). */
 private sql_alter(p: *SqlParser, at: u64) -> Result[SqlStmt, SqlError]
+    if p.eat_kw("type") then return sql_alter_enum(p, at)
     if !p.is_kw("table")
         p.tok() match
             TkIdent(n, false) -> return sql_fail("Q8005", s"ALTER ${n.to_upper()} is not supported", p.at())

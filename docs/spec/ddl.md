@@ -268,7 +268,10 @@ Every constraint has a name unique in the table's namespace, and is one of:
 6. Dropping a named type that a column, another type or a view uses is `Q6007`.
 7. **Enum values.** PostgreSQL's `ALTER TYPE … ADD VALUE 'v'` is `append_variants` with one `{}` variant, so the
    new label sorts last; `ADD VALUE … BEFORE`/`AFTER`, which would renumber the discriminants every stored value
-   and key holds, is `Q6018`. `RENAME VALUE` is `rename_member`.
+   and key holds, is `Q6018`. `RENAME VALUE` is `rename_member`. An `append_variants` of no variants (what
+   `ADD VALUE IF NOT EXISTS` of a label the enum has translates to, `sql.md` §3.8 rule 2) changes nothing and gives
+   no table a new schema version. Every key over a column of the enum — a primary key or an index — keeps its
+   entries: a stored discriminant still names the same label, and the new label's sorts after them all.
 8. **Domains.** A domain over `T` has an optional default, a `not_null` flag and named checks, each a definition
    expression (§2.12) over the one binder `value` of type `T`. A column declared with the domain and no default
    of its own takes the domain's. Every value assigned to something declared with the domain ([QT] §2.20 rule 2)

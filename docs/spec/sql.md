@@ -159,7 +159,7 @@ upper case (any case is accepted), `name` an identifier of §2.2, `qname` = `[na
 ```
 script    = [statement] { ";" [statement] }
 statement = query | insert | update | delete | create_table | drop | alter_table | create_index
-          | create_schema | create_view | explain | transaction
+          | create_schema | create_view | create_type | alter_type | explain | transaction
 ```
 
 A `query` statement is `Query { rel }` ([QT] §5) with `rel` per §5.
@@ -259,15 +259,16 @@ action       = NO ACTION | RESTRICT | CASCADE | SET NULL | SET DEFAULT
 
 ```
 drop          = DROP ( TABLE | VIEW | SCHEMA ) [IF EXISTS] qname [CASCADE | RESTRICT]
-              | DROP INDEX [IF EXISTS] qname [RESTRICT]
+              | DROP ( INDEX | TYPE ) [IF EXISTS] qname [RESTRICT]
 create_index  = CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON qname "(" key {"," key} ")" [WHERE expr]
 key           = ( name | "(" expr ")" ) [ASC | DESC]
 create_schema = CREATE SCHEMA [IF NOT EXISTS] name
 create_view   = CREATE [OR REPLACE] VIEW qname AS query
 ```
 
-1. `DropTable { table, if_exists, cascade }`, `DropView`, `DropNamespace { name, … }` and `DropIndex { index,
-   if_exists }` ([DDL] §3.2). A list of names is `Q8005`; `DROP INDEX … CASCADE` is `Q8005`.
+1. `DropTable { table, if_exists, cascade }`, `DropView`, `DropNamespace { name, … }`, `DropIndex { index,
+   if_exists }` and `DropType { type_name, if_exists }` ([DDL] §3.2). A list of names is `Q8005`; `DROP INDEX …
+   CASCADE` and `DROP TYPE … CASCADE` are `Q8005`.
 2. `CreateIndex { name, def: { table, unique, keys, predicate }, if_not_exists }`: a column key is `column`, a
    parenthesised one `expr` (§3.4 rule 7); `NULLS FIRST`/`LAST` is `Q8005` (an index orders nulls itself, [DDL]
    §2.5 rule 1), and so is `CONCURRENTLY`. An index needs a name.
@@ -317,6 +318,30 @@ explain = EXPLAIN [ANALYZE] [VERBOSE] (query | insert | update | delete)
 3. Any other statement after the words — `EXPLAIN` itself, DDL, a transaction statement — is `Q5002` at that
    statement, the code validation gives the same tree ([QT] §5 rule 6).
 4. A client prints the result with the text rendering of [QT] §15.1.
+
+### 3.8 CREATE TYPE and ALTER TYPE (enums)
+
+```
+create_type = CREATE TYPE qname AS ENUM "(" [string {"," string}] ")"
+alter_type  = ALTER TYPE qname ( ADD VALUE [IF NOT EXISTS] string [(BEFORE | AFTER) string]
+                               | RENAME VALUE string TO string | RENAME TO name )
+```
+
+1. `CREATE TYPE e AS ENUM ('l₁', …)` is `CreateType { e, union<l₁: {}, …>, if_not_exists: false, def: alias }`
+   ([DDL] §2.8 rule 1), the labels in the order written. No label at all is a union of no variants, which
+   validation refuses (`Q3016`, [QT] §2.4 rule 1); a label twice, or an empty label, is `Q3015`. Any other form
+   of `CREATE TYPE` is `Q8005`.
+2. `ADD VALUE 'v'` is `AlterType { e, append_variants [(v, {})] }`, so `v` sorts last ([DDL] §2.8 rule 7);
+   `BEFORE` or `AFTER` is `Q6018`, at that word. With `IF NOT EXISTS` a label the type already has is
+   `append_variants []`, which changes nothing; deciding it needs the type's labels, from the resolver or an
+   earlier statement of the script (§1 rule 5), and is `Q8010` when they are not known.
+   *Rationale: PostgreSQL skips an existing label with a notice; the tree has no flag for it, and an empty append
+   is the statement that changes nothing.*
+3. `RENAME VALUE 'a' TO 'b'` is `rename_member { a, b }`; `RENAME TO n` is `rename { n }`. Any other
+   `ALTER TYPE` action is `Q8005`.
+4. A type a script creates, changes or drops is known as it then is to the statements after it, as a table is
+   (§1 rule 5): its name, its labels after `ADD VALUE` and `RENAME VALUE`, and, after `RENAME TO` or `DROP TYPE`,
+   no longer under the old name.
 
 ## 4. Types
 
@@ -379,6 +404,13 @@ explain = EXPLAIN [ANALYZE] [VERBOSE] (query | insert | update | delete)
 3. `timestamp` is the standard's zoneless type and `timestamptz` the instant (Q79); `datetime` remains a name of
    the zoneless type.
 4. Unions other than enums and relation types other than multisets still have no SQL spelling.
+5. **Catalog types.** A type name that is no name of the table above — a word, a quoted identifier, or
+   `schema.name` — names a catalog type, in the default schema when unqualified (§1 rule 3), and is its
+   reference `Named(schema, name)`. The resolver (§1 rule 4) says which catalog types exist, and a type an earlier
+   statement of the script created is known too (§3.8 rule 4); a name neither knows is `Q8006`, at the name. A
+   modifier after a catalog type's name is `Q8006`. A constant typed as an enum (§5.9), `'l'::e` and `e 'l'` are
+   `Cast('l', e)`, the text cast of [QT] §2.20 rule 1, and a text that is no label of `e` is `Q8004` where its
+   labels are known: compared octet for octet, so `'OK'` and `'ok '` are not `'ok'`.
 
 ### 4.2 Collations
 
@@ -643,7 +675,8 @@ those names; each is `Q8005` until its plan item (`docs/design/sql-types-plan.md
 The front end's own codes are the `Q8…` group of `errors.md` §2. It also reports, before validation would, the
 validation codes `Q2002` (no such table or alias in scope), `Q2003` (a known table has no such column), `Q2004`
 (a name twice in one `FROM` or `WITH`), `Q3001` (a `VALUES` column without a common type) and `Q3013` (an aggregate
-where none may be), `Q5002` (a statement `EXPLAIN` may not describe, §3.7), and the tree's `Q1006` (nesting past the limit, §1 rule 8). Everything else is found by validation, with [QT] §11's codes.
+where none may be), `Q5002` (a statement `EXPLAIN` may not describe, §3.7), `Q6018` (`ADD VALUE … BEFORE` or
+`AFTER`, §3.8), and the tree's `Q1006` (nesting past the limit, §1 rule 8). Everything else is found by validation, with [QT] §11's codes.
 
 | Code | When |
 |---|---|
@@ -656,7 +689,7 @@ where none may be), `Q5002` (a statement `EXPLAIN` may not describe, §3.7), and
 | `Q8007` | The type of a `NULL`, parameter or `VALUES` column cannot be determined. |
 | `Q8008` | An unqualified column belongs to more than one source. |
 | `Q8009` | A column of a grouped query's input is read outside an aggregate and is not grouped by. |
-| `Q8010` | A construct needs a table's columns (§1 rule 4) and they are not known. |
+| `Q8010` | A construct needs a table's columns (§1 rule 4), or an enum's labels (§3.8 rule 2), and they are not known. |
 | `Q8011` | An `ORDER BY` or `GROUP BY` position out of range, or an `ORDER BY` that must name an output column and does not. |
 | `Q8012` | A column list or `VALUES` row of the wrong length. |
 | `Q8013` | An invalid table definition: two primary keys, a column twice, `NULL` and `NOT NULL`, two defaults. |
@@ -675,8 +708,8 @@ Each of these is refused with `Q8005` (or `Q8006` for a type), so a script that 
   `POSITION`, `SUBSTRING` and `TRIM`;
 - `DEFAULT` as a `VALUES` or `SET` value, row assignments in `SET`, data-modifying CTEs, `RETURNING` with `old`;
 - `CREATE TABLE AS`, `LIKE`/`EXCLUDE` in `CREATE TABLE`, identity options, `CREATE INDEX CONCURRENTLY`, index
-  `NULLS`, view column lists, sequences, named types, roles and privileges (`GRANT`, `REVOKE`), `DROP` of several
-  objects, `ALTER` of anything but a table, `IF [NOT] EXISTS` on columns;
+  `NULLS`, view column lists, sequences, named types other than enums (§3.8), roles and privileges (`GRANT`,
+  `REVOKE`), `DROP` of several objects, `ALTER` of anything but a table or an enum, `IF [NOT] EXISTS` on columns;
 - `COMMIT AND CHAIN`, `DEFERRABLE` transactions, `SET`, `SHOW`, `COPY`, `PREPARE`, dollar-quoted
   strings, typed parameters other than by a cast or context, and source spans in envelopes (§1 rule 7).
 
