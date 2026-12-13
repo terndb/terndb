@@ -157,6 +157,8 @@ Raised during evaluation. None is retryable or fatal.
 | `R0015` | `invalid_range_bounds` | A range whose lower bound is above its upper bound (`query-tree.md` §2.19 rule 1). SQLSTATE 22000. |
 | `R0016` | `range_not_contiguous` | A range union or difference whose result is not one range (`query-tree.md` §2.19 rule 5). SQLSTATE 22000. |
 | `R0017` | `invalid_regular_expression` | A `regexp_*` pattern, or the regular expression a `similar_to` pattern translates to, is not a valid one, uses a back reference or lookaround constraint, or would compile past the size limit; the `reason` detail names which (`query-tree.md` §2.8 rule 6). SQLSTATE 2201B. |
+| `R0018` | `not_an_xml_document` | `xmlserialize(document …)` of a value that is not a document (`query-tree.md` §2.17 rule 4). SQLSTATE 2200L. |
+| `R0019` | `invalid_json_path` | A text read as an SQL/JSON path (`query-tree.md` §2.16 rule 5) is not one: it does not lex or parse, uses `@` outside a filter or `last` outside an array subscript, names an unknown `like_regex` flag, or nests past the depth limit; the `offset` detail is the byte offset of the fault and the `reason` detail names it. A `like_regex` pattern that is not a valid regular expression is `R0017`. SQLSTATE 42601 (PostgreSQL's). |
 
 ## 4. Transactions and isolation (`T`)
 
