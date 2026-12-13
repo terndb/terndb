@@ -1238,9 +1238,11 @@ conceptually. Output columns follow §6.5 with `cross` as `inner` and `outer` as
 3. Aggregate calls MUST appear only in `Aggregate.aggs` and `Window.items` (`Q3013`). `HAVING` is a
    `Filter` above the `Aggregate`.
 4. Core aggregates: `count()` (rows) and `count(x)` (non-null `x`) → `int64`; `sum` → `int128` for
-   integer inputs, `decimal(38, s)` for `decimal(p, s)`, `float64` for floats; `avg` → `decimal(38, 6)`
-   for integer inputs, `decimal(38, max(s, 6))` for `decimal(p, s)`, `float64` for floats, and any
-   other argument is `Q3002`; `min`, `max` (any type
+   integer inputs, `decimal(38, s)` for `decimal(p ≤ 38, s)`, `decimal(1000, s)` for
+   `decimal(p > 38, s)`, `numeric` for `numeric`, `float64` for floats; `avg` → `decimal(38, 6)` for
+   integer inputs, `decimal(38, max(s, 6))` for `decimal(p ≤ 38, s)`, `decimal(1000, max(s, 6))` for
+   `decimal(p > 38, s)`, `numeric` for `numeric`, `float64` for floats, and any other argument
+   (`decfloat`, `money` among them) is `Q3002`; `min`, `max` (any type
    with `cmp`); `bool_and`, `bool_or`; `collect(x)` where `x` is a record, union or scalar (§2.5) → `bag<X>`, or
    `list<X>` when `order` is non-empty. Over an empty set every core aggregate except `count` and
    `collect` (empty relation) yields null, so its result type is nullable.
@@ -1253,14 +1255,20 @@ conceptually. Output columns follow §6.5 with `cross` as `inner` and `outer` as
    keeping the first; `count()` with `distinct` is therefore 1 over a non-empty set.
 7. Every core aggregate but `count()` and `collect` ignores a null argument; `collect` keeps nulls.
    `sum` of integers or decimals is exact and is `R0001` exactly when the sum lies outside the result
-   type (`int128`, or an unscaled value beyond `10³⁸ − 1` in magnitude), whatever the order of the
-   rows. `sum` of floats is the IEEE sum in `float64`, taken in reading order **starting from the first
+   type (`int128`, or an unscaled value beyond `10³⁸ − 1`, or `10¹⁰⁰⁰ − 1`, in magnitude), whatever
+   the order of the rows. `sum` of `numeric` is exact at the largest display scale among its finite
+   values (0 where it has none), as PostgreSQL 17 sums: a NaN makes it NaN, `Infinity` with
+   `-Infinity` is NaN, and otherwise an infinity among the values is the sum; it is `R0001` exactly
+   when the sum is past `numeric`'s digit limits (§2.10 rule 1), whatever the order of the rows.
+   `avg` of `numeric` is that sum, its digits unbounded and the special values as there, divided by
+   the count of non-null values as `numeric` `div` divides (§2.10 rule 8: PostgreSQL's display scale,
+   rounded half away from zero), so `avg(x)` equals `div(sum(x), count(x))` wherever the sum fits. `sum` of floats is the IEEE sum in `float64`, taken in reading order **starting from the first
    value** (so the sum of `−0.0` alone is `−0.0`); a NaN makes it NaN, and `+∞` with `−∞` is NaN.
    `avg` of integers or decimals is the exact sum (an integer being its `decimal(p, 0)`, §4.1 rule 2)
    divided by the count of non-null values, rounded **half away from zero** to the result's scale, as
    decimal `div` rounds (§4.4 rule 2). The sum is never bounded, so only the average can overflow: it
    is `R0001` exactly when the rounded average lies outside the result type (an unscaled value beyond
-   `10³⁸ − 1` in magnitude), whatever the order of the rows. `avg` of floats is the `sum` of floats
+   `10³⁸ − 1`, or `10¹⁰⁰⁰ − 1`, in magnitude), whatever the order of the rows. `avg` of floats is the `sum` of floats
    above divided by the count in `float64`. *Rationale*: a scale of 6 is decimal `div`'s least scale,
    so `avg(x)` of a decimal equals `div(sum(x), count(x))` in type and value wherever the sum fits,
    and it leaves 32 integer digits, room for the mean of any `int64` or `uint64` column.
