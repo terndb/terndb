@@ -128,8 +128,10 @@ PostgreSQL's: an unqualified interval is written `P1D`, not `1 day`. It is
    - a number with a point and no exponent is `decimal(p, s)`, `s` the digits after the point and `p` the
      significant digits (leading zeros dropped), at least `s` and at least 1: `1.50` is `decimal(3, 2)`, `.5` is
      `decimal(1, 1)`, `1.` is `decimal(1, 0)`;
-   - a number with an exponent is `float64`.
-   More than 38 digits, and a `float64` out of range, are `Q8004`. A negated number (`-5`) is one constant, so
+   - a number with an exponent is `float64`;
+   - a number without an exponent and with more than 38 digits is `numeric`, its display scale the digits after
+     the point it writes ([QT] §2.10 rule 1): `0.000000000000000000000000000000000000001` is a `numeric` of scale 39.
+   A number past `numeric`'s digit limits, and a `float64` out of range, are `Q8004`. A negated number (`-5`) is one constant, so
    `-2147483648` is an `int32`.
    *Rationale: TernDB has exact decimals, so a point means exact, as standard SQL's exact numeric literal; only
    an exponent makes an approximate one.*
@@ -644,9 +646,10 @@ one) and pass it as the zone argument ([QT] §2.11 rule 7), so the tree stays fr
 `from_zone(x, z)` for a `timestamp`; `x AT LOCAL` uses the session zone. `AT` binds tighter than `*` and looser
 than unary minus, left to right; the front end decides by the type it knows `x` to have (§5.8 rule 7), taking a
 constant `x` as a `timestamptz` and an `x` of unknown type as `at_zone`'s. `(s1, e1) OVERLAPS (s2, e2)` is
-`overlaps(s1, e1, s2, e2)`; anything but two values on either side is `Q8001`. A constant argument of
-`date_part`, `date_trunc` (the unit and zone) and `make_*` takes the parameter's type: `text`, `int32`, and
-`float64` for the seconds. The ISO forms `EXTRACT(f FROM x)`,
+`overlaps(s1, e1, s2, e2)`; anything but two values on either side is `Q8001`. `EXTRACT(f FROM x)` is
+`extract('f', x)`, a `numeric`, `f` a field name or a string (anything else `Q8001`). A constant argument of
+`extract`, `date_part`, `date_trunc` (the unit and zone) and `make_*` takes the parameter's type: `text`, `int32`,
+and `float64` for the seconds. The ISO forms
 `POSITION(s IN t)`, `SUBSTRING(s FROM i FOR n)`, `OVERLAY(s PLACING r FROM i FOR n)`, `TRIM([LEADING | TRAILING |
 BOTH] [c] FROM s)`, `x IS [NOT] DOCUMENT`, `x IS [NOT] JSON …`, `x MEMBER OF m`, `m SUBMULTISET OF n`, `m IS A SET`,
 `CARDINALITY(a)`, `UNNEST(a)`, `TREAT(x AS t)`, `x IS OF (t)` and `NEW t(…)` are the [QT] §2.8–§2.20 functions of
@@ -720,7 +723,7 @@ Each of these is refused with `Q8005` (or `Q8006` for a type), so a script that 
 - `WITH RECURSIVE`, `MATERIALIZED`, `LATERAL`, `NATURAL JOIN`, aliases on a parenthesised join, column aliases on a
   table, `ONLY`, table functions, `TABLE t`;
 - `SELECT DISTINCT ON`, `SELECT INTO`, `ANY`/`SOME`/`ALL` comparisons, `IS [NOT] DISTINCT FROM`, `IS TRUE` and
-  kin, `ILIKE`, `SIMILAR TO`, `BETWEEN SYMMETRIC`, `ORDER BY … USING`, `NULLIF`, the special syntax of `EXTRACT`,
+  kin, `ILIKE`, `SIMILAR TO`, `BETWEEN SYMMETRIC`, `ORDER BY … USING`, `NULLIF`, the special syntax of
   `POSITION`, `SUBSTRING` and `TRIM`;
 - `DEFAULT` as a `VALUES` or `SET` value, row assignments in `SET`, data-modifying CTEs, `RETURNING` with `old`;
 - `CREATE TABLE AS`, `LIKE`/`EXCLUDE` in `CREATE TABLE`, identity options, `CREATE INDEX CONCURRENTLY`, index
