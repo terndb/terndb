@@ -1,0 +1,175 @@
+module sh.sysl.terndb
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.text.eq_fold
+import sysl.threads.Mutex
+import sh.sysl.unicode.collation.{Collation, collator, compare_keys}
+
+// Collations (`query-tree.md` §2.21): `ucs_basic`, binary order; `unicode`, the Unicode Collation
+// Algorithm over the CLDR root; and every BCP 47 locale tag, through the `unicode` package's
+// `collator`. A collation built from a locale's rules is compiled once per process and kept, so no
+// comparison and no row ever compiles one: the first use of a name pays for it (up to about 80 ms,
+// for zh's stroke order), every later use reads the kept `Collation`.
+//
+// Every collation here is deterministic: two strings the UCA weighs alike are ordered by their
+// code points, so a collation changes the order of strings and never which strings are equal.
+
+/** The binary collation, the default: code point order. */
+const UcsBasic = "ucs_basic"
+
+/** The UCA over the CLDR root order, the collation of the locale `und`. */
+const UnicodeCollation = "unicode"
+
+/** Whether `name` is the binary collation, under which a comparison is the one without a collation.
+ * The two names TernDB defines are matched without regard to case, as SQL identifiers are.
+ */
+is_binary_collation(name: string) -> bool = eq_fold(name, UcsBasic)
+
+/** The locale tag a collation name stands for: `und` for `unicode`, the name itself otherwise. */
+private collation_tag(name: string) -> string = if eq_fold(name, UnicodeCollation) then "und" else name
+
+/** The collations built so far, by the name they were asked for under, and how many times each name
+ * was compiled.
+ */
+private struct CollationState
+    built: Map[string, Collation]
+    compiles: Map[string, u64]
+
+private struct CollationCache
+    m: Mutex[CollationState]
+
+private var collation_cache: &sync CollationCache = CollationCache(Mutex.new(CollationState(map(), map())))
+
+// The functions below that take a `*CollationState` run with the lock held, and every `Collation`
+// they read out of the map is let go before they return, so no count of the kept collations is
+// touched outside the lock.
+
+/** Whether `name` names a collation, compiling and keeping it on its first use. */
+private build_in(s: *CollationState, name: string) -> bool
+    if s.built.has(name) then return true
+
+    collator(collation_tag(name)) match
+        Ok(c) ->
+            s.built.put(name.copy(), c)
+            s.compiles.put(name.copy(), s.compiles.get_or(name, 0) + 1)
+            true
+        Err(_) -> false
+
+/** `a` against `b` under the kept collation `name`; 0 where `name` names none. */
+private compare_in(s: *CollationState, name: string, a: string, b: string) -> int
+    if !build_in(s, name) then return 0
+
+    s.built.get(name).unwrap().compare(a, b)
+
+/** The sort key of each string of `values` under the kept collation `name`, empty for a null slot. */
+private keys_in(s: *CollationState, name: string, values: []const Option[string]) -> Buf[Buf[u8]]
+    val out = buf[Buf[u8]]()
+
+    if !build_in(s, name) then return out
+
+    val coll = s.built.get(name).unwrap()
+
+    for v in values
+        out.push(v match
+            Some(t) -> coll.sort_key(t)
+            None -> buf[u8]())
+
+    out
+
+/** Whether `name` names a collation: `ucs_basic`, `unicode`, or a well-formed BCP 47 tag whose `-u-`
+ * collation keywords all take their values (`Q3021` otherwise). A well-formed tag of a language CLDR
+ * has no tailoring for names the root order, as ICU's lookup falls back to it.
+ */
+check_collation(name: string) -> Result[unit, CodecError]
+    if is_binary_collation(name) then return Ok(())
+
+    val s = collation_cache.m.lock_raw()
+    val found = build_in(s, name)
+    collation_cache.m.unlock_raw()
+
+    if found then Ok(()) else fail("Q3021", s"'$name' names no collation")
+
+/** How many times this process has compiled collation `name`: once at most, however many
+ * comparisons and rows use it.
+ */
+collation_compiles(name: string) -> u64
+    val s = collation_cache.m.lock_raw()
+    val n = s.compiles.get_or(name, 0)
+    collation_cache.m.unlock_raw()
+    n
+
+/** −1, 0 or 1 as collation `name` orders `a` and `b`, which are padded with U+0020 to one length
+ * first when `pad` is set (`char(n)`'s PAD SPACE, §2.8 rule 4). Strings the UCA weighs alike are
+ * ordered by code point, PAD SPACE again where `pad` is set. `name` is a collation `check_collation`
+ * accepted, and not the binary one.
+ */
+collated_order(name: string, a: string, b: string, pad: bool) -> int
+    var x = a
+    var y = b
+
+    if pad
+        val (m, n) = (code_point_count(a.bytes), code_point_count(b.bytes))
+        if m < n then x = pad_string(a, u32(n)) elif n < m then y = pad_string(b, u32(m))
+
+    val s = collation_cache.m.lock_raw()
+    val c = compare_in(s, name, x, y)
+    collation_cache.m.unlock_raw()
+
+    if c != 0 then return c
+
+    if pad then int(pad_order(a.bytes, b.bytes)) else octet_sign(a.bytes, b.bytes)
+
+/** The UCA sort keys of `values` under collation `name`, one per slot, empty for a null slot; two
+ * keys compare by `compare_keys` as `collated_order` orders their strings without padding, up to the
+ * code point tie-break.
+ */
+collated_keys(name: string, values: []const Option[string]) -> Buf[Buf[u8]]
+    val s = collation_cache.m.lock_raw()
+    val out = keys_in(s, name, values)
+    collation_cache.m.unlock_raw()
+    out
+
+/** The order of two slots by their sort keys `ka`, `kb`, and their strings `a`, `b` where the keys tie. */
+keyed_order(ka: []const u8, kb: []const u8, a: []const u8, b: []const u8) -> int
+    val c = compare_keys(ka, kb)
+    if c != 0 then c else octet_sign(a, b)
+
+private octet_sign(x: []const u8, y: []const u8) -> int
+    val n = if x.len < y.len then x.len else y.len
+
+    for i in 0..<n
+        if x[i] != y[i] then return if x[i] < y[i] then -1 else 1
+
+    if x.len < y.len then -1 elif y.len < x.len then 1 else 0
+
+// -- the collation arguments of calls, §2.21 rule 2 ---------------------------------------------------
+
+/** How many arguments call `f` takes without a collation, if it takes a trailing one: the
+ * comparisons, `like`, `position` and the aggregates `min` and `max`.
+ */
+collation_arity(f: string) -> Option[usize] = f match
+    "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "same" | "position" -> Some(2)
+    "like" -> Some(3)
+    "min" | "max" -> Some(1)
+    _ -> None
+
+/** Whether a call of `f` with `n` arguments carries a trailing collation argument. */
+has_collation_arg(f: string, n: usize) -> bool = collation_arity(f) match
+    Some(k) -> n == k + 1
+    None -> false
+
+/** The collation a call of `f` over `args` names, if it carries one other than the binary one: the
+ * trailing argument, a `text` literal the type checker has accepted.
+ */
+call_collation(f: string, args: []const Expr) -> Option[string]
+    if !has_collation_arg(f, args.len) then return None
+
+    args[args.len - 1] match
+        Literal(_, Text(name)) -> if is_binary_collation(name) then None else Some(name)
+        _ -> None
+
+/** A sort key's collation, `None` where it names the binary one. */
+key_collation(c: Option[string]) -> Option[string] = c match
+    Some(name) -> if is_binary_collation(name) then None else Some(name)
+    None -> None

@@ -725,7 +725,26 @@ These are named in the catalog (`ddl.md` §2.8).
      sort key (DISK §4.6 rule 4), and a unique index under it is unique by the collation's equality;
    - `char(n)`'s PAD SPACE (§2.8 rule 4) under every collation; every other comparison is NO PAD.
    `lower`/`upper` stay locale-free.
-3. *Required by:* ISO/IEC 9075-2:2023 `<collate clause>`, `<collation definition>`; PostgreSQL 17
+3. **Names and arguments.** `ucs_basic` and `unicode` are matched without regard to case; `unicode` is the
+   collation of the locale `und`, the CLDR root order. Any other name is a BCP 47 tag, resolved as CLDR's
+   lookup resolves it, so a well-formed tag of a language CLDR has no tailoring for names the root order, as
+   ICU's does. A name that is not a well-formed tag (`C`, `de--DE`), or whose `-u-` collation keyword has a
+   value the key does not take (`de-u-ks-level9`), is `Q3021`, wherever it appears: a call, a `SortKey`, a
+   column or an index key (`ddl.md` §2.3 rule 4). A call's collation argument MUST be a non-null `text`
+   `Literal` (`Q3002`), and the call's operands (a comparison's common type, `min`'s and `max`'s argument)
+   MUST hold a character string (`Q3002`); so MUST a `SortKey`'s expression that names a collation. A
+   function the list above does not name takes no collation argument: an extra argument is an arity error.
+4. **Order of operations.** A comparison under a collation first pads a `char(n)` operand's shorter side with
+   U+0020 to the longer's length in code points (§2.8 rule 4), then compares the two by the collation's UCA
+   order, and, where the UCA weighs them alike, by code point (PAD SPACE again where it applies). So every
+   collation a name of rule 3 names is **deterministic**, as PostgreSQL's ICU collations are unless created
+   otherwise: it changes the order of strings and never which strings are equal, `eq`,
+   `ne`, `same` and the hash are those of binary order, and `cmp(a, b) = 0` still holds exactly where
+   `same(a, b)` does (§3.3). `und-u-ks-level1` orders `A` before `a` before `B`, and `eq('a', 'A')` under it
+   is `false`. A `like` or `position` under a collation matches as without one.
+5. **Compilation.** A server compiles a locale's collation once and keeps it for later statements: no row and
+   no comparison compiles one.
+6. *Required by:* ISO/IEC 9075-2:2023 `<collate clause>`, `<collation definition>`; PostgreSQL 17
    §24.2.
 
 ## 3. Value semantics: equality, ordering, hashing
@@ -1293,8 +1312,9 @@ of any precision, or an interval of the key's own family for an `interval_ym` or
 
 ### 6.9 Sort
 
-`SortKey = { expr: Expr, desc: bool, nulls_first: bool }`. Both flags are always present in the tree;
-front ends supply the defaults. The output is a `list` ordered by the keys using `cmp` (§3.3), with
+`SortKey = { expr: Expr, desc: bool, nulls_first: bool, collation: text? }`. Both flags are always present
+in the tree; front ends supply the defaults. `collation`, a field of tree 1.1, names the collation the key's
+character strings order by (§2.21); absent, binary order. The output is a `list` ordered by the keys using `cmp` (§3.3), with
 null placed per `nulls_first` for each key's top-level value. The sort is **stable**: when the input is
 a list, rows equal on every key keep their input order. A key MAY be of any type, including unions and
 relations.
@@ -1870,7 +1890,9 @@ Rel kinds: 1 `Scan`, 2 `Values`, 3 `ParamScan`, 4 `Filter`, 5 `Project`, 6 `Join
 16 `Nest`, 17 `Unnest`, 18 `Tag`. Expr kinds: 1 `Col`, 2 `Row`, 3 `Param`, 4 `Null`, 5 `Call`, 6 `Cast`,
 7 `If`, 8 `Match`, 9 `Record`, 10 `Field`, 11 `Variant`, 12 `Relation`, 13 `Scalar`, 14 `Exists`, 15 `In`,
 16 `Action`, 17 `Literal` (payload `Type`, then the value's §12.6 encoding). The auxiliary records `AggCall`, `WinCall`, `Frame`, `Bound`, `SortKey`, `CteDef`,
-`OnConflict` are encoded inline as their fields in order (not as nodes); a choice inside them
+`OnConflict` are encoded inline as their fields in order (not as nodes); `SortKey.collation` (`opt<str>`)
+is of tree 1.1, and so is a call's trailing collation argument (§2.21), encoded as any argument is: an
+envelope of minor 0 that holds either is `Q1002`, and an encoder refuses to write one there. A choice inside them
 (`OnConflict.target`, `action`) is an `enum` followed by the chosen alternative's fields (`target`: 0
 `columns`, then `list<str>`, 1 `constraint`, then `str`; `action`: 0 `nothing`, 1 `update`, then `set`
 and `where`). An optional list (`CteDef.columns`) is `opt<list<…>>`; `Values.rows` is
@@ -2050,7 +2072,8 @@ item    = value | name ":" value
 
 A `Col(b, c)` prints as `b.c`; a `Param(i)` as `$i`; a `Literal` as its §3.5 text form quoted, with
 `'` doubled inside, then `::` and its type (`'3'::int64`); a pair list as `[name: value …]`; `SortKey` as
-`(asc|desc expr nulls_first|nulls_last)`; types as `int64`, `text?`, `{a: int64}`, `bag<…>`,
+`(asc|desc expr nulls_first|nulls_last)`, followed by ` collation: 'name'::text` before the `)` when it
+names one; types as `int64`, `text?`, `{a: int64}`, `bag<…>`,
 `list<…>`, `union<T: {…}, …>`, and a named type reference (§12.3 kind 32) as its qualified name,
 `app.status`. A field holding its default is omitted.
 
