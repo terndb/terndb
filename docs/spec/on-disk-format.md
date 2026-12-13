@@ -315,7 +315,8 @@ The catalog is a set of ordinary B+trees whose roots have fixed PIDs in data seg
 | 5 | `sys.grants` | (`object_oid` u64, `grantee_oid` u64, `privilege` u8) (`ddl.md` §2.10) |
 | 6 | `sys.jobs` | `job_id` u64 (`ddl.md` §7) |
 | 7 | `sys.sequence_state` | `oid` u64 → `next` i64, `cached_to` i64, `exhausted` u8 (`ddl.md` §2.7 rules 5–6; not versioned, see there) |
-| 8–15 | reserved for later system trees |
+| 8 | `sys.statistics` | (`object_oid` u64, `column_id` u32, `type_epoch` u32, `kind` u8, `path` text, `ordinal` u32) (`ddl.md` §4.2; below) |
+| 9–15 | reserved for later system trees |
 
 Catalog rows use the row format of §4 and are versioned by the undo log like any table, so DDL is transactional.
 Object ids 1–1023 are reserved for system objects. Every object id is below 2⁴⁸, so that it fits the page
@@ -348,6 +349,59 @@ A column dropped in a version is absent from that version's list. Every column l
 in `sys.columns` while any stored row or undo record still carries that `schema_version` (§4.1), so a row is always
 decodable by the version it was written in. This is what makes `ADD COLUMN` and `DROP COLUMN` instant, as in
 InnoDB's instant DDL. How a row of one version is read under a later one is `ddl.md` §5.
+
+`sys.statistics` holds the optimizer's statistics (`optimizer.md` §6.2). It is **not part of any catalog
+version's definitions**: a write to it is not DDL, takes no catalog-row lock and changes no catalog version
+(`optimizer.md` §6.7). Its rows use the row format of §4 and are versioned by the undo log like any table's, and
+they are WAL-logged like any page change, so a replica receives them by replay. Its key identifies one statistic:
+
+| key part | type | meaning |
+|----------|------|---------|
+| `object_oid` | u64 | the table or index the statistic describes; for a declared statistics object (`ddl.md` §2.14), the object's own oid |
+| `column_id` | u32 | the column's `sys.columns.column_id` (stable across renames and reorderings); 0 for a statistic of the object as a whole; for an expression-index component, its ordinal in `key_spec` plus 0x8000_0000 |
+| `type_epoch` | u32 | the column's type epoch, bumped by each retype (`ddl.md` §8.5); 0 where `column_id` is 0 |
+| `kind` | u8 | what the payload holds, below |
+| `path` | text | the field path (`a.b.c`) of a record or union column's statistic, or of a relation column's nested statistic; empty for the column itself |
+| `ordinal` | u32 | the prefix length of a `prefix_ndv`; the index of the column combination within a declared `ndistinct`; else 0 |
+
+Non-key columns, in order: `payload` bytes, `commit` u64 (the commit sequence number of the transaction that last
+wrote the row, which is the entry's commit number in the in-memory `StatsStore`).
+
+`kind` values:
+
+| kind | name | payload |
+|-----:|------|---------|
+| 1 | `table` | `rows` i64, `slots` i64, `mods` i64, `pages` i64, `avg_row_width` u32, `analyzed_at` i64 (µs since the epoch), `rows_at_analyze` i64, `epoch` u64 |
+| 2 | `column` | `nulls` i64, `avg_width` u32, `correlation` f64 (NaN when unknown), `type_class` u8 (1 fixed-width scalar, 2 variable-width scalar, 3 boxed), `min` and `max` each a presence octet then a value |
+| 3 | `ndv` | one HyperLogLog++ sketch at precision 12 in its serialised form, version 1, as `stats_hll.sysl`'s module comment and `optimizer.md` §6.3 define it (its own CRC-32C included) |
+| 4 | `mcv` | count n, then n × (value, frequency f64) |
+| 5 | `histogram` | the bucket count b, the rows the buckets cover i64, then b + 1 bounds, as values |
+| 6 | `sample` | the backing reservoir (`optimizer.md` §6.4): the sample size k, the rows seen at its last redraw i64, then k values |
+| 7 | `index` | `entries` i64, `distinct_rows` i64, `leaf_pages` i64, `unindexed` i64 |
+| 8 | `prefix_ndv` | one sketch as kind 3; `ordinal` is the prefix length (1 to the number of components), over the hash of the prefix's values combined (`optimizer.md` §6.5) |
+| 9 | `declared_ndistinct` | one sketch as kind 3, for the combination `ordinal` of the declared object's members, numbered in increasing order of their member bitmask |
+| 10 | `declared_dependencies` | count n, then n × (determinant bitmask u32, dependent member u8, degree f64) |
+| 11 | `declared_mcv` | count n, then n × (one value per member, frequency f64) |
+| 12 | `nested` | for a relation column or a field path: presence fraction f64, fan-out (average f64, null count i64, equi-depth histogram of element counts), and for a union the frequency of each tag (`optimizer.md` §6.9) |
+| 13–127 | reserved | |
+| 128–255 | reserved for extensions | a reader skips a kind it does not know |
+
+"Value" means the `query-tree.md` §12.6 encoding of a value of the column's type (the encoding `fill` uses),
+length-prefixed with a u32 so a reader can skip it. Every integer is little-endian. A payload that would exceed
+the in-place limit of §4.7 (a 3,000-value sample, a 100-bucket histogram of wide values) is stored out of line
+like any long value (§4.7, §4.8).
+Every payload begins with a format octet, 1 in this version; a reader that finds a payload format it does not
+read, or a sketch of an unknown version or precision, is `D3001` for that statistic; a payload that does not decode
+(a short payload, a count that overruns it, a failed sketch checksum) is `D1001` for it. Statistics only guide
+plans, so neither stops the server serving the table: the optimizer ignores that statistic (estimating as for a
+column with none), and the table is queued for auto-analyze, which rebuilds the row.
+
+Writers: the commit that merges a transaction's statistics delta (`optimizer.md` §6.4) writes kinds 1, 2, 3 and 7
+(the counters, coalesced, so one row per object and kind however many commits touched it; recovery adds the
+deltas of the commits it replays, so the counters are exact after a crash); `ANALYZE`, auto-analyze and the sample
+recompute write the rest, each `ANALYZE` as one versioned write of every row it rebuilds (`optimizer.md` §6.6,
+§6.7). The rows of an object are deleted when the catalog version that last had the object is retired; the rows
+of a column under a type epoch other than its current one are never read and are deleted by the retype's job.
 
 ### 3.10 The columnar hook
 
@@ -585,7 +639,12 @@ Keys MUST compare correctly with `memcmp`, so that prefix compression, `head` an
    another collation (`query-tree.md` §2.21) stores its Unicode Collation Algorithm sort key (for `char(n)`, of
    the padded value) in the `text` encoding above and sets `key_spec` flag bit 2; the collation's name is in the
    index's catalog row, and the sort key is computed by TernDB's own UCA implementation of the Unicode version
-   the format pins, so a key never changes under a host library upgrade.
+   the format pins, so a key never changes under a host library upgrade. This format pins **Unicode 18.0.0**
+   (the Unicode Character Database used for normalization), the **UCA / DUCET 18.0.0** root table (UTS #10
+   revision 55, `allkeys.txt` of `https://www.unicode.org/Public/18.0.0/uca/`) and **CLDR 49** (released
+   2026-10-22, the CLDR release for Unicode 18, whose root collation orders every character as DUCET 18.0.0
+   does) for the root order and the locale tailorings. Changing any of the three is a format change: every
+   collated index is rebuilt.
    Relation values (`bag`, `list`, so multisets), `json`, `xml`, structured types, and unions other than enums
    MUST NOT be key components; a record is one only when every field could be. A bad component is refused
    when the index is defined (`Q6005`).
