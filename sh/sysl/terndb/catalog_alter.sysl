@@ -242,8 +242,10 @@ impl MemCatalog
 
             Ok(false)
 
-    /** `add_column` (§8.1, §8.2): ready with its default as its fill when the default is constant,
-     * else `filling` with no fill; a non-null column with neither is `Q3005`.
+    /** `add_column` (§8.1, §8.2): ready with its default — its own, else its domain's (§2.8 rule 8)
+     * — as its fill when the default is constant, else `filling` with no fill; a non-null column with
+     * neither is `Q3005`. A column declared with a domain has its fill, a null included, assigned
+     * to the domain, as every existing row reads it: one the domain refuses is `T3004` or `T3002`.
      */
     add_column(*self, ti: usize, def: ColumnDef, who: u64) -> Result[bool, CodecError]
         val t = self.tables[ti]
@@ -254,23 +256,49 @@ impl MemCatalog
         val all = t.columns.copy()
         all.push(c)
         self.check_generated(all, c)?
+        val default = column_default(*self, c)
 
-        if !c.ty.is_nullable() && c.default.is_none() && c.generated.is_none() && c.identity == NoIdentity
+        if !c.ty.is_nullable() && default.is_none() && c.generated.is_none() && c.identity == NoIdentity
             return fail("Q3005", s"non-null column '${c.name}' needs a default")
 
-        val volatile = c.default match
+        val volatile = default match
             Some(d) -> is_volatile_definition(*self, buf[CatColumn](), d)?
             None -> false
 
         if volatile || c.generated.is_some() || c.identity != NoIdentity
             c.state = ColumnFilling
-        else
+        else if c.default.is_some() || !reaches_domain(*self, c.ty)
             c.fill = c.default
+            if reaches_domain(*self, c.ty)
+                val _ = self.domain_fill(c.ty, c.default)?
+        else
+            // The domain's default, evaluated once: every existing row reads the value.
+            val v = self.domain_fill(c.ty, default)?
+            c.fill = if v.is_null() then None else Some(Literal(resolve_type(*self, c.ty)?.base(), v))
 
         self.tables[ti].next_column += 1
         self.tables[ti].columns.push(c)
         Ok(true)
     end add_column
+
+    /** Constant `fill`, a null when absent, of a column declared with `ty` that reaches a domain:
+     * stored into `ty` ([QT] §4.1 rule 15) and assigned to its domains (`T3004`, `T3002`).
+     */
+    private domain_fill(self, ty: Type, fill: Option[Expr]) -> Result[Value, CodecError]
+        val v = fill match
+            Some(e) ->
+                val one = buf[Value]()
+                one.push(rec([]))
+                val exprs = buf[Expr]()
+                exprs.push(e)
+                val vs = def_vectors(self, record([]), one, exprs)?
+                values_of(assign_vector(vs[0], resolve_type(self, ty)?)?)[0]
+            None -> Null
+
+        val one = buf[Value]()
+        one.push(v)
+        check_domain_values(self, ty, one)?
+        Ok(v)
 
     /** `drop_column` (§8.3): never a primary-key column, nor one a generated column reads, since
      * `cascade` never drops a column (§2.11); its indexes, constraints and views go with `cascade`.
@@ -348,9 +376,15 @@ impl MemCatalog
                 // converted by store assignment, whose guard is `R0009` (§8.5 rule 6): the column
                 // itself, assigned to the new type where each value is written. A binary string
                 // retyped to a `varbinary(n)` or `binary(n)` it does not widen to is likewise, cutting
-                // only trailing X'00' and padding a `binary(n)` with X'00' (§2.9 rule 2).
-                val by_assignment = (is_char_string(from.base()) && is_bounded_string(to.base())) || (is_binary_string(from.base()) && is_bounded_binary(to.base()))
-                if by_assignment && !is_lossless(from, to) then Col("row", name) else cast
+                // only trailing X'00' and padding a `binary(n)` with X'00' (§2.9 rule 2). So is one
+                // holding such a string as a field, variant payload or element at any depth: the column
+                // is cast to the new type with each such string left as it was, and assignment narrows
+                // those.
+                if narrows_by_assignment(from, to) && !is_lossless(from, to)
+                    val mid = unnarrowed(from, to)
+                    if mid == from then Col("row", name) else Cast(Col("row", name), mid, Strict)
+                else
+                    cast
 
         val views = self.views_reading(self.qual_name(ti), name)
         if views.len() > 0 then return fail("Q6007", s"${self.describe(views[0])} reads column '$name'")
@@ -363,7 +397,9 @@ impl MemCatalog
         // A collation stays only on a column, or a key on it, that holds a character string (§2.3 rule 4).
         if !holds_character_string(to) then self.drop_collations(ti, c.id)
 
-        if using.is_none() && is_lossless(from, to) && (!keyed || same_key_encoding(from, to))
+        // A retype to a type that names a domain converts, its guard the domain's constraints, which
+        // the stored values must meet (§8.5 rule 6); a domain to its base is lossless.
+        if using.is_none() && is_lossless(from, to) && (!keyed || same_key_encoding(from, to)) && !reaches_domain(*self, ty)
             self.tables[ti].columns[ci].ty = ty
         else
             self.tables[ti].columns[ci].state = ColumnConverting
@@ -472,7 +508,11 @@ impl MemCatalog
         // Which kind of type each change applies to (§2.8 rules 5, 8, 10, 11); any is renamed.
         val fits = change match
             RenameType(_) -> true
-            AppendVariants(_) | AppendFields(_) | RenameMember(_, _) -> def == AliasType
+            AppendVariants(_) | AppendFields(_) -> def == AliasType
+            // A domain's members are its checks, which `rename_member` renames.
+            RenameMember(_, _) -> def match
+                AliasType | DomainType(_, _, _) -> true
+                _ -> false
             DomainAddCheck(_, _) | DomainDropCheck(_) | DomainSetDefault(_) | DomainSetNotNull(_) -> def match
                 DomainType(_, _, _) -> true
                 _ -> false
@@ -494,6 +534,17 @@ impl MemCatalog
                 val changed = changed_domain(name, def, change)?
                 self.domain_due(ti, change)?
                 self.types[ti].def = changed
+                return Ok(())
+            RenameMember(old_name, new_name) if def != AliasType ->
+                self.types[ti].def = renamed_check(name, def, old_name, new_name)?
+
+                // A check added in this transaction is still due under its new name.
+                val due = buf[string]()
+
+                for n in self.types[ti].checks_due
+                    due.push(if n == old_name then new_name else n)
+
+                self.types[ti].checks_due = due
                 return Ok(())
             SetOrdering(by_state) ->
                 // A hierarchy has one ordering, its maximal supertype's (§2.8 rule 11).
@@ -757,8 +808,85 @@ private changed_domain(name: QualName, def: TypeDef, change: TypeChange) -> Resu
     Ok(changed)
 end changed_domain
 
+/** Domain `name`, defined as `def`, with its check `old_name` renamed `new_name` (`rename_member`,
+ * `ddl.md` §2.8 rule 8): `Q6003` when it has no such check, `Q6002` when it has one by the new name.
+ */
+private renamed_check(name: QualName, def: TypeDef, old_name: string, new_name: string) -> Result[TypeDef, CodecError]
+    val (default, not_null, checks) = def match
+        DomainType(d, n, cs) -> (d, n, cs)
+        _ -> return fail("Q6018", s"type '${name.name}' is not a domain")
+
+    var found = false
+    val out = buf[DomainCheck]()
+
+    for c in checks
+        if c.name == new_name then return fail("Q6002", s"domain '${name.name}' already has a check '$new_name'")
+
+        if c.name == old_name
+            found = true
+            out.push(DomainCheck(new_name, c.expr))
+        else
+            out.push(c)
+
+    if !found then return fail("Q6003", s"domain '${name.name}' has no check '$old_name'")
+    Ok(DomainType(default, not_null, out))
+
 private has_member(ms: Buf[Field], name: string) -> bool
     for m in ms
         if m.name == name then return true
 
     false
+
+/** Whether non-null `f` becoming `t` is a string that store assignment converts (`ddl.md` §8.5 rule
+ * 6): a character string to a `varchar(n)` or `char(n)`, or a binary string to a `varbinary(n)` or
+ * `binary(n)`.
+ */
+private assigned_string(f: Type, t: Type) -> bool =
+    (is_char_string(f) && is_bounded_string(t)) || (is_binary_string(f) && is_bounded_binary(t))
+
+/** Whether resolved `from` becoming resolved `to` holds an `assigned_string` pair in the same place:
+ * at the top, or as a field, a variant's payload or an element at any depth of records, unions,
+ * relations and arrays.
+ */
+private narrows_by_assignment(from: Type, to: Type) -> bool
+    val f = from.base()
+    val t = to.base()
+    if assigned_string(f, t) then return true
+
+    (f, t) match
+        (Record(a), Record(b)) | (Union(a), Union(b)) ->
+            for i in 0..<a.len()
+                if i < b.len() && narrows_by_assignment(a[i].ty, b[i].ty) then return true
+
+            false
+        (Bag(a), Bag(b)) | (List(a), List(b)) | (List(a), Bag(b)) | (ArrayOf(a, _), ArrayOf(b, _)) -> narrows_by_assignment(*a, *b)
+        _ -> false
+
+/** Resolved `to` with each place `narrows_by_assignment` finds holding `from`'s string instead, at
+ * `to`'s nullability: what a strict cast takes the column to before store assignment converts those
+ * strings, so that none is cut by the cast.
+ */
+private unnarrowed(from: Type, to: Type) -> Type
+    val f = from.base()
+    val t = to.base()
+
+    val u = if assigned_string(f, t)
+        f
+    else
+        (f, t) match
+            (Record(a), Record(b)) -> Record(unnarrowed_fields(a, b))
+            (Union(a), Union(b)) -> Union(unnarrowed_fields(a, b))
+            (Bag(a), Bag(b)) | (List(a), Bag(b)) -> Bag(unnarrowed(*a, *b))
+            (List(a), List(b)) -> List(unnarrowed(*a, *b))
+            (ArrayOf(a, _), ArrayOf(b, n)) -> ArrayOf(unnarrowed(*a, *b), n)
+            _ -> t
+
+    if to.is_nullable() then nullable(u) else u
+
+private unnarrowed_fields(a: Buf[Field], b: Buf[Field]) -> Buf[Field]
+    val out = buf[Field]()
+
+    for i in 0..<b.len()
+        out.push(Field(b[i].name, if i < a.len() then unnarrowed(a[i].ty, b[i].ty) else b[i].ty))
+
+    out

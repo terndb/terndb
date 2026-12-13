@@ -131,7 +131,7 @@ during the handshake.
 | `Q8010` | `sql_columns_unknown` | A construct needs a table's column list and the front end does not have it (`sql.md` §1 rule 4). |
 | `Q8011` | `sql_order_not_in_select` | An `ORDER BY` or `GROUP BY` position out of range, or an `ORDER BY` that must name an output column and does not (`sql.md` §5.5, §5.6). |
 | `Q8012` | `sql_column_count_mismatch` | A column list or `VALUES` row of the wrong length (`sql.md` §3.2, §5.3, §5.4). |
-| `Q8013` | `sql_invalid_table_definition` | Two primary keys, a column given twice, `NULL` with `NOT NULL`, or two defaults (`sql.md` §3.4). |
+| `Q8013` | `sql_invalid_table_definition` | Two primary keys, a column given twice, `NULL` with `NOT NULL`, or two defaults, of a table or a domain (`sql.md` §3.4, §3.9). |
 | `Q8014` | `sql_collation_conflict` | Two operands whose implicit collations differ and no `COLLATE` decides (`sql.md` §4.2). SQLSTATE 42P21. |
 
 ## 3. Query tree: runtime (`R`)
@@ -145,7 +145,7 @@ Raised during evaluation. None is retryable or fatal.
 | `R0003` | `more_than_one_row` | More than one row for a scalar subquery or `single` join. |
 | `R0004` | `null_asserted` | `assert_not_null` on null. |
 | `R0005` | `recursion_limit` | Recursion bound exceeded. |
-| `R0006` | `invalid_value` | A value does not convert (cast failure), or is out of a node's domain (negative limit, a null or negative window frame offset, a negative `lag`/`lead` offset, a negative `substring` length, an `overlay` start below 1, a `split_part` field 0, a `trim` side other than `both`, `leading` or `trailing`, a `chr` code that is no Unicode scalar value, a `get_byte`/`set_byte`/`get_bit`/`set_bit` index outside the binary string or a `set_bit` bit other than 0 or 1, an unknown `encode`/`decode` format or malformed `decode` input (`query-tree.md` §2.9 rule 5), an unknown regular-expression flag, a `similar_to` escape of more than one character or ending its pattern), or names no time zone (`at_zone`, `from_zone`, `query-tree.md` §7.6). |
+| `R0006` | `invalid_value` | A value does not convert (cast failure), or is out of a node's domain (negative limit, a null or negative window frame offset, a negative `lag`/`lead` offset, a negative `substring` length, an `overlay` start below 1, a `split_part` field 0, a `trim` side other than `both`, `leading` or `trailing`, a `chr` code that is no Unicode scalar value, a `get_byte`/`set_byte`/`get_bit`/`set_bit` index outside the binary string or a `set_bit` bit other than 0 or 1, an unknown `encode`/`decode` format or malformed `decode` input (`query-tree.md` §2.9 rule 5), an unknown regular-expression flag, a `similar_to` escape of more than one character or ending its pattern, a `set_masklen` length outside its family's, network operands of two families for `bitand`, `bitor`, `sub` or `inet_merge`), or names no time zone (`at_zone`, `from_zone`, `query-tree.md` §7.6). |
 | `R0007` | `row_affected_twice` | A target row affected twice by one statement. |
 | `R0008` | `sequence_exhausted` | `next_value` or an identity column would pass a non-cycling sequence's bound, or draws from one already exhausted (`ddl.md` §2.7 rules 4 and 6). |
 | `R0009` | `string_data_right_truncation` | A value stored into a `varchar(n)`, `char(n)`, `varbinary(n)`, `binary(n)` or `varbit(n)` is longer than `n` beyond trailing spaces (or X'00') (`query-tree.md` §2.8 rule 2, §2.9, §2.18). SQLSTATE 22001. |

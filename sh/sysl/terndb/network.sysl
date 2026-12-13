@@ -1,0 +1,854 @@
+module sh.sysl.terndb
+
+import sysl.buf.{Buf, buf}
+import sysl.text.str_builder
+
+// Network addresses (`query-tree.md` §2.18): `inet`, `cidr`, `macaddr` and `macaddr8`.
+//
+// A value of each is held as `Value.Bytes` of its encoding (§12.6, `on-disk-format.md` §4.4), which is
+// also its row encoding and its result-column slot: an `inet` or `cidr` is 18 octets — the family (4
+// or 6), the prefix length, then 16 address octets, an IPv4 address in the first 4 and the rest zero —
+// and a MAC address its 6 or 8 octets. The encoding is canonical, so `same` and the hash are the
+// octets'; the order of the MAC types is the octets' too, and that of `inet` and `cidr` is
+// PostgreSQL's (`inet_order`).
+
+/** An `inet` or `cidr` value taken apart: the family (4 or 6), the prefix length, and the address as
+ * a number, an IPv4 address in the low 32 bits.
+ */
+private[terndb] struct Addr derives Eq
+    family: u8
+    bits: u8
+    addr: u128
+
+private[terndb] is_inet_type(t: Type) -> bool = t.base() match
+    Inet | Cidr -> true
+    _ -> false
+
+private[terndb] is_mac_type(t: Type) -> bool = t.base() match
+    MacAddr | MacAddr8 -> true
+    _ -> false
+
+private[terndb] is_network_type(t: Type) -> bool = is_inet_type(t) || is_mac_type(t)
+
+/** The octets a value of the network type `t` takes everywhere, or 0 for another type. */
+private[terndb] network_width(t: Type) -> usize = t.base() match
+    Inet | Cidr -> 18
+    MacAddr -> 6
+    MacAddr8 -> 8
+    _ -> 0
+
+/** The longest prefix of `family`'s addresses: 32 or 128. */
+private max_bits(family: u8) -> u8 = if family == 4 then 32 else 128
+
+/** Every address bit of `family` set. */
+private all_ones(family: u8) -> u128 = if family == 4 then 0xFFFF_FFFF else 0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF
+
+/** The netmask of a `bits`-long prefix in `family`: its leading `bits` address bits set. */
+private mask_of(family: u8, bits: u8) -> u128 = all_ones(family) ^ (all_ones(family) >> bits)
+
+/** `a`'s address with the bits past its first `bits` cleared. */
+private net_of(a: Addr, bits: u8) -> u128 = a.addr & mask_of(a.family, bits)
+
+/** The octets of the value `v` of a network type. */
+private[terndb] network_octets(v: Value) -> []const u8 = v match
+    Bytes(b) -> b.view()
+    _ -> panic("network_octets: a network value is held as bytes")
+
+/** The `inet` or `cidr` value whose 18 octets are `b`. */
+private[terndb] addr_of(b: []const u8) -> Addr
+    val n: usize = if b[0] == 4 then 4 else 16
+    var a: u128 = 0
+
+    for i in 0..<n
+        a = a << 8 | u128(b[2 + i])
+
+    Addr(b[0], b[1], a)
+
+/** The 18 octets of `a`. */
+private[terndb] addr_octets(a: Addr) -> Buf[u8]
+    val out = buf[u8]()
+    val n: usize = if a.family == 4 then 4 else 16
+    out.push(a.family)
+    out.push(a.bits)
+
+    for i in 0..<16
+        out.push(if i < n then u8.wrap(a.addr >> (8 * (n - 1 - i))) else 0)
+
+    out
+
+private[terndb] addr_value(a: Addr) -> Value = Bytes(addr_octets(a))
+
+private[terndb] addr_of_value(v: Value) -> Addr = addr_of(network_octets(v))
+
+/** Why the octets `b` are not a value of the network type `t`, or `None` when they are one: the
+ * wrong length, a family other than 4 or 6, a prefix past the family's length, an IPv4 value whose
+ * last 12 octets are not zero, or a `cidr` with a bit set past its prefix (§2.18 rule 1, §2.7 rule 2).
+ */
+private[terndb] network_fault(t: Type, b: []const u8) -> Option[string]
+    val u = t.base()
+    val w = network_width(u)
+
+    if b.len != w then return Some(s"a ${type_text(u)} value is $w octets, not ${b.len}")
+    if !is_inet_type(u) then return None
+    if b[0] != 4 && b[0] != 6 then return Some(s"an address family is 4 or 6, not ${b[0]}")
+    if b[1] > max_bits(b[0]) then return Some(s"a prefix length of ${b[1]} is past ${max_bits(b[0])}")
+
+    if b[0] == 4
+        for i in 6..<18
+            if b[i] != 0 then return Some("an IPv4 value's last 12 address octets are zero")
+
+    val a = addr_of(b)
+
+    if u == Cidr && net_of(a, a.bits) != a.addr then return Some("a cidr value has a bit set past its prefix")
+
+    None
+end network_fault
+
+/** The value of the network type `t` that a row or result slot of octets `b` holds, or `None` when the
+ * octets are not one.
+ */
+private[terndb] network_stored(t: Type, b: []const u8) -> Option[Value]
+    if network_fault(t, b).is_some() then return None
+
+    val out = buf[u8]()
+    out.extend(b)
+    Some(Bytes(out))
+
+/** The placeholder a slot of the network type `t` holds where no value is read: `0.0.0.0/0` or the
+ * zero MAC address.
+ */
+private[terndb] network_placeholder(t: Type) -> Value = if is_inet_type(t) then addr_value(Addr(4, 0, 0)) else Bytes(zero_octets(network_width(t)))
+
+private zero_octets(n: usize) -> Buf[u8]
+    val out = buf[u8]()
+
+    for _ in 0..<n
+        out.push(0)
+
+    out
+
+// -- order and keys, §3.3 and `on-disk-format.md` §4.6 ---------------------------------------------
+
+private three_way[T: Ord](a: T, b: T) -> i8 = if a < b then -1 elif b < a then 1 else 0
+
+/** PostgreSQL's order of two `inet` or `cidr` values: IPv4 first, then the address bits both prefixes
+ * cover, then the prefix length, then the whole address (§2.18 rule 1).
+ */
+private[terndb] inet_order(x: []const u8, y: []const u8) -> i8
+    val a = addr_of(x)
+    val b = addr_of(y)
+
+    if a.family != b.family then return three_way(a.family, b.family)
+
+    val common = if a.bits < b.bits then a.bits else b.bits
+    val by_net = three_way(net_of(a, common), net_of(b, common))
+
+    if by_net != 0 then return by_net
+    if a.bits != b.bits then return three_way(a.bits, b.bits)
+
+    three_way(a.addr, b.addr)
+
+/** Appends the key of the network value octets `b` (`on-disk-format.md` §4.6): for `inet` and `cidr`
+ * the family, the address with the bits past the prefix cleared, the prefix length and the whole
+ * address, each address 4 or 16 octets, so `memcmp` orders keys as `inet_order` does; a MAC address's
+ * octets.
+ */
+private[terndb] push_network_key(out: Buf[u8], t: Type, b: []const u8)
+    if !is_inet_type(t)
+        out.extend(b)
+        return
+
+    val a = addr_of(b)
+    val n: usize = if a.family == 4 then 4 else 16
+    out.push(a.family)
+    push_address(out, net_of(a, a.bits), n)
+    out.push(a.bits)
+    push_address(out, a.addr, n)
+
+private push_address(out: Buf[u8], addr: u128, n: usize)
+    for i in 0..<n
+        out.push(u8.wrap(addr >> (8 * (n - 1 - i))))
+
+/** The network value of type `t` whose key `c` reads next (`push_network_key`'s), `data_corrupted`
+ * when the octets are not one: a bad family, prefix or address, or a network part that is not the
+ * whole address cut to the prefix.
+ */
+private[terndb] network_from_key(c: *ByteCursor, t: Type) -> Result[Value, CodecError]
+    val octets = buf[u8]()
+
+    if !is_inet_type(t)
+        for _ in 0..<network_width(t)
+            octets.push(c.byte()?)
+
+        return Ok(Bytes(octets))
+
+    val family = c.byte()?
+
+    if family != 4 && family != 6 then return corrupt("a network key's family is neither 4 nor 6")
+
+    val n: usize = if family == 4 then 4 else 16
+    val net = c.be(n)?
+    octets.push(family)
+    octets.push(c.byte()?)
+
+    for _ in 0..<n
+        octets.push(c.byte()?)
+
+    for _ in n..<16
+        octets.push(0)
+
+    if network_fault(t, octets.view()).is_some() then return corrupt("a network key is not a value of its type")
+
+    val a = addr_of(octets.view())
+
+    if net != net_of(a, a.bits) then return corrupt("a network key's network part is not its address cut to its prefix")
+
+    Ok(Bytes(octets))
+end network_from_key
+
+// -- text forms, §3.5 ------------------------------------------------------------------------------
+
+/** `v`'s text form under the network type `t` (§2.18): an address, then `/bits` (which an `inet`
+ * omits for a full-length prefix); a MAC address as lower-case hex pairs separated by `:`.
+ */
+private[terndb] network_text(t: Type, v: Value) -> string
+    val b = network_octets(v)
+
+    if is_mac_type(t) then return mac_text(b)
+
+    val a = addr_of(b)
+    val text = address_text(a)
+
+    if t.base() == Inet && a.bits == max_bits(a.family) then text else text + "/" + a.bits.to_string()
+
+private mac_text(b: []const u8) -> string
+    var sb = str_builder()
+
+    for i in 0..<b.len
+        if i > 0 then sb.push(":")
+
+        sb.push(hex_digit(u128(b[i] >> 4)))
+        sb.push(hex_digit(u128(b[i] & 0xf)))
+
+    sb.finish()
+
+private dotted_text(addr: u128, octets: usize) -> string
+    var sb = str_builder()
+
+    for i in 0..<octets
+        if i > 0 then sb.push(".")
+
+        sb.push(u8.wrap(addr >> (8 * (3 - i))).to_string())
+
+    sb.finish()
+
+/** The address of `a` without its prefix: a dotted quad, or RFC 5952 IPv6 — lower-case hex groups
+ * without leading zeros, the longest run of two or more zero groups (the first of equals) written
+ * `::` — with PostgreSQL's dotted tail for an address whose first six groups are zero, or whose first
+ * five are zero and sixth `ffff` (`::1.2.3.4`, `::ffff:1.2.3.4`), but never for `::` or `::1`'s run
+ * of seven.
+ */
+private[terndb] address_text(a: Addr) -> string
+    if a.family == 4 then return dotted_text(a.addr, 4)
+
+    val words = buf[u128]()
+
+    for i in 0..<8
+        words.push((a.addr >> (16 * (7 - i))) & 0xFFFF)
+
+    var best: usize = 0
+    var best_len: usize = 0
+    var i: usize = 0
+
+    while i < 8
+        if words[i] != 0
+            i += 1
+            continue
+
+        var j = i
+
+        while j < 8 && words[j] == 0
+            j += 1
+
+        if j - i > best_len
+            best = i
+            best_len = j - i
+
+        i = j
+
+    if best_len < 2 then best_len = 0
+
+    // The run writes one `:` where it starts, every other group a `:` before it but the first, and a
+    // run that ends the address one more, so `::`, `::1`, `1::` and `1::1` come out whole.
+    var sb = str_builder()
+    var k: usize = 0
+
+    while k < 8
+        if best_len > 0 && k == best
+            sb.push(":")
+            k += best_len
+            continue
+
+        if k > 0 then sb.push(":")
+
+        if k == 6 && best == 0 && (best_len == 6 || (best_len == 5 && words[5] == 0xFFFF))
+            sb.push(dotted_text(a.addr & 0xFFFF_FFFF, 4))
+            return sb.finish()
+
+        sb.push(group_text(words[k]))
+        k += 1
+
+    if best_len > 0 && best + best_len == 8 then sb.push(":")
+
+    sb.finish()
+end address_text
+
+private group_text(w: u128) -> string
+    var sb = str_builder()
+    var started = false
+
+    for i in 0..<4
+        val d = (w >> (4 * (3 - i))) & 0xf
+
+        if d != 0 || started || i == 3
+            sb.push(hex_digit(d))
+            started = true
+
+    sb.finish()
+
+/** PostgreSQL's `abbrev`: an `inet`'s text form; a `cidr`'s with an IPv4 address cut to the octets its
+ * prefix reaches, at least one (`10.1/16`, `0/0`), and an IPv6 one's text form unchanged.
+ */
+private[terndb] abbrev_text(t: Type, v: Value) -> string
+    val a = addr_of_value(v)
+
+    if t.base() != Cidr || a.family == 6 then return network_text(t, v)
+
+    val reach = (usize(a.bits) + 7) / 8
+    dotted_text(a.addr, if reach == 0 then 1 else reach) + "/" + a.bits.to_string()
+
+/** The value of the network type `t` that `b` spells (§2.18, §3.5), or `None`. */
+private[terndb] parse_network(t: Type, b: []const u8) -> Option[Value]
+    t.base() match
+        Inet -> parse_inet(b, false).map(a -> addr_value(a))
+        Cidr -> parse_inet(b, true).map(a -> addr_value(a))
+        MacAddr -> parse_macaddr(b).map(o -> Bytes(o))
+        _ -> parse_macaddr8(b).map(o -> Bytes(o))
+
+private index_of_byte(b: []const u8, c: u8) -> Option[usize]
+    for i in 0..<b.len
+        if b[i] == c then return Some(i)
+
+    None
+
+/** A decimal number of one to three digits, leading zeros allowed, as PostgreSQL reads an octet and a
+ * prefix length.
+ */
+private small_number(b: []const u8) -> Option[u32]
+    if b.len == 0 || b.len > 3 then return None
+
+    var n: u32 = 0
+
+    for c in b
+        if !is_digit(c) then return None
+
+        n = n * 10 + u32(c - u8('0'))
+
+    Some(n)
+
+/** An `inet` (`cidr` when `cidr`) text: an IPv4 or IPv6 address, then optionally `/` and a prefix
+ * length. A `cidr` also takes an IPv4 address of fewer than four octets, the missing ones zero, its
+ * prefix length when none is written being PostgreSQL's classful one (§2.18 rule 1); a `cidr` with a
+ * bit set past its prefix is refused.
+ */
+private[terndb] parse_inet(b: []const u8, cidr: bool) -> Option[Addr]
+    val slash = index_of_byte(b, u8('/'))
+    val body = slash match
+        Some(at) -> b[0..<at]
+        None -> b
+    val stated: Option[u32] = slash match
+        Some(at) -> Some(small_number(b[at + 1..])?)
+        None -> None
+    val v6 = index_of_byte(body, u8(':')).is_some()
+    var family: u8 = 4
+    var addr: u128 = 0
+    var given: usize = 4
+
+    if v6
+        family = 6
+        addr = parse_ipv6(body)?
+    else
+        val (v4, n) = parse_ipv4(body)?
+        addr = v4
+        given = n
+
+    if given < 4 && !cidr then return None
+
+    val bits: u32 = stated match
+        Some(n) -> n
+        None -> if given < 4 then classful_bits(u8.wrap(addr >> 24), given) else u32(max_bits(family))
+
+    if bits > u32(max_bits(family)) then return None
+
+    val a = Addr(family, u8(bits), addr)
+
+    if cidr && net_of(a, a.bits) != addr then return None
+
+    Some(a)
+end parse_inet
+
+/** PostgreSQL's prefix length for an abbreviated `cidr` written without one: by the class of its
+ * first octet (`a`) — 8 below 128, 16 below 192, 24 below 224, 8 for class D (4 for `224` alone) and
+ * 32 from 240 — widened to cover the `given` octets.
+ */
+private classful_bits(a: u8, given: usize) -> u32
+    var bits: u32 = if a >= 240 then 32 elif a >= 224 then 8 elif a >= 192 then 24 elif a >= 128 then 16 else 8
+    val covered = u32(8 * given)
+
+    if bits < covered then bits = covered
+    if bits == 8 && a == 224 then bits = 4
+
+    bits
+
+/** One to four dotted decimal octets, each 0–255: the address with the missing octets zero, and how
+ * many were written.
+ */
+private parse_ipv4(b: []const u8) -> Option[(u128, usize)]
+    var addr: u128 = 0
+    var n: usize = 0
+    var start: usize = 0
+
+    for i in 0..b.len
+        if i == b.len || b[i] == u8('.')
+            if n == 4 then return None
+
+            val o = small_number(b[start..<i])?
+
+            if o > 255 then return None
+
+            addr = addr << 8 | u128(o)
+            n += 1
+            start = i + 1
+
+    Some((addr << (8 * (4 - n)), n))
+
+/** An IPv6 address: eight groups of one to four hex digits separated by `:`, one run of groups
+ * written `::`, and the last two groups optionally a dotted quad.
+ */
+private parse_ipv6(b: []const u8) -> Option[u128]
+    val head = buf[u128]()
+    val tail = buf[u128]()
+    var compressed = false
+    var i: usize = 0
+
+    if b.len >= 2 && b[0] == u8(':') && b[1] == u8(':')
+        compressed = true
+        i = 2
+    elif b.len > 0 && b[0] == u8(':')
+        return None
+
+    while i < b.len
+        var j = i
+
+        while j < b.len && b[j] != u8(':')
+            j += 1
+
+        val part = b[i..<j]
+        // The groups of this part: one, or two for a dotted quad, which only ends the address.
+        val got = buf[u128]()
+
+        if index_of_byte(part, u8('.')).is_some()
+            if j != b.len then return None
+
+            val (v4, n) = parse_ipv4(part)?
+
+            if n != 4 then return None
+
+            got.push(v4 >> 16)
+            got.push(v4 & 0xFFFF)
+        else
+            got.push(hex_group(part)?)
+
+        if compressed then tail.extend(got.view()) else head.extend(got.view())
+
+        if j == b.len then break
+
+        // A `::` here, the first and only one, stands for the run of zero groups.
+        if j + 1 < b.len && b[j + 1] == u8(':')
+            if compressed then return None
+
+            compressed = true
+            i = j + 2
+        elif j + 1 == b.len
+            return None
+        else
+            i = j + 1
+
+    val total = head.len() + tail.len()
+
+    if compressed && total > 7 then return None
+    if !compressed && total != 8 then return None
+
+    var addr: u128 = 0
+
+    for g in head
+        addr = addr << 16 | g
+
+    for _ in total..<8
+        addr = addr << 16
+
+    for g in tail
+        addr = addr << 16 | g
+
+    Some(addr)
+end parse_ipv6
+
+private hex_value(c: u8) -> Option[u128]
+    if c >= u8('0') && c <= u8('9') then return Some(u128(c - u8('0')))
+    if c >= u8('a') && c <= u8('f') then return Some(u128(c - u8('a') + 10))
+    if c >= u8('A') && c <= u8('F') then return Some(u128(c - u8('A') + 10))
+
+    None
+
+private hex_group(b: []const u8) -> Option[u128]
+    if b.len == 0 || b.len > 4 then return None
+
+    var n: u128 = 0
+
+    for c in b
+        n = n << 4 | hex_value(c)?
+
+    Some(n)
+
+/** Hex digit pairs, each pair an octet, and the separators between them: `seps[k]` is the separator
+ * written after octet `k` (0 for none).
+ */
+private mac_pairs(b: []const u8) -> Option[(Buf[u8], Buf[u8])]
+    val octets = buf[u8]()
+    val seps = buf[u8]()
+    var i: usize = 0
+
+    while i < b.len
+        if i + 1 >= b.len then return None
+
+        octets.push(u8(hex_value(b[i])? << 4 | hex_value(b[i + 1])?))
+        i += 2
+
+        if i < b.len && (b[i] == u8(':') || b[i] == u8('-') || b[i] == u8('.'))
+            if i + 1 == b.len then return None
+
+            seps.push(b[i])
+            i += 1
+        else
+            seps.push(0)
+
+    Some((octets, seps))
+
+/** A `macaddr` text in one of PostgreSQL's forms: six pairs separated by `:` or by `-`, two runs of
+ * three pairs separated by `:` or `-`, three runs of two separated by `.` or `-`, or twelve digits.
+ */
+private parse_macaddr(b: []const u8) -> Option[Buf[u8]]
+    val (octets, seps) = mac_pairs(b)?
+
+    if octets.len() != 6 then return None
+
+    // Where separators stand, after which octets, and which separators each grouping takes.
+    val after = buf[usize]()
+
+    for k in 0..<5
+        if seps[k] != 0 then after.push(k)
+
+    val sep = if after.len() > 0 then seps[after[0]] else 0
+
+    for k in after
+        if seps[k] != sep then return None
+
+    val ok = after.len() match
+        0 -> true
+        5 -> sep == u8(':') || sep == u8('-')
+        1 -> after[0] == 2 && (sep == u8(':') || sep == u8('-'))
+        2 -> after[0] == 1 && after[1] == 3 && (sep == u8('.') || sep == u8('-'))
+        _ -> false
+
+    if ok then Some(octets) else None
+
+/** A `macaddr8` text, as PostgreSQL reads one: eight hex pairs, or six (an EUI-48, which `FF:FE`
+ * widens), with a separator — `:`, `-` or `.`, the same one throughout — between any two pairs or none.
+ */
+private parse_macaddr8(b: []const u8) -> Option[Buf[u8]]
+    val (octets, seps) = mac_pairs(b)?
+    var sep: u8 = 0
+
+    for s in seps
+        if s != 0
+            if sep != 0 && s != sep then return None
+
+            sep = s
+
+    if octets.len() == 6 then return Some(eui64_of(octets.view()))
+    if octets.len() == 8 then Some(octets) else None
+
+/** The `macaddr8` of the `macaddr` octets `b`: `FF:FE` inserted after the third octet (§2.18 rule 2). */
+private[terndb] eui64_of(b: []const u8) -> Buf[u8]
+    val out = buf[u8]()
+    out.extend(b[0..<3])
+    out.push(0xFF)
+    out.push(0xFE)
+    out.extend(b[3..<6])
+    out
+
+// -- casts and coercions, §2.18 and §4.1 rule 14 -------------------------------------------------
+
+/** Whether `Cast` takes a value of `from` to `to` between the network types: `inet` and `cidr` either
+ * way, `macaddr` and `macaddr8` either way.
+ */
+private[terndb] network_castable(from: Type, to: Type) -> bool = (from, to) match
+    (Inet, Cidr) | (Cidr, Inet) | (MacAddr, MacAddr8) | (MacAddr8, MacAddr) -> true
+    _ -> false
+
+/** The non-null `v` of network type `from` cast to the network type `to`: `inet → cidr` clears the
+ * host bits, `macaddr → macaddr8` inserts `FF:FE`, and `macaddr8 → macaddr` takes out the `FF:FE`
+ * that octets 4–5 must hold (`R0006` otherwise); `cidr → inet` keeps the value.
+ */
+private[terndb] network_cast(v: Value, from: Type, to: Type) -> Result[Value, CodecError]
+    val b = network_octets(v)
+
+    (from, to) match
+        (Inet, Cidr) ->
+            val a = addr_of(b)
+            Ok(addr_value(Addr(a.family, a.bits, net_of(a, a.bits))))
+        (MacAddr, MacAddr8) -> Ok(Bytes(eui64_of(b)))
+        (MacAddr8, MacAddr) ->
+            if b[3] != 0xFF || b[4] != 0xFE then return fail("R0006", "only a macaddr8 with FF:FE as its 4th and 5th octets converts to macaddr")
+
+            val out = buf[u8]()
+            out.extend(b[0..<3])
+            out.extend(b[5..<8])
+            Ok(Bytes(out))
+        _ -> Ok(v)
+
+// -- operators and functions, §2.18 ----------------------------------------------------------------
+
+/** Whether `f` names one of §2.18's network operators or functions. */
+private[terndb] is_network_function(f: string) -> bool = f match
+    "strictly_contained_by" | "contained_by" | "strictly_contains" | "contains" | "overlaps" -> true
+    "bitnot" | "bitand" | "bitor" | "add" | "sub" -> true
+    "host" | "hostmask" | "masklen" | "netmask" | "network" | "broadcast" | "family" | "set_masklen" -> true
+    "abbrev" | "inet_same_family" | "inet_merge" | "trunc" | "macaddr8_set7bit" -> true
+    else false
+
+/** The overloads of a network function (§4.3). `add` and `sub` are typed by `network_arithmetic`. */
+private[terndb] network_overloads(f: string) -> Buf[Signature] = f match
+    "strictly_contained_by" | "contained_by" | "strictly_contains" | "contains" | "overlaps" | "inet_same_family" ->
+        items_of([network_sig([Inet, Inet], Bool)])
+    "bitnot" -> items_of([network_sig([Inet], Inet), network_sig([MacAddr], MacAddr), network_sig([MacAddr8], MacAddr8)])
+    "bitand" | "bitor" ->
+        items_of([network_sig([Inet, Inet], Inet), network_sig([MacAddr, MacAddr], MacAddr), network_sig([MacAddr8, MacAddr8], MacAddr8)])
+    "host" -> items_of([network_sig([Inet], Text)])
+    "abbrev" -> items_of([network_sig([Inet], Text), network_sig([Cidr], Text)])
+    "hostmask" | "netmask" | "broadcast" -> items_of([network_sig([Inet], Inet)])
+    "masklen" | "family" -> items_of([network_sig([Inet], Int32)])
+    "network" -> items_of([network_sig([Inet], Cidr)])
+    "set_masklen" -> items_of([network_sig([Inet, Int32], Inet), network_sig([Cidr, Int32], Cidr)])
+    "inet_merge" -> items_of([network_sig([Inet, Inet], Cidr)])
+    "trunc" -> items_of([network_sig([MacAddr], MacAddr), network_sig([MacAddr8], MacAddr8)])
+    "macaddr8_set7bit" -> items_of([network_sig([MacAddr8], MacAddr8)])
+    else buf[Signature]()
+
+private network_sig(params: []const Type, result: Type) -> Signature = Signature(items_of(params), result, true)
+
+/** The type of `add` or `sub` (§2.18 rule 1) of the non-null operand types `x` and `y` when either is
+ * a network type: an `inet` or `cidr` and an integer that coerces to `int64` (either way round for
+ * `add`, the address first for `sub`) is `inet`, and `sub` of two addresses `int64`. `None` when
+ * neither is a network type; `Some(None)` when the operands have no such overload.
+ */
+private[terndb] network_arithmetic(f: string, x: Type, y: Type) -> Option[Option[Type]]
+    if !is_network_type(x) && !is_network_type(y) then return None
+    if is_inet_type(x) && is_count(y) then return Some(Some(Inet))
+    if f == "add" && is_count(x) && is_inet_type(y) then return Some(Some(Inet))
+    if f == "sub" && is_inet_type(x) && is_inet_type(y) then return Some(Some(Int64))
+
+    Some(None)
+
+/** Whether `t` is a count of addresses: an integer type that coerces to `int64`. */
+private is_count(t: Type) -> bool = is_int_type(t) && coerces(t, Int64)
+
+/** The network function `f` of `args`, typed `result`; strict, so a slot is null where an argument
+ * is.
+ */
+private[terndb] network_vector(f: string, args: []const ColumnVector, result: Type) -> Result[ColumnVector, CodecError]
+    val n = args[0].len
+    val types = buf[Type]()
+
+    for a in args
+        types.push(a.ty.base())
+
+    val out = buf[Value]()
+    val vals = buf[Value]()
+
+    for i in 0..<n
+        vals.clear()
+        var missing = false
+
+        for a in args
+            val v = value_at(a, i)
+
+            if v.is_null() then missing = true
+
+            vals.push(v)
+
+        out.push(if missing then Null else network_apply(f, vals.view(), types.view(), result.base())?)
+
+    Ok(vector_of(result, out.view()))
+end network_vector
+
+private int_arg(v: Value) -> i128 = v match
+    Int(n) -> n
+    UInt(n) -> i128(n)
+    _ -> panic("int_arg: an integer was expected")
+
+private same_family(a: Addr, b: Addr, what: string) -> Result[unit, CodecError] =
+    if a.family == b.family then Ok(()) else fail("R0006", s"cannot $what addresses of different families")
+
+/** `a` moved by `delta` addresses, `R0001` past either end of its family's addresses; the prefix
+ * length is kept.
+ */
+private moved(a: Addr, delta: i128) -> Result[Addr, CodecError]
+    val got = if delta >= 0 then a.addr.checked_add(u128(delta)) else a.addr.checked_sub(u128(-delta))
+
+    got match
+        Some(x) -> if x <= all_ones(a.family) then Ok(Addr(a.family, a.bits, x)) else fail("R0001", "the address is out of range")
+        None -> fail("R0001", "the address is out of range")
+
+/** `a − b` for two addresses of one family, `R0001` outside `int64`. */
+private distance(a: Addr, b: Addr) -> Result[i128, CodecError]
+    same_family(a, b, "subtract")?
+
+    if a.addr >= b.addr
+        val d = a.addr - b.addr
+        if d > u128(i64::Max) then return fail("R0001", "the difference is out of range for int64")
+        return Ok(i128(d))
+
+    val d = b.addr - a.addr
+    if d > u128(i64::Max) + 1 then return fail("R0001", "the difference is out of range for int64")
+    Ok(-i128(d))
+
+/** The prefix length `n` given to `set_masklen` for family `family`: 0 to the family's length, or −1
+ * for the whole length; anything else is `R0006`.
+ */
+private mask_length(n: i128, family: u8) -> Result[u8, CodecError]
+    if n == -1 then return Ok(max_bits(family))
+    if n < 0 || n > i128(max_bits(family)) then return fail("R0006", s"invalid mask length: $n")
+
+    Ok(u8(n))
+
+/** The number of leading address bits on which two addresses of one family agree. */
+private common_prefix(a: Addr, b: Addr) -> u8
+    val width = max_bits(a.family)
+    var bits: u8 = 0
+
+    while bits < width && net_of(a, bits + 1) == net_of(b, bits + 1)
+        bits += 1
+
+    bits
+
+private mac_map(b: []const u8, op: (u8) -> u8) -> Value
+    val out = buf[u8]()
+
+    for x in b
+        out.push(op(x))
+
+    Bytes(out)
+
+private mac_zip(x: []const u8, y: []const u8, both: bool) -> Value
+    val out = buf[u8]()
+
+    for i in 0..<x.len
+        out.push(if both then x[i] & y[i] else x[i] | y[i])
+
+    Bytes(out)
+
+/** One application of network function `f` (§2.18) to non-null arguments of types `types`, with
+ * result type `result`. The rules PostgreSQL 17 §9.12 gives them, written into `query-tree.md` §2.18:
+ * containment and overlap are false across families; `~`, `&` and `|` keep (for `&` and `|` take the
+ * larger of) the prefix lengths and refuse two families (`R0006`); `add`/`sub` keep the prefix and
+ * are `R0001` past the family's addresses or, for a difference, outside `int64`.
+ */
+private[terndb] network_apply(f: string, args: []const Value, types: []const Type, result: Type) -> Result[Value, CodecError]
+    if is_mac_type(types[0])
+        val x = network_octets(args[0])
+
+        return f match
+            "bitnot" -> Ok(mac_map(x, o -> ~o))
+            "bitand" | "bitor" -> Ok(mac_zip(x, network_octets(args[1]), f == "bitand"))
+            "trunc" ->
+                val out = buf[u8]()
+
+                for i in 0..<x.len
+                    out.push(if i < 3 then x[i] else 0)
+
+                Ok(Bytes(out))
+            _ ->
+                val out = buf[u8]()
+                out.extend(x)
+                out[0] = out[0] | 0x02
+                Ok(Bytes(out))
+
+    // `add(int64, inet)`: the address is the second argument.
+    if f == "add" && !is_inet_type(types[0]) then return Ok(addr_value(moved(addr_of_value(args[1]), int_arg(args[0]))?))
+
+    val a = addr_of_value(args[0])
+
+    f match
+        "strictly_contained_by" | "contained_by" | "strictly_contains" | "contains" | "overlaps" ->
+            val b = addr_of_value(args[1])
+
+            if a.family != b.family then return Ok(Bool(false))
+
+            val holds = f match
+                "strictly_contained_by" -> a.bits > b.bits && net_of(a, b.bits) == net_of(b, b.bits)
+                "contained_by" -> a.bits >= b.bits && net_of(a, b.bits) == net_of(b, b.bits)
+                "strictly_contains" -> a.bits < b.bits && net_of(a, a.bits) == net_of(b, a.bits)
+                "contains" -> a.bits <= b.bits && net_of(a, a.bits) == net_of(b, a.bits)
+                _ ->
+                    val m = if a.bits < b.bits then a.bits else b.bits
+                    net_of(a, m) == net_of(b, m)
+
+            Ok(Bool(holds))
+        "inet_same_family" -> Ok(Bool(a.family == addr_of_value(args[1]).family))
+        "bitnot" -> Ok(addr_value(Addr(a.family, a.bits, ~a.addr & all_ones(a.family))))
+        "bitand" | "bitor" ->
+            val b = addr_of_value(args[1])
+            same_family(a, b, if f == "bitand" then "AND" else "OR")?
+
+            val bits = if a.bits > b.bits then a.bits else b.bits
+            Ok(addr_value(Addr(a.family, bits, if f == "bitand" then a.addr & b.addr else a.addr | b.addr)))
+        "add" -> Ok(addr_value(moved(a, int_arg(args[1]))?))
+        "sub" ->
+            if is_inet_type(types[1]) then return Ok(Int(distance(a, addr_of_value(args[1]))?))
+
+            Ok(addr_value(moved(a, -int_arg(args[1]))?))
+        "host" -> Ok(Text(address_text(a)))
+        "abbrev" -> Ok(Text(abbrev_text(types[0], args[0])))
+        "hostmask" -> Ok(addr_value(Addr(a.family, max_bits(a.family), ~mask_of(a.family, a.bits) & all_ones(a.family))))
+        "netmask" -> Ok(addr_value(Addr(a.family, max_bits(a.family), mask_of(a.family, a.bits))))
+        "broadcast" -> Ok(addr_value(Addr(a.family, a.bits, a.addr | (~mask_of(a.family, a.bits) & all_ones(a.family)))))
+        "network" -> Ok(addr_value(Addr(a.family, a.bits, net_of(a, a.bits))))
+        "masklen" -> Ok(Int(i128(a.bits)))
+        "family" -> Ok(Int(i128(a.family)))
+        "set_masklen" ->
+            val bits = mask_length(int_arg(args[1]), a.family)?
+            val x = Addr(a.family, bits, a.addr)
+
+            Ok(addr_value(if result == Cidr then Addr(a.family, bits, net_of(x, bits)) else x))
+        _ ->
+            val b = addr_of_value(args[1])
+            same_family(a, b, "merge")?
+
+            var bits = if a.bits < b.bits then a.bits else b.bits
+            val agree = common_prefix(a, b)
+
+            if agree < bits then bits = agree
+
+            Ok(addr_value(Addr(a.family, bits, net_of(a, bits))))
+end network_apply
