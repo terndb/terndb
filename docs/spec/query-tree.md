@@ -462,6 +462,10 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
      `day to second`, `hour to minute`, `hour to second`, `minute to second`: a signed number of µs, a day being
      exactly 86,400 s; a multiple of `q`'s last field (one hour for `day to hour`), and of 10^(6 − p) µs when the
      last field is `second`, `0 ≤ p ≤ 6` (`p` is 0 otherwise); its leading field has at most `l` digits.
+   - Each is further held to its encoding (rule 6): at most 2^31 − 1 months and at most 2^63 − 1 µs in
+     magnitude, rounded down to a multiple of the type's step, whichever bound is smaller (so `interval_ym(year,
+     9)` stops at 178,956,970 years and `interval_dt(day, 9, 0)` at 106,751,991 days). The range is symmetric,
+     so negation and `abs` never overflow; a value past it is `R0001` wherever it is computed.
 2. **Comparison.** `interval_ym` and `interval_dt` are totally ordered by their one number, so they are
    orderable and may be keys, unlike `interval` (§3.2 rule 4). The two families never meet: no common type,
    coercion or cast joins them (`Q3001`, `Q3012`), as ISO/IEC 9075-2 makes year-month and day-time
@@ -471,17 +475,29 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    µs)), lossless. `Cast` from `interval` to `interval_ym` needs zero days and µs, and to `interval_dt` zero
    months, else `R0006`. `Cast` to a qualifier with a coarser last field truncates toward zero (ISO/IEC 9075-2
    §6.13); a leading field beyond `l` digits is `R0001` (SQLSTATE 22015, *interval field overflow*). An exact
-   number casts to and from a single-field qualifier (`CAST(5 AS INTERVAL DAY)`). Text both ways.
+   number — an integer, a `decimal` of any precision or `numeric` — casts to and from a single-field qualifier
+   (`CAST(5 AS INTERVAL DAY)`), counting that field's units: to the interval its fraction truncates toward zero
+   and a `numeric` NaN or infinity is `R0006`; from it the count is exact (scale `p` for `second(l, p)`, else
+   0) and is fitted to a `decimal` as an assignment is. Text both ways.
 4. **Text forms.** `interval_ym`: `P`, then `<n>Y` and `<n>M` for each non-zero part, `P0M` for zero, with a
    leading `-` when negative (`-P1Y2M`). `interval_dt`: `P`, `<n>D` when there are days, then `T` and `<n>H`,
    `<n>M`, `<s>S` for each non-zero part (`s` with the `time` fraction rule), `PT0S` for zero, a leading `-` when
-   negative (`P1DT2H0.5S`). SQL's literals use ISO's interval strings with the qualifier written
+   negative (`P1DT2H0.5S`). The text depends on the value alone, not on the qualifier: an `interval day to
+   second` of 25 hours prints `P1DT1H`, an `interval hour` of the same value too, and an `interval month` of 14
+   months `P1Y2M`. Reading text takes only the printed form (`P14M`, `PT24H`, `P0D` and `-PT0S` are `R0006`),
+   whose value the type must hold (`R0006` for one off its step or past its leading precision). SQL's literals use ISO's interval strings with the qualifier written
    (`INTERVAL '1-2' YEAR TO MONTH`, `INTERVAL '3 04:05:06.5' DAY TO SECOND`; `sql.md` §2.5).
 5. **Arithmetic** (§4.4 rule 8). `add`/`sub`/`neg`/`abs` within a family give the family with the wider qualifier
-   and precisions; `mul` and `div` by an exact number or a float round half away from zero to the type's last
-   field. Overflow of `l` digits is `R0001`.
+   and precisions; `mul` (either way round) and `div` (interval first) by an exact number — an integer, a
+   `decimal` of any precision or `numeric` — or a float round the exact product or quotient once, half away from
+   zero, to the type's step. Overflow of `l` digits or of the encoding is `R0001`, and so is a NaN factor or a
+   product with an infinity; division by zero is `R0002`, by an infinity 0.
 6. **Encoding.** `interval_ym` is an `int32` of months, `interval_dt` an `int64` of µs (§12.6).
-7. **Nulls and edges.** Strict. `extract` reads the fields of a qualified interval as the qualifier names them.
+7. **Nulls and edges.** Strict. `extract` reads the fields of a qualified interval as the qualifier names them:
+   `year`, `month`, `day`, `hour`, `minute` and `second` where the qualifier spans the field, the leading field
+   holding every unit above it (`extract('hour', x)` of 25 hours of `hour to second` is 25), each with the
+   value's sign, `second` with its fraction at scale 6; `epoch` of an `interval_dt` is its seconds at scale 6.
+   Any other field is `R0006`. `date_part` gives the same value as `float64`.
 8. *Required by:* ISO/IEC 9075-2:2023 §6.1 `<interval type>`, §10.1 `<interval qualifier>` (feature F052);
    PostgreSQL 17 §8.5.4, whose `INTERVAL` with fields TernDB reads as these types.
 
@@ -1175,8 +1191,11 @@ Operators are functions with stable names (§7.12). A call `f(a₁…aₙ)` reso
    is `R0001`, §2.11 rule 9); `date` and `interval_ym` →
    `date` (day clamped, §7.12 rule 4); `date` and `interval_dt` or `interval` → `timestamp`;
    `timestamp(p)` or `timestamptz(p)` and any interval → the same type, with precision `max(p,
-   interval p)`; `time(p)` or `timetz(p)` and `interval_dt` → the same type, wrapping modulo 24 hours;
-   and the differences of §2.11 rule 7. `timestamptz` and `interval_dt` add exact µs; `timestamptz`
+   interval p)`; `time(p)` or `timetz(p)` and `interval_dt` → the same type, with precision `max(p,
+   interval p)`, wrapping modulo 24 hours (a `time` and an `interval_ym` is `Q3002`); and the differences of
+   §2.11 rule 7. An interval's `p` is its fraction precision when its last field is `second` and 0
+   otherwise; `add` takes the datetime and the interval either way round, `sub` only with the datetime
+   first. An infinite `date`, `timestamp` or `timestamptz` plus or minus any interval is itself. `timestamptz` and `interval_dt` add exact µs; `timestamptz`
    and `interval_ym` add calendar months in UTC.
 
 ## 5. Statements
@@ -1423,8 +1442,8 @@ following | unbounded_following, offset: Expr? }`. An invalid frame (start after
 the kinds are listed; a start of `unbounded_following` or an end of `unbounded_preceding`; an offset
 absent from a `preceding` or `following` bound or present on another; `range` with an offset and not
 exactly one order key) is `Q5008`. A `rows` or `groups` offset is `int64`; a `range` offset coerces
-to a numeric key's type, or is an `interval` for a `date`, `time`, `timestamp` or `timestamptz` key
-of any precision, or an interval of the key's own family for an `interval_ym` or `interval_dt` key
+to a numeric key's type, or is an `interval`, `interval_ym` or `interval_dt` (any qualifier) for a `date`,
+`time`, `timestamp` or `timestamptz` key of any precision, or an interval of the key's own family for an `interval_ym` or `interval_dt` key
 (`Q3001`). A frame's offsets see no binder (they MAY be parameters or literals).
 
 1. **Partitions, order and peers.** A call's `partition` and `order` expressions are evaluated on
@@ -1467,7 +1486,8 @@ of any precision, or an interval of the key's own family for an `interval_ym` or
      `unbounded_following` its last. A start after the end leaves the frame empty.
    - The offsets of a frame a call uses (not one rule 2 ignores) are each evaluated once, before any
      row, also over an empty input. A null offset, a negative or NaN number, and an
-     interval with a negative part are `R0006`.
+     interval with a negative part (a qualified interval below zero) are `R0006`. A calendar key moved by an
+     `interval_ym` or `interval_dt` offset moves as `add` and `sub` move it (§4.4 rule 9).
    - `exclude current` removes the current row from the frame, `group` the current row and its peers,
      `ties` its peers but not the current row; the rest stay in order.
 5. **Values over a frame.** `first_value(x)` and `last_value(x)` are `x` on the frame's first and last

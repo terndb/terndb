@@ -111,6 +111,13 @@ PostgreSQL's: an unqualified interval is written `P1D`, not `1 day`. It is
 2. `INTERVAL 'text' qualifier` reads ISO's interval string for the qualifier ([QT] §2.12): `'[-]Y-M'` for `YEAR
    TO MONTH`, `'[-]D H:M:S.F'` for `DAY TO SECOND`, the fields the qualifier names and no others, the leading one
    at most its precision's digits (`INTERVAL '100' DAY(3)`). The qualifier's leading precision defaults to 9.
+   A non-leading field stays below its limit (12 months, 24 hours, 60 minutes, 60 seconds) and has exactly two
+   digits when it is a clock field. Only `SECOND` takes a fraction: up to 9 digits, rounded half away from zero
+   to the qualifier's fraction precision (`INTERVAL '1.25' SECOND(9, 1)` is 1.3 s). A sign may lead the string
+   (`'-1-2'`) and, as ISO's `<interval literal>` allows, stand before it (`INTERVAL -'1-2' YEAR TO MONTH`),
+   where `-` negates the string's value (`INTERVAL -'-1-2' YEAR TO MONTH` is 1 year 2 months); a sign before
+   an unqualified `INTERVAL` string is `Q8004`. `'- 1-2'`, `'--1-2'` and `'1--2'` are `Q8004`, and so is a value
+   past the type's range ([QT] §2.12 rule 1).
 3. `X'…'` (an even number of hexadecimal digits in either case, white space between pairs allowed) is a `bytes`
    constant, as ISO reads it (PostgreSQL reads it as a bit string); an odd count, white space inside a pair or any
    other character is `Q8003`. `B'…'` (or `b'…'`) is a `varbit` constant: only the digits `0` and `1`, no white
