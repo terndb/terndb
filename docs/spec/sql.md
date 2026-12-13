@@ -593,9 +593,10 @@ columns (§5.6).
 3. Above the `Aggregate`, an expression equal to a key reads that key, `Col(group, kᵢ)`; an aggregate call reads its
    column `Col(group, aᵢ)`; any other column of the input, at any depth (also from a correlated subquery), is
    `Q8009`.
-4. The aggregates are `count(*)` → `count()`, `count(x)`, `sum`, `avg`, `min`, `max`, `bool_and`, `bool_or` and
-   `string_agg`, each `AggCall { function, args, distinct, filter, order }` ([QT] §6.7): `DISTINCT` sets `distinct`,
-   `FILTER (WHERE e)` `filter`, and `ORDER BY` inside the call `order`. An aggregate inside an aggregate's
+4. The aggregates are `count(*)` → `count()`, `count(x)`, `sum`, `avg`, `min`, `max`, `bool_and`, `bool_or`,
+   `string_agg`, `array_agg`, `var_samp`, `var_pop`, `stddev_samp` and `stddev_pop`, and `variance` → `var_samp` and
+   `stddev` → `stddev_samp` (PostgreSQL's aliases), each `AggCall { function, args, distinct, filter, order }` ([QT]
+   §6.7): `DISTINCT` sets `distinct`, `FILTER (WHERE e)` `filter`, and `ORDER BY` inside the call `order`. An aggregate inside an aggregate's
    arguments is `Q3013`; `f(*)` for another `f` and an aggregate without arguments are `Q8001`.
 
 ### 5.6 ORDER BY
@@ -667,7 +668,8 @@ From lowest to highest; all binary operators are left-associative except the com
    1. The front end widens only where it knows both operands' types: a constant, a cast, a parameter whose
       type is decided, a column whose type the resolver gives, a grouping key (its expression's type), a core
       aggregate (`count` is `int64`; `sum` is `int128` over integers, `float64` over floats; `avg` is a decimal
-      over integers and decimals, `float64` over floats; `min`/`max` have the argument's type, [QT] §6.7 rule 4),
+      over integers and decimals, `float64` over floats; `var_*` and `stddev_*` are `numeric` over integers and
+      decimals, `float64` over floats; `min`/`max` have the argument's type, [QT] §6.7 rule 4),
       and `-`, `coalesce` and arithmetic over such operands. Anything else is left as written, and validation
       decides.
    2. The exact operand is computed in its own type first, so `(2147483647 + 1) * 2.5e0` overflows (`R0001`)

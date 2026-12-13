@@ -1438,7 +1438,9 @@ conceptually. Output columns follow §6.5 with `cross` as `inner` and `outer` as
    `decimal(p > 38, s)`, `numeric` for `numeric`, `float64` for floats; `avg` → `decimal(38, 6)` for
    integer inputs, `decimal(38, max(s, 6))` for `decimal(p ≤ 38, s)`, `decimal(1000, max(s, 6))` for
    `decimal(p > 38, s)`, `numeric` for `numeric`, `float64` for floats, and any other argument
-   (`decfloat`, `money` among them) is `Q3002`; `min`, `max` (any type
+   (`decfloat`, `money` among them) is `Q3002`; the statistical aggregates `var_samp`, `var_pop`,
+   `stddev_samp` and `stddev_pop` → `numeric` for integer, `decimal` and `numeric` inputs and `float64`
+   for floats, any other argument being `Q3002`; `min`, `max` (any type
    with `cmp`); `bool_and`, `bool_or`; `collect(x)` where `x` is a record, union or scalar (§2.5) → `bag<X>`, or
    `list<X>` when `order` is non-empty; `array_agg(x)` → `array<X>?` (§2.13 rule 6). Over an empty set every core aggregate except `count` and
    `collect` (empty relation) yields null, so its result type is nullable.
@@ -1469,6 +1471,25 @@ conceptually. Output columns follow §6.5 with `cross` as `inner` and `outer` as
    above divided by the count in `float64`. *Rationale*: a scale of 6 is decimal `div`'s least scale,
    so `avg(x)` of a decimal equals `div(sum(x), count(x))` in type and value wherever the sum fits,
    and it leaves 32 integer digits, room for the mean of any `int64` or `uint64` column.
+   The statistical aggregates are PostgreSQL 17's. Over no non-null values each is null, and over
+   one `var_samp` and `stddev_samp` are null while `var_pop` and `stddev_pop` are 0. Over exact
+   inputs (an integer being its `decimal(p, 0)`, a `decimal` read at its scale) the count `n`, `Σx`
+   and `Σx²` are kept exactly, so the result never depends on the order of the rows: a NaN or an
+   infinity among the values makes it NaN; else, with `d` the largest display scale among the
+   values, `N = n·Σx² − (Σx)²` at display scale `2d` is divided by `n·(n − 1)` (`_samp`) or `n²`
+   (`_pop`) at `div`'s display scale for those operands (§2.10 rule 8, PostgreSQL's
+   `select_div_scale`), rounded half away from zero, and `stddev_*` is the square root of that
+   variance at the same scale, rounded half away from zero; where `N` is 0 the result is `0` at
+   display scale 0. It is `R0001` only past `numeric`'s digit limits. Over floats, read as
+   `float64`, the count, the sum and the sum of squared deviations are updated in reading order by
+   the Youngs-Cramer step PostgreSQL's `float8_accum` takes, which does not cancel where `Σx²` and
+   `(Σx)²` would: a NaN or an infinity among the values makes the result NaN, and so does a sum or
+   sum of squares that overflows (where PostgreSQL raises an error, since float arithmetic never
+   raises, §4.4 rule 3); the variance is the sum of squares over `n − 1` or `n`, and the deviation
+   its IEEE square root. *Rationale*: an exact argument's variance squares its magnitude (the
+   variance of two `int64` extremes needs 38 integer digits) and its deviation is irrational, so no
+   fixed `decimal(38, s)` holds either as `avg`'s does; `numeric` grows its scale with the value
+   as PostgreSQL's does, and every digit agrees with it.
    `min` and `max` keep the first of values equal under `cmp`. `string_agg(v, sep)` joins the non-null
    values in reading order, each after the first preceded by its own row's `sep` (nothing where `sep`
    is null), and is null where there is no non-null value.
