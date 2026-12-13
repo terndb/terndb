@@ -84,7 +84,7 @@ during the handshake.
 | `Q4005` | `null_param` | Null bound to a non-nullable parameter. |
 | `Q4006` | `param_value_out_of_domain` | A bound value that is not a value of its parameter's type: too long for its length, not of a `char(n)`'s or `bit(n)`'s length, a non-canonical range (`query-tree.md` §2.7 rule 2). |
 | `Q5001` | `invalid_recursion` | Invalid recursive CTE (non-linear, unstratified, mutual, missing column types). |
-| `Q5002` | `node_not_allowed` | Node not allowed here (DML not at root, `Action` outside `returning`). |
+| `Q5002` | `node_not_allowed` | Node not allowed here (DML not at root, `Action` outside `returning`, an `Explain` or DDL statement as an `Explain`'s statement). |
 | `Q5003` | `invalid_dml_target` | DML target is not a table, or column not writable. |
 | `Q5004` | `no_conflict_target` | Conflict target matches no unique constraint or index. |
 | `Q5005` | `duplicate_assignment` | Column assigned or listed twice. |

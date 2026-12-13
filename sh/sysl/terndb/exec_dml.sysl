@@ -35,33 +35,112 @@ private run_in(env: Envelope, s: &Store, t: &Txn, ctx: Ctx) -> Result[Executed, 
     val typing = type_envelope(env, s.catalog)?
 
     env.statement match
-        // Correlation is unnested before planning (`query-tree.md` §6.6 rule 2), as `run_query` does.
-        Query(_) -> run_unnested(env, unnest_plan(env, typing, s.catalog, ctx.params), s, t, ctx)
-        Insert(table, binder, old, columns, source, on_conflict, returning) ->
-            run_insert(s, t, ctx, typing, table, binder, old, columns, source, on_conflict, returning)
-        Update(table, binder, old, from, filter, set, returning) ->
-            run_update(s, t, ctx, typing, table, binder, old, from, filter, set, returning)
-        Delete(table, binder, old, using, filter, returning) ->
-            run_update(s, t, ctx, typing, table, binder, old, using, filter, buf[Item](), returning, true)
-        _ -> panic("the executor runs no DDL statement")
+        Explain(inner, analyze, _) -> run_explain(explained_envelope(env), *inner, analyze, s, t, ctx) match
+            Ok(x) -> Ok(x)
+            // The explained statement is node `FirstNode + 1` of the envelope, one past its own root.
+            Err(e) -> Err(if e.node == 0 then e else CodecError(e.code, e.path, e.message, e.details, e.node + 1))
+        _ -> run_planned(env.statement, plan_statement(env, typing, s, t, ctx)?, typing, s, t)
 end run_in
 
-/** The query of `plan`, made of `env`'s, run over the store, its scans logging what they read. */
-private run_unnested(env: Envelope, plan: UnnestPlan, s: &Store, t: &Txn, ctx: Ctx) -> Result[Executed, CodecError]
-    val r = plan.env.statement match
-        Query(q) -> q
-        _ -> panic("unnesting keeps a query a query")
+/** A query or DML statement planned and not yet run. A query's operator reads its result of type
+ * `result`; when the query was `rewritten` by unnesting, its nodes are not the ones the client sent.
+ */
+private enum Planned
+    QueryPlan(op: &Operator, result: Option[Type], rewritten: bool)
+    InsertPlan(d: DmlPlan)
+    UpdatePlan(d: DmlPlan, deleting: bool)
 
-    var u = no_uses()
-    u.add_rel(r, true)
-    var p = Planner(plan.typing.nodes, 0, ctx, buf[MemTable](), buf[Binder](), buf[CteFrame](), Some(u.db(s, t)), None)
+/** The operators of `env`'s query or DML statement, which `typing` types, over the store. */
+private plan_statement(env: Envelope, typing: Typing, s: &Store, t: &Txn, ctx: Ctx) -> Result[Planned, CodecError] = env.statement match
+    // Correlation is unnested before planning (`query-tree.md` §6.6 rule 2), as `run_query` does.
+    Query(_) ->
+        val plan = unnest_plan(env, typing, s.catalog, ctx.params)
 
-    // A rewritten tree's nodes are not the ones the client sent, so its runtime errors name none.
-    val rows = drain(flat_input(p.rel(r))) match
-        Ok(rows) -> rows
-        Err(e) -> return Err(if plan.env.statement != env.statement then e.nodeless() else e)
+        val r = plan.env.statement match
+            Query(q) -> q
+            _ -> panic("unnesting keeps a query a query")
 
-    ran(plan.typing.result, rows)
+        var u = no_uses()
+        u.add_rel(r, true)
+        var p = Planner(plan.typing.nodes, 0, ctx, buf[MemTable](), buf[Binder](), buf[CteFrame](), Some(u.db(s, t)), None)
+        Ok(QueryPlan(flat_input(p.rel(r)), plan.typing.result, plan.env.statement != env.statement))
+    Insert(table, _, _, _, source, on_conflict, returning) -> Ok(InsertPlan(plan_insert(s, t, ctx, typing, table, source, on_conflict, returning)?))
+    Update(table, binder, old, from, filter, set, returning) ->
+        Ok(UpdatePlan(plan_update(s, t, ctx, typing, table, binder, old, from, filter, set, returning)?, false))
+    Delete(table, binder, old, using, filter, returning) ->
+        Ok(UpdatePlan(plan_update(s, t, ctx, typing, table, binder, old, using, filter, buf[Item](), returning)?, true))
+    _ -> panic("the executor runs no DDL statement")
+
+/** Plan `p` of statement `st` run in `t`, its scans logging what they read. */
+private run_planned(st: Statement, p: Planned, typing: Typing, s: &Store, t: &Txn) -> Result[Executed, CodecError] = p match
+    QueryPlan(op, result, rewritten) ->
+        // A rewritten tree's nodes are not the ones the client sent, so its runtime errors name none.
+        val rows = drain(op) match
+            Ok(rows) -> rows
+            Err(e) -> return Err(if rewritten then e.nodeless() else e)
+
+        ran(result, rows)
+    InsertPlan(d) -> st match
+        Insert(_, binder, old, columns, _, on_conflict, _) -> run_insert(s, t, typing, d, binder, old, columns, on_conflict)
+        _ -> panic("an insert plan is an insert's")
+    UpdatePlan(d, deleting) -> st match
+        Update(_, binder, old, _, _, _, _) | Delete(_, binder, old, _, _, _) -> run_update(s, t, typing, d, binder, old, deleting)
+        _ -> panic("an update plan is an update's or a delete's")
+
+/** What `EXPLAIN` reports of plan `p` of statement `st`: a query's operators, or the DML statement
+ * over the operators reading its rows.
+ */
+private explain_planned(st: Statement, p: Planned) -> PlanStep = p match
+    QueryPlan(op, _, _) -> op.explain()
+    InsertPlan(d) -> st match
+        Insert(table, _, _, columns, _, on_conflict, returning) ->
+            val conflict = on_conflict match
+                Some(oc) -> arg("conflict", oc.action match
+                    Nothing -> "nothing"
+                    DoUpdate(_, _) -> "update")
+                None -> ""
+
+            plan_step("Insert", detail_of([qual_text(table), list_arg("cols", columns), conflict, list_arg("set", dml_items_text(d.set, d.values)),
+                opt_arg("where", d.cond), list_arg("returning", dml_items_text(returning, d.rets))]), [flat_input(d.input).explain()])
+        _ -> panic("an insert plan is an insert's")
+    UpdatePlan(d, deleting) -> st match
+        Update(table, _, _, _, _, _, returning) | Delete(table, _, _, _, _, returning) ->
+            plan_step(if deleting then "Delete" else "Update", detail_of([qual_text(table), list_arg("set", dml_items_text(d.set, d.values)),
+                list_arg("returning", dml_items_text(returning, d.rets))]), [d.input.op.explain()])
+        _ -> panic("an update plan is an update's or a delete's")
+
+/** Each of `items` as `name: e`, its expression typed as `xs` holds it. */
+private dml_items_text(items: Buf[Item], xs: Buf[TExpr]) -> Buf[string]
+    val out = buf[string]()
+
+    for i in 0..<items.len()
+        out.push(s"${items[i].name}: ${expr_text(xs[i].e)}")
+
+    out
+
+/** `Explain` of `inner`, the statement of envelope `env`, run in `t` (`docs/design/optimizer.md`
+ * §13): its tree, shape digest and plan, as the one row of the result. With `analyze` the statement
+ * runs as well: its rows are discarded and its writes take effect in `t`; a statement that must wait
+ * for a row lock waits as itself. The node of a runtime error counts from `inner`'s root.
+ */
+private run_explain(env: Envelope, inner: Statement, analyze: bool, s: &Store, t: &Txn, ctx: Ctx) -> Result[Executed, CodecError]
+    val typing = type_envelope(env, s.catalog)?
+    val p = plan_statement(env, typing, s, t, ctx)?
+    val step = explain_planned(inner, p)
+
+    if analyze
+        run_planned(inner, p, typing, s, t)? match
+            Blocked(h) -> return Ok(Blocked(h))
+            Ran(_, _, _) -> ()
+
+    val digest = shape_digest(env)?
+    val octets = buf[u8]()
+
+    for b in digest
+        octets.push(b)
+
+    val row = rec([Text(statement_text(inner)), Bytes(octets), Relation(plan_rows(step)), Relation(buf[Value]())])
+    ran(Some(explain_type()), batches_of(vector_of(explain_row_type(), [row])))
 
 /** A statement that ran and returned `rows` as its result of type `result`, or nothing. */
 private ran(result: Option[Type], rows: Buf[ColumnVector]) -> Result[Executed, CodecError]
@@ -752,7 +831,27 @@ private insert_rows(s: &Store, ctx: Ctx, tg: Target, columns: Buf[string], src: 
     Ok(with_generated(s, ctx, tg, ColumnVector(tg.row, src.len, buf[u8](), Members(cs)), None)?.0)
 end insert_rows
 
-private run_insert(s: &Store, t: &Txn, ctx: Ctx, typing: Typing, table: QualName, binder: string, old: Option[string], columns: Buf[string], source: Rel, on_conflict: Option[OnConflict], returning: Buf[Item]) -> Result[Executed, CodecError]
+/** A DML statement planned and not yet run: its target; the operator reading its rows — an insert's
+ * source, or an update's or delete's target rows, joined to its `from` when `joined`; the `set`
+ * items (an upsert's update action's for an insert) and their typed values; an upsert's typed
+ * `where`; the typed `returning` items and the parameter an `Action` among them reads; and the
+ * context they all evaluate in.
+ */
+private struct DmlPlan
+    tg: Target
+    input: Lowered
+    joined: bool
+    set: Buf[Item]
+    values: Buf[TExpr]
+    cond: Option[TExpr]
+    rets: Buf[TExpr]
+    action: Option[u64]
+    ctx: Ctx
+
+/** The operators of an `Insert`: its source's, then the conflict action's and `returning`'s
+ * expressions typed.
+ */
+private plan_insert(s: &Store, t: &Txn, ctx: Ctx, typing: Typing, table: QualName, source: Rel, on_conflict: Option[OnConflict], returning: Buf[Item]) -> Result[DmlPlan, CodecError]
     val tg = target_of(s, table)?
     var u = no_uses()
     u.add_rel(source, true)
@@ -790,8 +889,18 @@ private run_insert(s: &Store, t: &Txn, ctx: Ctx, typing: Typing, table: QualName
     for it in returning
         rets.push(p.expr(it.expr))
 
-    val c = p.ctx
-    val batches = drain(flat_input(src))?
+    Ok(DmlPlan(tg, src, false, set, values, cond, rets, p.action, p.ctx))
+end plan_insert
+
+/** Insert plan `d` run: the source's rows written, each conflict resolved as `on_conflict` says. */
+private run_insert(s: &Store, t: &Txn, typing: Typing, d: DmlPlan, binder: string, old: Option[string], columns: Buf[string], on_conflict: Option[OnConflict]) -> Result[Executed, CodecError]
+    val tg = d.tg
+    val set = d.set
+    val values = d.values
+    val cond = d.cond
+    val rets = d.rets
+    val c = d.ctx
+    val batches = drain(flat_input(d.input))?
     val proposed = if batches.len() == 0 then empty_vector(tg.row) else insert_rows(s, c, tg, columns, concat(batches[0].ty, batches.view()))?
     val olds_ty = nullable(tg.row)
 
@@ -809,7 +918,7 @@ private run_insert(s: &Store, t: &Txn, ctx: Ctx, typing: Typing, table: QualName
                 deltas.push(Delta(None, Some(value_at(proposed, i))))
 
             val env = returning_env(c, binder, proposed, old, repeated(olds_ty, Null, proposed.len), None)
-            return written(s, t, c, tg, changes, deltas, proposed.len, typing.result, returning_rows(typing.result, rets, env, p.action, acts)?)
+            return written(s, t, c, tg, changes, deltas, proposed.len, typing.result, returning_rows(typing.result, rets, env, d.action, acts)?)
 
     // §9.3 rule 2, row by row in source order, on the unique key `target` names. A row whose key this
     // statement has already written conflicts with that write: skipped by `nothing`, `R0007` for an
@@ -880,7 +989,7 @@ private run_insert(s: &Store, t: &Txn, ctx: Ctx, typing: Typing, table: QualName
     check_rows(s, c, tg, take(all, updated.view()), Some(names))?
 
     val env = returning_env(c, binder, all, old, vector_of(olds_ty, olds.view()), None)
-    val ret = returning_rows(typing.result, rets, env, p.action, acts)?
+    val ret = returning_rows(typing.result, rets, env, d.action, acts)?
     val deltas = buf[Delta]()
 
     for i in 0..<all.len
@@ -945,8 +1054,11 @@ private ordered_changes(tg: Target, rows: ColumnVector, keys: Buf[Option[Value]]
 
 // -- Update and Delete, §9.4 ---------------------------------------------------------------------
 
-/** An `Update`, or with `deleting` a `Delete` (whose `set` is empty and `from` is its `using`). */
-private run_update(s: &Store, t: &Txn, ctx: Ctx, typing: Typing, table: QualName, binder: string, old: Option[string], from: Option[Rel], filter: Option[Expr], set: Buf[Item], returning: Buf[Item], deleting: bool = false) -> Result[Executed, CodecError]
+/** The operators of an `Update`, or of a `Delete` (whose `set` is empty and `from` is its `using`):
+ * a scan of the target's rows `filter` may keep, filtered or joined to `from`, and the `set` and
+ * `returning` expressions typed.
+ */
+private plan_update(s: &Store, t: &Txn, ctx: Ctx, typing: Typing, table: QualName, binder: string, old: Option[string], from: Option[Rel], filter: Option[Expr], set: Buf[Item], returning: Buf[Item]) -> Result[DmlPlan, CodecError]
     val tg = target_of(s, table)?
     var u = no_uses()
 
@@ -1003,6 +1115,19 @@ private run_update(s: &Store, t: &Txn, ctx: Ctx, typing: Typing, table: QualName
             Some(x) -> Lowered(FilterOp(target.op, binder, x, c), binder, tg.row, none)
             None -> target
 
+    Ok(DmlPlan(tg, input, joined.is_some(), set, values, None, rets, p.action, c))
+end plan_update
+
+/** Update plan `d` run, or with `deleting` the delete plan: every target row it reads updated by its
+ * `set`, or removed.
+ */
+private run_update(s: &Store, t: &Txn, typing: Typing, d: DmlPlan, binder: string, old: Option[string], deleting: bool = false) -> Result[Executed, CodecError]
+    val tg = d.tg
+    val input = d.input
+    val set = d.set
+    val values = d.values
+    val rets = d.rets
+    val c = d.ctx
     val matched = concat(input.elem, drain(input.op)?.view())
     val env = env_of(c, input.binder, matched)
     val rows = env.binder(binder)
@@ -1013,8 +1138,8 @@ private run_update(s: &Store, t: &Txn, ctx: Ctx, typing: Typing, table: QualName
 
     for i in 0..<rows.len
         val k = tg.key_at(rows, i)
-        if joined.is_some() && seen.get(k).is_some() then return fail("R0007", "a target row is matched by more than one row of 'from'")
-        if joined.is_some() then seen.put(k, i)
+        if d.joined && seen.get(k).is_some() then return fail("R0007", "a target row is matched by more than one row of 'from'")
+        if d.joined then seen.put(k, i)
         keys.push(Some(k))
 
     val acts = buf[u16]()
@@ -1022,7 +1147,7 @@ private run_update(s: &Store, t: &Txn, ctx: Ctx, typing: Typing, table: QualName
     for _ in 0..<rows.len
         acts.push(if deleting then 2 else 1)
 
-    val composite = if joined.is_some() then Some(matched) else None
+    val composite = if d.joined then Some(matched) else None
     val olds = rows.as_type(nullable(tg.row))
 
     if deleting
@@ -1033,7 +1158,7 @@ private run_update(s: &Store, t: &Txn, ctx: Ctx, typing: Typing, table: QualName
             changes.push(Remove(keys[i].unwrap()))
             gone.push(Delta(Some(value_at(rows, i)), None))
 
-        val ret = returning_rows(typing.result, rets, returning_env(c, binder, rows, old, olds, composite), p.action, acts)?
+        val ret = returning_rows(typing.result, rets, returning_env(c, binder, rows, old, olds, composite), d.action, acts)?
         return written(s, t, c, tg, changes, gone, rows.len, typing.result, ret)
 
     val names = buf[string]()
@@ -1045,7 +1170,7 @@ private run_update(s: &Store, t: &Txn, ctx: Ctx, typing: Typing, table: QualName
     names.extend(regenerated.view())
     check_rows(s, c, tg, after, Some(names))?
 
-    val ret = returning_rows(typing.result, rets, returning_env(c, binder, after, old, olds, composite), p.action, acts)?
+    val ret = returning_rows(typing.result, rets, returning_env(c, binder, after, old, olds, composite), d.action, acts)?
     val deltas = buf[Delta]()
 
     for i in 0..<after.len
