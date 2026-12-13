@@ -1,0 +1,1252 @@
+module sh.sysl.terndb
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.text.{StrBuilder, char_from_u32, str_builder}
+import sysl.unicode.{Category, category, is_alpha, is_lower, is_space, is_upper, simple_fold, to_lower, to_upper}
+
+// Regular expressions for the `regexp_*` functions and `similar_to` (`query-tree.md` §2.8 rule 6):
+// PostgreSQL's advanced regular expressions (ARE, PostgreSQL 17 §9.7.3) without back references and
+// lookaround, and the translation of an ISO `SIMILAR TO` pattern (ISO/IEC 9075-2 §8.6) into one.
+//
+// A pattern is parsed into a tree, the tree is compiled into a Thompson NFA program, and the program is
+// run as a breadth-first simulation, so a search costs O(text × program) whatever the pattern: no
+// pattern backtracks. A bounded repetition `x{m,n}` is expanded into copies of `x`, and a program
+// that would pass `MaxRegexProgram` instructions is refused rather than built.
+//
+// Which match is found follows PostgreSQL: the match that starts earliest, and of those the longest
+// when the pattern as a whole is greedy and the shortest when it is not (§9.7.3.5's rules for a
+// pattern's greediness). Subexpressions are then assigned within that match by priority: earlier
+// choices first, a greedy quantifier preferring more iterations and a non-greedy one fewer, an
+// alternation preferring its earlier branch. Text is matched by code point; positions are code-point
+// indexes into a `RegexSubject`, which also knows each one's byte offset.
+
+/** The largest count a bound `{m,n}` may name (PostgreSQL's `DUPMAX`). */
+const MaxRegexRepeat: u32 = 255
+
+/** The most NFA instructions a compiled pattern may hold; a pattern needing more is `R0017`
+ * `too_complex`. Bounded repetitions are expanded, so this is what bounds `(x{255}){255}`.
+ */
+const MaxRegexProgram: usize = 100000
+
+/** How deeply parentheses may nest in one pattern. */
+const MaxRegexDepth: usize = 256
+
+/** A bound's maximum when it has none (`*`, `+`, `{m,}`). */
+private const RxUnbounded: u32 = 0xffffffff
+
+/** A capture slot no thread has written. */
+const RegexUnset: usize = 0xffffffffffffffff
+
+// Assertion kinds.
+private const RxBolText: u8 = 1
+private const RxEolText: u8 = 2
+private const RxBolLine: u8 = 3
+private const RxEolLine: u8 = 4
+private const RxWordBound: u8 = 5
+private const RxNotWordBound: u8 = 6
+private const RxWordStart: u8 = 7
+private const RxWordEnd: u8 = 8
+
+// Named character classes (`[[:alpha:]]`, `\d`, `\s`, `\w`).
+private const RxAlnum: u8 = 1
+private const RxAlpha: u8 = 2
+private const RxBlank: u8 = 3
+private const RxCntrl: u8 = 4
+private const RxDigit: u8 = 5
+private const RxGraph: u8 = 6
+private const RxLower: u8 = 7
+private const RxPrint: u8 = 8
+private const RxPunct: u8 = 9
+private const RxSpace: u8 = 10
+private const RxUpper: u8 = 11
+private const RxXdigit: u8 = 12
+private const RxWord: u8 = 13
+private const RxAscii: u8 = 14
+
+/** The options a pattern is compiled under (PostgreSQL 17 Table 9.25), from a flags string and the
+ * pattern's own embedded options.
+ *
+ * `dot_stops_nl` makes `.` and a negated bracket expression refuse a newline (flags `n`, `p`);
+ * `anchors_at_nl` makes `^` and `$` match at line boundaries as well (flags `n`, `w`). `global` is the
+ * `g` flag, which only the functions read.
+ */
+struct RegexFlags derives Eq
+    icase: bool
+    dot_stops_nl: bool
+    anchors_at_nl: bool
+    expanded: bool
+    literal: bool
+    global: bool
+
+/** The default options: case-sensitive, not newline-sensitive, not expanded. */
+regex_default_flags() -> RegexFlags = RegexFlags(false, false, false, false, false, false)
+
+/** `flags` read as PostgreSQL's regular-expression flags string, each letter in turn, a later letter
+ * overriding an earlier one: `c` and `i` case, `n` (and its synonym `m`), `p`, `s` and `w` newline
+ * sensitivity, `x` and `t` expanded syntax, `q` a literal pattern, `g` every match. Any other letter
+ * is `R0006`, and so are `b` and `e`, the basic and extended syntaxes, which are not supported.
+ */
+regex_flags(flags: string) -> Result[RegexFlags, CodecError]
+    var f = regex_default_flags()
+
+    for c in flags.chars
+        if c == 'g'
+            f.global = true
+        else if !rx_option(&f, c)
+            return Err(refusal("R0006", s"'$c' is not a regular-expression flag", [Detail("flag", s"$c")]))
+
+    Ok(f)
+
+/** Applies option letter `c` to `f`, or answers false when it names no supported option. */
+private rx_option(f: *RegexFlags, c: char) -> bool
+    c match
+        'c' -> f.icase = false
+        'i' -> f.icase = true
+        'n' ->
+            f.dot_stops_nl = true
+            f.anchors_at_nl = true
+        'm' ->
+            f.dot_stops_nl = true
+            f.anchors_at_nl = true
+        'p' ->
+            f.dot_stops_nl = true
+            f.anchors_at_nl = false
+        'w' ->
+            f.dot_stops_nl = false
+            f.anchors_at_nl = true
+        's' ->
+            f.dot_stops_nl = false
+            f.anchors_at_nl = false
+        'x' -> f.expanded = true
+        't' -> f.expanded = false
+        'q' -> f.literal = true
+        _ -> return false
+
+    true
+
+/** One bracket expression: inclusive code-point ranges and named classes (each possibly negated, as
+ * `\D` inside brackets is), the whole possibly negated. `nl_stop` is set on a negated set compiled
+ * newline-sensitively, which then refuses a newline whatever its items say.
+ */
+struct RxClass
+    los: Buf[u32]
+    his: Buf[u32]
+    named: Buf[u8]
+    named_neg: Buf[bool]
+    negated: bool
+    nl_stop: bool
+
+    /** Whether `c` is in the set; under `icase` a character is in it when either of its cases is. */
+    has(self, c: char, icase: bool) -> bool
+        if self.nl_stop && c == '\n' then return false
+
+        var hit = self.items_have(c)
+
+        if !hit && icase
+            hit = self.items_have(to_lower(c)) || self.items_have(to_upper(c)) || self.items_have(simple_fold(c))
+
+        hit != self.negated
+
+    private items_have(self, c: char) -> bool
+        val u = u32(c)
+
+        for i in 0..<self.los.len()
+            if self.los[i] <= u && u <= self.his[i] then return true
+
+        for i in 0..<self.named.len()
+            if rx_named(self.named[i], c) != self.named_neg[i] then return true
+
+        false
+
+private rx_class(negated: bool) -> RxClass = RxClass(buf[u32](), buf[u32](), buf[u8](), buf[bool](), negated, false)
+
+/** Whether `c` is in named class `kind`. Letters, case and spaces are Unicode's; digits and hex
+ * digits are ASCII's, as the C library's `iswdigit` and `iswxdigit` are.
+ */
+private rx_named(kind: u8, c: char) -> bool
+    val u = u32(c)
+
+    kind match
+        RxAlnum -> is_alpha(c) || rx_is_digit(c)
+        RxAlpha -> is_alpha(c)
+        RxBlank -> c == ' ' || c == '\t' || category(c) == Category.Zs
+        RxCntrl -> category(c) == Category.Cc
+        RxDigit -> rx_is_digit(c)
+        RxGraph -> rx_graph(c)
+        RxLower -> is_lower(c)
+        RxPrint -> rx_graph(c) || category(c) == Category.Zs
+        RxPunct -> category(c) match
+            Category.Pc | Category.Pd | Category.Ps | Category.Pe | Category.Pi | Category.Pf | Category.Po -> true
+            Category.Sm | Category.Sc | Category.Sk | Category.So -> true
+            _ -> false
+        RxSpace -> is_space(c)
+        RxUpper -> is_upper(c)
+        RxXdigit -> rx_is_digit(c) || (u >= 0x61 && u <= 0x66) || (u >= 0x41 && u <= 0x46)
+        RxWord -> rx_is_word(c)
+        RxAscii -> u < 128
+        _ -> false
+
+private rx_is_digit(c: char) -> bool = c >= '0' && c <= '9'
+
+private rx_is_word(c: char) -> bool = c == '_' || is_alpha(c) || rx_is_digit(c)
+
+private rx_graph(c: char) -> bool = category(c) match
+    Category.Cc | Category.Cn | Category.Cs | Category.Zs | Category.Zl | Category.Zp -> false
+    _ -> true
+
+/** A named class by its bracket name, or 0. */
+private rx_class_named(name: string) -> u8 = name match
+    "alnum" -> RxAlnum
+    "alpha" -> RxAlpha
+    "blank" -> RxBlank
+    "cntrl" -> RxCntrl
+    "digit" -> RxDigit
+    "graph" -> RxGraph
+    "lower" -> RxLower
+    "print" -> RxPrint
+    "punct" -> RxPunct
+    "space" -> RxSpace
+    "upper" -> RxUpper
+    "xdigit" -> RxXdigit
+    "word" -> RxWord
+    "ascii" -> RxAscii
+    _ -> 0
+
+/** A node of a parsed pattern. Children are indexes into the parser's node list, and a
+ * concatenation's or alternation's children are a run of its `kids` list. A repetition's `exact` is
+ * whether it was written `{m}`, which takes its operand's greediness rather than its own.
+ */
+enum RxNode
+    RxNEmpty
+    RxNLit(c: char)
+    RxNDot
+    RxNSet(set: usize)
+    RxNAssert(kind: u8)
+    RxNGroup(child: usize, cap: usize)
+    RxNCat(start: usize, len: usize)
+    RxNAlt(start: usize, len: usize)
+    RxNRep(child: usize, min: u32, max: u32, greedy: bool, exact: bool)
+
+/** One NFA instruction. `RxFold` holds its character case-folded and matches any character that folds
+ * to it; `RxDot`'s `nl` is whether it matches a newline; a `RxSplit` prefers `x`.
+ */
+enum RxInst derives Eq
+    RxChar(c: char)
+    RxFold(c: char)
+    RxDot(nl: bool)
+    RxSet(set: usize)
+    RxSplit(x: usize, y: usize)
+    RxJmp(x: usize)
+    RxSave(slot: usize)
+    RxAssert(kind: u8)
+    RxMatch
+
+/** What a backslash escape stands for: a character (`kind` 0), a named class (1, `cls`, negated when
+ * `neg`) or an assertion (2, `cls` the assertion kind).
+ */
+private struct RxEsc
+    kind: u8
+    c: char
+    cls: u8
+    neg: bool
+
+/** A compiled pattern. `groups` is how many capturing subexpressions it has; `greedy` is whether the
+ * pattern as a whole prefers the longest match.
+ */
+struct Regex
+    prog: Buf[RxInst]
+    sets: Buf[RxClass]
+    groups: usize
+    greedy: bool
+    flags: RegexFlags
+
+    /** The first match in `subject` that starts at code point `from` or later, or `None`. Assertions
+     * see the whole subject, so `^` does not match at `from` unless a line starts there.
+     */
+    find(self, subject: RegexSubject, from: usize) -> Option[RegexMatch]
+        val n = subject.chars.len()
+        if from > n then return None
+
+        val size = self.prog.len()
+        var cur = rx_list(size)
+        var next = rx_list(size)
+        var stack = buf[usize]()
+        var best_s = RegexUnset
+        var best_e: usize = 0
+        var pos = from
+
+        loop
+            if best_s == RegexUnset then self.add_plain(&cur, &stack, 0, pos, pos, subject)
+
+            for i in 0..<cur.dense.len()
+                if self.prog[cur.dense[i]] == RxMatch
+                    val s = cur.data[i]
+
+                    if best_s == RegexUnset || s < best_s
+                        best_s = s
+                        best_e = pos
+                    else if s == best_s && self.greedy
+                        best_e = pos
+
+            if pos >= n then break
+
+            val c = subject.chars[pos]
+
+            for i in 0..<cur.dense.len()
+                val pc = cur.dense[i]
+                val s = cur.data[i]
+
+                if best_s != RegexUnset && (s > best_s || (s == best_s && !self.greedy)) then continue
+
+                if self.step(self.prog[pc], c) then self.add_plain(&next, &stack, pc + 1, s, pos + 1, subject)
+
+            val t = cur
+            cur = next
+            next = t
+            next.clear()
+            pos += 1
+
+            if best_s != RegexUnset && cur.dense.len() == 0 then break
+
+        if best_s == RegexUnset then return None
+
+        if self.groups == 0
+            val slots = buf_filled(2, RegexUnset)
+            slots[0] = best_s
+            slots[1] = best_e
+            return Some(RegexMatch(best_s, best_e, slots))
+
+        Some(RegexMatch(best_s, best_e, self.captures(subject, best_s, best_e)))
+
+    /** Whether `subject` has a match anywhere. */
+    is_match(self, subject: RegexSubject) -> bool = self.find(subject, 0).is_some()
+
+    /** The capture slots of the highest-priority path that matches exactly code points `s..<e`. */
+    private captures(self, subject: RegexSubject, s: usize, e: usize) -> Buf[usize]
+        val nslots = 2 * (self.groups + 1)
+        val size = self.prog.len()
+        var cur = rx_list(size)
+        var next = rx_list(size)
+        var stack = buf[RxFrame]()
+        var work = buf_filled(nslots, RegexUnset)
+
+        self.add_caps(&cur, &stack, &work, 0, s, subject)
+
+        var pos = s
+
+        loop
+            if pos == e
+                for i in 0..<cur.dense.len()
+                    if self.prog[cur.dense[i]] == RxMatch
+                        val out = buf_filled(nslots, RegexUnset)
+
+                        for k in 0..<nslots
+                            out[k] = cur.data[i * nslots + k]
+
+                        out[0] = s
+                        out[1] = e
+                        return out
+
+                break
+
+            val c = subject.chars[pos]
+
+            for i in 0..<cur.dense.len()
+                val pc = cur.dense[i]
+
+                if self.step(self.prog[pc], c)
+                    for k in 0..<nslots
+                        work[k] = cur.data[i * nslots + k]
+
+                    self.add_caps(&next, &stack, &work, pc + 1, pos + 1, subject)
+
+            val t = cur
+            cur = next
+            next = t
+            next.clear()
+            pos += 1
+
+        // The extent came from a search over the same program, so a path to it always exists.
+        val out = buf_filled(nslots, RegexUnset)
+        out[0] = s
+        out[1] = e
+        out
+
+    /** Whether consuming instruction `inst` accepts `c`. */
+    private step(self, inst: RxInst, c: char) -> bool = inst match
+        RxChar(x) -> c == x
+        RxFold(x) -> simple_fold(c) == x
+        RxDot(nl) -> nl || c != '\n'
+        RxSet(k) -> self.sets[k].has(c, self.flags.icase)
+        _ -> false
+
+    /** Adds `pc` and everything reachable from it without consuming, at code point `pos`, to `list`,
+     * each carrying start `start`; a state already present keeps the start it has.
+     */
+    private add_plain(self, list: *RxList, stack: *Buf[usize], pc0: usize, start: usize, pos: usize, subject: RegexSubject)
+        stack.push(pc0)
+
+        while stack.len() > 0
+            val pc = stack.pop().unwrap()
+
+            if list.has(pc) then continue
+
+            list.insert(pc)
+            list.data.push(start)
+
+            self.prog[pc] match
+                RxJmp(x) -> stack.push(x)
+                RxSplit(x, y) ->
+                    stack.push(y)
+                    stack.push(x)
+                RxSave(_) -> stack.push(pc + 1)
+                RxAssert(k) ->
+                    if rx_assert(k, subject, pos) then stack.push(pc + 1)
+                _ -> ()
+
+    /** As `add_plain`, in priority order, each state carrying the capture slots of the first path
+     * that reached it; `work` holds the slots of the path being followed and is restored as the walk
+     * backs out of a `RxSave`.
+     */
+    private add_caps(self, list: *RxList, stack: *Buf[RxFrame], work: *Buf[usize], pc0: usize, pos: usize, subject: RegexSubject)
+        val nslots = work.len()
+
+        stack.push(RxFrame(pc0, 0, 0, false))
+
+        while stack.len() > 0
+            val f = stack.pop().unwrap()
+
+            if f.restore
+                work[f.slot] = f.value
+                continue
+
+            val pc = f.pc
+
+            if list.has(pc) then continue
+
+            list.insert(pc)
+
+            for k in 0..<nslots
+                list.data.push(work[k])
+
+            self.prog[pc] match
+                RxJmp(x) -> stack.push(RxFrame(x, 0, 0, false))
+                RxSplit(x, y) ->
+                    stack.push(RxFrame(y, 0, 0, false))
+                    stack.push(RxFrame(x, 0, 0, false))
+                RxSave(slot) ->
+                    stack.push(RxFrame(0, slot, work[slot], true))
+                    work[slot] = pos
+                    stack.push(RxFrame(pc + 1, 0, 0, false))
+                RxAssert(k) ->
+                    if rx_assert(k, subject, pos) then stack.push(RxFrame(pc + 1, 0, 0, false))
+                _ -> ()
+end Regex
+
+/** A step of the capture walk: explore `pc`, or (when `restore`) put `value` back in slot `slot`. */
+private struct RxFrame
+    pc: usize
+    slot: usize
+    value: usize
+    restore: bool
+
+/** A set of NFA states in insertion order, with a fixed number of data words per state (a thread's
+ * start, or its capture slots), cleared in O(1).
+ */
+private struct RxList
+    dense: Buf[usize]
+    sparse: Buf[usize]
+    data: Buf[usize]
+
+    has(self, pc: usize) -> bool
+        val i = self.sparse[pc]
+        i < self.dense.len() && self.dense[i] == pc
+
+    insert(*self, pc: usize)
+        self.sparse[pc] = self.dense.len()
+        self.dense.push(pc)
+
+    clear(*self)
+        self.dense.clear()
+        self.data.clear()
+
+private rx_list(size: usize) -> RxList = RxList(buf[usize](), buf_filled(size + 1, usize(0)), buf[usize]())
+
+/** Whether assertion `kind` holds at code point `pos` of `subject`. */
+private rx_assert(kind: u8, subject: RegexSubject, pos: usize) -> bool
+    val n = subject.chars.len()
+    val before = pos > 0 && rx_is_word(subject.chars[pos - 1])
+    val after = pos < n && rx_is_word(subject.chars[pos])
+
+    kind match
+        RxBolText -> pos == 0
+        RxEolText -> pos == n
+        RxBolLine -> pos == 0 || subject.chars[pos - 1] == '\n'
+        RxEolLine -> pos == n || subject.chars[pos] == '\n'
+        RxWordBound -> before != after
+        RxNotWordBound -> before == after
+        RxWordStart -> !before && after
+        RxWordEnd -> before && !after
+        _ -> false
+
+/** A text prepared for matching: its code points, and the byte offset at which each starts (with one
+ * more entry, the text's length in bytes). Several searches over one text share one subject.
+ */
+struct RegexSubject
+    text: string
+    chars: Buf[char]
+    offsets: Buf[usize]
+
+    /** The text of code points `a..<b`. */
+    slice(self, a: usize, b: usize) -> string = self.text[self.offsets[a]..<self.offsets[b]]
+
+/** `text` prepared for matching. */
+regex_subject(text: string) -> RegexSubject
+    val chars = buf[char]()
+    val offsets = buf[usize]()
+    var at: usize = 0
+
+    for c in text.chars
+        chars.push(c)
+        offsets.push(at)
+        at += rx_width(c)
+
+    offsets.push(at)
+    RegexSubject(text, chars, offsets)
+
+private rx_width(c: char) -> usize
+    val u = u32(c)
+
+    if u < 0x80 then 1 else if u < 0x800 then 2 else if u < 0x10000 then 3 else 4
+
+/** One match: its extent in code points, and the capture slots, `2k` and `2k + 1` the start and end
+ * of subexpression `k` (0 the whole match), `RegexUnset` for a subexpression that took no part.
+ */
+struct RegexMatch
+    start: usize
+    end: usize
+    slots: Buf[usize]
+
+    /** How many subexpressions the pattern has. */
+    groups(self) -> usize = self.slots.len() / 2 - 1
+
+    /** Whether subexpression `k` took part in the match. */
+    took_part(self, k: usize) -> bool = 2 * k + 1 < self.slots.len() && self.slots[2 * k] != RegexUnset
+
+    /** The text subexpression `k` matched, `None` where it took no part or does not exist. */
+    group(self, subject: RegexSubject, k: usize) -> Option[string]
+        if !self.took_part(k) then return None
+
+        Some(subject.slice(self.slots[2 * k], self.slots[2 * k + 1]))
+
+/** `pattern` compiled under the flags string `flags` (`regex_flags`). */
+regex_compile(pattern: string, flags: string) -> Result[Regex, CodecError] = regex_compile_with(pattern, regex_flags(flags)?)
+
+/** `pattern` compiled under `flags`. An invalid pattern is `R0017` with a `reason` detail naming what
+ * is wrong: `brackets`, `parentheses`, `braces`, `bad_repetition_count`, `quantifier_operand`,
+ * `range`, `class`, `collating_element`, `escape`, `embedded_option`, `too_complex`, or
+ * `unsupported` for a back reference or a lookaround constraint.
+ */
+regex_compile_with(pattern: string, flags: RegexFlags) -> Result[Regex, CodecError]
+    val pat = buf[char]()
+
+    for c in pattern.chars
+        pat.push(c)
+
+    var b = RxBuilder(pat, 0, flags, buf[RxNode](), buf[usize](), buf[RxClass](), 0, buf[RxInst]())
+    val root = b.parse_pattern()?
+    val greedy = b.attr(root) != 2
+
+    b.prog.push(RxSave(0))
+    b.emit(root)?
+    b.prog.push(RxSave(1))
+    b.prog.push(RxMatch)
+
+    if b.prog.len() > MaxRegexProgram then return rx_fail("too_complex", "the regular expression is too complex")
+
+    Ok(Regex(b.prog, b.sets, b.groups, greedy, b.flags))
+
+private rx_fail[T](reason: string, message: string) -> Result[T, CodecError] =
+    Err(refusal("R0017", message, [Detail("reason", reason)]))
+
+/** The parser and compiler of one pattern: the pattern's code points and the cursor into them, the
+ * options (which embedded options may change), the tree being built and the program compiled from it.
+ */
+private struct RxBuilder
+    pat: Buf[char]
+    at: usize
+    flags: RegexFlags
+    nodes: Buf[RxNode]
+    kids: Buf[usize]
+    sets: Buf[RxClass]
+    groups: usize
+    prog: Buf[RxInst]
+
+    more(self) -> bool = self.at < self.pat.len()
+
+    peek(self) -> char = if self.at < self.pat.len() then self.pat[self.at] else '\u{0}'
+
+    peek_at(self, k: usize) -> char = if self.at + k < self.pat.len() then self.pat[self.at + k] else '\u{0}'
+
+    looking_at(self, s: string) -> bool
+        var k: usize = 0
+
+        for c in s.chars
+            if self.at + k >= self.pat.len() || self.pat[self.at + k] != c then return false
+            k += 1
+
+        true
+
+    node(*self, n: RxNode) -> usize
+        self.nodes.push(n)
+        self.nodes.len() - 1
+
+    /** The whole pattern: the `***=` and `***:` directors, leading embedded options, then the body. */
+    parse_pattern(*self) -> Result[usize, CodecError]
+        if self.looking_at("***=")
+            self.at += 4
+            self.flags.literal = true
+        else if self.looking_at("***:")
+            self.at += 4
+
+        val opener = self.peek_at(2)
+        val options = opener != ':' && opener != '#' && opener != '=' && opener != '!' && opener != '<'
+
+        if !self.flags.literal && self.looking_at("(?") && options
+            self.at += 2
+
+            loop
+                if !self.more() then return rx_fail("embedded_option", "the embedded options are not closed")
+
+                val c = self.peek()
+                self.at += 1
+
+                if c == ')' then break
+                if !rx_option(&self.flags, c) then return rx_fail("embedded_option", s"'$c' is not an embedded option")
+
+        if self.flags.literal then return Ok(self.literal_rest())
+
+        val root = self.parse_alt(0)?
+
+        if self.more() then return rx_fail("parentheses", "a ')' has no matching '('")
+
+        Ok(root)
+
+    /** The rest of the pattern as literal characters. */
+    literal_rest(*self) -> usize
+        val items = buf[usize]()
+
+        while self.more()
+            val c = self.peek()
+            self.at += 1
+            items.push(self.node(RxNLit(c)))
+
+        self.sequence(items, false)
+
+    /** A run of nodes as one: empty, the node itself, or a concatenation (`alt` false) or alternation. */
+    sequence(*self, items: Buf[usize], alt: bool) -> usize
+        if items.len() == 0 then return self.node(RxNEmpty)
+        if items.len() == 1 then return items[0]
+
+        val start = self.kids.len()
+
+        for k in items
+            self.kids.push(k)
+
+        if alt then self.node(RxNAlt(start, items.len())) else self.node(RxNCat(start, items.len()))
+
+    parse_alt(*self, depth: usize) -> Result[usize, CodecError]
+        if depth > MaxRegexDepth then return rx_fail("too_complex", "parentheses nest too deeply")
+
+        val branches = buf[usize]()
+        branches.push(self.parse_branch(depth)?)
+
+        while self.more() && self.peek() == '|'
+            self.at += 1
+            branches.push(self.parse_branch(depth)?)
+
+        Ok(self.sequence(branches, true))
+
+    parse_branch(*self, depth: usize) -> Result[usize, CodecError]
+        val items = buf[usize]()
+
+        loop
+            self.skip_space()?
+
+            if !self.more() || self.peek() == '|' || self.peek() == ')' then break
+
+            val (atom, quantifiable) = self.parse_atom(depth)?
+
+            self.skip_space()?
+
+            if self.at_quantifier()
+                if !quantifiable then return rx_fail("quantifier_operand", "a quantifier follows nothing it can repeat")
+
+                val q = self.parse_quantifier(atom)?
+
+                self.skip_space()?
+
+                if self.at_quantifier() then return rx_fail("quantifier_operand", "a quantifier follows a quantifier")
+
+                items.push(q)
+            else
+                items.push(atom)
+
+        Ok(self.sequence(items, false))
+
+    /** Skips what the pattern ignores: `(?#…)` comments, and under `x` white space and `#` comments. */
+    skip_space(*self) -> Result[unit, CodecError]
+        loop
+            if self.looking_at("(?#")
+                while self.more() && self.peek() != ')'
+                    self.at += 1
+
+                if !self.more() then return rx_fail("parentheses", "a '(?#' comment is not closed")
+
+                self.at += 1
+            else if self.flags.expanded && self.more() && is_space(self.peek())
+                self.at += 1
+            else if self.flags.expanded && self.more() && self.peek() == '#'
+                while self.more() && self.peek() != '\n'
+                    self.at += 1
+            else
+                return Ok(())
+
+    at_quantifier(self) -> bool
+        if !self.more() then return false
+
+        val c = self.peek()
+
+        c == '*' || c == '+' || c == '?' || (c == '{' && rx_is_digit(self.peek_at(1)))
+
+    parse_quantifier(*self, atom: usize) -> Result[usize, CodecError]
+        val c = self.peek()
+        self.at += 1
+
+        var min: u32 = 0
+        var max: u32 = RxUnbounded
+        var exact = false
+
+        if c == '+'
+            min = 1
+        else if c == '?'
+            max = 1
+        else if c == '{'
+            min = self.parse_count()?
+
+            if self.more() && self.peek() == ','
+                self.at += 1
+                max = if rx_is_digit(self.peek()) then self.parse_count()? else RxUnbounded
+            else
+                max = min
+                exact = true
+
+            if !self.more() then return rx_fail("braces", "a '{' bound is not closed")
+            if self.peek() != '}' then return rx_fail("bad_repetition_count", "a bound is not of the form {m}, {m,} or {m,n}")
+
+            self.at += 1
+
+            if max != RxUnbounded && min > max then return rx_fail("bad_repetition_count", "a bound's minimum exceeds its maximum")
+
+        var greedy = true
+
+        if self.more() && self.peek() == '?'
+            self.at += 1
+            greedy = false
+
+        Ok(self.node(RxNRep(atom, min, max, greedy, exact)))
+
+    /** A bound's count: decimal digits naming at most `MaxRegexRepeat`. */
+    parse_count(*self) -> Result[u32, CodecError]
+        var v: u32 = 0
+        var digits = 0
+
+        while self.more() && rx_is_digit(self.peek())
+            if v > MaxRegexRepeat then return rx_fail("bad_repetition_count", "a bound's count exceeds 255")
+
+            v = v * 10 + (u32(self.peek()) - 0x30)
+            digits += 1
+            self.at += 1
+
+        if digits == 0 then return rx_fail("bad_repetition_count", "a bound has no count")
+        if v > MaxRegexRepeat then return rx_fail("bad_repetition_count", "a bound's count exceeds 255")
+
+        Ok(v)
+
+    /** One atom and whether a quantifier may follow it (an assertion takes none). */
+    parse_atom(*self, depth: usize) -> Result[(usize, bool), CodecError]
+        val c = self.peek()
+        self.at += 1
+
+        c match
+            '(' ->
+                var cap: usize = 0
+
+                if self.peek() == '?'
+                    if self.peek_at(1) == ':'
+                        self.at += 2
+                    else if self.peek_at(1) == '=' || self.peek_at(1) == '!' || self.peek_at(1) == '<'
+                        return rx_fail("unsupported", "lookaround constraints are not supported")
+                    else
+                        return rx_fail("embedded_option", "embedded options may appear only at the start")
+                else
+                    self.groups += 1
+                    cap = self.groups
+
+                val child = self.parse_alt(depth + 1)?
+
+                if !self.more() || self.peek() != ')' then return rx_fail("parentheses", "a '(' has no matching ')'")
+
+                self.at += 1
+                Ok((self.node(RxNGroup(child, cap)), true))
+            '.' -> Ok((self.node(RxNDot), true))
+            '[' ->
+                val set = self.parse_bracket()?
+                Ok((self.node(RxNSet(set)), true))
+            '\\' ->
+                val e = self.parse_escape(false)?
+
+                if e.kind == 0 then return Ok((self.node(RxNLit(e.c)), true))
+                if e.kind == 2 then return Ok((self.node(RxNAssert(e.cls)), false))
+
+                var set = rx_class(e.neg)
+                set.named.push(e.cls)
+                set.named_neg.push(false)
+                set.nl_stop = e.neg && self.flags.dot_stops_nl
+                self.sets.push(set)
+                Ok((self.node(RxNSet(self.sets.len() - 1)), true))
+            '^' -> Ok((self.node(RxNAssert(if self.flags.anchors_at_nl then RxBolLine else RxBolText)), false))
+            '$' -> Ok((self.node(RxNAssert(if self.flags.anchors_at_nl then RxEolLine else RxEolText)), false))
+            '*' | '+' | '?' -> rx_fail("quantifier_operand", s"'$c' follows nothing it can repeat")
+            '{' ->
+                if rx_is_digit(self.peek()) then return rx_fail("quantifier_operand", "a bound follows nothing it can repeat")
+
+                Ok((self.node(RxNLit('{')), true))
+            _ -> Ok((self.node(RxNLit(c)), true))
+
+    /** A bracket expression, its `[` already read; the set's index. */
+    parse_bracket(*self) -> Result[usize, CodecError]
+        var set = rx_class(false)
+
+        if self.more() && self.peek() == '^'
+            set.negated = true
+            self.at += 1
+
+        var first = true
+
+        loop
+            if !self.more() then return rx_fail("brackets", "a '[' has no matching ']'")
+
+            val c = self.peek()
+
+            if c == ']' && !first
+                self.at += 1
+                break
+
+            first = false
+
+            if c == '[' && self.peek_at(1) == ':'
+                self.at += 2
+                val name = self.bracket_word(':')?
+                val kind = rx_class_named(name)
+
+                if kind == 0 then return rx_fail("class", s"'[:$name:]' is not a character class")
+
+                if self.peek() == '-' && self.peek_at(1) != ']' && self.at + 1 < self.pat.len()
+                    return rx_fail("range", "a character class cannot end a range")
+
+                set.named.push(kind)
+                set.named_neg.push(false)
+                continue
+
+            var lo: char = c
+
+            if c == '\\'
+                self.at += 1
+                val e = self.parse_escape(true)?
+
+                if e.kind == 1
+                    if self.peek() == '-' && self.peek_at(1) != ']' && self.at + 1 < self.pat.len()
+                        return rx_fail("range", "a class escape cannot start a range")
+
+                    set.named.push(e.cls)
+                    set.named_neg.push(e.neg)
+                    continue
+
+                lo = e.c
+            else
+                lo = self.bracket_char()?
+
+            var hi = lo
+
+            if self.more() && self.peek() == '-' && self.at + 1 < self.pat.len() && self.peek_at(1) != ']'
+                self.at += 1
+
+                if self.peek() == '[' && self.peek_at(1) == ':' then return rx_fail("range", "a character class cannot end a range")
+
+                if self.peek() == '\\'
+                    self.at += 1
+                    val e = self.parse_escape(true)?
+
+                    if e.kind != 0 then return rx_fail("range", "a class escape cannot end a range")
+
+                    hi = e.c
+                else
+                    hi = self.bracket_char()?
+
+                if u32(hi) < u32(lo) then return rx_fail("range", "a range's end precedes its start")
+
+            set.los.push(u32(lo))
+            set.his.push(u32(hi))
+
+        set.nl_stop = set.negated && self.flags.dot_stops_nl
+        self.sets.push(set)
+        Ok(self.sets.len() - 1)
+
+    /** One bracket character: itself, or a `[.x.]` collating element or `[=x=]` equivalence class,
+     * each of one character.
+     */
+    bracket_char(*self) -> Result[char, CodecError]
+        val c = self.peek()
+
+        if c == '[' && (self.peek_at(1) == '.' || self.peek_at(1) == '=')
+            val close = self.peek_at(1)
+            self.at += 2
+            val word = self.bracket_word(close)?
+            val cs = buf[char]()
+
+            for w in word.chars
+                cs.push(w)
+
+            if cs.len() != 1 then return rx_fail("collating_element", s"'$word' is not a collating element")
+
+            return Ok(cs[0])
+
+        self.at += 1
+        Ok(c)
+
+    /** The text up to `close` followed by `]`, both consumed. */
+    bracket_word(*self, close: char) -> Result[string, CodecError]
+        var sb = str_builder()
+
+        loop
+            if !self.more() then return rx_fail("brackets", "a '[' has no matching ']'")
+
+            val c = self.peek()
+
+            if c == close && self.peek_at(1) == ']'
+                self.at += 2
+                return Ok(sb.finish())
+
+            sb.push(s"$c")
+            self.at += 1
+
+    /** A backslash escape, the backslash already read. Inside brackets a constraint escape is not
+     * allowed, `\b` is a backspace there as everywhere in an ARE.
+     */
+    parse_escape(*self, in_bracket: bool) -> Result[RxEsc, CodecError]
+        if !self.more() then return rx_fail("escape", "the pattern ends with '\\'")
+
+        val c = self.peek()
+        self.at += 1
+
+        val alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || rx_is_digit(c)
+
+        if !alnum then return Ok(RxEsc(0, c, 0, false))
+
+        c match
+            'a' -> Ok(rx_esc_char('\u{7}'))
+            'b' -> Ok(rx_esc_char('\u{8}'))
+            'B' -> Ok(rx_esc_char('\\'))
+            'e' -> Ok(rx_esc_char('\u{1b}'))
+            'f' -> Ok(rx_esc_char('\u{c}'))
+            'n' -> Ok(rx_esc_char('\n'))
+            'r' -> Ok(rx_esc_char('\r'))
+            't' -> Ok(rx_esc_char('\t'))
+            'v' -> Ok(rx_esc_char('\u{b}'))
+            'c' ->
+                if !self.more() then return rx_fail("escape", "'\\c' needs a character")
+
+                val x = self.peek()
+                self.at += 1
+                self.code_point(u32(x) & 0x1f)
+            'u' -> self.code_point(self.hex(4, 4)?)
+            'U' -> self.code_point(self.hex(8, 8)?)
+            'x' -> self.code_point(self.hex(1, 8)?)
+            '0' ->
+                var v: u32 = 0
+                var k = 0
+
+                while k < 2 && self.more() && self.peek() >= '0' && self.peek() <= '7'
+                    v = v * 8 + (u32(self.peek()) - 0x30)
+                    self.at += 1
+                    k += 1
+
+                self.code_point(v)
+            'd' -> Ok(RxEsc(1, '\u{0}', RxDigit, false))
+            's' -> Ok(RxEsc(1, '\u{0}', RxSpace, false))
+            'w' -> Ok(RxEsc(1, '\u{0}', RxWord, false))
+            'D' -> Ok(RxEsc(1, '\u{0}', RxDigit, true))
+            'S' -> Ok(RxEsc(1, '\u{0}', RxSpace, true))
+            'W' -> Ok(RxEsc(1, '\u{0}', RxWord, true))
+            'A' -> self.constraint(in_bracket, RxBolText)
+            'Z' -> self.constraint(in_bracket, RxEolText)
+            'm' -> self.constraint(in_bracket, RxWordStart)
+            'M' -> self.constraint(in_bracket, RxWordEnd)
+            'y' -> self.constraint(in_bracket, RxWordBound)
+            'Y' -> self.constraint(in_bracket, RxNotWordBound)
+            _ ->
+                if rx_is_digit(c) then return rx_fail("unsupported", "back references are not supported")
+
+                rx_fail("escape", s"'\\$c' is not a valid escape")
+
+    constraint(self, in_bracket: bool, kind: u8) -> Result[RxEsc, CodecError]
+        if in_bracket then return rx_fail("escape", "a constraint escape cannot appear in brackets")
+
+        Ok(RxEsc(2, '\u{0}', kind, false))
+
+    code_point(self, v: u32) -> Result[RxEsc, CodecError] = char_from_u32(v) match
+        Some(c) -> Ok(rx_esc_char(c))
+        None -> rx_fail("escape", s"U+${v} is not a character")
+
+    /** Between `least` and `most` hexadecimal digits, as many as there are. */
+    hex(*self, least: usize, most: usize) -> Result[u32, CodecError]
+        var v: u32 = 0
+        var k: usize = 0
+
+        while k < most && self.more() && rx_hex_value(self.peek()) < 16
+            v = v * 16 + rx_hex_value(self.peek())
+            self.at += 1
+            k += 1
+
+        if k < least then return rx_fail("escape", "a hexadecimal escape has too few digits")
+
+        Ok(v)
+
+    /** The greediness of node `n` (PostgreSQL 17 §9.7.3.5): 0 none, 1 greedy, 2 non-greedy. */
+    attr(self, n: usize) -> u8 = self.nodes[n] match
+        RxNGroup(child, _) -> self.attr(child)
+        RxNCat(start, len) ->
+            for i in 0..<len
+                val a = self.attr(self.kids[start + i])
+                if a != 0 then return a
+
+            0
+        RxNAlt(_, _) -> 1
+        RxNRep(child, _, _, greedy, exact) ->
+            if exact then self.attr(child) else if greedy then 1 else 2
+        _ -> 0
+
+    /** Appends the program for node `n`. */
+    emit(*self, n: usize) -> Result[unit, CodecError]
+        if self.prog.len() > MaxRegexProgram then return rx_fail("too_complex", "the regular expression is too complex")
+
+        self.nodes[n] match
+            RxNEmpty -> ()
+            RxNLit(c) -> self.prog.push(if self.flags.icase then RxFold(simple_fold(c)) else RxChar(c))
+            RxNDot -> self.prog.push(RxDot(!self.flags.dot_stops_nl))
+            RxNSet(k) -> self.prog.push(RxSet(k))
+            RxNAssert(k) -> self.prog.push(RxAssert(k))
+            RxNGroup(child, cap) ->
+                if cap > 0 then self.prog.push(RxSave(2 * cap))
+
+                self.emit(child)?
+
+                if cap > 0 then self.prog.push(RxSave(2 * cap + 1))
+            RxNCat(start, len) ->
+                for i in 0..<len
+                    self.emit(self.kids[start + i])?
+            RxNAlt(start, len) ->
+                val jumps = buf[usize]()
+
+                for i in 0..<len
+                    if i + 1 < len
+                        val split = self.prog.len()
+                        self.prog.push(RxSplit(0, 0))
+                        self.emit(self.kids[start + i])?
+                        jumps.push(self.prog.len())
+                        self.prog.push(RxJmp(0))
+                        self.prog[split] = RxSplit(split + 1, self.prog.len())
+                    else
+                        self.emit(self.kids[start + i])?
+
+                for j in jumps
+                    self.prog[j] = RxJmp(self.prog.len())
+            RxNRep(child, min, max, greedy, _) ->
+                for _ in 0..<min
+                    self.emit(child)?
+
+                    if self.prog.len() > MaxRegexProgram then return rx_fail("too_complex", "the regular expression is too complex")
+
+                if max == RxUnbounded
+                    val top = self.prog.len()
+                    self.prog.push(RxSplit(0, 0))
+                    self.emit(child)?
+                    self.prog.push(RxJmp(top))
+                    val out = self.prog.len()
+                    self.prog[top] = if greedy then RxSplit(top + 1, out) else RxSplit(out, top + 1)
+                else
+                    val holes = buf[usize]()
+
+                    for _ in min..<max
+                        holes.push(self.prog.len())
+                        self.prog.push(RxSplit(0, 0))
+                        self.emit(child)?
+
+                        if self.prog.len() > MaxRegexProgram then return rx_fail("too_complex", "the regular expression is too complex")
+
+                    val out = self.prog.len()
+
+                    for h in holes
+                        self.prog[h] = if greedy then RxSplit(h + 1, out) else RxSplit(out, h + 1)
+
+        Ok(())
+end RxBuilder
+
+private rx_esc_char(c: char) -> RxEsc = RxEsc(0, c, 0, false)
+
+/** The value of hexadecimal digit `c`, or 16 when it is not one. */
+private rx_hex_value(c: char) -> u32
+    val u = u32(c)
+
+    if u >= 0x30 && u <= 0x39 then return u - 0x30
+    if u >= 0x61 && u <= 0x66 then return u - 0x61 + 10
+    if u >= 0x41 && u <= 0x46 then return u - 0x41 + 10
+
+    16
+
+/** `replacement` with its references filled from match `m` of `subject`, as `regexp_replace` writes
+ * it: `\1` to `\9` become what that subexpression matched (nothing where it took no part or does not
+ * exist), `\&` the whole match, `\\` one backslash; any other backslash stays as written.
+ */
+regex_expand(m: RegexMatch, subject: RegexSubject, replacement: string) -> string
+    val cs = buf[char]()
+
+    for c in replacement.chars
+        cs.push(c)
+
+    var sb = str_builder()
+    var i: usize = 0
+
+    while i < cs.len()
+        val c = cs[i]
+
+        if c == '\\' && i + 1 < cs.len()
+            val d = cs[i + 1]
+
+            if d >= '1' && d <= '9'
+                sb.push(m.group(subject, usize(u32(d) - 0x30)).unwrap_or(""))
+                i += 2
+                continue
+
+            if d == '&'
+                sb.push(subject.slice(m.start, m.end))
+                i += 2
+                continue
+
+            if d == '\\'
+                sb.push("\\")
+                i += 2
+                continue
+
+        sb.push(s"$c")
+        i += 1
+
+    sb.finish()
+
+/** The ARE an ISO `SIMILAR TO` pattern stands for (ISO/IEC 9075-2 §8.6), matching the whole text.
+ *
+ * `%` becomes `.*` and `_` becomes `.`; `|`, `*`, `+`, `?`, `{m,n}`, parentheses and bracket
+ * expressions keep their meaning; `.`, `^`, `$` and a backslash that is not the escape are ordinary
+ * characters. `escape` is empty for none or one character, which makes the character after it
+ * ordinary. ISO's upper-case class names (`[:ALPHA:]`, `[:WHITESPACE:]`) are accepted beside the
+ * lower-case ones. An escape of more than one character, or a pattern ending with its escape, is
+ * `R0006`; a pattern the translation leaves invalid is `R0017` when it is compiled.
+ */
+similar_to_regex(pattern: string, escape: string) -> Result[string, CodecError]
+    val esc = buf[char]()
+
+    for c in escape.chars
+        esc.push(c)
+
+    if esc.len() > 1 then return fail("R0006", "a similar-to escape is one character")
+
+    val cs = buf[char]()
+
+    for c in pattern.chars
+        cs.push(c)
+
+    var out = str_builder()
+    out.push("^(?:")
+
+    var escaped = false
+    var in_bracket = false
+    var bracket_start: usize = 0
+    var i: usize = 0
+
+    while i < cs.len()
+        val c = cs[i]
+
+        if escaped
+            rx_literal(&out, c)
+            escaped = false
+        else if esc.len() == 1 && c == esc[0]
+            escaped = true
+        else if in_bracket
+            if c == ']' && i > bracket_start
+                out.push("]")
+                in_bracket = false
+            else if c == '^' && i == bracket_start
+                out.push("^")
+                bracket_start = i + 1
+            else if c == '[' && i + 1 < cs.len() && cs[i + 1] == ':'
+                var j = i + 2
+                var name = str_builder()
+
+                while j + 1 < cs.len() && !(cs[j] == ':' && cs[j + 1] == ']')
+                    name.push(s"${to_lower(cs[j])}")
+                    j += 1
+
+                if j + 1 >= cs.len()
+                    out.push("[")
+                else
+                    val n = name.finish()
+                    out.push("[:")
+                    out.push(if n == "whitespace" then "space" else n)
+                    out.push(":]")
+                    i = j + 1
+            else if c == '\\'
+                out.push("\\\\")
+            else
+                out.push(s"$c")
+        else
+            c match
+                '%' -> out.push(".*")
+                '_' -> out.push(".")
+                '[' ->
+                    out.push("[")
+                    in_bracket = true
+                    bracket_start = i + 1
+                '.' | '^' | '$' | '\\' -> rx_literal(&out, c)
+                _ -> out.push(s"$c")
+
+        i += 1
+
+    if escaped then return fail("R0006", "the similar-to pattern ends with its escape")
+
+    out.push(")$")
+    Ok(out.finish())
+
+/** `c` as an ARE atom matching just itself, inside brackets or out. */
+private rx_literal(out: *StrBuilder, c: char)
+    val alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || rx_is_digit(c) || u32(c) >= 0x80
+
+    if !alnum then out.push("\\")
+
+    out.push(s"$c")
+
+/** Whether all of `text` matches ISO `SIMILAR TO` pattern `pattern` with escape `escape`. */
+similar_to_match(text: string, pattern: string, escape: string) -> Result[bool, CodecError]
+    val re = regex_compile_with(similar_to_regex(pattern, escape)?, regex_default_flags())?
+
+    Ok(re.is_match(regex_subject(text)))
