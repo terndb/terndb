@@ -416,8 +416,22 @@ and backup need no new mechanism.
 ## 4. The row format
 
 A clustered-leaf entry is (key, value). The **key** is the primary key in the order-preserving encoding (§4.6). The
-**value** is a row, laid out as follows. Primary-key columns are stored in the key only and MUST NOT be repeated in
-the value.
+**value** is a row, laid out as follows. A primary-key column is stored in the key, and the row repeats it only as
+the column's **copy** (§4.2): a stored column that a primary-key column has when its type's key encoding can lose
+part of a value that equality ignores, and that holds the value only where the key alone would not give it back.
+
+**A stored value reads back exactly as it was stored, from every column, key columns included.** The key holds a
+value only up to equality (§4.6): `numeric` `1.50` and `1.5` have one key, and so do float `-0` and `+0`. The copy
+holds the rest, so a key column reads back as PostgreSQL's does, while order, equality and uniqueness stay those of
+the key (`1.5` and `1.50` are one key, so inserting one where the other is is `T3001`). The types whose key can lose
+part of a value are `numeric` (its display scale), `float32` and `float64` (negative zero, and a NaN's bits),
+`decfloat` (its cohort), `jsonb` (a number's display scale), and an array, range or multirange of any of these; a
+domain or distinct type is its base's. Every other key encoding gives back every value it
+encodes (§4.6). *Rationale:* the copy keeps the key the one identity a B+tree compares, so key order, prefix
+compression, suffix truncation and the secondary indexes' primary-key pointers (§4.9) are untouched. A suffix on the
+key that took no part in comparison would have needed a comparison length in every key, and a residue of the
+display scale alone a further encoding for each type and for arrays; the copy is the column's own row encoding
+(§4.4), and it is null, so one bitmap bit and one offset, for every value whose key gives it back.
 
 ### 4.1 Row header (20 bytes)
 
@@ -448,18 +462,29 @@ locked while it is rolled back in the background (§6.10).
 
 After the header, in order:
 
-1. **Null bitmap**: ⌈n / 8⌉ bytes, where n is the number of non-key columns in `schema_version`. Bit i (byte
-   `i >> 3`, bit `i & 7`) is 1 when column i is NULL. Columns are numbered in `ordinal` order, skipping the key.
+1. **Null bitmap**: ⌈n / 8⌉ bytes, where n is the number of stored columns in `schema_version`. Bit i (byte
+   `i >> 3`, bit `i & 7`) is 1 when column i is NULL. The **stored columns** are numbered as follows: every
+   non-key column in `ordinal` order, then the copy of each primary-key column whose type's key can lose part of a
+   value (§4), in key order. Every number below that says "column i" or "the non-key columns" means this
+   numbering, copies included.
+   - A copy is a column of its primary-key column's type, nullable whatever that column is. It MUST be NULL
+     when decoding the row's key gives back a value with the same row encoding (§4.4) as the column's value, and
+     MUST otherwise hold the column's value. `numeric` `1.5` has a NULL copy and `1.50` a copy holding `1.50`;
+     float `+0` has a NULL copy and `-0` a copy holding `-0`.
+   - A reader takes a key column's value from its copy when the copy is not NULL, and from the key otherwise. A
+     copy whose own key encoding is not the key's component is `data_corrupted`.
+   - `CREATE TABLE` counts each copy among the row's columns at its row width in the limits of §4.7 and
+     `ddl.md` §2.2.
 2. **External bitmap**, present only when `HAS_EXTERNAL`: the same size as the null bitmap, and **indexed the same
-   way**: bit i (byte `i >> 3`, bit `i & 7`) refers to column i, **the column's number among the non-key columns as
+   way**: bit i (byte `i >> 3`, bit `i & 7`) refers to column i, **the column's number among the stored columns as
    item 1 numbers them, fixed-width columns included**, and is 1 when that column is variable-width and stored out
    of line (§4.7). It is not the column's position among the variable-width columns. A set bit on a fixed-width
    column, on a NULL column, or at or past n is `data_corrupted`. The number is that of the row's `schema_version`:
    a dropped column has no number there, and the columns after it are numbered without it.
-3. **Fixed area**: every fixed-width column (§4.4), in ordinal order, at its full width. A NULL column still takes
+3. **Fixed area**: every fixed-width stored column (§4.4), in the order of item 1, at its full width. A NULL column still takes
    its width and MUST be zero-filled. *Rationale:* fixed positions make an in-place update of a fixed column a
    byte overwrite and a small redo record.
-4. **Variable offsets**: one `u16` per variable-width column, in ordinal order: the end of that column's bytes,
+4. **Variable offsets**: one `u16` per variable-width stored column, in the order of item 1: the end of that column's bytes,
    relative to the start of the variable area. A NULL column has length 0 (its end equals the previous end).
 5. **Variable area**: the bytes of the variable columns, concatenated.
 
@@ -613,13 +638,13 @@ Keys MUST compare correctly with `memcmp`, so that prefix compression, `head` an
 | `intN`, `date`, `time`, `timestamp`, `timestamptz` (any precision), `decimal` p ≤ 38, `money`, `interval_ym`, `interval_dt` | big-endian with the sign bit inverted |
 | `bool`, `uintN` | big-endian unsigned |
 | an enum: a union whose payloads are all `{}` | its discriminant as a big-endian `u16`, so keys order by declaration order (`query-tree.md` §3.3) |
-| `float32`, `float64` | big-endian bits; when the sign is 1 invert all bits, else invert the sign bit. −0 MUST be stored as +0, and every NaN as the one canonical quiet NaN, which sorts last |
+| `float32`, `float64` | big-endian bits; when the sign is 1 invert all bits, else invert the sign bit. −0 MUST be stored as +0, and every NaN as the one canonical quiet NaN, which sorts last; a primary-key row keeps −0 and a NaN's own bits in the column's copy (§4.2) |
 | `uuid` | the 16 bytes |
 | `interval` | months, days, microseconds, each as `iN` above |
 | `text`, `bytes` | the bytes with each 0x00 escaped as 0x00 0xFF, then the terminator 0x00 0x00 |
 | `varchar(n)`, `varbinary(n)`, `binary(n)` | as `text` and `bytes` |
 | `char(n)` | the value **padded** to `n` code points, as `text`: padded values of one length order by code points exactly as PAD SPACE compares them (`query-tree.md` §2.8 rule 4) |
-| `numeric`, `decimal` 39 ≤ p ≤ 1000, `decfloat` | a class byte: 0x00 −∞, 0x01 negative, 0x02 zero, 0x03 positive, 0x04 +∞, 0x05 NaN. A non-zero finite value, normalised to digits `d₁d₂…dₖ` (`d₁ ≠ 0`, no trailing zero) and exponent `E` with value `0.d₁…dₖ × 10^E`, follows with `E` as a big-endian `i32` with the sign bit inverted, then the digits in pairs, each pair `10a + b` (the last padded with 0) written as the byte `pair + 1`, then 0x00; for a negative value every byte after the class byte is inverted. Equal values of different scales or cohorts encode alike, so a key holds no display scale: a `numeric` key reads back at the least scale that holds its digits, a `decimal` key at its type's scale |
+| `numeric`, `decimal` 39 ≤ p ≤ 1000, `decfloat` | a class byte: 0x00 −∞, 0x01 negative, 0x02 zero, 0x03 positive, 0x04 +∞, 0x05 NaN. A non-zero finite value, normalised to digits `d₁d₂…dₖ` (`d₁ ≠ 0`, no trailing zero) and exponent `E` with value `0.d₁…dₖ × 10^E`, follows with `E` as a big-endian `i32` with the sign bit inverted, then the digits in pairs, each pair `10a + b` (the last padded with 0) written as the byte `pair + 1`, then 0x00; for a negative value every byte after the class byte is inverted. Equal values of different scales or cohorts encode alike, so a key holds no display scale: decoded alone, a `numeric` key gives the least scale that holds its digits, and a primary-key row keeps the value's own display scale in the column's copy (§4.2). A `decimal` key decodes at its type's scale, which every stored value of the type has (§4.4), so it gives back every stored value |
 | `timetz` | the UTC time (µs minus offset × 10⁶) as a big-endian `i64`, then the offset as a big-endian `i32`, each with the sign bit inverted |
 | `inet`, `cidr` | the family byte, the address with the bits past the prefix zeroed (4 or 16 bytes), the prefix length, the whole address |
 | `macaddr`, `macaddr8` | the octets |
@@ -776,8 +801,9 @@ Payloads:
 - **INSERT**: none. The previous version is "absent".
 - **DELETE**, **LOCK**: none. The old row's contents are unchanged in the leaf; only its header changed.
 - **UPDATE**: `n` u16, then n × (`ordinal` u16, `is_null` u8, `len` u32, the old encoded bytes). An out-of-line
-  old value is recorded as its 32-byte stub, never copied. Ordinals are those of `old_schema_version`. An update
-  that writes the row in a different schema version from the one it replaces MUST list every non-key column of
+  old value is recorded as its 32-byte stub, never copied. Ordinals are the stored-column numbers of §4.2 in
+  `old_schema_version`, so a primary-key column's copy is versioned like any column. An update
+  that writes the row in a different schema version from the one it replaces MUST list every stored column of
   `old_schema_version`, so that applying the record backward rebuilds the old version whole (`ddl.md` §5.4).
 - **SECONDARY**: `index_oid` u64, then the index entry's key. It records a secondary insert, so a rollback can
   remove the entry and purge can remove a delete-marked one.

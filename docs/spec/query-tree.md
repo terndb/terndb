@@ -275,8 +275,10 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    one of the three special values `NaN`, `Infinity` and `-Infinity`. A finite value also carries its **display
    scale**, the number of digits after the point it was written or computed with: `1.50` prints `1.50`.
    Equality, order and hashing ignore the display scale (`same(1.5, 1.50)` is true); which of two `same` values
-   with different display scales a `Distinct` or grouping keeps is unspecified, and a key holds none, so a
-   `numeric` value read from a key reads at the least scale that holds its digits (`on-disk-format.md` §4.6).
+   with different display scales a `Distinct` or grouping keeps is unspecified. A stored value reads back with
+   the display scale it was stored with from every column, primary-key and indexed columns included
+   (`on-disk-format.md` §4.2), while uniqueness is by value: inserting `1.50` into a unique key that holds `1.5`
+   is `T3001`.
 2. **`decimal(p, s)` with `39 ≤ p ≤ 1000`** holds what its `p, s` allow, as `numeric` holds it (no special
    values, display scale `s`). `p ≤ 38` keeps its fixed-width `int128` form.
 3. **`decfloat(p)`**, `p` 16 or 34: an IEEE 754-2008 decimal64 (`p = 16`) or decimal128 (`p = 34`) value: a
