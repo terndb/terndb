@@ -1,0 +1,202 @@
+module sh.sysl.terndb
+
+// The datetime types of `query-tree.md` §2.11 at every precision: `time(p)`, `timestamp(p)`,
+// `timestamptz(p)` and `timetz(p)`. A precision lives in the type, never in the value (rule 6): a
+// `time(3)` value is a `time` value whose microseconds are a multiple of 1,000, so every type of one
+// family shares its values, lanes and encodings with the precision-6 type.
+//
+// A `timetz` value is one integer, `Value.Int`, that orders as rule 5 orders the type: its UTC time
+// (the time of day minus the offset) times 2³², plus the offset in seconds plus 2³¹. Comparing two such
+// integers compares the UTC times, then the offsets; equal integers are exactly the same pair; and the
+// integer's low 96 bits, big-endian with the sign bit inverted, are the key encoding of
+// `on-disk-format.md` §4.6. Every encoding that carries the pair (§12.6, the row, the result column)
+// writes the time of day and the offset, which `timetz_micros` and `timetz_offset` give back.
+
+/** The widest `timetz` offset in seconds, 15:59:59 either side of UTC (§2.11 rule 1). */
+private[terndb] const MaxZoneOffset: i128 = 57599
+
+private const OffsetBias: i128 = 2147483648
+
+private const OffsetSpan: i128 = 4294967296
+
+/** The precision-6 type whose values a datetime type of §2.11 holds: `time`, `timestamp`,
+ * `timestamptz` or `timetz(6)`. Any other type is itself.
+ */
+private[terndb] datetime_family(t: Type) -> Type = t match
+    TimeP(_) -> Time
+    TimestampP(_) -> Timestamp
+    TimestampTzP(_) -> TimestampTz
+    TimeTz(_) -> TimeTz(6)
+    _ -> t
+
+/** The precision of a time, timestamp or `timetz` type, 6 for the types written without one, or
+ * `None` for any other type.
+ */
+private[terndb] datetime_precision(t: Type) -> Option[u8] = t match
+    Time | Timestamp | TimestampTz -> Some(6)
+    TimeP(p) | TimestampP(p) | TimestampTzP(p) | TimeTz(p) -> Some(p)
+    _ -> None
+
+/** The type of `family` (a `datetime_family`) at precision `p`, in its one form (§12.3). */
+private[terndb] with_precision(family: Type, p: u8) -> Type = family match
+    Time -> time_type(p)
+    Timestamp -> timestamp_type(p)
+    TimestampTz -> timestamptz_type(p)
+    TimeTz(_) -> TimeTz(p)
+    _ -> family
+
+/** The microseconds of one step at precision `p`: 10^(6 − p). */
+private[terndb] precision_step(p: u8) -> i128
+    var s: i128 = 1
+
+    for _ in p..<6
+        s *= 10
+
+    s
+
+// `a / b` rounded towards −∞, for `b > 0`.
+private floor_by(a: i128, b: i128) -> i128 = if a % b != 0 && a < 0 then a / b - 1 else a / b
+
+/** `n` microseconds rounded to a multiple of `step`, a half step upwards. The rounding is of the
+ * fraction of a second as it is written, which is never negative, so it is half away from zero at
+ * every date (§2.11 rule 2).
+ */
+private[terndb] round_to_step(n: i128, step: i128) -> i128 = floor_by(n + step / 2, step) * step
+
+/** The `timetz` integer of the time of day `micros` and the offset `offset` in seconds east of UTC. */
+private[terndb] timetz_number(micros: i128, offset: i128) -> i128 =
+    (micros - offset * 1000000) * OffsetSpan + offset + OffsetBias
+
+/** The offset in seconds east of UTC of the `timetz` integer `n`. */
+private[terndb] timetz_offset(n: i128) -> i128 = n - floor_by(n, OffsetSpan) * OffsetSpan - OffsetBias
+
+/** The time of day in microseconds of the `timetz` integer `n`. */
+private[terndb] timetz_micros(n: i128) -> i128 = floor_by(n, OffsetSpan) + timetz_offset(n) * 1000000
+
+/** The `timetz` value of the time of day `micros` and the offset `offset`. */
+timetz_value(micros: i64, offset: i32) -> Value = Int(timetz_number(i128(micros), i128(offset)))
+
+private int_of(v: Value) -> Option[i128] = v match
+    Int(n) -> Some(n)
+    _ -> None
+
+/** `None` where `v` is a value of the datetime type `t` (§2.11 rule 1), else what is wrong with it.
+ * Any type other than a time, timestamp or `timetz` answers `None`.
+ */
+private[terndb] datetime_fault(t: Type, v: Value) -> Option[string]
+    if v.is_null() then return None
+
+    val p = datetime_precision(t) match
+        Some(x) -> x
+        None -> return None
+
+    val n = int_of(v) match
+        Some(x) -> x
+        None -> return Some("a datetime value is an integer")
+
+    val step = precision_step(p)
+
+    datetime_family(t) match
+        Time -> time_fault(n, step)
+        Timestamp | TimestampTz ->
+            if n < i128(i64::Min) || n > i128(i64::Max) then return Some("a timestamp is out of range")
+            if is_infinite_stamp(n) then return None
+            if n % step != 0 then Some(s"a timestamp has more fraction digits than its precision $p") else None
+        _ ->
+            val off = timetz_offset(n)
+
+            if off < -MaxZoneOffset || off > MaxZoneOffset then return Some("a timetz offset is -15:59:59 to +15:59:59")
+
+            time_fault(timetz_micros(n), step)
+
+/** `datetime_fault` for the types whose stored values carry a domain the integer does not: the
+ * precision forms (kinds 69–71) and `timetz`. A row or key value of one of them that is outside it
+ * is refused, and a stored one is corrupt.
+ */
+private[terndb] stored_datetime_fault(t: Type, v: Value) -> Option[string] = t match
+    TimeP(_) | TimestampP(_) | TimestampTzP(_) | TimeTz(_) -> datetime_fault(t, v)
+    _ -> None
+
+private time_fault(n: i128, step: i128) -> Option[string]
+    if n < 0 || n >= MicrosPerDay then return Some("a time of day is 00:00:00 to 23:59:59.999999")
+    if n % step != 0 then return Some("a time has more fraction digits than its precision")
+    None
+
+/** A time of day rounded to `step`: `R0001` where it rounds to 24:00:00 (§2.11 rule 2). */
+private[terndb] round_time(n: i128, step: i128) -> Result[i128, CodecError]
+    val r = round_to_step(n, step)
+
+    if r >= MicrosPerDay then return fail("R0001", "the time rounds to 24:00:00")
+
+    Ok(r)
+
+/** A timestamp rounded to `step`: an infinity is itself, and a finite value that rounds onto an
+ * integer reserved for an infinity or past `int64` is `R0001` (§2.11 rules 2 and 9).
+ */
+private[terndb] round_stamp(n: i128, step: i128) -> Result[i128, CodecError]
+    if is_infinite_stamp(n) then return Ok(n)
+
+    val r = round_to_step(n, step)
+
+    if r <= i128(StampNegInfinity) || r >= i128(StampInfinity) then return fail("R0001", "the timestamp is out of range")
+
+    Ok(r)
+
+/** `v`, a value of the datetime type `from`, as a value of `to`, a type of the same family: unchanged
+ * where `to` is as precise, else rounded (§2.11 rule 2, `R0001` as `round_time` and `round_stamp`).
+ */
+private[terndb] to_precision(v: Value, from: Type, to: Type) -> Result[Value, CodecError]
+    if v.is_null() then return Ok(v)
+
+    val p = datetime_precision(to).unwrap()
+
+    if p >= datetime_precision(from).unwrap() then return Ok(v)
+
+    val n = int_of(v).unwrap()
+    val step = precision_step(p)
+
+    datetime_family(to) match
+        Time -> Ok(Int(round_time(n, step)?))
+        Timestamp | TimestampTz -> Ok(Int(round_stamp(n, step)?))
+        _ -> Ok(Int(timetz_number(round_time(timetz_micros(n), step)?, timetz_offset(n))))
+
+/** Whether `t` is a datetime type whose family is `family`. */
+private[terndb] in_family(t: Type, family: Type) -> bool = datetime_precision(t).is_some() && datetime_family(t) == family
+
+/** The datetime cast of §2.11 rule 4 of `v` from `from` to `to`, two types of which at least one is a
+ * time, timestamp or `timetz`, or `None` where the pair is not one of those casts. `date →
+ * timestamp(p)` is midnight; `timestamp(p) → date` and `→ time(p)` the parts; `timetz → time(p)`
+ * drops the offset; and a precision change within a family rounds. An infinity keeps its sign into
+ * a date or timestamp and is `R0006` into a time.
+ */
+private[terndb] datetime_cast(v: Value, from: Type, to: Type) -> Option[Result[Value, CodecError]]
+    val f = datetime_family(from)
+    val t = datetime_family(to)
+    val n = int_of(v).unwrap()
+
+    if f == t && datetime_precision(from).is_some() then return Some(to_precision(v, from, to))
+
+    val step = precision_step(datetime_precision(to).unwrap_or(6))
+
+    (f, t) match
+        (Date, Timestamp) ->
+            Some(date_micros(i32(n)).and_then(us -> round_stamp(i128(us), step)).map(x -> Int(x)))
+        (Timestamp, Date) ->
+            if is_infinite_stamp(n) then return Some(Ok(Int(i128(if n > 0 then DateInfinity else DateNegInfinity))))
+            Some(Ok(Int(floor_by(n, MicrosPerDay))))
+        (Timestamp, Time) ->
+            if is_infinite_stamp(n) then return Some(fail("R0006", "an infinite timestamp has no time of day"))
+            Some(round_time(n - floor_by(n, MicrosPerDay) * MicrosPerDay, step).map(x -> Int(x)))
+        (TimeTz(_), Time) -> Some(round_time(timetz_micros(n), step).map(x -> Int(x)))
+        _ -> None
+
+/** Whether `datetime_cast` takes `from` to `to` (§2.11 rule 4), both non-null types. */
+private[terndb] datetime_castable(from: Type, to: Type) -> bool
+    val f = datetime_family(from)
+    val t = datetime_family(to)
+
+    if f == t && datetime_precision(from).is_some() then return true
+
+    (f, t) match
+        (Date, Timestamp) | (Timestamp, Date) | (Timestamp, Time) | (TimeTz(_), Time) -> true
+        _ -> false

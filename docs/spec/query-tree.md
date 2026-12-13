@@ -277,8 +277,13 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    `timestamp` and `timestamptz` whose fraction of a second is a multiple of 10^(6 − p) µs. `timetz(p)` holds a
    pair: a `time(p)` and an offset from UTC of −15:59:59 … +15:59:59 in whole seconds, positive east. Hours
    run 00–23; there is no `24:00:00` and no leap second (`:60` is `R0006`).
-2. **Precision.** Storing, casting or coercing to a smaller `p` rounds half away from zero. A `time` that rounds
-   to 24:00:00 is `R0001`; a `timestamp` rolls into the next day.
+2. **Precision.** Storing, casting or coercing to a smaller `p` rounds half away from zero. What rounds is the
+   fraction of a second as the text form writes it, which is never negative, so a half rounds up at every date:
+   `1985-06-01 00:00:00.5` and `2005-06-01 00:00:00.5` both become `…00:00:01` in `timestamp(0)` (PostgreSQL
+   rounds the count from its 2000-01-01 epoch, so it rounds that half down before 2000). A `time` or `timetz`
+   that rounds to 24:00:00 is `R0001`; a `timestamp` rolls into the next day; a timestamp that rounds past its
+   finite range is `R0001`. A text cast to a smaller `p` reads the type's form and rounds the same way, with
+   the same `R0001`.
 3. **Literals.** Text forms (§3.5): `timetz` is the `time` form then the offset `±HH:MM`, with `:SS` when the
    offset has seconds; `Z` is parsed as `+00:00`. SQL's typed literals follow ISO/IEC 9075-2 §5.3: a `TIME` or
    `TIMESTAMP` literal whose text carries an offset is `WITH TIME ZONE`, and a literal's precision is the number
@@ -290,10 +295,13 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    which uses the zone's offset at the statement's timestamp).
 5. **Comparison.** Chronological. `timetz` orders by its UTC time (the time of day minus the offset, which may
    fall outside one day), then by offset; so `12:00+01:00` and `11:00+00:00` are **not** `same`, and `eq` agrees
-   (PostgreSQL's reading; ISO compares the UTC times only, `docs/decisions.md` Q78).
+   (PostgreSQL's reading; ISO compares the UTC times only, `docs/decisions.md` Q78). Equal UTC times order by
+   offset east ascending, as the key encoding (`on-disk-format.md` §4.6) does: `11:00+00:00` before
+   `12:00+01:00`. PostgreSQL, which holds the offset west, orders them the other way.
 6. **Encoding.** As the unprecise types: the precision is in the type, not the value. `timetz` is 12 octets: the
    `int64` µs since midnight, then the `int32` offset in seconds (§12.6).
-7. **Operators.** `add`/`sub` with intervals (§4.4 rule 9); `sub(date, date) → int32` (days);
+7. **Operators.** `add`/`sub` with intervals (§4.4 rule 9; `sub(x, i)` is `add(x, −i)`, componentwise, and an
+   `interval` component with no negation is `R0001`); `sub(date, date) → int32` (days, `R0001` past `int32`);
    `sub(timestamp, timestamp)` and `sub(timestamptz, timestamptz) → interval_dt(day to second, 9, 6)`;
    `sub(time, time) → interval_dt(hour to second, 9, 6)`; `add(date, time) → timestamp`; `extract(field, x) →
    numeric` for the ISO fields `year`, `month`, `day`, `hour`, `minute`, `second`, `timezone_hour`,
