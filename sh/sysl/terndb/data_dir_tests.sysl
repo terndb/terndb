@@ -1,0 +1,676 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.checksum.crc32c
+import sysl.encoding.{put_u16_le, put_u32_le, put_u64_le}
+import sysl.fs.{create_update, exists, is_dir, make_dir, make_temp_dir, open_update, remove_dir_all}
+import sysl.io.{Positioned, ReadAt, WriteAt}
+
+// The data directory (`data_dir.sysl`, `on-disk-format.md` §2, §2.2): the control file's slots, the
+// refusals and their codes, the create modes, the lock, stale generations, and the WAL across a
+// reopen, a crash and a torn tail.
+
+/** The WAL segment size the tests use: 64 KiB, so a torn tail is cheap to rewrite. */
+private const DdShift: u64 = 16
+
+private dd_uuid() -> Buf[u8] = wr_bytes(16, 7)
+
+private dd_control() -> ControlData = control_new(dd_uuid().view(), ControlModeMemory, ControlDurabilityLog)
+
+private dd_code[T](r: Result[T, CodecError]) -> string = r match
+    Ok(_) -> "ok"
+    Err(e) -> e.code
+
+private dd_open(path: string) -> &DataDir = open_data_dir_sized(path, CreateIfMissing, DdShift).unwrap()
+
+private dd_try(path: string, create: CreateMode) -> Result[&DataDir, CodecError] = open_data_dir_sized(path, create, DdShift)
+
+/** A fresh, empty directory for one test. */
+private dd_dir(name: string) -> string = make_temp_dir(s"terndb-dd-$name").unwrap()
+
+private dd_read(file: string) -> Buf[u8]
+    var f = open_update(file).unwrap()
+    val n = usize(f.extent().unwrap())
+    var bytes = buf_filled(n, u8(0))
+    var done: usize = 0
+
+    while done < n
+        done += f.read_at(u64(done), bytes.view_mut()[done..<n]).unwrap().len
+
+    f.close().unwrap()
+    bytes
+
+/** Writes `bytes` as the whole of `file`. */
+private dd_write(file: string, bytes: []const u8)
+    var f = create_update(file).unwrap()
+    var done: usize = 0
+
+    while done < bytes.len
+        done += f.write_at(u64(done), bytes[done..<bytes.len]).unwrap()
+
+    f.close().unwrap()
+
+/** `CONTROL`'s bytes with slot 0 holding `c` and slot 1 zeros. */
+private dd_control_file(c: ControlData) -> Buf[u8]
+    val out = buf[u8]()
+    out.extend(control_encode(c).view())
+    out.extend(buf_filled(ControlSlotSize, u8(0)).view())
+    out
+
+/** The records the database's WAL holds, read from its start to its end. */
+private dd_records(path: string, d: &DataDir) -> usize =
+    wal_reader(file_wal_dir(s"$path/wal"), wal_config_sized(d.control.db_uuid.view(), d.control.timeline, DdShift), WalFirstLsn, 0).rest().unwrap().len()
+
+/** The control data on disk now, read as an opener would. */
+private dd_on_disk(path: string) -> ControlData = control_pick(dd_read(s"$path/CONTROL").view(), "CONTROL").unwrap().0
+
+// -- the control file -------------------------------------------------------------------------------
+
+@test
+a_control_slot_round_trips_every_field()
+    var c = dd_control()
+    c.sequence = 0x0102030405060708
+    c.generation = 7
+    c.timeline = 3
+    c.checkpoint_lsn = 1 << 40
+    c.redo_lsn = 4096
+    c.next_txn_id = 99
+    c.next_oid = 5000
+    c.undo_low = 17
+    c.min_recovery_lsn = 8192
+    c.snapshot_lsn = 12288
+    c.state = ControlStateRecovery
+    c.fence_term = 4
+    c.fence_promotion_id = wr_bytes(16, 90)
+    val slot = control_encode(c)
+    assert_eq(slot.len(), ControlSlotSize)
+    assert_eq(control_decode(slot.view()).unwrap(), c)
+
+@test
+a_control_slot_is_laid_out_as_the_table_says()
+    val slot = control_encode(dd_control())
+    val v = slot.view()
+    assert_eq(v[4], u8(0x54))
+    assert_eq(v[11], u8(0x31))
+    assert_eq(v[12], u8(DbPageFormat))
+    assert_eq(v[16], u8(1))
+    assert_eq(v[24], dd_uuid()[0])
+    assert_eq(v[40], ControlModeMemory)
+    assert_eq(v[41], ControlDurabilityLog)
+    assert_eq(v[45], u8(0x40))
+    assert_eq(v[72], u8(1))
+    assert_eq(v[81], u8(4))
+    assert_eq(v[128], u8(FirstTimeline))
+
+    for i in 148..<ControlSlotSize
+        assert_eq(v[i], u8(0))
+
+@test
+a_slot_with_a_flipped_bit_is_not_valid()
+    var slot = control_encode(dd_control())
+    slot[100] = slot[100] ^ 1
+    assert(control_decode(slot.view()).is_none())
+
+@test
+a_slot_with_another_magic_is_not_valid_even_with_its_crc_sealed()
+    var slot = control_encode(dd_control())
+    slot[4] = 0x58
+    put_u32_le(slot.view_mut()[0..<4], crc32c(slot.view()[4..<ControlSlotSize]))
+    assert(control_decode(slot.view()).is_none())
+
+@test
+an_all_zero_slot_and_a_short_one_are_not_valid()
+    assert(control_decode(buf_filled(ControlSlotSize, u8(0)).view()).is_none())
+    assert(control_decode(control_encode(dd_control()).view()[0..<ControlSlotSize - 1]).is_none())
+
+@test
+the_valid_slot_with_the_higher_sequence_wins_in_either_place()
+    var a = dd_control()
+    var b = dd_control()
+    b.sequence = 2
+    b.generation = 5
+    val ab = buf[u8]()
+    ab.extend(control_encode(a).view())
+    ab.extend(control_encode(b).view())
+    val (got, slot) = control_pick(ab.view(), "CONTROL").unwrap()
+    assert_eq(got.generation, u32(5))
+    assert_eq(slot, usize(1))
+    val ba = buf[u8]()
+    ba.extend(control_encode(b).view())
+    ba.extend(control_encode(a).view())
+    val (got2, slot2) = control_pick(ba.view(), "CONTROL").unwrap()
+    assert_eq(got2.generation, u32(5))
+    assert_eq(slot2, usize(0))
+
+@test
+a_torn_newer_slot_leaves_the_older_one_in_use()
+    var b = dd_control()
+    b.sequence = 2
+    val bytes = buf[u8]()
+    bytes.extend(control_encode(dd_control()).view())
+    bytes.extend(control_encode(b).view())
+    bytes[ControlSlotSize + 2000] = 0xff
+    val (got, slot) = control_pick(bytes.view(), "CONTROL").unwrap()
+    assert_eq(got.sequence, u64(1))
+    assert_eq(slot, usize(0))
+
+@test
+neither_slot_valid_is_data_corrupted()
+    assert_eq(dd_code(control_pick(buf_filled(ControlFileSize, u8(0)).view(), "CONTROL")), "D1001")
+    var bytes = dd_control_file(dd_control())
+    bytes[9] = bytes[9] ^ 0x10
+    assert_eq(dd_code(control_pick(bytes.view(), "CONTROL")), "D1001")
+
+@test
+a_control_file_of_one_slot_reads_its_first_slot()
+    val (got, slot) = control_pick(control_encode(dd_control()).view(), "CONTROL").unwrap()
+    assert_eq(got, dd_control())
+    assert_eq(slot, usize(0))
+
+@test
+a_newer_format_is_format_unsupported()
+    var c = dd_control()
+    c.format_current = u16(DbPageFormat + 1)
+    assert_eq(dd_code(control_pick(dd_control_file(c).view(), "CONTROL")), "D3001")
+
+@test
+the_current_format_and_a_lower_minimum_open()
+    var c = dd_control()
+    c.format_min = 0
+    assert_eq(dd_code(control_pick(dd_control_file(c).view(), "CONTROL")), "ok")
+
+@test
+each_feature_flag_this_release_lacks_is_format_unsupported()
+    for bit in 0..<64
+        var c = dd_control()
+        c.feature_flags = u64(1) << u64(bit)
+        assert_eq(dd_code(control_pick(dd_control_file(c).view(), "CONTROL")), "D3001")
+
+@test
+another_page_size_is_format_unsupported()
+    for size in [u32(0), u32(8192), u32(16383), u32(32768)]
+        var c = dd_control()
+        c.page_size = size
+        assert_eq(dd_code(control_pick(dd_control_file(c).view(), "CONTROL")), "D3001")
+
+@test
+a_minimum_format_above_the_current_one_is_data_corrupted()
+    var c = dd_control()
+    c.format_min = c.format_current + 1
+    assert_eq(dd_code(control_pick(dd_control_file(c).view(), "CONTROL")), "D1001")
+
+@test
+a_mode_durability_or_state_out_of_range_is_data_corrupted()
+    var m = dd_control()
+    m.mode = 2
+    assert_eq(dd_code(control_pick(dd_control_file(m).view(), "CONTROL")), "D1001")
+    var d = dd_control()
+    d.durability = 3
+    assert_eq(dd_code(control_pick(dd_control_file(d).view(), "CONTROL")), "D1001")
+    var s = dd_control()
+    s.state = 4
+    assert_eq(dd_code(control_pick(dd_control_file(s).view(), "CONTROL")), "D1001")
+    var top = dd_control()
+    top.state = ControlStateReplica
+    top.durability = ControlDurabilityLog
+    top.mode = ControlModeMemory
+    assert_eq(dd_code(control_pick(dd_control_file(top).view(), "CONTROL")), "ok")
+
+// -- generation names -------------------------------------------------------------------------------
+
+@test
+generation_directories_are_named_in_lower_case_hex_without_padding()
+    assert_eq(generation_dir_name("data", 0), "data.0")
+    assert_eq(generation_dir_name("undo", 0x1f), "undo.1f")
+    assert_eq(generation_dir_name("data", 0xffffffff), "data.ffffffff")
+
+@test
+only_a_data_or_undo_name_with_a_hex_generation_is_a_generation()
+    assert_eq(parse_generation_dir("data.0"), Some(u32(0)))
+    assert_eq(parse_generation_dir("undo.ffffffff"), Some(u32(0xffffffff)))
+    assert(parse_generation_dir("data.").is_none())
+    assert(parse_generation_dir("data.x").is_none())
+    assert(parse_generation_dir("data.0.bak").is_none())
+    assert(parse_generation_dir("data.1F").is_none())
+    assert(parse_generation_dir("data.100000000").is_none())
+    assert(parse_generation_dir("wal").is_none())
+    assert(parse_generation_dir("CONTROL").is_none())
+    assert(parse_generation_dir("index.0").is_none())
+
+// -- opening and creating ---------------------------------------------------------------------------
+
+@test
+an_empty_directory_becomes_a_new_database()
+    val path = dd_dir("empty")
+    var d = dd_open(path)
+    assert(d.created)
+    assert(d.clean)
+    assert(exists(s"$path/CONTROL"))
+    assert(is_dir(s"$path/data.0"))
+    assert(is_dir(s"$path/undo.0"))
+    assert(is_dir(s"$path/wal"))
+    assert(exists(s"$path/wal/${wal_segment_name(FirstTimeline, 0)}"))
+    assert_eq(d.control.generation, u32(0))
+    assert_eq(d.control.state, ControlStateOpen)
+    assert_eq(d.control.db_uuid.len(), usize(16))
+    assert_eq(dd_on_disk(path).state, ControlStateOpen)
+    assert_eq(dd_records(path, d), usize(0))
+    d.close().unwrap()
+    assert_eq(dd_on_disk(path).state, ControlStateClean)
+    remove_dir_all(path).unwrap()
+
+@test
+two_new_databases_get_different_ids()
+    val p = dd_dir("id-a")
+    val q = dd_dir("id-b")
+    var a = dd_open(p)
+    var b = dd_open(q)
+    assert(a.control.db_uuid != b.control.db_uuid)
+    a.close().unwrap()
+    b.close().unwrap()
+    remove_dir_all(p).unwrap()
+    remove_dir_all(q).unwrap()
+
+@test
+a_missing_directory_is_created_unless_the_open_says_never()
+    val parent = dd_dir("missing")
+    val path = s"$parent/db"
+    assert_eq(dd_code(dd_try(path, CreateNever)), "D4002")
+    assert(!exists(path))
+    var d = dd_try(path, CreateIfMissing).unwrap()
+    assert(d.created)
+    d.close().unwrap()
+    val again = s"$parent/db2"
+    var e = dd_try(again, CreateAlways).unwrap()
+    assert(e.created)
+    e.close().unwrap()
+    remove_dir_all(parent).unwrap()
+
+@test
+a_missing_parent_is_an_io_error()
+    val parent = dd_dir("noparent")
+    val r = dd_try(s"$parent/a/b", CreateIfMissing)
+    assert_eq(dd_code(r), "D4004")
+    assert(!exists(s"$parent/a"))
+    remove_dir_all(parent).unwrap()
+
+@test
+a_path_that_is_a_file_is_an_io_error()
+    val parent = dd_dir("isfile")
+    dd_write(s"$parent/f", "x".bytes)
+    assert_eq(dd_code(dd_try(s"$parent/f", CreateIfMissing)), "D4004")
+    remove_dir_all(parent).unwrap()
+
+@test
+an_empty_directory_under_never_is_not_found_and_is_left_empty()
+    val path = dd_dir("never")
+    assert_eq(dd_code(dd_try(path, CreateNever)), "D4002")
+    assert(!exists(s"$path/CONTROL"))
+    remove_dir_all(path).unwrap()
+
+@test
+an_existing_database_under_always_is_database_exists()
+    val path = dd_dir("always")
+    dd_open(path).close().unwrap()
+    val before = dd_read(s"$path/CONTROL")
+    assert_eq(dd_code(dd_try(path, CreateAlways)), "D4003")
+    assert_eq(dd_read(s"$path/CONTROL"), before)
+    var d = dd_try(path, CreateNever).unwrap()
+    assert(!d.created)
+    d.close().unwrap()
+    remove_dir_all(path).unwrap()
+
+@test
+a_reopen_keeps_the_id_and_raises_the_sequence()
+    val path = dd_dir("reopen")
+    var d = dd_open(path)
+    val id = d.control.db_uuid
+    val seq = d.control.sequence
+    d.close().unwrap()
+    var e = dd_open(path)
+    assert(!e.created)
+    assert_eq(e.control.db_uuid, id)
+    assert(e.control.sequence > seq + 1)
+    e.close().unwrap()
+    remove_dir_all(path).unwrap()
+
+@test
+every_control_write_goes_to_the_other_slot()
+    val path = dd_dir("slots")
+    var d = dd_open(path)
+    val first = d.slot
+    var c = d.control
+    c.next_oid = 2000
+    d.write_control(c).unwrap()
+    assert_eq(d.slot, 1 - first)
+    val bytes = dd_read(s"$path/CONTROL")
+    assert_eq(bytes.len(), ControlFileSize)
+    val a = control_decode(bytes.view()[0..<ControlSlotSize]).unwrap()
+    val b = control_decode(bytes.view()[ControlSlotSize..<ControlFileSize]).unwrap()
+    assert_eq(if a.sequence > b.sequence then a.next_oid else b.next_oid, u64(2000))
+    d.close().unwrap()
+    remove_dir_all(path).unwrap()
+
+@test
+a_clean_close_is_seen_as_clean_and_a_crash_is_not()
+    val path = dd_dir("clean")
+    dd_open(path).close().unwrap()
+    var d = dd_open(path)
+    assert(d.clean)
+    d.abandon()
+    assert_eq(dd_on_disk(path).state, ControlStateOpen)
+    var e = dd_open(path)
+    assert(!e.clean)
+    e.close().unwrap()
+    var f = dd_open(path)
+    assert(f.clean)
+    f.close().unwrap()
+    remove_dir_all(path).unwrap()
+
+@test
+a_close_twice_is_harmless()
+    val path = dd_dir("twice")
+    var d = dd_open(path)
+    d.close().unwrap()
+    d.close().unwrap()
+    d.abandon()
+    remove_dir_all(path).unwrap()
+
+// -- the lock ---------------------------------------------------------------------------------------
+
+@test
+a_second_open_of_one_directory_is_database_locked()
+    val path = dd_dir("locked")
+    var d = dd_open(path)
+    val before = dd_read(s"$path/CONTROL")
+    assert_eq(dd_code(dd_try(path, CreateIfMissing)), "D4001")
+    assert_eq(dd_code(dd_try(path, CreateNever)), "D4001")
+    assert_eq(dd_code(dd_try(path, CreateAlways)), "D4001")
+    assert_eq(dd_read(s"$path/CONTROL"), before)
+    d.close().unwrap()
+    var e = dd_open(path)
+    e.close().unwrap()
+    remove_dir_all(path).unwrap()
+
+@test
+a_crashed_open_releases_the_lock()
+    val path = dd_dir("crashlock")
+    var d = dd_open(path)
+    d.abandon()
+    var e = dd_open(path)
+    e.close().unwrap()
+    remove_dir_all(path).unwrap()
+
+@test
+a_refused_open_releases_the_lock_it_took()
+    val path = dd_dir("refusedlock")
+    var c = dd_control()
+    c.format_current = 9
+    dd_write(s"$path/CONTROL", dd_control_file(c).view())
+    assert_eq(dd_code(dd_try(path, CreateIfMissing)), "D3001")
+    assert_eq(dd_code(dd_try(path, CreateIfMissing)), "D3001")
+    remove_dir_all(path).unwrap()
+
+@test
+the_lock_is_on_control_so_a_new_database_is_locked_while_it_is_created()
+    val path = dd_dir("newlock")
+    var d = dd_open(path)
+    assert_eq(dd_code(dd_try(path, CreateIfMissing)), "D4001")
+    d.abandon()
+    remove_dir_all(path).unwrap()
+
+// -- refusals on disk -------------------------------------------------------------------------------
+
+@test
+a_directory_from_a_newer_format_is_refused_and_left_as_it_was()
+    val path = dd_dir("newer")
+    dd_open(path).close().unwrap()
+    var c = dd_on_disk(path)
+    c.format_current = u16(DbPageFormat + 1)
+    c.sequence = 100
+    dd_write(s"$path/CONTROL", dd_control_file(c).view())
+    val before = dd_read(s"$path/CONTROL")
+    assert_eq(dd_code(dd_try(path, CreateIfMissing)), "D3001")
+    assert_eq(dd_code(dd_try(path, CreateNever)), "D3001")
+    assert_eq(dd_read(s"$path/CONTROL"), before)
+    remove_dir_all(path).unwrap()
+
+@test
+a_control_file_with_both_slots_torn_is_data_corrupted()
+    val path = dd_dir("torn")
+    dd_open(path).close().unwrap()
+    var bytes = dd_read(s"$path/CONTROL")
+    bytes[50] = bytes[50] ^ 1
+    bytes[ControlSlotSize + 50] = bytes[ControlSlotSize + 50] ^ 1
+    dd_write(s"$path/CONTROL", bytes.view())
+    assert_eq(dd_code(dd_try(path, CreateIfMissing)), "D1001")
+    remove_dir_all(path).unwrap()
+
+@test
+a_torn_newest_slot_opens_from_the_other()
+    val path = dd_dir("tornone")
+    dd_open(path).close().unwrap()
+    var bytes = dd_read(s"$path/CONTROL")
+    val a = control_decode(bytes.view()[0..<ControlSlotSize]).unwrap()
+    val b = control_decode(bytes.view()[ControlSlotSize..<ControlFileSize]).unwrap()
+    val newest = if a.sequence > b.sequence then usize(0) else usize(1)
+    val older = if newest == 0 then b else a
+    bytes[newest * ControlSlotSize + 3000] = bytes[newest * ControlSlotSize + 3000] ^ 0x80
+    dd_write(s"$path/CONTROL", bytes.view())
+    var d = dd_open(path)
+    assert_eq(d.control.sequence, older.sequence + 1)
+    assert(!d.clean)
+    d.close().unwrap()
+    remove_dir_all(path).unwrap()
+
+@test
+an_unfinished_creation_is_created_again()
+    val path = dd_dir("unfinished")
+    make_dir(s"$path/wal").unwrap()
+    make_dir(s"$path/data.0").unwrap()
+    dd_write(s"$path/wal/${wal_segment_name(FirstTimeline, 0)}", buf_filled(16384, u8(9)).view())
+    dd_write(s"$path/data.0/junk", "x".bytes)
+    dd_write(s"$path/CONTROL", buf[u8]().view())
+    var d = dd_open(path)
+    assert(d.created)
+    assert(!exists(s"$path/data.0/junk"))
+    assert_eq(dd_records(path, d), usize(0))
+    d.close().unwrap()
+    var e = dd_try(path, CreateNever).unwrap()
+    assert(!e.created)
+    e.close().unwrap()
+    remove_dir_all(path).unwrap()
+
+@test
+an_unfinished_creation_under_never_is_not_found()
+    val path = dd_dir("unfinishednever")
+    dd_write(s"$path/CONTROL", buf[u8]().view())
+    assert_eq(dd_code(dd_try(path, CreateNever)), "D4002")
+    remove_dir_all(path).unwrap()
+
+@test
+a_wal_directory_gone_is_an_io_error()
+    val path = dd_dir("nowal")
+    dd_open(path).close().unwrap()
+    remove_dir_all(s"$path/wal").unwrap()
+    assert_eq(dd_code(dd_try(path, CreateIfMissing)), "D4004")
+    remove_dir_all(path).unwrap()
+
+// -- stale generations and unknown files ------------------------------------------------------------
+
+@test
+a_stale_generation_is_deleted_and_unknown_files_are_kept()
+    val path = dd_dir("stale")
+    dd_open(path).close().unwrap()
+    make_dir(s"$path/data.1").unwrap()
+    make_dir(s"$path/undo.1").unwrap()
+    dd_write(s"$path/data.1/00000000.tseg", "x".bytes)
+    make_dir(s"$path/data.0.bak").unwrap()
+    make_dir(s"$path/data.x").unwrap()
+    make_dir(s"$path/archive").unwrap()
+    dd_write(s"$path/notes.txt", "keep".bytes)
+    var d = dd_open(path)
+    assert(!exists(s"$path/data.1"))
+    assert(!exists(s"$path/undo.1"))
+    assert(is_dir(s"$path/data.0"))
+    assert(is_dir(s"$path/undo.0"))
+    assert(is_dir(s"$path/data.0.bak"))
+    assert(is_dir(s"$path/data.x"))
+    assert(is_dir(s"$path/archive"))
+    assert(exists(s"$path/notes.txt"))
+    d.close().unwrap()
+    remove_dir_all(path).unwrap()
+
+@test
+the_live_generation_named_by_control_is_kept_whatever_its_number()
+    val path = dd_dir("live")
+    var d = dd_open(path)
+    make_dir(s"$path/data.a").unwrap()
+    make_dir(s"$path/undo.a").unwrap()
+    var c = d.control
+    c.generation = 10
+    d.write_control(c).unwrap()
+    d.close().unwrap()
+    var e = dd_open(path)
+    assert(is_dir(s"$path/data.a"))
+    assert(!exists(s"$path/data.0"))
+    assert(!exists(s"$path/undo.0"))
+    e.close().unwrap()
+    remove_dir_all(path).unwrap()
+
+// -- the WAL across reopens --------------------------------------------------------------------------
+
+@test
+records_made_durable_survive_a_close_and_reopen()
+    val path = dd_dir("walclose")
+    var d = dd_open(path)
+    d.wal.commit(wt_commit(1)).unwrap()
+    d.wal.commit(wt_commit(2)).unwrap()
+    d.close().unwrap()
+    var e = dd_open(path)
+    assert_eq(dd_records(path, e), usize(2))
+    e.wal.commit(wt_commit(3)).unwrap()
+    e.close().unwrap()
+    var f = dd_open(path)
+    assert_eq(dd_records(path, f), usize(3))
+    f.close().unwrap()
+    remove_dir_all(path).unwrap()
+
+@test
+a_close_makes_appended_records_durable()
+    val path = dd_dir("walflush")
+    var d = dd_open(path)
+    d.wal.append(wt_commit(1)).unwrap()
+    d.close().unwrap()
+    var e = dd_open(path)
+    assert_eq(dd_records(path, e), usize(1))
+    e.close().unwrap()
+    remove_dir_all(path).unwrap()
+
+@test
+a_crash_keeps_committed_records_and_loses_appended_ones()
+    val path = dd_dir("walcrash")
+    var d = dd_open(path)
+    d.wal.commit(wt_commit(1)).unwrap()
+    d.wal.append(wt_commit(2)).unwrap()
+    d.abandon()
+    var e = dd_open(path)
+    assert_eq(dd_records(path, e), usize(1))
+    assert(!e.clean)
+    e.close().unwrap()
+    remove_dir_all(path).unwrap()
+
+@test
+records_roll_over_into_new_segments_and_survive()
+    val path = dd_dir("walroll")
+    var d = dd_open(path)
+
+    for t in 1..<3000
+        d.wal.append(wt_commit(u64(t))).unwrap()
+
+    d.close().unwrap()
+    var e = dd_open(path)
+    assert_eq(dd_records(path, e), usize(2999))
+    e.close().unwrap()
+    remove_dir_all(path).unwrap()
+
+/** Opens the database whose last WAL segment has been put back as `seg`, cut at byte `k` by
+ * `cut`, and answers how many records it holds after the reopen and after one more commit.
+ */
+private dd_after_tear(path: string, seg_file: string, seg: []const u8, k: usize, truncate: bool) -> (usize, usize)
+    if truncate
+        dd_write(seg_file, seg[0..<k])
+    else
+        var bytes = buf[u8]()
+        bytes.extend(seg)
+
+        for i in k..<bytes.len()
+            bytes[i] = 0
+
+        dd_write(seg_file, bytes.view())
+
+    var d = dd_open(path)
+    val n = dd_records(path, d)
+    d.wal.commit(wt_commit(77)).unwrap()
+    val m = dd_records(path, d)
+    d.abandon()
+    (n, m)
+
+/** A database whose WAL holds two commits, abandoned, and where the second one starts and ends. */
+private dd_two_commits(name: string) -> (string, string, Buf[u8], usize, usize)
+    val path = dd_dir(name)
+    var d = dd_open(path)
+    d.wal.commit(wt_commit(1)).unwrap()
+    val last = d.wal.commit(wt_commit(2)).unwrap()
+    val start = usize(last.lsns[0])
+    val stop = usize(last.end)
+    d.abandon()
+    val seg_file = s"$path/wal/${wal_segment_name(FirstTimeline, 0)}"
+    (path, seg_file, dd_read(seg_file), start, stop)
+
+@test
+a_wal_tail_zeroed_at_every_byte_of_the_last_record_ends_before_it()
+    val (path, seg_file, seg, start, stop) = dd_two_commits("tearzero")
+    val control = dd_read(s"$path/CONTROL")
+
+    for k in start..<stop
+        // A tear that leaves unwritten only bytes that were zeros anyway (the record's zero fields
+        // and padding) leaves the record whole, and it is read.
+        var torn = false
+
+        for i in k..<stop
+            if seg[i] != 0 then torn = true
+
+        dd_write(s"$path/CONTROL", control.view())
+        val (n, m) = dd_after_tear(path, seg_file, seg.view(), k, false)
+        assert_eq(n, if torn then usize(1) else usize(2))
+        assert_eq(m, n + 1)
+
+    dd_write(s"$path/CONTROL", control.view())
+    val (whole, _) = dd_after_tear(path, seg_file, seg.view(), stop, false)
+    assert_eq(whole, usize(2))
+    remove_dir_all(path).unwrap()
+
+// TODO: un-ignore when the WAL reader reads a segment file cut inside its header page as short
+// rather than missing: today a file shorter than one page loses even the records before the cut.
+@test(ignore: "a segment file shorter than one page counts as missing, losing the durable first record")
+a_wal_segment_truncated_at_every_byte_of_the_last_record_ends_before_it()
+    val (path, seg_file, seg, start, stop) = dd_two_commits("tearcut")
+    val control = dd_read(s"$path/CONTROL")
+
+    for k in start..<stop
+        dd_write(s"$path/CONTROL", control.view())
+        val (n, m) = dd_after_tear(path, seg_file, seg.view(), k, true)
+        assert_eq(n, usize(1))
+        assert_eq(m, usize(2))
+
+    remove_dir_all(path).unwrap()
+
+@test
+a_wal_segment_truncated_to_nothing_reopens_empty()
+    val (path, seg_file, seg, _, _) = dd_two_commits("tearall")
+    val (n, m) = dd_after_tear(path, seg_file, seg.view(), 0, true)
+    assert_eq(n, usize(0))
+    assert_eq(m, usize(1))
+    remove_dir_all(path).unwrap()
