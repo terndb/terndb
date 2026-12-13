@@ -101,19 +101,26 @@ tested against CLDR's tailoring examples; **L3c** the generated tailorings for e
 **L4. Unicode normalization** (`unicode_norm.sysl`): NFC, NFD, NFKC, NFKD and the quick checks, from
 `UnicodeData.txt`/`DerivedNormalizationProps.txt`. Tests: `NormalizationTest.txt`.
 
-**L5. Regular expressions** (`regex.sysl`): the PostgreSQL advanced-regex subset `regexp_*` needs and ISO's `SIMILAR
-TO` translation, with a linear-time matcher. Tests: `regex_tests.sysl` against a backtracking reference on random
-patterns.
+**L5. Regular expressions**: the `regex` package (`sh.sysl.regex`, github.com/sysl-lang/regex) is the linear-time
+matcher, with PostgreSQL's advanced-regex syntax as `compile_are` and ISO's `SIMILAR TO` translation in
+`sh.sysl.regex.similar`; its own suite checks it against a backtracking reference on random patterns and against
+PostgreSQL's group placement. `regex.sysl` maps its refusals to TernDB's codes (`R0006`, `R0017`). Tests:
+`regex_tests.sysl`, the codes and details.
 
 **L6. XML**: the `xml` package (`sh.sysl.xml`, github.com/sysl-lang/xml) is the XML 1.0 well-formedness parser for
 documents and content, the serializer and the node model the constructors need; its own suite runs the W3C XML
 conformance cases. `xml.sysl` maps its refusals to TernDB's codes. Tests: `xml_tests.sysl`, the codes and details.
 
-**L7. XPath 1.0** (`xpath.sysl`) over L6's node model. Depends: L6. Tests: `xpath_tests.sysl`.
+**L7. XPath 1.0** over L6's node model, built in the `xml` package (`sh.sysl.xml`) beside the tree it walks, so
+it is usable outside TernDB. Depends: L6. Tests: the package's own suite; TernDB keeps `xpath_tests.sysl` for its
+codes.
 
-**L8. SQL/JSON path** (`json_path.sysl`): the path language of ISO/IEC 9075-2:2023 in lax and strict modes, over a
-value model shared by `json` and `jsonb`. Tests: `json_path_tests.sysl`, including PostgreSQL's `jsonpath`
-regression cases.
+**L8. SQL/JSON path**: the `json` package (`sh.sysl.json.path`, github.com/sysl-lang/json) holds the path language of
+ISO/IEC 9075-2:2023 in lax and strict modes, as PostgreSQL 17 implements it: the reader and printer, the evaluator
+with a pluggable datetime hook, and the value model `Json` with exact decimals and the jsonb view. Its own suite
+runs PostgreSQL's `jsonpath` and `jsonb_jsonpath` regression cases. `json_path.sysl` maps its refusals to
+TernDB's codes (`R0019`, and `R0017` for a `like_regex` pattern). Tests: `json_path_tests.sysl`, the codes and
+details. Exposing the evaluator, with rows in `errors.md` for its errors and TernDB's datetime hook, is F15's.
 
 ### Families (each gives a type values end to end)
 
