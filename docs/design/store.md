@@ -74,6 +74,18 @@ and the undo check over everything the store holds; `store_pages_tests.sysl` exe
   replacement indexes). If both hold it publishes that catalog; else it publishes the column `ready` in its old
   type in a new version that completes nothing, and records the failure: the conversion's own code with a message
   naming the first failing row's key, or `unique_violation`. Rows are never rewritten. The job's object is the
+  table. After the store's commit answers, the engine's runs the **`fill_column`** jobs (`run_fills`, `ddl.md`
+  §8.2), since they evaluate defaults and generation expressions as statements do, through the store itself: one
+  batch per table with a column left `filling`, one job per such column, all in one internal read committed
+  transaction at the newest snapshot. A job cannot wait at a commit, so the batch first rolls back with
+  `schema_changed` (`T1004`) every live transaction holding a row lock in the table. It computes each column for
+  every visible row whose version lacks it (a writer that already wrote the column wrote its value), per row in row
+  order, then checks each column's values on their own against NOT NULL, the domain its type names and every check
+  reading it; a column whose evaluation raises an error, or whose values break one of those, fails its own job, with a message naming the first failing row's key, and is not
+  written. The rows of the columns that hold are rewritten in the table's current version, and the final version
+  makes them `ready` and drops each failed column, with its identity sequence, from the catalog. A write the store
+  refuses fails every job of the table. The batch's writes change no value a statement can read until the column
+  is `ready`, so they are not kept in `history` for validating serializable transactions. Each job's object is the
   table. A job's final catalog is a clone of the one the DDL committed, which stays as it was. Each job's
   `JobRecord` (`Store.jobs_of`) holds how it ended, and `Store.await_jobs` makes the `AwaitJobs` relation of them
   (`ddl.md` §3.2 rule 4); since every job has ended when its commit returns, `AwaitJobs` never waits, and no job
