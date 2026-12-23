@@ -103,7 +103,7 @@ during the handshake.
 | `Q6010` | `not_in_transaction` | A statement that may not run inside an explicit transaction (`AwaitJobs`). |
 | `Q6011` | `table_too_wide` | More than 65,535 columns or record fields, or a fixed area plus key beyond the on-disk limit. |
 | `Q6012` | `schema_versions_exhausted` | The table's next schema version would exceed 65,535; rewrite the table. |
-| `Q6013` | `foreign_key_mismatch` | Foreign-key columns do not match a unique key of the referenced table, or `set_null` on a non-null column. |
+| `Q6013` | `foreign_key_mismatch` | Foreign-key columns do not match a unique key of the referenced table, or `set_null` on a non-null column, or a `retype_column` of a column a foreign key pairs with another to a type the other does not have (`ddl.md` §8.5 rule 8). |
 | `Q6014` | `reserved_namespace` | DDL on an object in `sys` or `catalog`, or dropping, renaming or giving `login` to the predefined role `terndb_replication` (`ddl.md` §2.10 rule 7). |
 | `Q6015` | `insufficient_privilege` | The role lacks a privilege the statement needs, or does not own the object (`ddl.md` §2.10). Raised for every statement kind. |
 | `Q6016` | `conflicting_alter_actions` | Two actions of one `AlterTable` change the same column. |
