@@ -535,8 +535,9 @@ A `SELECT` is the tree below, bottom to top; a part that is absent leaves its no
    **`jsonb_path_query(…)` and `jsonb_path_query_tz(…)`** ([QT] §2.16 rule 5.6) are `FROM` items the same way:
    `jsonb_path_query(args) [WITH ORDINALITY] [[AS] alias [(names)]]` is `Unnest(input, alias,
    jsonb_path_query(args), false, ordinality)`, one `jsonb` column, and the source and column are named
-   `jsonb_path_query` (or `jsonb_path_query_tz`) without an alias or names, as in PostgreSQL. Written anywhere
-   else, either is `Q8005`: a set-returning function in an expression is not supported (Q241).
+   `jsonb_path_query` (or `jsonb_path_query_tz`) without an alias or names, as in PostgreSQL;
+   `UNNEST(jsonb_path_query(…))` is the same item. Written anywhere else, either is `Q8005`: a set-returning
+   function in an expression is not supported (Q241).
 2. `WHERE` is `Filter(input, predicate)`.
 3. **Grouping** (§5.5): `Aggregate(input, group, keys, aggs)`, then `HAVING` as a `Filter`.
 4. `ORDER BY` (§5.6) is a `Sort` here, **below** the select list, so it may read columns the list does not output.
