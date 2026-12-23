@@ -162,6 +162,11 @@ Raised during evaluation. None is retryable or fatal.
 | `R0017` | `invalid_regular_expression` | A `regexp_*` pattern, or the regular expression a `similar_to` pattern translates to, is not a valid one, uses a back reference or lookaround constraint, or would compile past the size limit; the `reason` detail names which (`query-tree.md` §2.8 rule 6). SQLSTATE 2201B. |
 | `R0018` | `not_an_xml_document` | `xmlserialize(document …)` of a value that is not a document (`query-tree.md` §2.17 rule 4). SQLSTATE 2200L. |
 | `R0019` | `invalid_json_path` | A text read as an SQL/JSON path (`query-tree.md` §2.16 rule 5) is not one: it does not lex or parse, uses `@` outside a filter or `last` outside an array subscript, names an unknown `like_regex` flag, or nests past the depth limit; the `offset` detail is the byte offset of the fault and the `reason` detail names it. A `like_regex` pattern that is not a valid regular expression is `R0017`. SQLSTATE 42601 (PostgreSQL's). |
+| `R0024` | `more_than_one_sql_json_item` | `json_value`'s path, or `json_query`'s without a wrapper, yields more than one item (`query-tree.md` §2.16 rule 5.5); a soft error, which the call's `ON ERROR` handles. SQLSTATE 22034. |
+| `R0025` | `no_sql_json_item` | `json_value`'s or `json_query`'s path yields no item under `ERROR ON EMPTY` (`query-tree.md` §2.16 rule 5.5). SQLSTATE 22035. |
+| `R0026` | `sql_json_scalar_required` | `json_value`'s path yields an array or an object (`query-tree.md` §2.16 rule 5.5); a soft error. SQLSTATE 2203F. |
+| `R0027` | `duplicate_json_object_key_value` | `json_object` or `json_objectagg` names a key twice `WITH UNIQUE KEYS`, or for a `json` result, which holds a name once (`query-tree.md` §2.16 rule 5.5). SQLSTATE 22030. |
+| `R0028` | `sql_json_evaluation_error` | An SQL/JSON path fails while it runs in an SQL/JSON function: a structural error in strict mode, a non-numeric operand, a division by zero, a failed item method, a variable `PASSING` does not give (`query-tree.md` §2.16 rule 5.5). The `reason` detail is the path evaluator's condition and the `sqlstate` detail PostgreSQL's code for it. Soft except for the missing variable and a datetime conversion needing the session time zone. |
 
 ## 4. Transactions and isolation (`T`)
 
