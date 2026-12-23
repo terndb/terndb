@@ -2,11 +2,12 @@ module sh.sysl.terndb
 
 import sysl.buf.{Buf, buf}
 import sysl.encoding.hex_string
-import sysl.fs.IoError
+import sysl.fs.{IoError, read_bytes}
 import sysl.io.poll.{Event as PollEvent, Poller}
 import sysl.io.wait.{Readable, Writable}
-import sysl.net.{Address, Socket, UnixListener, socket, unix, unix_listen, would_block}
+import sysl.net.{Address, Socket, UnixListener, resolve, socket, unix, unix_listen, would_block}
 import sysl.posix.rand.entropy_from_os
+import sysl.text.parse_int
 import sysl.time.{Duration, millis}
 
 // The `terndb` server: one in-memory `Engine` shared by every connection, and one `ServerSession` per
@@ -20,9 +21,15 @@ import sysl.time.{Duration, millis}
 // sessions answered. A connection that ends while a transaction is open has it rolled back (§5.1
 // rule 3).
 //
-// A Unix-domain socket serves the protocol in full (§1.1 rule 4). TCP must be direct TLS 1.3 (§1.1
-// rule 2), which the server does not have yet: a TCP listener answers a plaintext client with
-// `W3003` and closes every other connection without a response (§1.1 rule 3).
+// A Unix-domain socket serves the protocol in full (§1.1 rule 4). TCP is direct TLS 1.3 with ALPN
+// `terndb` (§1.1 rule 2), so a TCP listener cannot be configured without a TLS identity. The first
+// octet of a TCP connection decides it (§1.1 rule 3): a TLS record starts a handshake (`tls.sysl`), a
+// plaintext client is answered with `W3003`, and anything else is closed without a response. Until
+// its handshake finishes a TCP connection is a `Probe`; then it becomes a `Conn` whose session runs
+// over TLS with the session's `tls-exporter` channel binding (§2.4), and whose frames are sealed and
+// opened by its `TlsLink`. A probe that has not finished within the handshake timeout is closed, as
+// a connection that has not reached `Ready` is (§2.1 rule 4), and the session's own deadline counts
+// from when the TCP connection was accepted.
 
 /** The protocol versions this server speaks: wire 1.2 (SQL text requests, §4.7; it serves no
  * replication, whose 1.1 requests it refuses with `W2018`), and the tree schema of `qtree.sysl`.
@@ -37,12 +44,19 @@ server_tree_versions() -> Buf[Version]
     b.push(Version(TreeMajor, TreeMinor))
     b
 
+/** A TCP listener: where it listens, and the TLS identity every connection on it uses. There is no
+ * TCP listener without one, since plaintext TCP is never served (§1.1 rule 3).
+ */
+struct TcpListen
+    at: Address
+    tls: TlsIdentity
+
 /** What a server is started with. */
 struct ServerSettings
     /** Where the Unix-domain socket is made; `None` makes none. */
     unix_path: Option[string]
-    /** Where TCP is listened on; `None` listens on none. */
-    tcp: Option[Address]
+    /** Where TCP is listened on, and with which TLS identity; `None` listens on none. */
+    tcp: Option[TcpListen]
     /** The one database the server serves (`ClientHello.database`). */
     database: string
     /** The password of the bootstrap role, the one role with a SCRAM verifier. */
@@ -89,7 +103,7 @@ random_octets(n: usize) -> Result[Buf[u8], IoError]
 const UnixToken: u64 = 0
 const TcpToken: u64 = 1
 
-/** One connection speaking the protocol, over the Unix socket. */
+/** One connection speaking the protocol, over the Unix socket or over TLS on TCP. */
 struct Conn
     token: u64
     sock: Socket
@@ -97,6 +111,9 @@ struct Conn
     reasm: Reassembler
     minor: u64
     frame: u64
+    /** The TLS session the connection runs over; `None` on the Unix socket. */
+    tls: Option[&TlsLink]
+    /** The octets for the socket: frames, sealed into TLS records when `tls` is set. */
     out: Buf[u8]
     /** How much of `out` has been written. */
     sent: usize
@@ -106,13 +123,23 @@ struct Conn
     closing: bool
     gone: bool
 
-/** A TCP connection, which is answered by its first octet and closed (§1.1 rule 3). */
+/** A TCP connection before it speaks the protocol: decided by its first octet (§1.1 rule 3), and then
+ * either refused or carried through its TLS handshake, after which it becomes a `Conn`.
+ */
 struct Probe
     token: u64
     sock: Socket
+    /** When it was accepted, by the engine's clock: the handshake deadline counts from here. */
+    accepted_ms: u64
+    /** The TLS session, once the first octet was a TLS record. */
+    tls: Option[&TlsLink]
+    /** Ciphertext or the plaintext refusal, for the socket. */
     out: Buf[u8]
     sent: usize
+    /** The first octet has been read. */
     answered: bool
+    /** Closed once `out` is written: a refusal, or a failed handshake's alert. */
+    refusing: bool
     gone: bool
 
 /** A running server: its listeners, its connections and the engine behind them. */
@@ -172,6 +199,10 @@ struct Server
         val now = self.engine.clock.now_ms()
         for c in self.conns
             if !c.gone then self.take(c, c.session.tick(now))
+        // A TCP connection still deciding or still in its TLS handshake has the same deadline as a
+        // session that has not reached `Ready` (§2.1 rule 4), and is closed without a message.
+        for p in self.probes
+            if !p.gone && now >= p.accepted_ms + self.settings.handshake_timeout_ms then self.drop_probe(p)
 
         for c in self.conns
             if !c.gone then self.write(c)
@@ -233,7 +264,8 @@ struct Server
                             sock.fd() match
                                 Ok(fd) ->
                                     if self.poller.register(fd, [Readable], token).is_ok() then
-                                        self.probes.push(Probe(token, sock, buf(), 0, false, false))
+                                        self.probes.push(Probe(token, sock, self.engine.clock.now_ms(), None, buf(), 0, false,
+                                            false, false))
                                 Err(_) -> ()
                         Err(_) -> return
             None -> ()
@@ -241,22 +273,32 @@ struct Server
     private open(*self, s: Socket)
         var sock = s
         if sock.non_blocking().is_err() then return
+        val token = self.token()
+        val fd = sock.fd() match
+            Ok(f) -> f
+            Err(_) -> return
+        if self.poller.register(fd, [Readable], token).is_err() then return
+        if self.start(sock, token, None, buf(), self.engine.clock.now_ms()).is_none()
+            val _ = self.poller.deregister(fd)
+            val _ = sock.close()
+
+    /** A session on `sock`, already registered with the poller under `token`: over the Unix socket when
+     * `tls` is `None`, else over `tls` with its channel binding `exporter`. The handshake deadline counts
+     * from `since`. Answers the connection, or `None` when no nonce could be drawn.
+     */
+    private start(*self, sock: Socket, token: u64, tls: Option[&TlsLink], exporter: Buf[u8], since: u64) -> Option[&Conn]
         val nonce = random_octets(18) match
             Ok(b) -> hex_string(b.view())
-            Err(_) -> return
-        val token = self.token()
+            Err(_) -> return None
         self.next_connection += 1
+        val transport = if tls.is_some() then OverTls else OverUnix
         val config = ServerConfig(server_wire_versions(), server_tree_versions(), "terndb 0.0.1", 1048576, 64, 16,
-            MinMessageSize, self.next_connection, Primary, OverUnix, nonce, buf(), None, buf(),
+            MinMessageSize, self.next_connection, Primary, transport, nonce, exporter, None, buf(),
             self.settings.handshake_timeout_ms, self.settings.idle_timeout_ms)
-        val session = server_session(config, self.engine.connect(""), self.authority, self.engine.clock.now_ms())
-
-        sock.fd() match
-            Ok(fd) ->
-                if self.poller.register(fd, [Readable], token).is_ok() then
-                    self.conns.push(Conn(token, sock, session, reassembler(Server), 0, DefaultFrameSize, buf(), 0, false,
-                        false, false))
-            Err(_) -> ()
+        val session = server_session(config, self.engine.connect(""), self.authority, since)
+        val c: &Conn = Conn(token, sock, session, reassembler(Server), 0, DefaultFrameSize, tls, buf(), 0, false, false, false)
+        self.conns.push(c)
+        Some(c)
 
     private token(*self) -> u64
         self.next_token += 1
@@ -285,16 +327,38 @@ struct Server
                     self.lost(c)
                     return
                 Ok(n) ->
-                    val now = self.engine.clock.now_ms()
-                    c.reasm.push(into[0..<n]) match
-                        Ok(arrivals) ->
-                            for a in arrivals
-                                if !c.closing then self.take(c, c.session.receive(a, now))
-                        Err(e) -> self.take(c, c.session.refuse(e))
-                    if c.closing then return
+                    self.arrived(c, into[0..<n])
+                    if c.closing || c.gone then return
                 Err(e) ->
                     if !would_block(e) then self.lost(c)
                     return
+
+    /** Octets from `c`'s socket: opened by its TLS session when it has one, then handed on. A peer's
+     * close-notify ends the connection as the socket ending does; a TLS failure (a record that does
+     * not authenticate, say) ends it at once.
+     */
+    private arrived(*self, c: &Conn, octets: []const u8)
+        c.tls match
+            Some(link) ->
+                val plain = buf[u8]()
+                link.feed(octets, plain, c.out) match
+                    Ok(state) ->
+                        self.deliver(c, plain.view())
+                        state match
+                            TlsState.PeerClosed -> if !c.gone then self.lost(c)
+                            _ -> ()
+                    Err(_) -> self.lost(c)
+            None -> self.deliver(c, octets)
+
+    /** Plaintext from `c`'s peer, through its reassembler and into its session. */
+    private deliver(*self, c: &Conn, octets: []const u8)
+        if octets.len == 0 || c.gone then return
+        val now = self.engine.clock.now_ms()
+        c.reasm.push(octets) match
+            Ok(arrivals) ->
+                for a in arrivals
+                    if !c.closing then self.take(c, c.session.receive(a, now))
+            Err(e) -> self.take(c, c.session.refuse(e))
 
     /** The transport of `c` has ended: its session rolls back every open transaction, and nothing more
      * is sent.
@@ -314,7 +378,10 @@ struct Server
 
         for o in st.out
             encode_frames(o.m, o.stream, c.minor, usize(c.frame)) match
-                Ok(b) -> c.out.extend(b.view())
+                Ok(b) ->
+                    c.tls match
+                        Some(link) -> if link.seal(b.view(), c.out).is_err() then c.closing = true
+                        None -> c.out.extend(b.view())
                 Err(_) -> c.closing = true
             if o.stream != 0 && is_terminal(o.m) then c.reasm.answered(o.stream)
 
@@ -323,9 +390,13 @@ struct Server
     // -- writing ---------------------------------------------------------------------------------
 
     /** As much of `c`'s output as the socket takes; the rest waits for writability. A session that
-     * asked to close is closed once all of it is written.
+     * asked to close is closed once all of it is written, after its TLS close-notify when it has one.
      */
     private write(*self, c: &Conn)
+        if c.closing
+            c.tls match
+                Some(link) -> link.goodbye(c.out)
+                None -> ()
         while c.sent < c.out.len()
             c.sock.send(c.out.view()[c.sent..<c.out.len()]) match
                 Ok(n) -> c.sent += n
@@ -362,11 +433,14 @@ struct Server
 
     // -- TCP -------------------------------------------------------------------------------------
 
-    /** The first octet of a TCP connection decides it (§1.1 rule 3): `T`, the preface's first octet,
-     * is a plaintext client, answered with `W3003` on stream 0; anything else, a TLS record included,
-     * is closed without a response.
+    /** The first octet of a TCP connection decides it (§1.1 rule 3): `0x16`, a TLS record, starts the
+     * TLS handshake; `T`, the preface's first octet, is a plaintext client, answered with `W3003` on
+     * stream 0; anything else is closed without a response.
      */
     private read_probe(*self, p: &Probe)
+        if p.tls.is_some()
+            self.read_handshake(p)
+            return
         if p.answered
             self.drop_probe(p)
             return
@@ -375,8 +449,20 @@ struct Server
         var into = [0u8; 4096]
         p.sock.recv(into[..]) match
             Ok(0) -> self.drop_probe(p)
-            Ok(_) ->
+            Ok(n) ->
                 p.answered = true
+                if into[0] == TlsHandshakeRecord then
+                    val link = self.settings.tcp match
+                        Some(t) -> tls_link(t.tls).ok()
+                        None -> None
+                    link match
+                        Some(l) ->
+                            p.tls = Some(l)
+                            self.handshake(p, into[0..<n])
+                            if !p.gone then self.read_handshake(p)
+                        None -> self.drop_probe(p)
+                    return
+                p.refusing = true
                 if into[0] == Preface[0] then
                     val m = error_message("W3003", "TCP connections must use TLS; plaintext is refused", Unaffected, None)
                     encode_frames(m, 0, 0, usize(DefaultFrameSize)) match
@@ -389,6 +475,60 @@ struct Server
                 if p.out.len() == 0 then self.drop_probe(p)
             Err(e) -> if !would_block(e) then self.drop_probe(p)
 
+    /** Everything that has arrived on a probe in its TLS handshake, until the socket has no more or the
+     * probe is gone: closed, or become a connection.
+     */
+    private read_handshake(*self, p: &Probe)
+        var into = [0u8; 16384]
+        loop
+            if p.gone || p.refusing then return
+            p.sock.recv(into[..]) match
+                Ok(0) ->
+                    self.drop_probe(p)
+                    return
+                Ok(n) -> self.handshake(p, into[0..<n])
+                Err(e) ->
+                    if !would_block(e) then self.drop_probe(p)
+                    return
+
+    /** Ciphertext from a probe's client, through its TLS session. A finished handshake makes the probe a
+     * connection; a failed one is closed once its alert is written.
+     */
+    private handshake(*self, p: &Probe, octets: []const u8)
+        val link = p.tls match
+            Some(l) -> l
+            None -> return
+        val plain = buf[u8]()
+        link.feed(octets, plain, p.out) match
+            Ok(TlsState.Handshaking) -> ()
+            Ok(TlsState.Established) -> self.promote(p, link, plain)
+            Ok(TlsState.PeerClosed) -> self.drop_probe(p)
+            Err(_) ->
+                p.refusing = true
+                self.write_probe(p)
+                if p.out.len() == 0 then self.drop_probe(p)
+
+    /** A probe whose handshake has finished, as a connection over TLS on the same socket and poller
+     * token, with the session's channel binding. What the client sent after its `Finished` -- usually
+     * the preface and `ClientHello` -- is handed to the new session at once.
+     */
+    private promote(*self, p: &Probe, link: &TlsLink, plain: Buf[u8])
+        val exporter = link.exporter() match
+            Some(e) -> e
+            None ->
+                self.drop_probe(p)
+                return
+        val c = self.start(p.sock, p.token, Some(link), exporter, p.accepted_ms) match
+            Some(made) -> made
+            None ->
+                self.drop_probe(p)
+                return
+        // The socket is the connection's now; the probe goes without closing it.
+        p.gone = true
+        c.out.extend(p.out.view()[p.sent..<p.out.len()])
+        self.deliver(c, plain.view())
+        self.write(c)
+
     private write_probe(*self, p: &Probe)
         while p.sent < p.out.len()
             p.sock.send(p.out.view()[p.sent..<p.out.len()]) match
@@ -396,7 +536,7 @@ struct Server
                 Err(e) ->
                     if !would_block(e) then self.drop_probe(p)
                     return
-        if p.answered && p.out.len() > 0 then self.drop_probe(p)
+        if p.refusing && p.out.len() > 0 then self.drop_probe(p)
 
     private drop_probe(*self, p: &Probe)
         if p.gone then return
@@ -414,6 +554,79 @@ struct Server
         i = 0
         while i < self.probes.len()
             if self.probes[i].gone then val _ = self.probes.remove(i) else i += 1
+
+/** The default TCP port (§1.1 rule 1). */
+const DefaultTcpPort: u16 = 7365
+
+/** Where `--listen` asks TCP to be listened on: `host:port`, `host` alone (port 7365), `[v6]:port`,
+ * `[v6]`, or a bare IPv6 address (more than one colon, so no port can be told from it). The host is a
+ * name or a numeric address, resolved, and the first address it resolves to is taken; port 0 asks the
+ * system for one.
+ */
+listen_address(text: string) -> Result[Address, string]
+    val (host, port_text) = split_host_port(text)?
+    if host.len == 0 then return Err(s"--listen \"$text\" names no host; give one, such as 127.0.0.1 or 0.0.0.0")
+    var port = DefaultTcpPort
+    port_text match
+        Some(p) ->
+            val n = parse_int(p) match
+                Ok(v) -> v
+                Err(_) -> return Err(s"--listen \"$text\": \"$p\" is not a port number")
+            if n < 0 || n > 65535 then return Err(s"--listen \"$text\": port $n is not between 0 and 65535")
+            port = u16(n)
+        None -> ()
+    val found = resolve(host, int(port)) match
+        Ok(all) -> all
+        Err(e) -> return Err(s"--listen \"$text\": the host \"$host\" does not resolve: ${e.message()}")
+    if found.len() == 0 then return Err(s"--listen \"$text\": the host \"$host\" resolves to no address")
+    Ok(found[0].with_port(port))
+
+/** `text` as its host and, when it gives one, its port's text. */
+private split_host_port(text: string) -> Result[(string, Option[string]), string]
+    if text.starts_with("[")
+        val close = text.index_of("]") match
+            Some(i) -> i
+            None -> return Err(s"--listen \"$text\": an IPv6 address opened with [ is not closed with ]")
+        val host = text[1..<close]
+        val rest = text[close + 1..<text.len]
+        if rest.len == 0 then return Ok((host, None))
+        if !rest.starts_with(":") then return Err(s"--listen \"$text\": after ] comes :port or nothing")
+        return Ok((host, Some(rest[1..<rest.len])))
+    val first = text.index_of(":")
+    val last = text.last_index_of(":")
+    first match
+        None -> Ok((text, None))
+        Some(i) ->
+            if last != Some(i) then return Ok((text, None))
+            Ok((text[0..<i], Some(text[i + 1..<text.len])))
+
+/** `terndb serve`'s TCP listener from its flags: `--listen` (where), `--tls-cert` and `--tls-key`
+ * (the PEM files of the certificate chain and its key). No flag listens on no TCP. TCP is served
+ * only over TLS (§1.1 rule 3), so `--listen` without both files is refused; the two files go
+ * together; and the files without `--listen` listen on 127.0.0.1 at the default port, the loopback
+ * only, as a server whose address was not chosen should.
+ */
+tcp_listen(listen: Option[string], cert_path: Option[string], key_path: Option[string]) -> Result[Option[TcpListen], string]
+    if listen.is_none() && cert_path.is_none() && key_path.is_none() then return Ok(None)
+    if cert_path.is_some() != key_path.is_some()
+        return Err("--tls-cert and --tls-key go together: give both, or neither")
+    if cert_path.is_none()
+        return Err("TCP is served only over TLS: --listen needs --tls-cert and --tls-key (plaintext TCP is never served; local access without TLS is the Unix socket)")
+    val at = listen_address(listen.unwrap_or("127.0.0.1"))?
+    val cert = read_pem("--tls-cert", cert_path.unwrap())?
+    val key = read_pem("--tls-key", key_path.unwrap())?
+    tls_identity(cert.view(), key.view()) match
+        Ok(id) -> Ok(Some(TcpListen(at, id)))
+        Err(e) -> Err(e.message)
+
+/** The octets of the PEM file at `p`, named in errors by the flag that gave it. */
+private read_pem(flag: string, p: string) -> Result[Buf[u8], string]
+    val octets = read_bytes(p) match
+        Ok(b) -> b
+        Err(e) -> return Err(s"$flag \"$p\" could not be read: ${e.message()}")
+    val out = buf[u8]()
+    out.extend(octets)
+    Ok(out)
 
 /** A server over `engine` with `settings`, its listeners open and nothing yet accepted. A Unix
  * socket file left at the path by an earlier run is replaced.
@@ -438,7 +651,8 @@ serve(engine: &Engine, settings: ServerSettings) -> Result[Server, IoError]
 
     var tcp_listener: Option[Socket] = None
     settings.tcp match
-        Some(at) ->
+        Some(t) ->
+            val at = t.at
             var l = socket(at)?
             l.reuse_address()?
             l.bind(at)?

@@ -1,0 +1,349 @@
+module sh.sysl.terndb
+@tests
+
+import sh.sysl.openssl.{Step as TlsStep, Stream as TlsStream}
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.net.{Socket, ipv4, peer_closed, socket, would_block}
+import sysl.path.join
+import sysl.process.pid
+import sysl.time.millis
+
+// The server's TCP listener over loopback (`server.sysl`, `tls.sysl`): a TLS 1.3 handshake, then the
+// protocol over it with SCRAM-SHA-256-PLUS bound to the session's `tls-exporter`; the refusals of a
+// plaintext client, an untrusting client and one without ALPN `terndb`; the handshake deadline; and
+// the flags `terndb serve` turns into a listener.
+
+/** A server over `engine` listening on TCP at 127.0.0.1 on a port the system picks, with the
+ * `localhost` identity, and no Unix socket.
+ */
+st_server(engine: &Engine) -> Server
+    var settings = server_settings("pencil")
+    settings.database = "app"
+    settings.tcp = Some(TcpListen(ipv4(127, 0, 0, 1, 0), tl_identity()))
+    serve(engine, settings).unwrap()
+
+/** A TCP socket to `srv`, non-blocking. */
+st_connect(srv: *Server) -> Socket
+    val at = srv.tcp_address().unwrap()
+    var sock = socket(at).unwrap()
+    sock.connect(at).unwrap()
+    sock.non_blocking().unwrap()
+    sock
+
+/** Turns the server and the client's handshake until the client is done, fails, or the server closes.
+ * Answers the client's last handshake result and whether the socket ended.
+ */
+st_handshake(srv: *Server, t: &TlsStream, sock: Socket) -> (Result[TlsStep, string], bool)
+    var into = [0u8; 16384]
+    var last: Result[TlsStep, string] = Ok(TlsStep.Wants)
+    for _ in 0..<500
+        last = t.handshake() match
+            Ok(s) -> Ok(s)
+            Err(e) -> Err(e.message)
+        tl_flush(t, sock)
+        last match
+            Ok(TlsStep.Done) -> return (last, false)
+            Err(_) -> return (last, false)
+            _ -> ()
+        srv.turn(Some(millis(1))).unwrap()
+        sock.recv(into[..]) match
+            Ok(0) -> return (last, true)
+            Ok(n) -> t.incoming(into[0..<n]).unwrap()
+            Err(e) ->
+                if peer_closed(e) then return (last, true)
+                assert(would_block(e), "a read either has bytes or would block")
+    (last, false)
+
+/** Turns the server until the client's socket ends; whether it did within the turns. */
+st_closed(srv: *Server, sock: Socket) -> bool
+    var into = [0u8; 16384]
+    for _ in 0..<500
+        srv.turn(Some(millis(1))).unwrap()
+        sock.recv(into[..]) match
+            Ok(0) -> return true
+            Ok(_) -> ()
+            Err(e) ->
+                if peer_closed(e) then return true
+                assert(would_block(e), "a read either has bytes or would block")
+    false
+
+st_client_config(methods: []const string, exporter: Buf[u8]) -> ClientConfig =
+    ClientConfig(sx_versions([Version(1, 0)]), sx_versions([Version(1, 0)]), BootstrapRole, "app", "tests", sx_strings(methods),
+        "pencil", buf(), "CLIENTNONCE", exporter, OverTls, false, 1048576, no_session_defaults(), buf(), 60000, 10000)
+
+/** A client over TLS to `srv` that has sent its preface and `ClientHello`, offering `methods`. Its
+ * session's channel binding is the exporter of its own TLS session, unless `binding` replaces it.
+ */
+st_dial(srv: *Server, methods: []const string = [ScramPlus], binding: Option[Buf[u8]] = None) -> &NetClient
+    val sock = st_connect(srv)
+    val t = tl_client()
+    val (r, _) = st_handshake(srv, t, sock)
+    r match
+        Ok(TlsStep.Done) -> ()
+        _ -> assert(false, "the TLS handshake finished")
+    val exporter = binding.unwrap_or(t.export_keying_material(TlsExporterLabel, None, TlsExporterLength).unwrap())
+    val n: &NetClient = NetClient(sock, client_session(st_client_config(methods, exporter), 0), reassembler(Client), 0,
+        DefaultFrameSize, buf(), false, Some(t), false)
+    val pre = buf[u8]()
+    push_preface(pre)
+    n.put(pre.view())
+    n.take(n.c.hello(0))
+    n
+
+// -- the protocol over TLS ----------------------------------------------------------------------
+
+@test
+a_client_logs_in_over_tls_with_scram_sha_256_plus_and_runs_a_query()
+    var srv = st_server(ew_doctors())
+    val a = st_dial(&srv)
+    sv_pump(&srv, [a])
+    assert(a.c.phase == Open, "SCRAM-SHA-256-PLUS succeeded, so both ends hold the same tls-exporter")
+    assert_eq(srv.connections(), 1)
+
+    val q = query([], project(filter(scan("app", "doc", "d"), eq(col("d", "id"), ew_lit(2))), "r", [item("on", col("d", "on"))]))
+    val s = a.send(ew_exec(0, q))
+    sv_pump(&srv, [a])
+    assert_eq(ew_kinds(a.seen(s)), "header batch complete")
+
+@test
+scram_sha_256_without_channel_binding_also_logs_in_over_tls()
+    var srv = st_server(ew_doctors())
+    val a = st_dial(&srv, [ScramPlain])
+    sv_pump(&srv, [a])
+    assert(a.c.phase == Open, "plain SCRAM is allowed on any transport")
+
+@test
+a_channel_binding_that_differs_from_the_servers_fails_with_w3001()
+    var srv = st_server(ew_doctors())
+    val wrong = buf[u8]()
+    for _ in 0..<32
+        wrong.push(0x5a)
+    val a = st_dial(&srv, [ScramPlus], Some(wrong))
+    sv_pump(&srv, [a])
+    assert(a.c.phase != Open, "a binding to another session does not log in")
+    assert(a.eof, "the server refused the login (W3001) and closed")
+    assert_eq(srv.connections(), 0)
+
+@test
+the_server_sends_a_close_notify_when_it_shuts_down()
+    var srv = st_server(ew_doctors())
+    val a = st_dial(&srv)
+    sv_pump(&srv, [a])
+    srv.shutdown(0)
+    sv_pump(&srv, [a])
+    assert(a.tls_closed, "the client read the server's close-notify")
+    assert(a.eof, "the server closed the socket")
+
+@test
+two_tls_clients_are_served_at_once()
+    var srv = st_server(ew_doctors())
+    val a = st_dial(&srv)
+    val b = st_dial(&srv)
+    sv_pump(&srv, [a, b])
+    assert(a.c.phase == Open && b.c.phase == Open, "both logged in")
+    assert_eq(srv.connections(), 2)
+
+@test
+a_client_that_closes_its_tls_session_ends_its_connection()
+    var srv = st_server(ew_doctors())
+    val a = st_dial(&srv)
+    sv_pump(&srv, [a])
+    val t = a.tls.unwrap()
+    val _ = t.close()
+    tl_flush(t, a.sock)
+    for _ in 0..<50
+        srv.turn(Some(millis(1))).unwrap()
+    assert_eq(srv.connections(), 0)
+
+// -- refusals -----------------------------------------------------------------------------------
+
+@test
+a_client_that_does_not_trust_the_certificate_never_becomes_a_connection()
+    var srv = st_server(ew_doctors())
+    val sock = st_connect(&srv)
+    val (r, _) = st_handshake(&srv, tl_client(trust = tl_other_cert()), sock)
+    assert(r.is_err(), "the client refused the certificate")
+    assert(st_closed(&srv, sock), "the server closed the connection")
+    assert_eq(srv.connections(), 0)
+
+@test
+a_client_offering_no_alpn_is_refused_over_tcp()
+    var srv = st_server(ew_doctors())
+    val sock = st_connect(&srv)
+    val (r, ended) = st_handshake(&srv, tl_client([]), sock)
+    assert(r.is_err() || ended, "the handshake failed")
+    assert(st_closed(&srv, sock), "the server closed the connection")
+    assert_eq(srv.connections(), 0)
+
+@test
+a_tcp_connection_that_sends_nothing_is_closed_at_the_handshake_deadline()
+    val clock: &ManualClock = ManualClock(0)
+    var srv = st_server(ew_doctors(clock))
+    val sock = st_connect(&srv)
+    srv.turn(Some(millis(1))).unwrap()
+    clock.ms = 9999
+    srv.turn(Some(millis(1))).unwrap()
+    var into = [0u8; 16]
+    sock.recv(into[..]) match
+        Err(e) -> assert(would_block(e), "still open just before the deadline")
+        Ok(_) -> assert(false, "still open just before the deadline")
+    clock.ms = 10000
+    assert(st_closed(&srv, sock), "closed at the deadline, without a message")
+
+@test
+a_handshake_that_stalls_half_way_is_closed_at_the_deadline()
+    val clock: &ManualClock = ManualClock(0)
+    var srv = st_server(ew_doctors(clock))
+    val sock = st_connect(&srv)
+    val t = tl_client()
+    val _ = t.handshake()
+    tl_flush(t, sock)
+    for _ in 0..<20
+        srv.turn(Some(millis(1))).unwrap()
+    assert_eq(srv.connections(), 0)
+    clock.ms = 10000
+    assert(st_closed(&srv, sock), "a client that never finishes is closed")
+
+@test
+the_session_deadline_counts_from_when_the_tcp_connection_was_accepted()
+    val clock: &ManualClock = ManualClock(0)
+    var srv = st_server(ew_doctors(clock))
+    val sock = st_connect(&srv)
+    srv.turn(Some(millis(1))).unwrap()
+    clock.ms = 9000
+    val t = tl_client()
+    val (r, _) = st_handshake(&srv, t, sock)
+    r match
+        Ok(TlsStep.Done) -> ()
+        _ -> assert(false, "the TLS handshake finished")
+    // No preface follows: 10 s after the accept, not after the handshake, the connection is closed.
+    for _ in 0..<5
+        srv.turn(Some(millis(1))).unwrap()
+    assert_eq(srv.connections(), 1)
+    clock.ms = 10000
+    assert(st_closed(&srv, sock), "closed 10 s after the accept")
+
+// -- the flags ----------------------------------------------------------------------------------
+
+/** The `localhost` certificate and key written to files in a directory of the test's own. */
+st_pem_files(name: string) -> (string, string, string)
+    val dir = make_temp_dir(f"terndb-tls-${pid()}-${name}-").unwrap()
+    val cert = join(dir, "cert.pem")
+    val key = join(dir, "key.pem")
+    write_text(cert, tl_cert()).unwrap()
+    write_text(key, tl_key()).unwrap()
+    (dir, cert, key)
+
+@test
+no_tcp_flag_listens_on_no_tcp()
+    assert(tcp_listen(None, None, None).unwrap().is_none(), "no listener")
+
+@test
+listen_without_tls_files_is_refused()
+    val r = tcp_listen(Some("127.0.0.1:0"), None, None)
+    assert(r.is_err(), "plaintext TCP is never served")
+    r match
+        Err(e) -> assert(e.contains("--tls-cert") && e.contains("--tls-key"), e)
+        Ok(_) -> ()
+
+@test
+a_certificate_without_a_key_and_a_key_without_a_certificate_are_refused()
+    val (dir, cert, key) = st_pem_files("half")
+    assert(tcp_listen(Some("127.0.0.1:0"), Some(cert), None).is_err(), "certificate alone")
+    assert(tcp_listen(Some("127.0.0.1:0"), None, Some(key)).is_err(), "key alone")
+    assert(tcp_listen(None, Some(cert), None).is_err(), "certificate alone, no listen")
+    val _ = remove_dir_all(dir)
+
+@test
+tls_files_without_listen_listen_on_the_loopback_at_the_default_port()
+    val (dir, cert, key) = st_pem_files("default")
+    val t = tcp_listen(None, Some(cert), Some(key)).unwrap().unwrap()
+    assert_eq(t.at.port(), 7365)
+    assert_eq(t.at.text(), "127.0.0.1:7365")
+    val _ = remove_dir_all(dir)
+
+@test
+listen_with_tls_files_serves_tls_on_the_given_address()
+    val (dir, cert, key) = st_pem_files("serve")
+    var settings = server_settings("pencil")
+    settings.database = "app"
+    settings.tcp = tcp_listen(Some("127.0.0.1:0"), Some(cert), Some(key)).unwrap()
+    var srv = serve(ew_doctors(), settings).unwrap()
+    val sock = st_connect(&srv)
+    val (r, _) = st_handshake(&srv, tl_client(), sock)
+    r match
+        Ok(TlsStep.Done) -> ()
+        _ -> assert(false, "the configured identity serves a handshake")
+    val _ = remove_dir_all(dir)
+
+@test
+a_missing_certificate_file_is_refused_naming_its_flag()
+    val (dir, _, key) = st_pem_files("missing")
+    val r = tcp_listen(Some("127.0.0.1:0"), Some(join(dir, "absent.pem")), Some(key))
+    r match
+        Err(e) -> assert(e.starts_with("--tls-cert"), e)
+        Ok(_) -> assert(false, "a missing file is refused")
+    val _ = remove_dir_all(dir)
+
+@test
+a_missing_key_file_is_refused_naming_its_flag()
+    val (dir, cert, _) = st_pem_files("missing-key")
+    tcp_listen(Some("127.0.0.1:0"), Some(cert), Some(join(dir, "absent.pem"))) match
+        Err(e) -> assert(e.starts_with("--tls-key"), e)
+        Ok(_) -> assert(false, "a missing file is refused")
+    val _ = remove_dir_all(dir)
+
+@test
+a_key_file_that_does_not_match_the_certificate_is_refused()
+    val (dir, cert, _) = st_pem_files("mismatch")
+    val other = join(dir, "other.pem")
+    write_text(other, tl_other_key()).unwrap()
+    assert(tcp_listen(Some("127.0.0.1:0"), Some(cert), Some(other)).is_err(), "mismatched pair")
+    val _ = remove_dir_all(dir)
+
+@test
+an_empty_certificate_file_is_refused()
+    val (dir, _, key) = st_pem_files("empty")
+    val empty = join(dir, "empty.pem")
+    write_text(empty, "").unwrap()
+    assert(tcp_listen(Some("127.0.0.1:0"), Some(empty), Some(key)).is_err(), "empty file")
+    val _ = remove_dir_all(dir)
+
+@test
+listen_takes_host_and_port()
+    val a = listen_address("127.0.0.1:7000").unwrap()
+    assert_eq(a.text(), "127.0.0.1:7000")
+
+@test
+listen_without_a_port_takes_the_default_port()
+    assert_eq(listen_address("127.0.0.1").unwrap().port(), 7365)
+    assert_eq(listen_address("0.0.0.0").unwrap().port(), 7365)
+
+@test
+listen_takes_port_zero_and_the_largest_port()
+    assert_eq(listen_address("127.0.0.1:0").unwrap().port(), 0)
+    assert_eq(listen_address("127.0.0.1:65535").unwrap().port(), 65535)
+
+@test
+listen_takes_bracketed_ipv6_with_and_without_a_port_and_bare_ipv6()
+    assert_eq(listen_address("[::1]:7001").unwrap().port(), 7001)
+    assert_eq(listen_address("[::1]").unwrap().port(), 7365)
+    assert_eq(listen_address("::1").unwrap().port(), 7365)
+
+@test
+listen_resolves_a_name()
+    assert_eq(listen_address("localhost:5000").unwrap().port(), 5000)
+
+@test
+listen_refuses_what_is_not_a_host_and_port()
+    assert(listen_address("").is_err(), "empty")
+    assert(listen_address(":7000").is_err(), "no host")
+    assert(listen_address("127.0.0.1:").is_err(), "empty port")
+    assert(listen_address("127.0.0.1:x").is_err(), "a port that is not a number")
+    assert(listen_address("127.0.0.1:65536").is_err(), "a port above 65535")
+    assert(listen_address("127.0.0.1:-1").is_err(), "a negative port")
+    assert(listen_address("[::1").is_err(), "an unclosed bracket")
+    assert(listen_address("[::1]7000").is_err(), "no colon after the bracket")
+    assert(listen_address("[]:7000").is_err(), "an empty bracketed host")
+    assert(listen_address("no-such-host.invalid:7000").is_err(), "a name that does not resolve")
