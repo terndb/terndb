@@ -757,11 +757,12 @@ An overflow page:
 
 A secondary index is a B+tree (node `flags` bit 3) whose entries **point at the primary key**, never at a page.
 
-1. A non-unique index's key is (index columns ‖ primary key) and its value is empty. A unique index's key is the
-   index columns and its value is the encoded primary key. **An entry of a unique index with a NULL component is
-   stored in the non-unique form** (index columns ‖ primary key, empty value), so that NULLs never conflict with one
-   another (`ddl.md` §2.5 rule 2), as in the SQL standard and Postgres. A reader tells the two forms apart by
-   whether a decoded index component is NULL, and a uniqueness check looks only at entries of the unique form.
+1. Every entry's key, in a unique index as in any other, is (index columns ‖ primary key), so that a deleted row's
+   entry, which an older snapshot may still read through, and a new row's entry for the same value coexist (Q380).
+   Its value is the 8-byte address of the newest SECONDARY undo record that changed it (§5.2). A uniqueness check
+   reads the range of entries that begin with the new value's equality prefix (§4.6 rule 4) and judges each
+   entry's row; an entry with a NULL component never conflicts (`ddl.md` §2.5 rule 2), as in the SQL standard and
+   Postgres.
 2. Secondary entries carry no transaction fields. An update that changes an indexed column delete-marks the old
    entry (slot `flags` bit 0) and inserts the new one. A reader that finds an entry fetches the clustered row,
    rebuilds the version its snapshot sees, and keeps the entry only when that version's index columns equal the
@@ -769,7 +770,7 @@ A secondary index is a B+tree (node `flags` bit 3) whose entries **point at the 
 3. A secondary leaf's `extra` is `max_txn`: the highest transaction id that has modified the leaf. A reader whose
    snapshot sees every transaction ≤ `max_txn` MAY trust the leaf's non-delete-marked entries without the clustered
    lookup (an index-only scan).
-4. A delete-marked entry is removed only by purge (§5.6).
+4. A delete-marked entry is removed only by purge (§5.6). Rollback restores an entry from its SECONDARY records.
 
 *Rationale:* pointing at the key means a page split or a row's move never touches any secondary index (InnoDB,
 LeanStore). The extra lookup is the price, and rule 3 avoids it for cold data, as InnoDB's `PAGE_MAX_TRX_ID` does.
@@ -830,8 +831,12 @@ Payloads:
   `old_schema_version`, so a primary-key column's copy is versioned like any column. An update
   that writes the row in a different schema version from the one it replaces MUST list every stored column of
   `old_schema_version`, so that applying the record backward rebuilds the old version whole (`ddl.md` §5.4).
-- **SECONDARY**: `index_oid` u64, then the index entry's key. It records a secondary insert, so a rollback can
-  remove the entry and purge can remove a delete-marked one.
+- **SECONDARY**: `index_oid` u64, then the index entry's key (1 to 1,024 bytes). It records one change to an
+  entry (Q381): `flags` bit 4 = the entry was absent and is inserted; bit 3 = the change delete-marks the entry;
+  bit 0 = the entry was delete-marked before (the change clears the mark). Exactly one of the three holds; bits
+  1–2 and 5–7 are reserved. `prev_version` is the entry's value before the change (0 for an insert) and
+  `prev_txn` is 0; any other shape is `data_corrupted`. Rollback removes an inserted entry, or puts back the
+  entry's earlier mark and value; purge uses it to remove a delete-marked entry (§5.6).
 
 **Lock-only old versions** (flag bit 2). A LOCK, UPDATE or DELETE written over a row whose `LOCK_ONLY` is set (a
 lock taken over a committed lock, or a write over a locked row) sets bit 2, so that the old version it rebuilds
@@ -905,7 +910,8 @@ for each one:
 - **DELETE**: removes the ghost row from the clustered leaf, if its `undo` still equals this record's address
   (else a later writer has reused the key and the ghost is gone).
 - **UPDATE** with an out-of-line old value: frees that value's old overflow chain.
-- **SECONDARY** whose entry is delete-marked: removes the entry.
+- **SECONDARY**: removes the entry it names when the entry is delete-marked and its value is this record's
+  address, i.e. this record's mark is the entry's newest change (Q383); an entry changed since is left.
 - **DELETE** of a `sys.objects` row whose object has a tree (a dropped table or index, or the discarded tree of a
   failed or superseded rebuild, `ddl.md` §8.11): frees the tree's pages before it removes the ghost. The walk
   descends only into pages that are allocated and whose `owner` is the dropped oid, and frees each page with
