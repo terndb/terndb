@@ -307,6 +307,11 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    `trim_scale`, `gcd`, `lcm`, `factorial`; for `decfloat` also `quantize(x, y)`, `normalize_decfloat(x)` and
    `totalorder(x, y)` (IEEE 754 §5.3.2, §5.10). `money` has `add`, `sub`, `neg`, `mul` and `div` by an integer,
    `numeric` or `float64` (rounded half away from zero to a hundredth), and `div(money, money) → float64`.
+   A factor is any integer or decimal type, `numeric` or a float, on either side of `mul` and as `div`'s
+   divisor; the product or quotient is exact, a float factor first read as its cast to `numeric` reads it, and
+   rounded once. A NaN factor, an infinite multiplier and a result past the range are `R0001`, dividing by an
+   infinity gives `0.00`. Money has no other operator (`abs`, `mod` and the rest are `Q3002`), and nothing
+   coerces to it implicitly.
    `decfloat` `mod(x, y)` is the **exact truncating remainder** `x − y·trunc(x ÷ y)`: it has `x`'s sign (a zero
    result too) and the smaller of the operands' exponents, and it is always exact and representable (it raises no
    flag but subnormal, for a non-zero subnormal result), so it is
