@@ -29,8 +29,8 @@ from.*
    its beginning (`isolation.md` §5.3). **Fatal** (column F): the connection is closed after the error
    (`wire-protocol.md` §8.1 rule 8). A code with neither mark is neither.
 6. **SQLSTATE.** A code whose meaning has a standard SQLSTATE (ISO/IEC 9075-2's table of SQLSTATE values, or
-   PostgreSQL's where ISO has none) names it at the end of its meaning; the PostgreSQL compatibility layer reports
-   that SQLSTATE. A code that names none maps to its class's general SQLSTATE there.
+   PostgreSQL's where ISO has none) names it at the end of its meaning. The PostgreSQL listener reports the
+   SQLSTATE that `pg-wire.md` §9.2 gives every live code, which agrees with the one named here.
 
 ## 2. Query tree: validation (`Q`)
 
@@ -188,7 +188,8 @@ Raised under the rules of `isolation.md` §5. Levels: SER serializable, SI snaps
 
 ## 5. Wire (`W`)
 
-Raised under the rules of `wire-protocol.md`. Section references below are to that document.
+Raised under the rules of `wire-protocol.md`, and by the PostgreSQL listener under those of `pg-wire.md` (which
+names the code each of its failures takes). Section references below are to `wire-protocol.md`.
 
 | Code | Name | Meaning | F | R |
 |---|---|---|---|---|

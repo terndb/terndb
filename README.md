@@ -77,6 +77,7 @@ not served yet. Flags and design: [the server](docs/design/engine.md#the-server)
 |---|---|
 | [Query tree](docs/spec/query-tree.md) | Node kinds, the type system, parameters, versioning, Substrait |
 | [Wire protocol and result format](docs/spec/wire-protocol.md) | The native protocol, and the one nested result encoding used by both the C ABI and the wire |
+| [PostgreSQL wire compatibility](docs/spec/pg-wire.md) | The PostgreSQL protocol 3.0 listener for unchanged Postgres clients: startup and SCRAM, the query protocols, type OIDs and text forms, SQLSTATEs, the catalog views, its stages |
 | [On-disk format](docs/spec/on-disk-format.md) | Pages, the WAL, undo records, format versioning |
 | [Isolation](docs/spec/isolation.md) | What each isolation level guarantees, written as a checkable history model |
 | [C ABI](docs/spec/c-api.md) | `libterndb`'s header: handles, threads, sync and async execution, results as bytes or walked, errors, versioning |
