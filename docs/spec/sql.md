@@ -305,7 +305,7 @@ alter_table = ALTER TABLE qname action {"," action}
 action      = ADD [COLUMN] column | ADD table_constraint [NOT VALID]
             | DROP [COLUMN] name [CASCADE | RESTRICT] | DROP CONSTRAINT [IF EXISTS] name [RESTRICT]
             | RENAME [COLUMN] name TO name | RENAME CONSTRAINT name TO name | RENAME TO name
-            | ALTER [COLUMN] name ( [SET DATA] TYPE type [USING expr] | SET DEFAULT bexpr | DROP DEFAULT
+            | ALTER [COLUMN] name ( [SET DATA] TYPE type [COLLATE name] [USING expr] | SET DEFAULT bexpr | DROP DEFAULT
                                   | SET NOT NULL | DROP NOT NULL )
             | VALIDATE CONSTRAINT name
 ```
@@ -320,7 +320,7 @@ It is `AlterTable { table, actions }` with one `AlterAction` per action, in orde
 | `DROP COLUMN c [CASCADE]` | `drop_column { c, cascade }` |
 | `DROP CONSTRAINT [IF EXISTS] n` | `drop_constraint { n, if_exists }` |
 | `RENAME COLUMN a TO b`, `RENAME CONSTRAINT a TO b`, `RENAME TO t` | `rename_column`, `rename_constraint`, `rename_table` |
-| `ALTER c TYPE T [USING e]` | `retype_column { c, T or T?, e }`, keeping the column's nullability (`Q8010` when its type is not known); `e` a definition expression typed as the new type |
+| `ALTER c TYPE T [COLLATE x] [USING e]` | `retype_column { c, T or T?, e, x }`, keeping the column's nullability (`Q8010` when its type is not known); `e` a definition expression typed as the new type; `x` the column's collation from then on (`ucs_basic` written for binary order, absent keeping the column's; `Q3021` for an unknown name), which the statements after it in the script see as the column's (DDL §3.3 rule 6) |
 | `ALTER c SET DEFAULT e`, `DROP DEFAULT` | `set_default { c, e }`, `set_default { c, absent }` |
 | `ALTER c SET NOT NULL`, `DROP NOT NULL` | `set_nullable { c, false }`, `set_nullable { c, true }` |
 | `VALIDATE CONSTRAINT n` | `validate_constraint` |

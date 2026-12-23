@@ -1,0 +1,475 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf}
+
+// The `rebuild_table` job (`ddl.md` §8.11) as the in-memory store runs it at the commit of a retype
+// of a primary-key column: an integer key widened, a text key retyped to an integer by `using`, a
+// key given a case-insensitive collation under which two keys collide, foreign keys referencing the
+// key, secondary indexes, a retype rolled back and a job that fails, and a table spanning many pages.
+
+/** `app.t(id <ty> [collate <coll>], b int64?)`, keyed by `id`, with the collation `ci`
+ * (case-insensitive, nondeterministic) defined.
+ */
+private rb_store(ty: Type, coll: Option[string] = None) -> &Store
+    var c = cat_ok(mem_catalog(), CreateNamespace("app", false))
+    c = cat_ok(c, CreateCollation("ci", "und-u-ks-level2", false, false))
+    c = cat_ok(c, cat_table("t", [ColumnDef("id", ty, None, None, NoIdentity, None, coll), cat_col("b", nullable(Int64))], ["id"]))
+    mem_store(c)
+
+private rb_t(s: &Store) -> u64 = st_oid(s, "t")
+
+/** Each of `sts` run in one transaction, which must commit; the transaction's id. */
+private rb_ddls(s: &Store, sts: []const Statement, file: string = __FILE__, line: long = __LINE__) -> u64
+    val t = s.begin(Snapshot)
+    s.enter(t).unwrap()
+
+    for st in sts
+        s.ddl(t, envelope([], st), BootstrapRole) match
+            Ok(Done(_)) -> ()
+            Ok(Wait(h)) -> assert(false, s"the statement waits for $h", file, line)
+            Err(e) -> assert(false, s"the statement is refused with ${e.code}: ${e.message}", file, line)
+
+    st_commit(s, t, file, line)
+    t.id
+
+/** The code `st`, run alone in a transaction, is refused with, or "ok" when it commits. */
+private rb_refusal(s: &Store, st: Statement) -> string
+    val t = s.begin(Snapshot)
+    s.enter(t).unwrap()
+
+    s.ddl(t, envelope([], st), BootstrapRole) match
+        Ok(_) -> st_code(s.commit(t))
+        Err(e) ->
+            if t.state == Live then s.rollback(t, e.code)
+            e.code
+
+/** `alter table t alter column <col> type <to> [using] [collate]`. */
+private rb_retype(s: &Store, to: Type, using: Option[Expr] = None, coll: Option[string] = None, col: string = "id",
+        file: string = __FILE__, line: long = __LINE__) -> u64 =
+    rb_ddls(s, [cat_alter("t", [RetypeColumn(col, to, using, coll)])], file, line)
+
+/** The `rebuild_table` jobs transaction `txid` started: "none", "succeeded", or the failed one's code. */
+private rb_job(s: &Store, txid: u64, file: string = __FILE__, line: long = __LINE__) -> string
+    var out = "none"
+    var n = 0
+
+    for j in s.jobs_of(txid)
+        if j.kind == "rebuild_table"
+            n += 1
+
+            out = j.end match
+                JobSucceeded -> "succeeded"
+                JobFailed(code, _) -> code
+
+    assert(n <= 1, s"one rebuild job, not $n", file, line)
+    out
+
+/** The message of the failed `rebuild_table` job of `txid`. */
+private rb_message(s: &Store, txid: u64) -> string
+    for j in s.jobs_of(txid)
+        if j.kind == "rebuild_table"
+            j.end match
+                JobFailed(_, m) -> return m
+                JobSucceeded -> ()
+
+    ""
+
+/** Column `name` of `t` in the newest committed catalog. */
+private rb_col(s: &Store, name: string = "id") -> CatColumn = cat_table_of(s.latest_catalog(), "t").column_named(name).unwrap()
+
+/** Inserts `(id, b)` into `t` in a transaction of its own: "ok", or the code that refused it. */
+private rb_put(s: &Store, id: Value, b: Value = Null) -> string
+    val t = s.begin(Snapshot)
+    s.enter(t).unwrap()
+    val r = st_code(s.insert(t, rb_t(s), store_row(s, rb_t(s), rec([id, b]))))
+    if r != "ok" then return r
+    st_code(s.commit(t))
+
+/** Every row of table `name` a new transaction scans, as `(key column, b)` pairs in key order. */
+private rb_scan(s: &Store, name: string = "t") -> Buf[Value]
+    val t = s.begin(Snapshot)
+    s.enter(t).unwrap()
+    val out = buf[Value]()
+
+    for h in s.scan(t, st_oid(s, name), all_rows()).unwrap()
+        out.push(h.row.value)
+
+    out
+
+/** The key column of each row a new transaction scans from `t`, in key order. */
+private rb_ids(s: &Store) -> Buf[Value]
+    val out = buf[Value]()
+
+    for r in rb_scan(s)
+        r match
+            Record(fs) -> out.push(fs[0])
+            _ -> ()
+
+    out
+
+private rb_vals(xs: []const Value) -> Buf[Value]
+    val b = buf[Value]()
+    b.extend(xs)
+    b
+
+/** The row of `t` keyed `key`, as a new transaction reads it, or null. */
+private rb_get(s: &Store, key: Value) -> Value
+    val t = s.begin(Snapshot)
+    s.enter(t).unwrap()
+
+    s.get(t, rb_t(s), rec([key])) match
+        Ok(Some(r)) -> r.value
+        _ -> Null
+
+// -- an integer key widened ----------------------------------------------------------------------
+
+@test
+an_int_key_widened_to_bigint_is_rebuilt_under_a_new_oid()
+    val s = rb_store(Int32)
+    assert_eq(rb_put(s, Int(3), Int(30)), "ok")
+    assert_eq(rb_put(s, Int(1), Int(10)), "ok")
+    assert_eq(rb_put(s, Int(2), Int(20)), "ok")
+    val old = rb_t(s)
+    val txid = rb_retype(s, Int64)
+    assert_eq(rb_job(s, txid), "succeeded")
+    assert(rb_t(s) != old, "the table has a new oid")
+    val c = rb_col(s)
+    assert(c.state == ColumnReady && c.ty == Int64 && c.target.is_none(), "the key is ready in its new type")
+    assert(rb_scan(s) == rb_vals([rec([Int(1), Int(10)]), rec([Int(2), Int(20)]), rec([Int(3), Int(30)])]), "every row, in key order")
+    assert(rb_get(s, Int(2)) == rec([Int(2), Int(20)]), "a row is found by its key")
+
+@test
+a_widened_key_takes_values_only_the_new_type_holds()
+    val s = rb_store(Int32)
+    assert_eq(rb_put(s, Int(1)), "ok")
+    assert_eq(rb_job(s, rb_retype(s, Int64)), "succeeded")
+    assert_eq(rb_put(s, Int(5000000000)), "ok", "a value past int32")
+    assert_eq(rb_put(s, Int(1)), "T3001", "the old key is still taken")
+    assert(rb_ids(s) == rb_vals([Int(1), Int(5000000000)]), "both rows")
+
+@test
+the_job_records_its_kind_the_tables_old_oid_and_transaction()
+    val s = rb_store(Int32)
+    val old = rb_t(s)
+    val txid = rb_retype(s, Int64)
+    val js = s.jobs_of(txid)
+    assert_eq(js.len(), 1)
+    assert_eq(js[0].kind, "rebuild_table")
+    assert_eq(js[0].object, old)
+    assert_eq(js[0].txid, txid)
+
+// -- a text key retyped to an integer by using ----------------------------------------------------
+
+@test
+a_text_key_retyped_to_an_integer_by_using_is_reordered_by_the_new_key()
+    val s = rb_store(Text)
+    assert_eq(rb_put(s, Text("10"), Int(1)), "ok")
+    assert_eq(rb_put(s, Text("2"), Int(2)), "ok")
+    assert_eq(rb_put(s, Text("33"), Int(3)), "ok")
+    assert(rb_ids(s) == rb_vals([Text("10"), Text("2"), Text("33")]), "text order before")
+    val txid = rb_retype(s, Int64, Some(Cast(cat_row("id"), Int64, Strict)))
+    assert_eq(rb_job(s, txid), "succeeded")
+    assert(rb_col(s).ty == Int64, "the new type")
+    assert(rb_scan(s) == rb_vals([rec([Int(2), Int(2)]), rec([Int(10), Int(1)]), rec([Int(33), Int(3)])]), "numeric order after")
+    assert(rb_get(s, Int(10)) == rec([Int(10), Int(1)]), "found by its integer key")
+
+@test
+a_using_that_computes_a_new_key_rewrites_every_key()
+    val s = rb_store(Int64)
+    assert_eq(rb_put(s, Int(1)), "ok")
+    assert_eq(rb_put(s, Int(2)), "ok")
+    val neg = call("mul", [cat_row("id"), cat_int(-1)])
+    assert_eq(rb_job(s, rb_retype(s, Int64, Some(neg))), "succeeded")
+    assert(rb_ids(s) == rb_vals([Int(-2), Int(-1)]), "the new keys, in their order")
+    assert_eq(rb_put(s, Int(1)), "ok", "the old key is free")
+
+@test
+a_key_conversion_that_fails_fails_the_job_naming_the_row()
+    val s = rb_store(Text)
+    assert_eq(rb_put(s, Text("1")), "ok")
+    assert_eq(rb_put(s, Text("x")), "ok")
+    val old = rb_t(s)
+    val txid = rb_retype(s, Int64, Some(Cast(cat_row("id"), Int64, Strict)))
+    val code = rb_job(s, txid)
+    assert(code != "succeeded" && code != "none", "the job fails")
+    assert(rb_message(s, txid).contains("keyed (x)"), s"the message names the row: ${rb_message(s, txid)}")
+    assert_eq(rb_t(s), old, "the table keeps its oid")
+    val c = rb_col(s)
+    assert(c.state == ColumnReady && c.ty == Text && c.target.is_none(), "ready in the old type")
+    assert(rb_ids(s) == rb_vals([Text("1"), Text("x")]), "the rows are as they were")
+
+// -- collations ----------------------------------------------------------------------------------
+
+@test
+a_case_insensitive_collation_on_a_key_with_two_cases_of_one_value_fails_with_unique_violation()
+    val s = rb_store(Text)
+    assert_eq(rb_put(s, Text("a")), "ok")
+    assert_eq(rb_put(s, Text("A")), "ok")
+    val txid = rb_retype(s, Text, None, Some("ci"))
+    assert_eq(rb_job(s, txid), "T3001")
+    assert(rb_col(s).collation.is_none(), "the old collation")
+    assert(rb_col(s).target_collation.is_none(), "no collation pending")
+    assert_eq(rb_ids(s).len(), 2, "both rows stay")
+    assert_eq(rb_put(s, Text("b")), "ok")
+    assert_eq(rb_put(s, Text("B")), "ok", "binary order still tells the cases apart")
+
+@test
+a_case_insensitive_collation_on_a_key_with_distinct_values_rebuilds_it()
+    val s = rb_store(Text)
+    assert_eq(rb_put(s, Text("a")), "ok")
+    assert_eq(rb_put(s, Text("B")), "ok")
+    assert_eq(rb_job(s, rb_retype(s, Text, None, Some("ci"))), "succeeded")
+    assert(rb_col(s).collation == Some("ci"), "the new collation")
+    assert_eq(rb_put(s, Text("A")), "T3001", "equal to 'a' under the collation")
+    assert_eq(rb_put(s, Text("b")), "T3001", "equal to 'B' under the collation")
+    assert_eq(rb_put(s, Text("c")), "ok")
+
+@test
+a_key_returned_to_binary_order_is_rebuilt()
+    val s = rb_store(Text, Some("ci"))
+    assert_eq(rb_put(s, Text("a")), "ok")
+    assert_eq(rb_put(s, Text("A")), "T3001")
+    assert_eq(rb_job(s, rb_retype(s, Text, None, Some("ucs_basic"))), "succeeded")
+    assert(rb_col(s).collation.is_none(), "binary order")
+    assert_eq(rb_put(s, Text("A")), "ok")
+
+// -- foreign keys referencing the key ---------------------------------------------------------------
+
+/** `rb_store(ty, coll)` with `app.c(cid int64, pid <ty>)` referencing `t(id)` through `c_t`. */
+private rb_fk_store(ty: Type, coll: Option[string] = None) -> &Store
+    val s = rb_store(ty, coll)
+    rb_ddls(s, [cat_table("c", [cat_col("cid", Int64), cat_col("pid", ty)], ["cid"], [cat_fk("c_t", ["pid"], "t", ["id"])])])
+    s
+
+private rb_child(s: &Store, cid: i128, pid: Value) -> string
+    val t = s.begin(Snapshot)
+    s.enter(t).unwrap()
+    val oid = st_oid(s, "c")
+    val r = st_code(s.insert(t, oid, store_row(s, oid, rec([Int(cid), pid]))))
+    if r != "ok" then return r
+    st_code(s.commit(t))
+
+/** The foreign key `c_t` as the newest catalog has it. */
+private rb_fk(s: &Store) -> ForeignKey = foreign_keys(s.latest_catalog(), st_oid(s, "c"), false)[0]
+
+/** The executor's check of a referencing value `pid` (`check_reference`): "ok" or its code. */
+private rb_references(s: &Store, pid: Value) -> string
+    val t = s.begin(Snapshot)
+    s.enter(t).unwrap()
+    st_code(s.check_reference(t, rb_fk(s), rec([pid])))
+
+/** How many rows of `c` reference the key `id`, as the executor's referencing check finds them. */
+private rb_referencing(s: &Store, id: Value) -> usize
+    val t = s.begin(Snapshot)
+    s.enter(t).unwrap()
+    val vs = buf[Value]()
+    vs.push(rec([id]))
+    s.referencing(t, rb_fk(s), vs).unwrap().len()
+
+private rb_delete(s: &Store, key: Value) -> string
+    val t = s.begin(Snapshot)
+    s.enter(t).unwrap()
+    val ch = buf[RowChange]()
+    ch.push(Remove(rec([key])))
+    val r = st_code(s.write_rows(t, rb_t(s), ch))
+    if r != "ok" then return r
+    st_code(s.commit(t))
+
+@test
+a_key_a_foreign_key_references_is_not_retyped_to_another_type()
+    val s = rb_fk_store(Int32)
+    assert_eq(rb_refusal(s, cat_alter("t", [RetypeColumn("id", Int64, None)])), "Q6013")
+    assert(rb_col(s).ty == Int32 && rb_col(s).state == ColumnReady, "unchanged")
+
+@test
+a_referencing_column_is_not_retyped_to_another_type_than_the_key()
+    val s = rb_fk_store(Int32)
+    val st = AlterTable(cat_q("c"), items_of([RetypeColumn("pid", Int64, None)]))
+    assert_eq(rb_refusal(s, st), "Q6013")
+
+@test
+a_rebuilt_key_keeps_the_foreign_keys_that_reference_it()
+    val s = rb_fk_store(Text)
+    assert_eq(rb_put(s, Text("a")), "ok")
+    assert_eq(rb_put(s, Text("B")), "ok")
+    assert_eq(rb_child(s, 1, Text("a")), "ok")
+    val old = rb_t(s)
+    assert_eq(rb_job(s, rb_retype(s, Text, None, Some("ci"))), "succeeded")
+    assert(rb_t(s) != old, "rebuilt")
+
+    for k in s.latest_catalog().constraints
+        if k.name == "c_t"
+            k.kind match
+                ConForeignKey(_, ref_table, _, _, _, _) -> assert_eq(ref_table, rb_t(s), "the foreign key references the new oid")
+                _ -> ()
+
+    assert_eq(rb_fk(s).ref_table, rb_t(s))
+    assert_eq(rb_references(s, Text("B")), "ok", "a referenced row is found in the new tree")
+    assert_eq(rb_references(s, Text("zz")), "T3003", "a missing one is refused")
+    assert_eq(rb_referencing(s, Text("a")), 1, "the referencing row of a key is found")
+    assert_eq(rb_referencing(s, Text("B")), 0)
+
+@test
+a_using_that_leaves_a_referencing_row_without_its_key_fails_the_job()
+    val s = rb_fk_store(Int64)
+    assert_eq(rb_put(s, Int(1)), "ok")
+    assert_eq(rb_child(s, 1, Int(1)), "ok")
+    val old = rb_t(s)
+    val txid = rb_retype(s, Int64, Some(call("mul", [cat_row("id"), cat_int(10)])))
+    assert_eq(rb_job(s, txid), "T3003")
+    assert_eq(rb_t(s), old, "the old table stays")
+    assert(rb_ids(s) == rb_vals([Int(1)]), "its key unchanged")
+    assert_eq(rb_references(s, Int(1)), "ok", "the foreign key still finds it")
+
+// -- secondary indexes ----------------------------------------------------------------------------
+
+/** `create [unique] index <name> on app.t (b)`. */
+private rb_index(name: string, unique: bool) -> Statement
+    val keys = buf[IndexKey]()
+    keys.push(IndexKey(KeyColumn("b"), false))
+    CreateIndex(name, IndexDef(cat_q("t"), unique, keys, None), false)
+
+private rb_index_oid(s: &Store, name: string) -> u64
+    for x in s.latest_catalog().indexes
+        if x.name == name then return x.oid
+
+    0
+
+/** The keys of the rows whose `b` lies between `lo` and `hi`, read through index `name`. */
+private rb_through(s: &Store, name: string, lo: i128, hi: i128) -> Buf[Value]
+    val t = s.begin(Snapshot)
+    s.enter(t).unwrap()
+    val out = buf[Value]()
+    val from = IxAt(rb_vals([Int(lo)]), true)
+    val to = IxAt(rb_vals([Int(hi)]), true)
+
+    for h in s.scan_index(t, rb_t(s), rb_index_oid(s, name), from, to, all_rows()).unwrap()
+        out.push(h.row.at(0))
+
+    out
+
+@test
+a_unique_index_is_rebuilt_with_the_table_and_still_enforced()
+    val s = rb_store(Int32)
+    rb_ddls(s, [rb_index("t_b", true)])
+    assert_eq(rb_put(s, Int(1), Int(10)), "ok")
+    assert_eq(rb_put(s, Int(2), Int(20)), "ok")
+    val ix = rb_index_oid(s, "t_b")
+    assert_eq(rb_job(s, rb_retype(s, Int64)), "succeeded")
+    assert_eq(rb_index_oid(s, "t_b"), ix, "the index keeps its oid")
+
+    for x in s.latest_catalog().indexes
+        if x.name == "t_b" then assert_eq(x.table, rb_t(s), "the index is the new table's")
+
+    assert_eq(rb_put(s, Int(3), Int(10)), "T3001", "an old row's value is taken")
+    assert_eq(rb_put(s, Int(4), Int(30)), "ok")
+    assert(rb_through(s, "t_b", 10, 20) == rb_vals([Int(1), Int(2)]), "read through the index")
+
+@test
+a_non_unique_index_finds_every_row_by_its_new_key()
+    val s = rb_store(Text)
+    rb_ddls(s, [rb_index("t_b_any", false)])
+    assert_eq(rb_put(s, Text("10"), Int(5)), "ok")
+    assert_eq(rb_put(s, Text("2"), Int(5)), "ok")
+    assert_eq(rb_put(s, Text("3"), Int(6)), "ok")
+    assert_eq(rb_job(s, rb_retype(s, Int64, Some(Cast(cat_row("id"), Int64, Strict)))), "succeeded")
+    assert(rb_through(s, "t_b_any", 5, 5) == rb_vals([Int(2), Int(10)]), "both rows of 5, by their new keys")
+    val every = rb_through(s, "t_b_any", 0, 100)
+    var seen = ""
+
+    for v in every
+        seen = seen + s" ${st_int(v)}"
+
+    assert(every == rb_vals([Int(2), Int(10), Int(3)]), s"every row, got$seen")
+
+// -- rollback and failure ------------------------------------------------------------------------
+
+@test
+a_key_retype_rolled_back_runs_no_job_and_changes_nothing()
+    val s = rb_store(Int32)
+    assert_eq(rb_put(s, Int(1)), "ok")
+    val old = rb_t(s)
+    val t = s.begin(Snapshot)
+    s.enter(t).unwrap()
+    s.ddl(t, envelope([], cat_alter("t", [RetypeColumn("id", Int64, None)])), BootstrapRole).unwrap()
+    s.rollback(t, "")
+    assert_eq(s.jobs_of(t.id).len(), 0)
+    assert_eq(rb_t(s), old)
+    assert(rb_col(s).ty == Int32 && rb_col(s).state == ColumnReady, "unchanged")
+    assert(rb_ids(s) == rb_vals([Int(1)]), "the row")
+
+@test
+a_key_whose_rebuild_failed_is_retyped_again()
+    val s = rb_store(Text)
+    assert_eq(rb_put(s, Text("a")), "ok")
+    assert_eq(rb_put(s, Text("A")), "ok")
+    assert_eq(rb_job(s, rb_retype(s, Text, None, Some("ci"))), "T3001")
+    assert_eq(rb_delete(s, Text("A")), "ok")
+    assert_eq(rb_job(s, rb_retype(s, Text, None, Some("ci"))), "succeeded")
+    assert(rb_col(s).collation == Some("ci"), "the collation now")
+
+@test
+a_failed_rebuild_frees_the_shadows_tree()
+    val s = rb_store(Text)
+    assert_eq(rb_put(s, Text("a")), "ok")
+    assert_eq(rb_put(s, Text("A")), "ok")
+    val trees = s.rows.trees.len()
+    assert_eq(rb_job(s, rb_retype(s, Text, None, Some("ci"))), "T3001")
+    assert_eq(s.rows.trees.len(), trees, "no tree is left behind")
+
+@test
+a_successful_rebuild_frees_the_old_tree_once_no_snapshot_reads_it()
+    val s = rb_store(Int32)
+    assert_eq(rb_put(s, Int(1)), "ok")
+    val old = rb_t(s)
+    assert_eq(rb_job(s, rb_retype(s, Int64)), "succeeded")
+    assert(rb_ids(s) == rb_vals([Int(1)]), "read from the new tree")
+    assert(s.rows.tree_of(old).is_none(), "the old tree is freed")
+
+// -- a table over many pages ------------------------------------------------------------------------
+
+@test
+a_table_spanning_many_pages_is_rebuilt_row_for_row()
+    val s = rb_store(Int32)
+    val n: usize = 3000
+    val t = s.begin(Snapshot)
+    s.enter(t).unwrap()
+    val rows = buf[RowChange]()
+
+    // Keys inserted out of order, each row with a value of its own, so that order and content both
+    // show in the result.
+    for i in 0..<n
+        val k = (i * 7919) % n
+        rows.push(Put(store_row(s, rb_t(s), rec([Int(i128(k)), Int(i128(k) * 3)]))))
+
+    st_done(s.write_rows(t, rb_t(s), rows))
+    st_commit(s, t)
+    val old = rb_t(s)
+    assert(s.rows.tree_of(old).unwrap().scan(KeyAny, KeyAny, true).len() == n, "every row in the old tree")
+    assert_eq(rb_job(s, rb_retype(s, Int64)), "succeeded")
+    val got = rb_scan(s)
+    assert_eq(got.len(), n)
+
+    for i in 0..<got.len()
+        assert(got[i] == rec([Int(i128(i)), Int(i128(i) * 3)]), s"row $i")
+
+@test
+a_text_table_spanning_many_pages_is_rebuilt_under_an_integer_key()
+    val s = rb_store(Text)
+    val n: usize = 2500
+    val t = s.begin(Snapshot)
+    s.enter(t).unwrap()
+    val rows = buf[RowChange]()
+
+    for i in 0..<n
+        rows.push(Put(store_row(s, rb_t(s), rec([Text(s"$i"), Int(i128(i))]))))
+
+    st_done(s.write_rows(t, rb_t(s), rows))
+    st_commit(s, t)
+    assert_eq(rb_job(s, rb_retype(s, Int64, Some(Cast(cat_row("id"), Int64, Strict)))), "succeeded")
+    val got = rb_scan(s)
+    assert_eq(got.len(), n)
+
+    for i in 0..<got.len()
+        assert(got[i] == rec([Int(i128(i)), Int(i128(i))]), s"row $i in numeric order")

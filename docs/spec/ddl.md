@@ -89,8 +89,9 @@ in the same statement, in dependency order (§2.11).
 4. A column of a character string type, or of a record, array or domain holding one, MAY declare a **collation**
    ([QT] §2.21), kept in `sys.columns.collation` (`ucs_basic` when none is declared). The tree does not apply it:
    the SQL front end writes it onto each comparison of the column by ISO's derivation rules (`sql.md` §4.2), and
-   an index key on the column uses the collation the index declares, the column's by default. Changing it is a
-   metadata-only change unless an index or constraint uses it, when it rebuilds those (§8.9). A collation
+   an index key on the column uses the collation the index declares, the column's by default. It is changed by
+   `retype_column.collation` (§3.3 rule 6, §8.5 rule 7): a metadata-only change unless a key orders by it, when
+   it rebuilds those indexes (§8.9) or, for a primary-key column, the table (§8.11). A collation
    declared on a column whose type holds no character string, or on an index key component that is none, is
    `Q6005`; a retype (§8.5) to a type that holds none drops the column's collation and that of every index key
    on the column. A name that names no collation ([QT] §2.21 rule 3) is `Q3021`, found with the tree's checks, before the
@@ -644,7 +645,8 @@ AlterAction   = choice {
     add_column { def: ColumnDef },                                      (0)
     drop_column { name: str, cascade: bool },                           (1)
     rename_column { name: str, new_name: str },                         (2)
-    retype_column { name: str, type: Type, using: Expr? },              (3)
+    retype_column { name: str, type: Type, using: Expr?,                (3)
+                    collation: opt<str> },                              (collation: tree 1.1, rule 5)
     set_default { name: str, default: Expr? },                          (4)  absent: drop the default
     set_nullable { name: str, nullable: bool },                         (5)
     add_constraint { def: ConstraintDef, defer_validation: bool },      (6)
@@ -674,6 +676,11 @@ AlterAction   = choice {
    `Cast(strict, Col(row, name), type)` ([QT] §7.6).
 5. `add_constraint.defer_validation` adds the constraint not validated and starts no job; the owner validates it
    later with `validate_constraint`. Without it, a validation job starts at commit (§8.7).
+6. `retype_column.collation`, when present, is the column's collation once the retype completes (§2.3 rule 4),
+   `ucs_basic` for binary order; absent, the column keeps the collation it has while the new type holds a
+   character string, and loses it otherwise. A retype whose `type` is the column's own and whose `collation`
+   differs changes the collation alone. A name that is not `ucs_basic` on a new type holding no character
+   string is `Q6005`, and one that names no collation `Q3021`.
 
 ### 3.4 Example
 
@@ -1298,6 +1305,16 @@ its old type and at its new one (`Q6022`, nothing recorded), whether the retype 
      that is not well-formed content, [QT] §2.17 rule 3); and every retype with a `using`.
    - `timestamp ↔ timestamptz` has no conversion ([QT] §7.6): `Q6008` unless `using` names the zone
      (`from_zone(c, 'UTC')`).
+7. **A new collation** (§3.3 rule 6) is a key change wherever a key orders by the column. A change of collation
+   alone, on a column no index key, `unique` constraint or primary key orders by, is metadata-only (rule 1). On
+   a column a secondary index or `unique` constraint orders by, it is rule 2: a `convert_column` job whose
+   replacement indexes order by the new collation, so values it makes equal in a unique key fail the job with
+   `unique_violation` (`T3001`). On a primary-key column it is rule 3's rebuild. A `converting` column keeps
+   its collation, as it keeps its type, until the job's final transaction gives it both, so the old key order
+   stays valid until then; a failed job leaves both as they were.
+8. **A column paired by a foreign key** — referenced by one, or referencing — is retyped only to the type of the
+   column it is paired with, apart from nullability (§2.6); another type is `Q6013`, checked with the types.
+   A foreign key from a table to itself between a column and itself pairs nothing.
 
 ### 8.6 Set or drop a default; drop or set not null
 
@@ -1387,7 +1404,15 @@ All three **rebuild** the table into a new clustered tree under a new oid.
   at reconciliation (§6.4 rule 5). The job then copies every row, in the old key order: for each key, it takes the
   old row's lock as `LOCK_ONLY`, reads the newest committed version, and inserts it into the shadow (and its
   indexes) only if the shadow has no entry for that key, live or ghost; it waits for a locked shadow entry's writer
-  to finish before deciding. A duplicate of the new primary key fails the job. **Step 2** (the job's final
+  to finish before deciding. Each row is written under the new key: a retyped key column converted by its
+  recorded conversion and ordered by its new collation (§8.5 rules 3 and 7). Two rows whose new keys are equal —
+  values a nondeterministic collation makes equal included — fail the job with `unique_violation` (`T3001`), as
+  do two equal values of a unique index; a conversion that fails, fails it with its own code (§8.5 rule 2),
+  naming the row's key. Once every row is copied, every foreign key of the table and every one referencing it
+  is checked over the shadow (`T3003`), since a `using` can change a referenced or referencing value. An engine
+  that runs a job before its starting commit returns (§7 rule 7) makes the shadow in the job itself and needs no
+  dual writing, since no statement runs between the steps; it rolls back with `schema_changed` every live
+  transaction holding a row lock in the table first, as §8.2 does. **Step 2** (the job's final
   transaction): the shadow takes the table's name, grants, constraints, dependents and foreign keys referencing it
   (repointed to the new oid), its state becomes `ready`, and the old table's `sys.objects` row is deleted.
 - **Locks:** the table's catalog row in both steps. Step 2 also locks the catalog rows of tables whose foreign
@@ -1397,7 +1422,9 @@ All three **rebuild** the table into a new clustered tree under a new oid.
   keep reading the old tree. Transactions planned after step 2 see only the new table.
 - **Crash:** step 1, the shadow's pages and the job's batches are durable through ordinary records; the job
   resumes. Step 2 is one transaction.
-- **Failure or cancellation:** the shadow's `sys.objects` row is deleted, and purge frees its trees.
+- **Failure or cancellation:** the shadow's `sys.objects` row is deleted, and purge frees its trees. For a retype
+  of a key column, the final transaction returns the column to `ready` in its old type and collation, and the
+  table keeps its oid.
 - **Old rows:** every row of the new table is encoded in its first schema version; old versions of the old table
   remain only in the old tree, for old snapshots, until purge frees it.
 
