@@ -198,7 +198,7 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    is `char(n + m)` (each `text` when the sum exceeds 2³¹ − 1), any other string operand makes it `text`;
    `length`/`char_length` (code points; a `char(n)` value's is `n`), `octet_length`, `position(s, t) → int64`
    (1-based, 0 when absent), `substring(s, from, for)`, `overlay(s, r, from, for)`, `trim(s, chars, side)` with
-   side `both`, `leading` or `trailing`, `lower`, `upper`, `like`, `similar_to` (ISO/IEC 9075-2 §8.6),
+   side `both`, `leading` or `trailing`, `lower`, `upper`, `like`, `similar_to` (ISO/IEC 9075-2 §8.6), `substring_similar` (§6.32),
    `normalize(s, form)` and `is_normalized(s, form)` for NFC, NFD, NFKC and NFKD; and the PostgreSQL functions
    `replace`, `split_part`, `left`, `right`, `lpad`, `rpad`, `repeat`, `reverse`, `ltrim`, `rtrim`, `btrim`,
    `initcap`, `ascii`, `chr`, `strpos`, `starts_with`, `regexp_like`, `regexp_replace`, `regexp_substr`,
@@ -255,6 +255,15 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
      than 0 or 1, or a negative `subexpr` is `R0006` with a `parameter` detail naming it.
    - `similar_to(s, p, escape) → bool` is whether all of `s` matches the ISO pattern `p`, `escape` empty
      for none (§8.6); an escape of more than one character or a pattern ending with it is `R0006`.
+     Unbalanced parentheses, an unclosed bracket expression and `(?`, which ISO's syntax lacks, are `R0017`;
+     a quantifier after `%` (`%*`, `%+`, `%{2}`) is accepted.
+   - `substring_similar(s, p, escape) → text?` is ISO's `SUBSTRING(s SIMILAR p ESCAPE escape)` (§6.32):
+     `p` holds exactly two separators, the escape followed by `"`, which divide it into three `similar_to`
+     patterns, each standing alone; it is null where `p` does not match all of `s`, and otherwise what the
+     middle part matches, the first part taking the shortest beginning of `s` that lets the rest match and
+     the third the shortest end. Any other number of separators, an escape that is not exactly one code
+     point (the empty one included), and a pattern ending with its escape are `R0006` ("invalid use of
+     escape character"); PostgreSQL's acceptance of one separator or none is not taken.
    - `normalize(s[, form])` and `is_normalized(s[, form]) → bool` take `form` as `NFC` (the default),
      `NFD`, `NFKC` or `NFKD` in any case; any other is `R0006` with a `form` detail.
 7. **Nulls and edges.** The empty string is a value, never null. `char(n)` of the empty string is `n` spaces.
