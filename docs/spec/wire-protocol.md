@@ -38,9 +38,13 @@ RFC 9266 (TLS channel binding `tls-exporter`), RFC 8446 (TLS 1.3), RFC 7301 (ALP
 1. A server MUST accept connections on TCP and SHOULD accept them on a Unix-domain stream socket. The default TCP
    port is **7365**.
 2. On TCP the connection MUST be **direct TLS 1.3**: the client's first bytes are a TLS ClientHello, with ALPN
-   protocol id `terndb`. There is no in-band upgrade request.
+   protocol id `terndb`. There is no in-band upgrade request. The server negotiates TLS 1.3 and nothing older: a
+   client that offers no TLS 1.3 fails the handshake. A ClientHello whose ALPN list does not name `terndb`,
+   including one with no ALPN extension at all, MUST be refused with the fatal alert `no_application_protocol`
+   (120, RFC 7301 §3.2). The server keeps no session cache; TLS 1.3 resumption uses session tickets.
    *Rationale: direct TLS costs no extra round trip (Postgres's `SSLRequest` costs one) and leaves no plaintext
-   prefix for a downgrade attack.*
+   prefix for a downgrade attack. TLS 1.3 alone gives the `tls-exporter` channel binding of RFC 9266 its
+   intended meaning (§2.4), and requiring ALPN stops a client of another protocol from reaching the preface.*
 3. A server MUST NOT accept **plaintext TCP**, on any address, loopback included. A TCP connection whose first
    octet is `0x54` (`T`, the first octet of the preface, §1.2) is a plaintext client: the server MUST answer it
    with a plaintext `Error` `W3003` on stream 0 and close. Any first octet other than `0x16` (a TLS record) or
@@ -156,7 +160,8 @@ client                                        server
    When no offered method is permitted at all, no credential was checked and the code is `W3002` (§2.4 rule 4).
    *Rationale: one code reveals nothing about which part was wrong.*
 4. A server SHOULD close a connection that has not reached `Ready` within 10 seconds. It closes it without a
-   message.
+   message. The 10 seconds count from when the connection was accepted, so on TCP they include the TLS
+   handshake, and a TCP connection that has sent nothing, or stalls in its handshake, is closed at the same time.
 
 ### 2.2 Version negotiation
 

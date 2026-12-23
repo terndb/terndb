@@ -1,6 +1,7 @@
 module sh.sysl.terndb
 @tests
 
+import sh.sysl.openssl.{Received as TlsReceived, Sent as TlsSent, Stream as TlsStream}
 import sysl.buf.{Buf, buf}
 import sysl.fs.{make_temp_dir, remove_dir_all}
 import sysl.net.{Socket, ipv4, peer_closed, socket, unix, unix_connect, would_block}
@@ -13,7 +14,9 @@ import sysl.time.millis
 // loop by hand between what the clients send. The engine's clock is a `ManualClock`, which is also
 // the clock the server ticks its sessions by, so a lock timeout is reached by setting it.
 
-/** One end of a real connection: a client session, its reassembler, and the socket. */
+/** One end of a real connection: a client session, its reassembler, and the socket, with the client
+ * end of a TLS session over it on TCP.
+ */
 struct NetClient
     sock: Socket
     c: ClientSession
@@ -23,6 +26,12 @@ struct NetClient
     events: Buf[Event]
     /** The server ended the stream. */
     eof: bool
+    /** The client's TLS session; `None` on the Unix socket. */
+    tls: Option[&TlsStream]
+    /** The server sent its TLS close-notify. */
+    tls_closed: bool
+    /** The stream ended in an error (a reset) rather than an orderly end of stream. */
+    reset: bool
 
 impl NetClient
     take(*self, st: ClientStep)
@@ -35,11 +44,23 @@ impl NetClient
             None -> ()
 
         for o in st.out
-            self.sock.send_all(encode_frames(o.m, o.stream, self.minor, usize(self.frame)).unwrap().view()).unwrap()
+            self.put(encode_frames(o.m, o.stream, self.minor, usize(self.frame)).unwrap().view())
             if o.stream != 0 && is_request(o.m) then self.cr.sent(o.stream)
 
         for e in st.events
             self.events.push(e)
+
+    /** `octets` to the server: sealed into TLS records first on TCP. */
+    put(*self, octets: []const u8)
+        self.tls match
+            Some(t) ->
+                var at: usize = 0
+                while at < octets.len
+                    t.send(octets[at..<octets.len]).unwrap() match
+                        TlsSent.Took(n) -> at += n
+                        TlsSent.Wants -> assert(false, "a TLS client sends once its handshake has finished")
+                tl_flush(t, self.sock)
+            None -> self.sock.send_all(octets).unwrap()
 
     /** What has arrived from the server, through the client session; whether anything did. */
     drain(*self) -> bool
@@ -53,14 +74,35 @@ impl NetClient
                     self.take(self.c.lost())
                 Ok(n) ->
                     moved = true
-                    self.cr.push(into[0..<n]) match
-                        Ok(arrivals) ->
-                            for a in arrivals
-                                self.take(self.c.receive(a, 0))
-                        Err(e) -> self.take(self.c.refuse(e))
+                    self.tls match
+                        Some(held) ->
+                            val t = held
+                            t.incoming(into[0..<n]).unwrap()
+                            var plain = [0u8; 65536]
+                            loop
+                                t.receive(plain[..]).unwrap() match
+                                    TlsReceived.Data(k) -> self.arrive(plain[0..<k])
+                                    TlsReceived.Wants -> break
+                                    TlsReceived.Closed ->
+                                        self.tls_closed = true
+                                        break
+                        None -> self.arrive(into[0..<n])
                 Err(e) ->
+                    if peer_closed(e)
+                        self.eof = true
+                        self.reset = true
+                        self.take(self.c.lost())
+                        return true
                     assert(would_block(e), "a read either has bytes or would block")
                     return moved
+
+    /** Plaintext from the server, through the reassembler and into the client session. */
+    arrive(*self, octets: []const u8)
+        self.cr.push(octets) match
+            Ok(arrivals) ->
+                for a in arrivals
+                    self.take(self.c.receive(a, 0))
+            Err(e) -> self.take(self.c.refuse(e))
 
     send(*self, m: Message) -> u64
         val st = self.c.request(m, 0).unwrap()
@@ -108,7 +150,7 @@ sv_dial(srv: *Server, password: string = "pencil", defaults: SessionDefaults = n
     sock.send_all(pre.view()).unwrap()
 
     val n: &NetClient = NetClient(sock, client_session(sv_client_config(password, defaults), 0), reassembler(Client), 0,
-        DefaultFrameSize, buf(), false)
+        DefaultFrameSize, buf(), false, None, false, false)
     n.take(n.c.hello(0))
     n
 
@@ -252,9 +294,7 @@ sv_tcp_answer(srv: *Server, first: []const u8) -> Buf[u8]
 
 @test
 a_plaintext_tcp_client_is_answered_with_tls_required_and_anything_else_is_closed()
-    var settings = server_settings("pencil")
-    settings.tcp = Some(ipv4(127, 0, 0, 1, 0))
-    var srv = serve(ew_doctors(), settings).unwrap()
+    var srv = st_server(ew_doctors())
 
     val pre = buf[u8]()
     push_preface(pre)
@@ -268,6 +308,11 @@ a_plaintext_tcp_client_is_answered_with_tls_required_and_anything_else_is_closed
             assert_eq(sx_code(raw.decode(0).unwrap()), "W3003")
         _ -> assert(false, "a whole message")
 
-    // A TLS ClientHello's first octet, and a stray one, are closed without a response.
-    assert_eq(sv_tcp_answer(&srv, [0x16, 0x03, 0x01]).len(), 0)
+    // A stray first octet is closed without a response.
     assert_eq(sv_tcp_answer(&srv, [0x47, 0x45, 0x54]).len(), 0)
+    // A TLS record that is not a ClientHello is a handshake that fails: answered with an alert record
+    // (content type 21) and closed.
+    val alert = sv_tcp_answer(&srv, [0x16, 0x03, 0x01, 0x00, 0x04, 0x63, 0x00, 0x00, 0x00])
+    assert(alert.len() > 0, "a failed handshake is answered with an alert")
+    assert_eq(alert[0], u8(21))
+    assert_eq(srv.connections(), 0)
