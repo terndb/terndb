@@ -586,6 +586,25 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    neither holds an element containing a null; otherwise, after pairing off `same` non-null elements, null when
    every remaining element of each side could pair with a null-containing element of the other, else `false`.
    `eq` and the orderings stay refused on relation types (§3.2 rule 4, `Q3006`).
+   **Typing and the rest of the semantics** (decisions Q260–Q263). Every multiset argument is a `bag` (a `list`
+   or an array is `Q3002`), and two multisets' elements take their common type (`Q3001` where none exists).
+   `cardinality(m) → int64` and `is_a_set(m) → bool`, nullable when `m` is; `set(m)` has `m`'s type;
+   `element(m)` the element type, nullable. `member_of`, `submultiset_of` and `multiset_eq` give `bool`,
+   nullable when an argument is or a value compared may hold a null. `multiset_union`, `multiset_intersect`
+   and `multiset_except` take `(m₁, m₂)`, which is `all`, or `(m₁, m₂, all)` with `all` a `bool`, and give
+   `bag<E>` of the common element `E`; `all` keeps counts (the sum, the lesser, the difference), and distinct
+   is `set` of the union and of the intersection and, for except, one of each element of `m₁` absent from
+   `m₂`; a kept element is its first occurrence in `m₁`, then `m₂`. Every operator gives null where an
+   argument is null. The predicates compare elements under `eq` where it is defined and, through a relation
+   inside the element, a record's fields and a list's or array's elements pairwise and a bag's `multiset_eq`;
+   "could pair" means one of the two holds a null and that comparison is not false. `member_of(x, m)` is
+   false for an empty `m`, true where an element equals `x`, else null where a comparison is, else false.
+   `submultiset_of(m₁, m₂)`, after pairing off `same` elements that hold no null, is true when none of
+   `m₁` is left, false when more of `m₁` than of `m₂` are left, null when every element of `m₁` left could
+   pair with one of `m₂` left, else false. `set` and `is_a_set` tell duplicates by `same` (two nulls are
+   duplicates); `set` keeps first occurrences in order. The aggregates `fusion(m)` and `intersection(m)`
+   take a `bag` and give it nullable: `multiset_union` and `multiset_intersect` (`all`) of the non-null
+   multisets in reading order, null where there are none.
 3. **Encoding, text.** A bag's (DISK §4.5, WIRE §6.2). A multiset has no text form and is not a key component.
 4. *Required by:* ISO/IEC 9075-2:2023 §6.1 `<multiset type>` (features S271, S272, S274, S275); PostgreSQL has
    none.
@@ -1500,8 +1519,8 @@ conceptually. Output columns follow §6.5 with `cross` as `inner` and `outer` as
    (`decfloat`, `money` among them) is `Q3002`; the statistical aggregates `var_samp`, `var_pop`,
    `stddev_samp` and `stddev_pop` → `numeric` for integer, `decimal` and `numeric` inputs and `float64`
    for floats, any other argument being `Q3002`; `min`, `max` (any type
-   with `cmp`); `bool_and`, `bool_or`; `collect(x)` where `x` is a record, union or scalar (§2.5) → `bag<X>`, or
-   `list<X>` when `order` is non-empty; `array_agg(x)` → `array<X>?` (§2.13 rule 6). Over an empty set every core aggregate except `count` and
+   with `cmp`); `bool_and`, `bool_or`; `collect(x)` where `x` is a record, union, scalar, array or relation
+   (§2.5 rule 2) → `bag<X>`, or `list<X>` when `order` is non-empty; `fusion` and `intersection` (§2.14 rule 2); `array_agg(x)` → `array<X>?` (§2.13 rule 6). Over an empty set every core aggregate except `count` and
    `collect` (empty relation) yields null, so its result type is nullable.
 5. A group's key is the value of its first row in input order (it matters where `same` values differ:
    `−0.0` and `+0.0`, two NaN payloads). `filter` is evaluated on every row; the call sees a row on

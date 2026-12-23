@@ -130,7 +130,10 @@ PostgreSQL's: an unqualified interval is written `P1D`, not `1 day`. It is
    `ARRAY(query)` is `array_from(Relation(rel))` ([QT] §2.13 rule 2): the rows' one column, in the query's order;
    a query of more than one column is `Q5009`. A string where an array type is the context (§5.9 rule 1), or cast
    to one, is the array's text form ([QT] §2.13 rule 4), read as `Cast(text, T, strict)`, since the tree has no
-   array literal; a text that is not one is `Q8004`. `MULTISET[e, …]` is a `bag` built from `Values`. `ROW(e, …)` is a `Record` with fields `f1`, `f2`, ….
+   array literal; a text that is not one is `Q8004`. `MULTISET[e, …]` is a `bag` of its items (decision Q264): `Scalar` of a keyless `Aggregate` collecting the
+   column `value` of one single-row `Project` per item, under `union all` when there are several, so the items
+   take their common type; it is never null. `MULTISET[]` needs a cast to a multiset type (`Q3002` without
+   one), and is then a `bag` built from a `Values` of no rows of the cast's element type. `ROW(e, …)` is a `Record` with fields `f1`, `f2`, ….
    A string where a row type is the context, or cast to one, is likewise the record's text form ([QT] §2.15 rule 3)
    read as `Cast(text, T, strict)`, and a constant text that is not one is `Q8004` at translation; a cast of a
    text that is not a constant is checked when it runs, `R0006`.
@@ -452,7 +455,7 @@ statement>`) and PostgreSQL 17's `CREATE DOMAIN`, `ALTER DOMAIN` and `DROP DOMAI
 | `bit varying(n)`, `varbit(n)`; without `(n)` | `varbit(n)`; unbounded |
 | `T array[m]`; `T array` | `array<T?, m>`; `array<T?>` |
 | `T[]`, `T[m]`, `T[][]` | `array<T?>`, as PostgreSQL ignores the size; `T[][]` is `array<array<T?>?>`; the suffixes mix (`int[] ARRAY[2]`), each taking the type so far as its element; a bound outside 1 to 2³¹ − 1 is `Q8006` |
-| `T multiset` | `bag<T?>` |
+| `T multiset` | `bag<T?>`; the suffix mixes with the array suffixes (`int[] multiset`, `int multiset multiset`), and a `MULTISET` followed by `UNION`, `INTERSECT` or `EXCEPT` is the operator of §5.10, not a suffix |
 | `row(f T, …)` | `{f: T?, …}` |
 | `int4range`, `int8range`, `numrange`, `tsrange`, `tstzrange`, `daterange`, and each with `multirange` in place of `range` | `range<int32>` … `range<date>`, `multirange<…>` |
 | a name the resolver reports as a catalog type (§1 rule 4) | its reference ([QT] §12.3 kinds 32–34) |
@@ -838,9 +841,18 @@ constant `x` as a `timestamptz` and an `x` of unknown type as `at_zone`'s. `(s1,
 `extract`, `date_part`, `date_trunc` (the unit and zone) and `make_*` takes the parameter's type: `text`, `int32`,
 and `float64` for the seconds. The ISO forms
 `POSITION(s IN t)`, `SUBSTRING(s FROM i FOR n)`, `OVERLAY(s PLACING r FROM i FOR n)`, `TRIM([LEADING | TRAILING |
-BOTH] [c] FROM s)`, `x IS [NOT] JSON …`, `x MEMBER OF m`, `m SUBMULTISET OF n`, `m IS A SET`,
+BOTH] [c] FROM s)`, `x IS [NOT] JSON …`,
 `TREAT(x AS t)`, `x IS OF (t)` and `NEW t(…)` are the [QT] §2.8–§2.20 functions of
-those names; each is `Q8005` until its plan item (`docs/design/sql-types-plan.md`) lands. `POSITION(s IN t)` is
+those names; each is `Q8005` until its plan item (`docs/design/sql-types-plan.md`) lands. The multiset forms of
+[QT] §2.14 rule 2 (decision Q264): `x [NOT] MEMBER [OF] m` is `member_of(x, m)`, `m [NOT] SUBMULTISET [OF] n`
+`submultiset_of(m, n)`, both binding as `LIKE` does, and `m IS [NOT] A SET` `is_a_set(m)` (as `IS NULL`
+binds), each under `not` when negated; `m MULTISET UNION [ALL | DISTINCT] n` and `m MULTISET EXCEPT [ALL |
+DISTINCT] n` are `multiset_union(m, n)` and `multiset_except(m, n)`, looser than `||` and left to right, and
+`m MULTISET INTERSECT [ALL | DISTINCT] n` is `multiset_intersect(m, n)`, binding tighter than `UNION` and
+`EXCEPT` (ISO's `<multiset term>`); `DISTINCT` adds the argument `false`, and `ALL` is the default.
+`cardinality`, `set`, `element` and `multiset_eq` are plain calls, and `collect`, `fusion` and `intersection`
+aggregates of §5.5. `=` and `<>` stay `eq` and `ne`, refused on two multisets (`Q3006`): multiset equality is
+written `multiset_eq(m, n)` (decision Q265). `POSITION(s IN t)` is
 `position(s, t)`, `SUBSTRING(s FROM i [FOR n])` is `substring(s, i[, n])`, `OVERLAY(s PLACING r FROM i [FOR n])`
 is `overlay(s, r, i[, n])`, and `TRIM([side] [c] FROM s)` and `TRIM(s)` are `trim(s, c, side)`, `c` a space
 and `side` `'both'` when left out; each is also callable with commas. `left(…)` and `right(…)` are the
@@ -918,7 +930,7 @@ where none may be), `Q5002` (a statement `EXPLAIN` may not describe, §3.7), `Q6
 Each of these is refused with `Q8005` (or `Q8006` for a type), so a script that uses one fails before it runs:
 
 - window functions (`OVER`, `WINDOW`), `WITHIN GROUP`, grouping sets (`ROLLUP`, `CUBE`, `GROUPING SETS`);
-- nested-relation syntax: unions, relation-valued columns, `collect`, `Nest`;
+- nested-relation syntax: unions, relation-valued columns other than multisets, `Nest`;
 - `WITH RECURSIVE`, `MATERIALIZED`, `LATERAL`, `NATURAL JOIN`, aliases on a parenthesised join, column aliases on a
   table, `ONLY`, table functions other than `UNNEST`, `TABLE t`;
 - `SELECT DISTINCT ON`, `SELECT INTO`, `IS TRUE` and

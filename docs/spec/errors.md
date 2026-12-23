@@ -145,7 +145,7 @@ Raised during evaluation. None is retryable or fatal.
 |---|---|---|
 | `R0001` | `arithmetic_overflow` | Arithmetic overflow, or a result outside its type's range (a string function's result past 2³¹ − 1 octets or code points, `query-tree.md` §2.8 rule 6). |
 | `R0002` | `division_by_zero` | Division by zero. |
-| `R0003` | `more_than_one_row` | More than one row for a scalar subquery or `single` join. |
+| `R0003` | `more_than_one_row` | More than one row for a scalar subquery or `single` join, or more than one element for `element` of a multiset (`query-tree.md` §2.14 rule 2). |
 | `R0004` | `null_asserted` | `assert_not_null` on null. |
 | `R0005` | `recursion_limit` | Recursion bound exceeded. |
 | `R0006` | `invalid_value` | A value does not convert (cast failure), or is out of a node's domain (negative limit, a null or negative window frame offset, a negative `lag`/`lead` offset, a negative `substring` length, an `overlay` start below 1, a `split_part` field 0, a `trim` side other than `both`, `leading` or `trailing`, a `chr` code that is no Unicode scalar value, a `get_byte`/`set_byte`/`get_bit`/`set_bit` index outside the binary string or a `set_bit` bit other than 0 or 1, an unknown `encode`/`decode` format or malformed `decode` input (`query-tree.md` §2.9 rule 5), an unknown regular-expression flag, a `similar_to` escape of more than one character or ending its pattern, a `set_masklen` length outside its family's, network operands of two families for `bitand`, `bitor`, `sub` or `inet_merge`), or names no time zone (`at_zone`, `from_zone`, `query-tree.md` §7.6). |

@@ -1,0 +1,502 @@
+module sh.sysl.terndb
+
+import sysl.buf.{Buf, buf}
+import sysl.slices.sort_stable_by
+
+// The multiset operators of `query-tree.md` §2.14 rule 2 that take and give one value at a time —
+// `cardinality`, `set`, `element`, `member_of`, `submultiset_of`, `is_a_set`, `multiset_union`,
+// `multiset_intersect`, `multiset_except` and `multiset_eq` — their typing, and their execution row
+// by row over the argument vectors. A multiset is a `bag` (§2.5); the aggregates `collect`, `fusion`
+// and `intersection` are in `exec_agg.sysl`, typed with the other aggregates.
+//
+// Elements are told apart by `same` (§3.1), which `cmp` (§3.3) orders, so grouping a multiset's
+// elements is a sort. The predicates compare under SQL's three-valued equality instead: `ms_eq`,
+// which is `eq` where `eq` is defined and, through a relation, `multiset_eq` of a bag and pairwise
+// equality of a list or an array (decision Q260).
+
+/** Whether `f` names a multiset operator whatever its arguments; `cardinality` and `element` are ones
+ * only over a `bag` (`is_multiset_call`).
+ */
+private[terndb] is_multiset_function(f: string) -> bool = f match
+    "set" | "member_of" | "submultiset_of" | "is_a_set" | "multiset_union" | "multiset_intersect" -> true
+    "multiset_except" | "multiset_eq" -> true
+    _ -> false
+
+/** Whether a call of `f` over arguments of types `args` is a multiset operator: `is_multiset_function`,
+ * or `cardinality` or `element` of one `bag` (the array functions of those names otherwise).
+ */
+private[terndb] is_multiset_call(f: string, args: []const Type) -> bool
+    if is_multiset_function(f) then return true
+
+    (f == "cardinality" || f == "element") && args.len == 1 && is_bag_type(args[0])
+
+/** `is_multiset_call` over the argument vectors of a call being run. */
+private[terndb] is_multiset_call_on(f: string, args: []const ColumnVector) -> bool
+    if is_multiset_function(f) then return true
+
+    (f == "cardinality" || f == "element") && args.len == 1 && is_bag_type(args[0].ty)
+
+/** Whether `t`, nullable or not, is a `bag`. */
+private[terndb] is_bag_type(t: Type) -> bool = t.base() match
+    Bag(_) -> true
+    _ -> false
+
+private ms_elem(t: Type) -> Type = t.base() match
+    Bag(e) -> *e
+    _ -> panic("a bag type was expected")
+
+/** Whether a value of type `t` may hold a null anywhere: `t` nullable, or a field, payload or element
+ * type that may.
+ */
+private[terndb] may_hold_null(t: Type) -> bool
+    if t.is_nullable() then return true
+
+    t.base() match
+        Record(fs) | Union(fs) ->
+            for f in fs
+                if may_hold_null(f.ty) then return true
+
+            false
+        Bag(e) | List(e) | ArrayOf(e, _) -> may_hold_null(*e)
+        _ -> false
+
+private ms_no_overload[T](f: string, why: string) -> Result[T, CodecError] = fail("Q3002", s"'$f' $why")
+
+/** The result type of multiset operator `f` over arguments of types `args`, or its refusal:
+ *
+ * - `cardinality(m)`: `int64`; `is_a_set(m)`: `bool`; each nullable when `m` is.
+ * - `set(m)`: `m`'s type.
+ * - `element(m)`: `m`'s element type, nullable.
+ * - `member_of(x, m)`, `submultiset_of(m₁, m₂)`, `multiset_eq(m₁, m₂)`: `bool`, nullable when an
+ *   argument is or when a value compared may hold a null; the values compared have a common type.
+ * - `multiset_union`, `multiset_intersect`, `multiset_except` of `(m₁, m₂)` or `(m₁, m₂, all)`:
+ *   `bag<E>`, `E` the elements' common type, nullable when an argument is; `all` is a `bool` and
+ *   is `true` when left out (decision Q263).
+ *
+ * A multiset argument that is no `bag` is `Q3002`, and elements of no common type `Q3001`.
+ */
+private[terndb] multiset_call_type(f: string, args: Buf[Type]) -> Result[Type, CodecError]
+    val n = args.len()
+    var nulls = false
+
+    for a in args
+        if a.is_nullable() then nulls = true
+
+    f match
+        "cardinality" | "is_a_set" | "set" | "element" ->
+            if n != 1 || !is_bag_type(args[0]) then return ms_no_overload(f, "takes one multiset")
+
+            f match
+                "cardinality" -> Ok(if nulls then nullable(Int64) else Int64)
+                "is_a_set" -> Ok(if nulls then nullable(Bool) else Bool)
+                "set" -> Ok(args[0])
+                _ -> Ok(nullable(ms_elem(args[0])))
+        "member_of" ->
+            if n != 2 || !is_bag_type(args[1]) then return ms_no_overload(f, "takes a value and a multiset")
+
+            val e = common_type(args[0], ms_elem(args[1]))?
+            Ok(if nulls || may_hold_null(e) then nullable(Bool) else Bool)
+        "submultiset_of" | "multiset_eq" ->
+            if n != 2 || !is_bag_type(args[0]) || !is_bag_type(args[1]) then return ms_no_overload(f, "takes two multisets")
+
+            val e = common_type(ms_elem(args[0]), ms_elem(args[1]))?
+            Ok(if nulls || may_hold_null(e) then nullable(Bool) else Bool)
+        _ ->
+            if n < 2 || n > 3 || !is_bag_type(args[0]) || !is_bag_type(args[1]) then
+                return ms_no_overload(f, "takes two multisets and an optional bool")
+            if n == 3 && args[2].base() != Bool then return ms_no_overload(f, "takes a bool as its third argument")
+
+            val e = common_type(ms_elem(args[0]), ms_elem(args[1]))?
+            Ok(if nulls then nullable(Bag(e)) else Bag(e))
+end multiset_call_type
+
+/** Multiset operator `f` over `n` rows of the argument vectors `args`, of result type `result`. */
+private[terndb] multiset_function(f: string, args: []const ColumnVector, result: Type, n: usize) -> Result[ColumnVector, CodecError]
+    val out = buf[Value]()
+    val row = buf[Value]()
+
+    for i in 0..<n
+        row.clear()
+
+        for a in args
+            row.push(value_at(a, i))
+
+        out.push(multiset_row(f, args, row)?)
+
+    Ok(vector_of(result, out.view()))
+
+private ms_elems(v: Value) -> Buf[Value] = v match
+    Relation(xs) -> xs
+    _ -> panic("a multiset value was expected")
+
+private ms_bool(b: Option[bool]) -> Value = b match
+    Some(x) -> Bool(x)
+    None -> Null
+
+/** The elements of multiset `v`, of element type `from`, as values of `to`. */
+private ms_coerced(v: Value, from: Type, to: Type) -> Result[Buf[Value], CodecError]
+    val xs = ms_elems(v)
+
+    if from == to then return Ok(xs)
+
+    val out = buf[Value]()
+
+    for x in xs
+        out.push(if x.is_null() then Null else coerce(x, from.base(), to.base())?)
+
+    Ok(out)
+
+// One row of `f`: `vals` are the row's argument values, `args` the vectors they came from, whose types
+// they have.
+private multiset_row(f: string, args: []const ColumnVector, vals: Buf[Value]) -> Result[Value, CodecError]
+    for v in vals
+        if v.is_null() then return Ok(Null)
+
+    f match
+        "cardinality" -> Ok(Int(i128(ms_elems(vals[0]).len())))
+        "is_a_set" ->
+            val e = ms_elem(args[0].ty)
+            val xs = ms_elems(vals[0])
+            val order = ms_sorted(e, xs)
+
+            for i in 1..<order.len()
+                if cmp(e, xs[order[i - 1]], xs[order[i]]) == 0 then return Ok(Bool(false))
+
+            Ok(Bool(true))
+        "set" -> Ok(Relation(ms_distinct(ms_elem(args[0].ty), ms_elems(vals[0]))))
+        "element" ->
+            val xs = ms_elems(vals[0])
+
+            if xs.len() == 0 then return Ok(Null)
+            if xs.len() > 1 then return fail("R0003", s"element of a multiset of ${xs.len()} elements")
+
+            Ok(xs[0])
+        "member_of" ->
+            val (tx, tm) = (args[0].ty, ms_elem(args[1].ty))
+            val e = common_type(tx, tm)?
+            val x = if vals[0].is_null() || tx == e then vals[0] else coerce(vals[0], tx.base(), e.base())?
+            Ok(ms_bool(member_of(e, x, ms_coerced(vals[1], tm, e)?)?))
+        _ ->
+            val (ta, tb) = (ms_elem(args[0].ty), ms_elem(args[1].ty))
+            val e = common_type(ta, tb)?
+            val xs = ms_coerced(vals[0], ta, e)?
+            val ys = ms_coerced(vals[1], tb, e)?
+
+            f match
+                "submultiset_of" -> Ok(ms_bool(submultiset_of(e, xs, ys)?))
+                "multiset_eq" -> Ok(ms_bool(multiset_eq(e, xs, ys)?))
+                _ ->
+                    val all = vals.len() < 3 || vals[2] == Bool(true)
+                    Ok(Relation(multiset_setop(f, e, xs, ys, all)))
+end multiset_row
+
+// -- grouping by `same` ---------------------------------------------------------------------------
+
+/** The positions of `xs`, elements of type `e`, ordered by `cmp`, ties in position order, so that
+ * the elements of one run are `same` and the run's first is the earliest.
+ */
+private ms_sorted(e: Type, xs: Buf[Value]) -> Buf[usize]
+    val order = buf[usize]()
+
+    for i in 0..<xs.len()
+        order.push(i)
+
+    sort_stable_by(order.view_mut(), (a, b) -> cmp(e, xs[a], xs[b]) < 0)
+    order
+
+/** The runs of `same` elements of `xs` in `cmp` order: the start of each run in `order`, then
+ * `order.len()`.
+ */
+private ms_runs(e: Type, xs: Buf[Value], order: Buf[usize]) -> Buf[usize]
+    val starts = buf[usize]()
+
+    for i in 0..<order.len()
+        if i == 0 || cmp(e, xs[order[i - 1]], xs[order[i]]) != 0 then starts.push(i)
+
+    starts.push(order.len())
+    starts
+
+/** `xs` with each element after the first `same` one left out, in their order. */
+private ms_distinct(e: Type, xs: Buf[Value]) -> Buf[Value]
+    val order = ms_sorted(e, xs)
+    val runs = ms_runs(e, xs, order)
+    val keep = buf[bool]()
+
+    for _ in 0..<xs.len()
+        keep.push(false)
+
+    for r in 0..<runs.len() - 1
+        keep[order[runs[r]]] = true
+
+    ms_kept(xs, keep)
+
+private ms_kept(xs: Buf[Value], keep: Buf[bool]) -> Buf[Value]
+    val out = buf[Value]()
+
+    for i in 0..<xs.len()
+        if keep[i] then out.push(xs[i])
+
+    out
+
+/** For each element of `xs`, how many elements of `ys` are `same` as it. */
+private ms_counts_in(e: Type, xs: Buf[Value], ys: Buf[Value]) -> Buf[usize]
+    val oy = ms_sorted(e, ys)
+    val ry = ms_runs(e, ys, oy)
+    val counts = buf[usize]()
+
+    for x in xs
+        // A binary search over the runs of `ys` for one `same` as `x`.
+        var lo: usize = 0
+        var hi: usize = ry.len() - 1
+        var found: usize = 0
+
+        while lo < hi
+            val mid = (lo + hi) / 2
+            val c = cmp(e, ys[oy[ry[mid]]], x)
+
+            if c == 0
+                found = ry[mid + 1] - ry[mid]
+                break
+
+            if c < 0 then lo = mid + 1 else hi = mid
+
+        counts.push(found)
+
+    counts
+
+/** `multiset_union`, `multiset_intersect` or `multiset_except` of `xs` and `ys`, elements of type
+ * `e`, with `all` (counts kept) or distinct (each element once). An element of the result keeps the
+ * value of its first occurrence in `xs`, then `ys`.
+ *
+ * - union: every element of both, so an element's count is the sum of its counts;
+ * - intersect: an element `k` times in `xs` and `j` times in `ys` is kept `min(k, j)` times;
+ * - except: kept `k − j` times, none when `j ≥ k`;
+ *
+ * and distinct is `set` of each (the distinct `except` keeps an element of `xs` absent from `ys`).
+ */
+private multiset_setop(f: string, e: Type, xs: Buf[Value], ys: Buf[Value], all: bool) -> Buf[Value]
+    if f == "multiset_union"
+        val both = buf[Value]()
+        both.extend(xs.view())
+        both.extend(ys.view())
+        return if all then both else ms_distinct(e, both)
+
+    val in_ys = ms_counts_in(e, xs, ys)
+    val order = ms_sorted(e, xs)
+    val runs = ms_runs(e, xs, order)
+    val keep = buf[bool]()
+
+    for _ in 0..<xs.len()
+        keep.push(false)
+
+    for r in 0..<runs.len() - 1
+        val (start, end) = (runs[r], runs[r + 1])
+        val k = end - start
+        val j = in_ys[order[start]]
+        val wanted = ms_wanted(f == "multiset_intersect", all, k, j)
+
+        // A run's positions are in their order in `xs`, so its first `wanted` are the earliest.
+        for i in start..<start + wanted
+            keep[order[i]] = true
+
+    ms_kept(xs, keep)
+end multiset_setop
+
+/** `multiset_union all` (`union`) or `multiset_intersect all` of the non-null multisets `a` and `b`,
+ * of the (possibly nullable) bag type `t`: the step of the aggregates `fusion` and `intersection`.
+ */
+private[terndb] multiset_join(union: bool, t: Type, a: Value, b: Value) -> Value =
+    Relation(multiset_setop(if union then "multiset_union" else "multiset_intersect", ms_elem(t), ms_elems(a), ms_elems(b), true))
+
+// How many of an element held `k` times in the left multiset and `j` times in the right the
+// intersection (`meet`) or the difference keeps.
+private ms_wanted(meet: bool, all: bool, k: usize, j: usize) -> usize
+    if meet && all then return if j < k then j else k
+    if meet then return if j > 0 then 1 else 0
+    if all then return if j < k then k - j else 0
+
+    if j == 0 then 1 else 0
+
+// -- three-valued comparison ----------------------------------------------------------------------
+
+/** Whether `v`, of type `t`, holds a null: is null, or has a field, payload or element that does. */
+private[terndb] holds_null(t: Type, v: Value) -> bool
+    if v.is_null() then return true
+
+    t.base() match
+        Record(fs) ->
+            val xs = v match
+                Record(ys) -> ys
+                _ -> panic("a record value was expected")
+
+            for i in 0..<fs.len()
+                if holds_null(fs[i].ty, xs[i]) then return true
+
+            false
+        Union(vs) -> v match
+            Variant(tag, payload) -> holds_null(vs[tag].ty, *payload)
+            _ -> panic("a union value was expected")
+        Bag(e) | List(e) | ArrayOf(e, _) ->
+            for x in ms_elems(v)
+                if holds_null(*e, x) then return true
+
+            false
+        _ -> false
+end holds_null
+
+/** SQL's equality of `a` and `b`, of type `t`, extended through relations: null where either is
+ * null; `eq` where `eq` is defined on `t` (§3.2); otherwise a record's fields and a list's or an
+ * array's elements pairwise (false on a different length or variant, else false where a pair is,
+ * else null where a pair is), and a bag's `multiset_eq` (decision Q260).
+ */
+private[terndb] ms_eq(t: Type, a: Value, b: Value) -> Result[Option[bool], CodecError]
+    if a.is_null() || b.is_null() then return Ok(None)
+
+    if check_equatable(t).is_ok() then return eq(t, a, b)
+
+    t.base() match
+        Record(fs) ->
+            val (xs, ys) = (ms_fields(a), ms_fields(b))
+            var out: Option[bool] = Some(true)
+
+            for i in 0..<fs.len()
+                ms_eq(fs[i].ty, xs[i], ys[i])? match
+                    Some(false) -> return Ok(Some(false))
+                    None -> out = None
+                    Some(true) -> ()
+
+            Ok(out)
+        Union(vs) ->
+            val (ta, pa) = ms_variant(a)
+            val (tb, pb) = ms_variant(b)
+
+            if ta != tb then return Ok(Some(false))
+
+            ms_eq(vs[ta].ty, pa, pb)
+        Bag(e) -> multiset_eq(*e, ms_elems(a), ms_elems(b))
+        List(e) | ArrayOf(e, _) ->
+            val (xs, ys) = (ms_elems(a), ms_elems(b))
+
+            if xs.len() != ys.len() then return Ok(Some(false))
+
+            var out: Option[bool] = Some(true)
+
+            for i in 0..<xs.len()
+                ms_eq(*e, xs[i], ys[i])? match
+                    Some(false) -> return Ok(Some(false))
+                    None -> out = None
+                    Some(true) -> ()
+
+            Ok(out)
+        _ -> eq(t, a, b)
+end ms_eq
+
+private ms_fields(v: Value) -> Buf[Value] = v match
+    Record(xs) -> xs
+    _ -> panic("a record value was expected")
+
+private ms_variant(v: Value) -> (usize, Value) = v match
+    Variant(tag, payload) -> (tag, *payload)
+    _ -> panic("a union value was expected")
+
+/** `member_of(x, m)` for `m`'s elements `ms`, of type `e` as `x` is (§2.14 rule 2): false for an
+ * empty multiset; true where an element is equal to `x` under `ms_eq`; else null where one may be;
+ * else false (decision Q261).
+ */
+private[terndb] member_of(e: Type, x: Value, ms: Buf[Value]) -> Result[Option[bool], CodecError]
+    var out: Option[bool] = Some(false)
+
+    for m in ms
+        ms_eq(e, x, m)? match
+            Some(true) -> return Ok(Some(true))
+            None -> out = None
+            Some(false) -> ()
+
+    Ok(out)
+
+/** Whether `a` and `b` could pair: a pair of which one holds a null that `ms_eq` does not find
+ * unequal.
+ */
+private ms_could_pair(e: Type, a: Value, b: Value) -> Result[bool, CodecError]
+    if !holds_null(e, a) && !holds_null(e, b) then return Ok(false)
+
+    Ok(ms_eq(e, a, b)? != Some(false))
+
+/** The elements of `xs` and `ys` left once every element of `xs` holding no null is paired off with
+ * a `same` element of `ys`, as many times as both hold it.
+ */
+private ms_unpaired(e: Type, xs: Buf[Value], ys: Buf[Value]) -> (Buf[Value], Buf[Value])
+    val ox = ms_sorted(e, xs)
+    val oy = ms_sorted(e, ys)
+    val (kx, ky) = (buf[bool](), buf[bool]())
+
+    for _ in 0..<xs.len()
+        kx.push(true)
+    for _ in 0..<ys.len()
+        ky.push(true)
+
+    var i: usize = 0
+    var j: usize = 0
+
+    while i < ox.len() && j < oy.len()
+        val (a, b) = (xs[ox[i]], ys[oy[j]])
+        val c = cmp(e, a, b)
+
+        if c < 0
+            i += 1
+        elif c > 0
+            j += 1
+        else
+            if !holds_null(e, a)
+                kx[ox[i]] = false
+                ky[oy[j]] = false
+
+            i += 1
+            j += 1
+
+    (ms_kept(xs, kx), ms_kept(ys, ky))
+
+/** Whether every element of `xs` could pair with some element of `ys` (`ms_could_pair`). */
+private ms_all_could_pair(e: Type, xs: Buf[Value], ys: Buf[Value]) -> Result[bool, CodecError]
+    for a in xs
+        var any = false
+
+        for b in ys
+            if ms_could_pair(e, a, b)?
+                any = true
+                break
+
+        if !any then return Ok(false)
+
+    Ok(true)
+
+/** `multiset_eq(m₁, m₂)` of the elements `xs` and `ys`, of type `e` (§2.14 rule 2): false when the
+ * cardinalities differ; after pairing off `same` elements holding no null, true when none is left;
+ * else null when every element left on each side could pair with one left on the other, one of the
+ * pair holding a null; else false (decision Q260).
+ */
+private[terndb] multiset_eq(e: Type, xs: Buf[Value], ys: Buf[Value]) -> Result[Option[bool], CodecError]
+    if xs.len() != ys.len() then return Ok(Some(false))
+
+    val (lx, ly) = ms_unpaired(e, xs, ys)
+
+    if lx.len() == 0 then return Ok(Some(true))
+    if ms_all_could_pair(e, lx, ly)? && ms_all_could_pair(e, ly, lx)? then return Ok(None)
+
+    Ok(Some(false))
+
+/** `submultiset_of(m₁, m₂)` of the elements `xs` and `ys`, of type `e` (§2.14 rule 2): after pairing
+ * off `same` elements holding no null, true when none of `xs` is left; false when more of `xs` are
+ * left than of `ys`; else null when every element of `xs` left could pair with one of `ys` left;
+ * else false (decision Q262).
+ */
+private[terndb] submultiset_of(e: Type, xs: Buf[Value], ys: Buf[Value]) -> Result[Option[bool], CodecError]
+    if xs.len() > ys.len() then return Ok(Some(false))
+
+    val (lx, ly) = ms_unpaired(e, xs, ys)
+
+    if lx.len() == 0 then return Ok(Some(true))
+    if lx.len() > ly.len() then return Ok(Some(false))
+    if ms_all_could_pair(e, lx, ly)? then return Ok(None)
+
+    Ok(Some(false))
