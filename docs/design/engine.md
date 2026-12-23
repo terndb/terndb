@@ -109,8 +109,10 @@ SIGTERM (`Server.signalled`) the listeners close and the socket file is removed,
 with the `--shutdown-grace` (default five seconds, decision Q180), a session with nothing in flight closes at
 once, a request arriving later is refused with `W4001`, and what is still in flight when the grace ends is
 cancelled with `details.reason = "shutdown"` (§3.4 rule 5); `serve` exits 0 once every connection is closed.
-A second signal ends the grace at once (Q181). The signal flags are read after every wait and before anything
-that arrived is served, so an idle server notices a signal within its one-second wait.
+A second signal ends the grace at once (Q181). `serve` listens for both signals (`sysl.signal.listen`) before
+the server starts and hands the listeners to `Server.stop_on`, whose poller watches their descriptors, so a
+signal ends the loop's wait the moment it arrives, idle or not (Q325). The signals are read after every wait
+and before anything that arrived is served.
 
 **Transports.** The Unix-domain socket serves the protocol in full (§1.1 rule 4). TCP must be direct TLS 1.3
 (§1.1 rule 2), which the server does not have yet, so a TCP listener only obeys §1.1 rule 3: a first octet of
