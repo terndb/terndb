@@ -5,7 +5,7 @@ import sysl.encoding.hex_string
 import sysl.fs.{IoError, read_bytes}
 import sysl.io.poll.{Event as PollEvent, Poller}
 import sysl.io.wait.{Readable, Writable}
-import sysl.net.{Address, Socket, UnixListener, resolve, socket, unix, unix_listen, would_block}
+import sysl.net.{Address, Shutdown, Socket, UnixListener, resolve, socket, unix, unix_listen, would_block}
 import sysl.posix.rand.entropy_from_os
 import sysl.text.parse_int
 import sysl.time.{Duration, millis}
@@ -65,11 +65,28 @@ struct ServerSettings
     handshake_timeout_ms: u64
     /** How long a connection may carry no traffic before `Goodbye` (§7.4); `None` is for ever. */
     idle_timeout_ms: Option[u64]
+    /** How long requests in flight at a shutdown may run before they are cancelled; the `grace_ms`
+     * of the `Goodbye` (§3.4 rule 5).
+     */
+    shutdown_grace_ms: u64
+
+/** The grace a shutdown gives requests in flight unless told otherwise: five seconds, which ends well
+ * inside the ten seconds a container runtime waits after SIGTERM before it sends SIGKILL.
+ */
+const DefaultShutdownGraceMs: u64 = 5000
+
+/** A shutdown grace as `terndb serve --shutdown-grace` takes it: a whole number of milliseconds, zero
+ * or more, in decimal; `None` for anything else.
+ */
+grace_ms_of(text: string) -> Option[u64] = parse_int(text) match
+    Ok(ms) -> if ms >= 0 then Some(u64(ms)) else None
+    Err(_) -> None
 
 /** The settings a server takes unless told otherwise: no listener, the database `terndb`, a
- * ten-second handshake and no idle limit.
+ * ten-second handshake, no idle limit and a five-second shutdown grace.
  */
-server_settings(password: string) -> ServerSettings = ServerSettings(None, None, "terndb", password, 10000, None)
+server_settings(password: string) -> ServerSettings =
+    ServerSettings(None, None, "terndb", password, 10000, None, DefaultShutdownGraceMs)
 
 /** The server's own credentials, which `CatalogAuthority` narrows to the catalog's login roles: the
  * bootstrap role's SCRAM verifier, made from the configured password with a salt drawn at start; no
@@ -122,6 +139,13 @@ struct Conn
     /** The session asked to close once `out` is written. */
     closing: bool
     gone: bool
+    /** A TLS connection whose output, close-notify last, is written and whose sending side is shut:
+     * what the peer still sends is read and discarded until it ends its side or `linger_until`, so
+     * the socket is never closed over unread input (which would reset away what it sent last).
+     */
+    lingering: bool
+    /** When a lingering connection is closed regardless, in microseconds of the wall clock. */
+    linger_until: i64
 
 /** A TCP connection before it speaks the protocol: decided by its first octet (§1.1 rule 3), and then
  * either refused or carried through its TLS handshake, after which it becomes a `Conn`.
@@ -155,41 +179,75 @@ struct Server
     private next_token: u64
     private next_connection: u64
     private stopping: bool
+    /** When the grace of a shutdown ends, by the engine's clock. */
+    private stop_at: u64
+
+    /** Whether a shutdown has begun. */
+    shutting_down(self) -> bool = self.stopping
 
     /** Where TCP is listened on, with the port the system chose for port 0. */
     tcp_address(self) -> Option[Address] = self.tcp_listener match
         Some(l) -> l.local().ok()
         None -> None
 
-    /** How many protocol connections are open. */
-    connections(self) -> usize = self.conns.len()
+    /** How many protocol connections are open; one that has said everything and only lingers for
+     * its peer to end is not counted.
+     */
+    connections(self) -> usize
+        var n: usize = 0
+        for c in self.conns
+            if !c.gone && !c.lingering then n += 1
+        n
 
-    /** Whether any connection has a request in flight, for which the loop must turn often. */
+    /** Whether any connection has a request in flight, or lingers, for which the loop must turn often. */
     busy(self) -> bool
         for c in self.conns
-            if c.session.in_flight() > 0 then return true
+            if c.lingering || c.session.in_flight() > 0 then return true
         false
 
-    /** Serves until `stop` is asked: each turn waits at most 10 ms while a request is in flight and a
-     * second otherwise, since a parked statement must be resumed or timed out promptly and nothing
-     * else needs the loop sooner than the handshake deadline.
+    /** Serves until `stop` answers that a stop signal has arrived, then shuts down (§3.4 rule 5) and
+     * answers once every connection is closed. `stop` is a flag read, as `sysl.signal.Watch.take` is:
+     * it is asked before each wait and again as soon as the wait ends, before anything that arrived
+     * is served, so a request that wakes the loop after a signal is treated as one after `Goodbye`.
+     * The first signal is `signalled`'s shutdown with `settings.shutdown_grace_ms`; a later one ends
+     * the grace at once. Once the grace is over, one more turn cancels and closes what is left, and a
+     * connection whose output still cannot be written after it is dropped. A TLS connection that has
+     * written everything lingers until its peer ends or `LingerMs` passes, so `run` can answer up to
+     * that long after the grace.
+     *
+     * Each turn waits at most 10 ms while a request is in flight or a shutdown is under way, since a
+     * parked statement must be resumed or timed out promptly, and a second otherwise, which is also
+     * the longest an idle server takes to notice a signal: a signal does not end a wait.
      */
     run(*self, stop: () -> bool) -> Result[unit, IoError]
         loop
-            if stop() then
-                self.shutdown(5000)
-                while self.conns.len() > 0 || self.probes.len() > 0
-                    self.turn(Some(millis(10)))?
-                return Ok(())
-            self.turn(Some(if self.busy() then millis(10) else millis(1000)))?
+            if stop() then self.signalled()
+            if self.stopping && self.conns.len() == 0 && self.probes.len() == 0 then return Ok(())
+            val late = self.stopping && self.engine.clock.now_ms() >= self.stop_at
+            self.watch_turn(Some(if self.stopping || self.busy() then millis(10) else millis(1000)), stop)?
+            // What lingers is left to its peer's end or its own deadline, both of which come soon.
+            if late then self.abandon()
+
+    /** A stop signal has arrived. The first begins the shutdown with `settings.shutdown_grace_ms` of
+     * grace; any later one ends that grace at once, cancelling every request still in flight with
+     * `details.reason = "shutdown"` and closing its connection.
+     */
+    signalled(*self)
+        if self.stopping then self.hurry() else self.shutdown(self.settings.shutdown_grace_ms)
 
     /** One turn of the loop: wait at most `wait` for readiness, serve what is ready, tick every
      * session, and write what they answered.
      */
-    turn(*self, wait: Option[Duration]) -> Result[unit, IoError]
+    turn(*self, wait: Option[Duration]) -> Result[unit, IoError] = self.watch_turn(wait, () -> false)
+
+    /** `turn`, asking `stop` once the wait is over and `signalled` if it answers `true`, before
+     * anything that arrived is served.
+     */
+    watch_turn(*self, wait: Option[Duration], stop: () -> bool) -> Result[unit, IoError]
         var events = [PollEvent.none; 64]
         val n = self.poller.wait(events[..], wait)?
         self.engine.now = sysl.time.now().us
+        if stop() then self.signalled()
 
         for e in events[0..<n]
             if e.token == UnixToken then self.accept_unix()
@@ -198,14 +256,16 @@ struct Server
 
         val now = self.engine.clock.now_ms()
         for c in self.conns
-            if !c.gone then self.take(c, c.session.tick(now))
+            if c.lingering
+                if !c.gone && self.engine.now >= c.linger_until then self.drop_conn(c)
+            elif !c.gone then self.take(c, c.session.tick(now))
         // A TCP connection still deciding or still in its TLS handshake has the same deadline as a
         // session that has not reached `Ready` (§2.1 rule 4), and is closed without a message.
         for p in self.probes
             if !p.gone && now >= p.accepted_ms + self.settings.handshake_timeout_ms then self.drop_probe(p)
 
         for c in self.conns
-            if !c.gone then self.write(c)
+            if !c.gone && !c.lingering then self.write(c)
         for p in self.probes
             if !p.gone then self.write_probe(p)
 
@@ -213,7 +273,9 @@ struct Server
         Ok(())
 
     /** `Goodbye` to every connection, whose requests then have `grace_ms` to finish (§3.4 rule 5); the
-     * listeners are closed so no connection is accepted after it.
+     * listeners are closed so no connection is accepted after it. A TCP probe -- still deciding, or in
+     * its TLS handshake -- is closed at once, as a session that has not reached `Ready` is, so no
+     * handshake finishes into a login after `Goodbye`.
      */
     shutdown(*self, grace_ms: u64)
         if self.stopping then return
@@ -236,8 +298,32 @@ struct Server
         self.tcp_listener = None
 
         val now = self.engine.clock.now_ms()
+        self.stop_at = now + grace_ms
         for c in self.conns
-            if !c.gone then self.take(c, c.session.shutdown(now, grace_ms))
+            if !c.gone && !c.lingering then self.take(c, c.session.shutdown(now, grace_ms))
+        for p in self.probes
+            if !p.gone then self.drop_probe(p)
+
+    /** The grace of the shutdown ends now: what is still in flight is cancelled and its connection
+     * closes once that is written. Nothing happens before a shutdown has begun.
+     */
+    hurry(*self)
+        if !self.stopping then return
+        val now = self.engine.clock.now_ms()
+        if now < self.stop_at then self.stop_at = now
+        for c in self.conns
+            if !c.gone && !c.lingering then self.take(c, c.session.hurry(now))
+
+    /** Every connection still open is dropped, its session's transactions rolled back, and every TCP
+     * probe closed: the end of a shutdown whose grace is over. A lingering connection has already said
+     * everything and is left to finish lingering.
+     */
+    private abandon(*self)
+        for c in self.conns
+            if !c.gone && !c.lingering then self.lost(c)
+        for p in self.probes
+            if !p.gone then self.drop_probe(p)
+        self.reap()
 
     // -- accepting -------------------------------------------------------------------------------
 
@@ -296,7 +382,8 @@ struct Server
             MinMessageSize, self.next_connection, Primary, transport, nonce, exporter, None, buf(),
             self.settings.handshake_timeout_ms, self.settings.idle_timeout_ms)
         val session = server_session(config, self.engine.connect(""), self.authority, since)
-        val c: &Conn = Conn(token, sock, session, reassembler(Server), 0, DefaultFrameSize, tls, buf(), 0, false, false, false)
+        val c: &Conn = Conn(token, sock, session, reassembler(Server), 0, DefaultFrameSize, tls, buf(), 0, false, false, false,
+            false, 0)
         self.conns.push(c)
         Some(c)
 
@@ -321,6 +408,17 @@ struct Server
     /** Everything that has arrived on `c`, through its reassembler and into its session. */
     private read(*self, c: &Conn)
         var into = [0u8; 65536]
+        if c.lingering
+            // Discarded: the session is over. The peer's end of stream, or any failure, ends the linger.
+            loop
+                c.sock.recv(into[..]) match
+                    Ok(0) ->
+                        self.drop_conn(c)
+                        return
+                    Ok(_) -> ()
+                    Err(e) ->
+                        if !would_block(e) then self.drop_conn(c)
+                        return
         loop
             c.sock.recv(into[..]) match
                 Ok(0) ->
@@ -409,7 +507,7 @@ struct Server
             c.out.clear()
             c.sent = 0
             if c.closing
-                self.drop_conn(c)
+                if c.tls.is_some() then self.linger(c) else self.drop_conn(c)
                 return
             if c.armed then c.armed = !self.interest(c.sock, c.token, false)
         elif !c.armed
@@ -422,14 +520,45 @@ struct Server
                 else self.poller.modify(fd, [Readable], token).is_ok()
             Err(_) -> false
 
+    /** `c`'s output, its close-notify last, is all written: its sending side is shut, so the peer reads
+     * the end of the stream after the close-notify, and the connection lingers -- reading and
+     * discarding -- until the peer ends its side or `LingerMs` passes. Closing at once could leave
+     * the peer's input unread, and a socket closed over unread input resets the connection, which
+     * throws away whatever of the close-notify the network has not delivered yet.
+     */
+    private linger(*self, c: &Conn)
+        if c.sock.shutdown(Shutdown.Write).is_err()
+            self.drop_conn(c)
+            return
+        c.lingering = true
+        c.linger_until = self.engine.now + i64(LingerMs) * 1000
+        if c.armed then c.armed = !self.interest(c.sock, c.token, false)
+        self.read(c)
+
     private drop_conn(*self, c: &Conn)
         if c.gone then return
         c.gone = true
-        c.sock.fd() match
+        self.close_socket(c.sock)
+
+    /** Closes `sock` and takes it off the poller. Input that has arrived and was not read -- a request
+     * sent while the session was closing, which a closing connection no longer reads -- is read and
+     * discarded first: closing a socket with unread input resets the connection, and a reset throws
+     * away what the kernel has not yet delivered, the last frames and the close-notify among them.
+     * At most `CloseDrain` octets are discarded, so a peer that keeps sending cannot hold the loop.
+     */
+    private close_socket(*self, sock: Socket)
+        sock.fd() match
             Ok(fd) ->
                 val _ = self.poller.deregister(fd)
             Err(_) -> ()
-        val _ = c.sock.close()
+        var into = [0u8; 65536]
+        var drained: usize = 0
+        while drained < CloseDrain
+            sock.recv(into[..]) match
+                Ok(0) -> break
+                Ok(n) -> drained += n
+                Err(_) -> break
+        val _ = sock.close()
 
     // -- TCP -------------------------------------------------------------------------------------
 
@@ -541,11 +670,7 @@ struct Server
     private drop_probe(*self, p: &Probe)
         if p.gone then return
         p.gone = true
-        p.sock.fd() match
-            Ok(fd) ->
-                val _ = self.poller.deregister(fd)
-            Err(_) -> ()
-        val _ = p.sock.close()
+        self.close_socket(p.sock)
 
     private reap(*self)
         var i: usize = 0
@@ -554,6 +679,12 @@ struct Server
         i = 0
         while i < self.probes.len()
             if self.probes[i].gone then val _ = self.probes.remove(i) else i += 1
+
+/** The most unread input a closing socket discards before it closes: four reads' worth. */
+const CloseDrain: usize = 262144
+
+/** How long a TLS connection that has said everything waits for its peer to end the stream. */
+const LingerMs: u64 = 2000
 
 /** The default TCP port (§1.1 rule 1). */
 const DefaultTcpPort: u16 = 7365
@@ -663,4 +794,4 @@ serve(engine: &Engine, settings: ServerSettings) -> Result[Server, IoError]
         None -> ()
 
     Ok(Server(engine, settings, catalog_authority(engine, credentials), poller, unix_listener, tcp_listener, buf(), buf(),
-        TcpToken, 0, false))
+        TcpToken, 0, false, 0))

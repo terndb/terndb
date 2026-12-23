@@ -381,6 +381,8 @@ Credit        := uvar octets
 5. `Goodbye` announces that the server will close: it accepts no new request after sending it (a request that
    arrives later is refused with `W4001`), lets in-flight requests run for up to `grace_ms`, cancels the rest with
    `cancelled` (`details.reason = "shutdown"`), and closes. `code` is a `W4…` code; any other is `W1001`.
+   `grace_ms` is the server's configuration (`terndb serve --shutdown-grace`, default 5000); `0` cancels every
+   in-flight request at once. A connection still in its handshake is closed without `Goodbye`.
 6. The server MUST answer every `Ping` with a `Pong` carrying the same value, in the order the pings arrived.
 
 ### 3.5 Request messages

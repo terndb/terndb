@@ -105,7 +105,18 @@ turn (`wire-protocol.md` §7.5 rules 2 and 5). `Server.run` turns every 10 ms wh
 every second otherwise. The engine's statement time (`Engine.now`) is set from the wall clock each turn. A
 connection whose transport ends has its session `lost`, which rolls back its open transactions (§5.1 rule 3)
 and releases their locks; a session that asks to close is closed once its output is written. On SIGINT or
-SIGTERM every session gets `Goodbye` with a five-second grace (§3.4 rule 5) and the socket file is removed.
+SIGTERM (`Server.signalled`) the listeners close and the socket file is removed, every session gets `Goodbye`
+with the `--shutdown-grace` (default five seconds, decision Q180), a session with nothing in flight closes at
+once, a request arriving later is refused with `W4001`, and what is still in flight when the grace ends is
+cancelled with `details.reason = "shutdown"` (§3.4 rule 5); `serve` exits 0 once every connection is closed.
+A TCP connection still deciding or still in its TLS handshake is closed at once, as a session that has not
+reached `Ready` is, so no handshake finishes into a login after `Goodbye` (Q325). Closing over unread input
+resets a connection, and a reset throws away the last frames and the close-notify still on their way, so a
+TLS connection that has written everything shuts its sending side and lingers, discarding input, until the
+peer ends its side or two seconds pass; any other socket discards what has already arrived, up to 256 KiB,
+before it closes (Q325).
+A second signal ends the grace at once (Q181). The signal flags are read after every wait and before anything
+that arrived is served, so an idle server notices a signal within its one-second wait.
 
 **Transports.** The Unix-domain socket serves the protocol in full (§1.1 rule 4). TCP is direct TLS 1.3 with
 ALPN `terndb` (§1.1 rule 2), through the `openssl` package driven over memory buffers (`tls.sysl`), so the
@@ -129,7 +140,7 @@ which `sysl.net` does not report yet, so `peer` fails (`W3001`).
 
 ```
 TERNDB_PASSWORD=… terndb serve [--socket <path>] [--listen <host:port>] [--tls-cert <path>] [--tls-key <path>]
-    [--database <name>] [--password-file <path>]
+    [--database <name>] [--password-file <path>] [--shutdown-grace <ms>]
 ```
 
 `--socket` defaults to `terndb.sock` in the working directory (a file left there by an earlier run is
@@ -137,7 +148,9 @@ replaced); `--database` is the one database's name, default `terndb`; the passwo
 `--password-file` (its trailing whitespace dropped) or else `TERNDB_PASSWORD`, and there is no default. `--listen`
 opens the TCP listener described above at `host:port` (`host` alone takes port 7365; `[v6]:port` for IPv6; a
 name is resolved), and needs `--tls-cert` and `--tls-key`, the PEM certificate chain (leaf first) and its key;
-the two files without `--listen` listen on `127.0.0.1:7365`. The connection limits it announces are `max_frame_size` 1 MiB,
+the two files without `--listen` listen on `127.0.0.1:7365`. `--shutdown-grace` is the grace at SIGINT or SIGTERM,
+a whole number of milliseconds, default 5000 (anything else exits 2). The connection limits it announces are
+`max_frame_size` 1 MiB,
 `max_in_flight` 64, `max_open_txns` 16 and `max_message_size` 16 MiB; wire 1.0 and the tree version of
 `qtree.sysl`; no compression; a 10-second handshake deadline and no idle limit.
 
