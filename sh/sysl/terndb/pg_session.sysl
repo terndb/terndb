@@ -1,0 +1,1106 @@
+module sh.sysl.terndb
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{from_utf8, parse_int}
+
+// The PostgreSQL listener's session machine (`pg-wire.md` §3–§6, §10): one per connection, pure. It is
+// fed the octets a client sends and the time, and answers the octets to send and whether to close; it
+// opens no socket and reads no clock. Behind it is a native `ServerSession`, created already serving
+// once the PostgreSQL startup has authenticated the client (§0 rule 4, §3.6), to which each statement
+// goes as a native request; what the native session answers is turned into PostgreSQL messages.
+
+/** What the listener knows of one connection before it starts. */
+struct PgConfig
+    /** The native connection id, whose low 31 bits are the `BackendKeyData` process id (§10). */
+    connection_id: u64
+    /** The `BackendKeyData` secret: four octets from a cryptographic generator. */
+    secret: Buf[u8]
+    /** The SCRAM server nonce, from a cryptographic generator. */
+    server_nonce: string
+    /** The connection came in on the Unix socket. */
+    local: bool
+    /** `trust` is served on the Unix socket (`--pg-trust-local`, §3.2 rule 3). */
+    trust_local: bool
+    /** A plaintext startup is accepted on this connection: the Unix socket, or a loopback TCP listener (§1 rule 5). */
+    plaintext: bool
+    /** The TernDB version `server_version` names. */
+    version: string
+    /** The largest message after authentication (§2 rule 2). */
+    max_message_size: usize
+    handshake_timeout_ms: u64
+    /** The settings of the native session behind the connection. */
+    native: ServerConfig
+
+/** A `CancelRequest`: the process id and secret the server looks a connection up by (§10 rule 2). */
+struct PgCancel derives Eq
+    pid: u32
+    key: Buf[u8]
+
+/** What one input to a session comes to. */
+struct PgStep
+    out: Buf[u8]
+    /** Close the connection once `out` is written. */
+    close: bool
+    /** A `CancelRequest` arrived, for the server to route; the connection then closes. */
+    cancel: Option[PgCancel]
+
+/** Where a connection has got to. */
+enum PgPhase derives Eq
+    PgAwaitStartup
+    PgAwaitSaslInitial
+    PgAwaitSaslFinal
+    /** Authenticated and idle: `ReadyForQuery` has been sent. */
+    PgIdle
+    /** A `Query` is running. */
+    PgBusy
+    /** After an extended-protocol message refused, everything up to `Sync` is discarded (§5.4). */
+    PgDiscarding
+    PgClosed
+
+/** One statement of a `Query`, its bytes `start ..< end` of the query text. */
+private struct PgStmt
+    start: usize
+    end: usize
+    kind: PgKind
+
+private enum PgKind
+    /** A statement of TernDB's dialect, run as `ExecuteSql`. */
+    PgRun(stmt: SqlStmt)
+    PgControl(txn: SqlTxn)
+    /** `SET name …` or `RESET name`; `None` is the default. */
+    PgSet(name: string, value: Option[string])
+    PgShow(name: string)
+    PgResetAll
+    PgShowAll
+
+/** What the native request in flight is, and so what its answer means. */
+private enum PgWait derives Eq
+    WaitNothing
+    WaitRun
+    WaitBegin
+    WaitCommit
+    WaitRollback
+    WaitSavepoint
+    WaitRelease
+    WaitRollbackTo
+    WaitImplicitBegin
+    WaitImplicitCommit
+    WaitImplicitRollback
+
+struct PgSession
+    config: PgConfig
+    phase: PgPhase
+    private framer: PgFramer
+    private exec: &Executor
+    private authority: &Authority
+    private inner: ServerSession
+    private opened_at: u64
+    private user: string
+    private database: string
+    private application: string
+    private date_order: string
+    private extra_float_digits: int
+    private statement_timeout_ms: u64
+    private lock_timeout_ms: u64
+    private scram_first: Option[ClientFirst]
+    private scram_server_first: string
+    private scram_verifier: Option[ScramVerifier]
+    /** `I`, `T` or `E` (§6 rule 1). */
+    private block: u8
+    /** The native handle of the open transaction, the block's or the implicit one's; 0 for none. */
+    private txn: u64
+    /** The open transaction is the listener's implicit block of a multi-statement `Query` (§5.1 rule 4). */
+    private implicit: bool
+    private isolation: Isolation
+    private text: string
+    private stmts: Buf[PgStmt]
+    private next_stmt: usize
+    private current: Option[PgStmt]
+    private wait: PgWait
+    private stream: u64
+    private next_stream: u64
+    private next_handle: u64
+    private result: Option[Type]
+    private rows: u64
+    private failed: bool
+    private running: bool
+    private held: Buf[PgFront]
+    private stopping: bool
+    private no_params: Buf[u8]
+    private out: Buf[u8]
+    private closing: bool
+    private cancel_request: Option[PgCancel]
+
+    /** The `BackendKeyData` process id (§10 rule 1). */
+    pid(self) -> u32 = u32(self.config.connection_id & 0x7fff_ffff)
+
+    /** Whether `key` is this connection's secret, compared in constant time (§10 rule 2). */
+    secret_matches(self, key: []const u8) -> bool
+        if key.len != self.config.secret.len() then return false
+        var diff: u8 = 0
+        for i in 0..<key.len
+            diff = diff | (key[i] ^ self.config.secret[i])
+        diff == 0
+
+    /** The `ReadyForQuery` status now. */
+    status(self) -> u8 = self.block
+
+    /** Octets from the client, at `now`. */
+    receive(*self, bytes: []const u8, now: u64) -> PgStep
+        if self.phase == PgClosed then return self.step()
+        self.framer.feed(bytes)
+        self.drain(now)
+        self.step()
+
+    /** The passage of time: the startup deadline, and the native session's lock waits and timeouts. */
+    tick(*self, now: u64) -> PgStep
+        if self.phase == PgAwaitStartup || self.phase == PgAwaitSaslInitial || self.phase == PgAwaitSaslFinal
+            if now - self.opened_at >= self.config.handshake_timeout_ms then self.close()
+            return self.step()
+        if self.phase == PgClosed then return self.step()
+        self.take(self.inner.tick(now), now)
+        self.drain(now)
+        self.step()
+
+    /** A `CancelRequest` matched this connection: the running statement is cancelled (§10 rule 2). */
+    cancel(*self, now: u64) -> PgStep
+        if self.phase == PgBusy && self.stream != 0 then self.take(self.inner.submit(self.stream, Cancel, now), now)
+        self.drain(now)
+        self.step()
+
+    /** The server is shutting down: an idle connection is told so and closed at once; a running
+     * `Query` finishes within the native session's grace (`wire-protocol.md` §3.4 rule 5) first.
+     */
+    shutdown(*self, now: u64, grace_ms: u64) -> PgStep
+        self.stopping = true
+        if self.phase == PgBusy
+            self.take(self.inner.shutdown(now, grace_ms), now)
+        elif self.phase != PgClosed
+            self.goodbye()
+        self.step()
+
+    /** The transport has ended: the native session rolls back every open transaction. */
+    lost(*self) -> PgStep
+        self.teardown()
+        self.step()
+
+    // -- framing -----------------------------------------------------------------------------------
+
+    private step(*self) -> PgStep
+        val s = PgStep(self.out, self.closing, self.cancel_request)
+        self.out = buf()
+        self.cancel_request = None
+        s
+
+    private send(*self, m: PgBack) = pg_encode(self.out, m)
+
+    private close(*self)
+        self.teardown()
+        self.closing = true
+
+    private teardown(*self)
+        if self.phase == PgIdle || self.phase == PgBusy || self.phase == PgDiscarding then val _ = self.inner.lost()
+        self.phase = PgClosed
+
+    /** A connection-fatal error (§2 rule 3, §3.3): `ErrorResponse` at `FATAL`, then the close. */
+    private fatal(*self, code: string, message: string)
+        self.send(PgErrorResponse(pg_error("FATAL", code, message)))
+        self.close()
+
+    private fatal_sqlstate(*self, code: string, sqlstate: string, message: string)
+        self.send(PgErrorResponse(pg_fields("FATAL", sqlstate, message, s"terndb code $code", None)))
+        self.close()
+
+    /** Takes every whole message that has arrived, one at a time, while the session can. What a client
+     * sends before `ReadyForQuery` is held, and answered in turn once the `Query` ends.
+     */
+    private drain(*self, now: u64)
+        loop
+            if self.phase == PgClosed then return
+            if self.phase == PgBusy
+                loop
+                    self.framer.next() match
+                        Ok(Some(m)) -> self.held.push(m)
+                        Ok(None) -> return
+                        Err(e) ->
+                            self.fatal(e.code, e.message)
+                            return
+            if self.held.len() > 0
+                val m = self.held.remove(0)
+                self.dispatch(m, now)
+                continue
+            self.framer.next() match
+                Ok(Some(m)) -> self.dispatch(m, now)
+                Ok(None) -> return
+                Err(e) ->
+                    self.fatal(e.code, e.message)
+                    return
+
+    private dispatch(*self, m: PgFront, now: u64)
+        self.phase match
+            PgAwaitStartup -> self.startup_phase(m, now)
+            PgAwaitSaslInitial | PgAwaitSaslFinal -> self.auth_phase(m, now)
+            PgIdle -> self.idle_phase(m, now)
+            PgDiscarding -> m match
+                PgSync -> self.ready()
+                PgTerminate -> self.close()
+                _ -> ()
+            _ -> ()
+
+    // -- startup and authentication (§3) ------------------------------------------------------------
+
+    private startup_phase(*self, m: PgFront, now: u64)
+        m match
+            PgSslRequest -> self.send(PgSslAnswer(false))
+            PgGssRequest -> self.send(PgSslAnswer(false))
+            PgCancelRequest(pid, key) ->
+                self.cancel_request = Some(PgCancel(pid, key))
+                self.closing = true
+                self.phase = PgClosed
+            PgTlsRecord ->
+                self.closing = true
+                self.phase = PgClosed
+            PgStartup(major, minor, params) -> self.startup(major, minor, params, now)
+            _ -> self.fatal("W1004", "the client must send a startup message first")
+
+    private startup(*self, major: u16, minor: u16, params: Buf[PgParam], now: u64)
+        if major != 3 then return self.fatal("W1005", s"unsupported frontend protocol $major.$minor: server supports 3.0")
+
+        val unknown = buf[string]()
+        var user = ""
+        var database = ""
+        var have_user = false
+        var have_database = false
+        for p in params
+            if p.name.starts_with("_pq_.") then unknown.push(p.name)
+            elif p.name == "user"
+                user = p.value
+                have_user = true
+            elif p.name == "database"
+                database = p.value
+                have_database = true
+
+        if minor > 0 || unknown.len() > 0 then self.send(PgNegotiateVersion(0, unknown))
+
+        if !have_user || user.len == 0 then return self.fatal_sqlstate("W2011", "28000", "no PostgreSQL user name specified in startup packet")
+        self.user = user
+        self.database = if have_database && database.len > 0 then database else user
+
+        for p in params
+            if p.name == "replication"
+                val v = p.value.to_lower()
+                if v != "false" && v != "off" && v != "0" && v != "no" then
+                    return self.fatal("W2018", "this server serves no PostgreSQL replication connections")
+            elif p.name == "application_name"
+                self.application = p.value
+            elif p.name == "options"
+                for word in p.value.split(" ")
+                    if word.starts_with("-c") && word.len > 2 then self.startup_option(word[2..])
+                if self.phase == PgClosed then return
+            elif p.name != "user" && p.name != "database" && !p.name.starts_with("_pq_.")
+                if is_pg_parameter(p.name.to_lower())
+                    self.set_parameter(p.name.to_lower(), Some(p.value)) match
+                        Ok(_) -> ()
+                        Err(e) -> return self.fatal_sqlstate("W2011", "22023", e)
+
+        if !self.config.plaintext then return self.fatal("W3003", "TCP connections must use TLS on a listener that is not loopback")
+
+        if self.config.local && self.config.trust_local
+            if self.authority.login_role(self.user) then self.authenticated(now)
+            else self.auth_failed()
+            return
+
+        val mechs = buf[string]()
+        mechs.push("SCRAM-SHA-256")
+        self.send(PgAuthSasl(mechs))
+        self.phase = PgAwaitSaslInitial
+    end startup
+
+    /** One `-c name=value` of the startup's `options`; an unknown name is ignored (§3.1 rule 4). */
+    private startup_option(*self, setting: string)
+        val eq = setting.index_of("=")
+        if eq.is_none() then return
+        val name = setting[..<eq.unwrap()].to_lower()
+        if !is_pg_parameter(name) then return
+        self.set_parameter(name, Some(setting[eq.unwrap() + 1..])) match
+            Ok(_) -> ()
+            Err(e) -> self.fatal_sqlstate("W2011", "22023", e)
+
+    private auth_phase(*self, m: PgFront, now: u64)
+        m match
+            PgAuthData(body) ->
+                if self.phase == PgAwaitSaslInitial then self.sasl_initial(body) else self.sasl_final(body, now)
+            PgTerminate -> self.close()
+            _ -> self.fatal("W1004", "an authentication response was expected")
+
+    /** `SASLInitialResponse`: the mechanism, then the client-first-message (§3.2 rule 1). An unknown
+     * role gets a decoy verifier, so it fails only at the end, as a wrong password does (§3.3 rule 1).
+     */
+    private sasl_initial(*self, body: Buf[u8])
+        var r = PgIn(body.view(), 0)
+        val mech = r.cstr() match
+            Ok(s) -> s
+            Err(_) -> return self.fatal("W1001", "a SASLInitialResponse has no mechanism name")
+        if mech != "SCRAM-SHA-256" then return self.fatal("W3002", s"the SASL mechanism $mech was not offered")
+        val len = r.i32() match
+            Ok(n) -> n
+            Err(_) -> return self.fatal("W1001", "a SASLInitialResponse has no data length")
+        if len < 0 || usize(len) != r.bytes.len - r.at then return self.fatal("W1001", "a SASLInitialResponse's data length is wrong")
+
+        val first = auth_text(r.rest().view()) match
+            Ok(text) -> parse_client_first(ScramPlain, text)
+            Err(e) -> Err(e)
+        first match
+            Ok(f) ->
+                val v = self.authority.verifier(self.user).unwrap_or(decoy_verifier(self.user))
+                val sf = server_first(f.nonce, self.config.server_nonce, v)
+                self.scram_first = Some(f)
+                self.scram_server_first = sf
+                self.scram_verifier = Some(v)
+                val data = buf[u8]()
+                data.extend(sf.bytes)
+                self.send(PgAuthSaslContinue(data))
+                self.phase = PgAwaitSaslFinal
+            Err(_) -> self.auth_failed()
+
+    private sasl_final(*self, body: Buf[u8], now: u64)
+        val first = self.scram_first.unwrap()
+        val nonce = s"${first.nonce}${self.config.server_nonce}"
+        val known = self.authority.verifier(self.user).is_some()
+        val r = auth_text(body.view()) match
+            Ok(text) -> server_final(self.scram_verifier.unwrap(), first, self.scram_server_first, nonce, buf[u8]().view(), text)
+            Err(e) -> Err(e)
+        r match
+            Ok(text) ->
+                if !known then return self.auth_failed()
+                val data = buf[u8]()
+                data.extend(text.bytes)
+                self.send(PgAuthSaslFinal(data))
+                self.authenticated(now)
+            Err(_) -> self.auth_failed()
+
+    private auth_failed(*self) =
+        self.fatal_sqlstate("W3001", "28P01", s"password authentication failed for user \"${self.user}\"")
+
+    /** Authentication has succeeded (§3.4): an unknown database is reported now; otherwise the native
+     * session is made, and `AuthenticationOk`, the parameters, the key and `ReadyForQuery` go out.
+     */
+    private authenticated(*self, now: u64)
+        if !self.authority.has_database(self.database) then
+            return self.fatal_sqlstate("W3004", "3D000", s"database \"${self.database}\" does not exist")
+
+        self.inner = front_end_session(self.config.native, self.exec, self.authority, self.user, self.database,
+            no_session_defaults(), now)
+        self.send(PgAuthOk)
+        for name in reported_parameters()
+            self.send(PgParameterStatus(name, self.parameter(name)))
+        self.send(PgBackendKeyData(self.pid(), self.config.secret))
+        self.framer.limit = self.config.max_message_size
+        self.ready()
+
+    // -- the idle state ------------------------------------------------------------------------------
+
+    private idle_phase(*self, m: PgFront, now: u64)
+        m match
+            PgQuery(sql) -> self.query(sql, now)
+            PgTerminate -> self.close()
+            PgSync -> self.ready()
+            PgParse(_, _, _) | PgBind(_, _, _, _, _) | PgDescribe(_, _) | PgExecute(_, _) | PgClose(_, _) | PgFlush ->
+                self.send(PgErrorResponse(pg_error("ERROR", "W2018", "the extended query protocol is not served yet")))
+                self.phase = PgDiscarding
+            PgFunctionCall(_) ->
+                self.send(PgErrorResponse(pg_error("ERROR", "W2018", "the function call protocol is not served")))
+                self.ready()
+            PgCopyData(_) | PgCopyDone | PgCopyFail(_) -> ()
+            _ -> self.fatal("W1004", "that message is not allowed after authentication")
+
+    /** `ReadyForQuery`, then whatever the client sent meanwhile; at shutdown, the goodbye instead. */
+    private ready(*self)
+        if self.stopping then return self.goodbye()
+        self.phase = PgIdle
+        self.send(PgReadyForQuery(self.block))
+
+    private goodbye(*self) = self.fatal_sqlstate("W4001", "57P01", "terminating connection due to administrator command")
+
+    // -- the simple query protocol (§5) --------------------------------------------------------------
+
+    /** A `Query`: every statement parsed before any runs (§5.1 rule 1), then each in turn. */
+    private query(*self, sql: string, now: u64)
+        self.text = sql
+        self.stmts = buf()
+        self.next_stmt = 0
+        self.phase = PgBusy
+
+        val scan = scan_sql(sql)
+        var start: usize = 0
+        val bounds = buf[usize]()
+        var last: usize = 0
+        for e in scan.ends
+            bounds.push(e)
+            last = e
+        if last < sql.len then bounds.push(sql.len)
+
+        var controls = 0
+        for end in bounds
+            if end > start
+                val piece = sql[start..<end]
+                if has_sql(piece)
+                    self.statement_of(piece, start) match
+                        Ok(st) ->
+                            st.kind match
+                                PgControl(_) -> controls += 1
+                                _ -> ()
+                            self.stmts.push(st)
+                        Err(fields) ->
+                            self.send(PgErrorResponse(fields))
+                            if self.txn != 0 && !self.implicit then self.block = u8('E')
+                            return self.finish_query(now)
+            start = end
+
+        if self.stmts.len() == 0
+            self.send(PgEmptyQuery)
+            return self.finish_query(now)
+
+        if self.stmts.len() > 1 && controls == 0 && self.txn == 0
+            self.begin_native(WaitImplicitBegin, no_txn_options(), now)
+            return
+
+        self.run_next(now)
+    end query
+
+    /** The statement `piece` holds, which starts at byte `base` of the query text: a session-parameter
+     * statement (§5.6), or one of TernDB's dialect, whose parse error is reported at its position.
+     */
+    private statement_of(self, piece: string, base: usize) -> Result[PgStmt, Buf[PgErrorField]]
+        session_statement(piece) match
+            Some(k) -> return Ok(PgStmt(base, base + piece.len, k))
+            None -> ()
+
+        val parsed = sql_parse(piece, SqlDefaultSchema) match
+            Ok(p) -> p
+            Err(e) -> return Err(pg_error_of("ERROR", sql_failure(sql_located(piece, e)).entries, self.text, base))
+        if parsed.len() != 1 then
+            return Err(pg_error_of("ERROR", sql_failure(sql_located(piece,
+                SqlError("Q8001", "the statement does not parse as one statement", 0, 0, 0))).entries, self.text, base))
+
+        val p = parsed[0]
+        val kind = p.stmt match
+            StTxn(c, _) -> PgControl(c)
+            s -> PgRun(s)
+        Ok(PgStmt(base + usize(p.start), base + usize(p.end), kind))
+
+    /** Runs statements until one waits on the native session, or none is left. A request the native
+     * session answers at once ends inside `request`, which calls back here: that call returns, and the
+     * loop already running takes the next statement, so statements never run nested.
+     */
+    private run_next(*self, now: u64)
+        if self.running then return
+        self.running = true
+        self.run_loop(now)
+        self.running = false
+
+    private run_loop(*self, now: u64)
+        while self.phase == PgBusy && self.wait == WaitNothing && !self.closing
+            if self.next_stmt >= self.stmts.len() then return self.end_statements(now)
+            val st = self.stmts[self.next_stmt]
+            self.next_stmt += 1
+            self.current = Some(st)
+            self.result = None
+            self.rows = 0
+
+            if self.block == u8('E')
+                val allowed = st.kind match
+                    PgControl(c) -> c match
+                        SqlCommit | SqlRollback | SqlRollbackTo(_) -> true
+                        _ -> false
+                    _ -> false
+                if !allowed
+                    self.send(PgErrorResponse(pg_error("ERROR", "W2003",
+                        "current transaction is aborted, commands ignored until end of transaction block")))
+                    return self.fail_query(now)
+
+            st.kind match
+                PgRun(_) -> self.run_sql(self.text[st.start..<st.end], now)
+                PgControl(c) -> self.control(c, now)
+                PgSet(name, value) -> self.do_set(name, value)
+                PgShow(name) -> self.do_show(name)
+                PgResetAll ->
+                    for name in settable_parameters()
+                        val _ = self.set_parameter(name, None)
+                    self.send(PgCommandComplete("RESET"))
+                PgShowAll -> self.do_show_all()
+            if self.failed then return self.fail_query(now)
+    end run_loop
+
+    private run_sql(*self, sql: string, now: u64)
+        val implicit = if self.txn == 0 && self.lock_timeout_ms > 0 then Some(self.txn_options(no_txn_options())) else None
+        val timeout = if self.statement_timeout_ms > 0 then Some(self.statement_timeout_ms) else None
+        self.request(WaitRun, ExecuteSqlMsg(ExecuteSql(self.txn, implicit, ExecOptions(None, None, None, timeout), sql,
+            self.no_params, None)), now)
+
+    /** `o` with the session's `lock_timeout` where it names none. */
+    private txn_options(self, o: TxnOptions) -> TxnOptions =
+        if o.lock_timeout_ms.is_some() || self.lock_timeout_ms == 0 then o
+        else TxnOptions(o.isolation, o.synchronous, o.read_only, o.after, Some(self.lock_timeout_ms), o.replica_wait_timeout_ms, o.max_lag_ms)
+
+    /** A transaction-control statement, by the table of §6 rule 3. */
+    private control(*self, c: SqlTxn, now: u64)
+        val block = self.block
+        c match
+            SqlBegin(options) ->
+                if block == u8('T') then
+                    self.notice("25001", "there is already a transaction in progress")
+                    self.send(PgCommandComplete("BEGIN"))
+                else self.begin_native(WaitBegin, options, now)
+            SqlCommit ->
+                if block == u8('I')
+                    self.notice("25P01", "there is no transaction in progress")
+                    self.send(PgCommandComplete("COMMIT"))
+                elif block == u8('E') then self.request(WaitRollback, Rollback(self.txn), now)
+                else self.request(WaitCommit, Commit(self.txn), now)
+            SqlRollback ->
+                if block == u8('I')
+                    self.notice("25P01", "there is no transaction in progress")
+                    self.send(PgCommandComplete("ROLLBACK"))
+                else self.request(WaitRollback, Rollback(self.txn), now)
+            SqlSavepoint(name) ->
+                if block == u8('I') then self.outside_block("SAVEPOINT") else self.request(WaitSavepoint, Savepoint(self.txn, name), now)
+            SqlRelease(name) ->
+                if block == u8('I') then self.outside_block("RELEASE SAVEPOINT")
+                else self.request(WaitRelease, ReleaseSavepoint(self.txn, name), now)
+            SqlRollbackTo(name) ->
+                if block == u8('I') then self.outside_block("ROLLBACK TO SAVEPOINT")
+                else self.request(WaitRollbackTo, RollbackToSavepoint(self.txn, name), now)
+
+    private outside_block(*self, what: string)
+        self.send(PgErrorResponse(pg_fields("ERROR", "25P01", s"$what can only be used in transaction blocks", "terndb code W2001", None)))
+        self.failed = true
+
+    private notice(*self, sqlstate: string, message: string) =
+        self.send(PgNoticeResponse(pg_fields("WARNING", sqlstate, message, "", None)))
+
+    private begin_native(*self, w: PgWait, options: TxnOptions, now: u64)
+        self.next_handle += 1
+        self.request(w, Begin(self.next_handle, self.txn_options(options)), now)
+
+    /** Sends native request `m`, whose answers then mean what `w` says. */
+    private request(*self, w: PgWait, m: Message, now: u64)
+        self.next_stream += 1
+        self.stream = self.next_stream
+        self.wait = w
+        self.take(self.inner.submit(self.stream, m, now), now)
+
+    /** What the native session answered: each message for the request in flight, and on stream 0 its
+     * goodbye; then the next statement once the request has ended.
+     */
+    private take(*self, st: Step, now: u64)
+        for o in st.out
+            if o.stream == 0
+                o.m match
+                    Goodbye(code, message, _) ->
+                        if self.phase == PgBusy then self.stopping = true
+                        else self.fatal(code, message)
+                    _ -> ()
+            elif o.stream == self.stream && self.wait != WaitNothing
+                self.answer(o.m, now)
+        if st.close && self.phase != PgClosed && self.phase != PgBusy then self.goodbye()
+
+    private answer(*self, m: Message, now: u64)
+        val w = self.wait
+        m match
+            ResultHeaderMsg(h) -> self.header(h)
+            BatchReply(payload) -> self.batch(payload)
+            ErrorReply(e) ->
+                self.wait = WaitNothing
+                self.native_error(w, e, now)
+            _ ->
+                if !is_terminal(m) then return
+                self.wait = WaitNothing
+                self.done(w, m, now)
+
+    /** A request that ended without an error. */
+    private done(*self, w: PgWait, m: Message, now: u64)
+        w match
+            WaitRun ->
+                val counts = m match
+                    Complete(cs, _) -> cs
+                    _ -> buf[u64]()
+                self.send(PgCommandComplete(self.tag(counts)))
+            WaitBegin ->
+                self.begun(m, false)
+                self.block = u8('T')
+                self.send(PgCommandComplete("BEGIN"))
+            WaitImplicitBegin -> self.begun(m, true)
+            WaitCommit ->
+                self.end_txn()
+                self.send(PgCommandComplete("COMMIT"))
+            WaitRollback ->
+                self.end_txn()
+                self.send(PgCommandComplete("ROLLBACK"))
+            WaitSavepoint -> self.send(PgCommandComplete("SAVEPOINT"))
+            WaitRelease -> self.send(PgCommandComplete("RELEASE"))
+            WaitRollbackTo ->
+                self.block = u8('T')
+                self.send(PgCommandComplete("ROLLBACK"))
+            WaitImplicitCommit | WaitImplicitRollback ->
+                self.end_txn()
+                return self.finish_query(now)
+            WaitNothing -> ()
+        self.run_next(now)
+
+    private begun(*self, m: Message, implicit: bool)
+        self.txn = self.next_handle
+        self.implicit = implicit
+        m match
+            TxnBegun(_, _, iso) -> self.isolation = iso
+            _ -> ()
+
+    private end_txn(*self)
+        self.txn = 0
+        self.implicit = false
+        self.block = u8('I')
+
+    /** A native `Error` for the request of kind `w` (§5.1 rule 5, §6). */
+    private native_error(*self, w: PgWait, e: WireError, now: u64)
+        val code = e.entries[0].code
+        if (w == WaitCommit || w == WaitImplicitCommit) && code == "T2002"
+            // Committed, its quorum not confirmed: a warning, since the transaction did commit (§6 rule 4).
+            self.send(PgNoticeResponse(pg_error_of("WARNING", e.entries, self.text, 0)))
+            return self.done(w, TxnCommitted(0, None), now)
+
+        val base = self.current.map(s -> s.start).unwrap_or(0)
+        self.send(PgErrorResponse(pg_error_of("ERROR", e.entries, self.text, base)))
+
+        w match
+            WaitCommit | WaitImplicitCommit | WaitRollback | WaitImplicitRollback -> self.end_txn()
+            WaitBegin | WaitImplicitBegin -> ()
+            _ ->
+                e.txn_state match
+                    Closed -> self.end_txn()
+                    Aborted -> if !self.implicit then self.block = u8('E')
+                    Unaffected -> ()
+        if w == WaitImplicitCommit || w == WaitImplicitRollback then return self.finish_query(now)
+        self.fail_query(now)
+
+    /** The `Query` stops at its first error (§5.1 rule 5): an implicit block is rolled back first. */
+    private fail_query(*self, now: u64)
+        self.failed = false
+        self.next_stmt = self.stmts.len()
+        if self.implicit && self.txn != 0 then return self.request(WaitImplicitRollback, Rollback(self.txn), now)
+        self.finish_query(now)
+
+    /** Every statement has run: an implicit block is committed, then `ReadyForQuery`. */
+    private end_statements(*self, now: u64)
+        if self.implicit && self.txn != 0 then return self.request(WaitImplicitCommit, Commit(self.txn), now)
+        self.finish_query(now)
+
+    private finish_query(*self, now: u64)
+        self.current = None
+        self.stmts = buf()
+        self.wait = WaitNothing
+        self.stream = 0
+        if self.closing then return
+        self.ready()
+
+    // -- results (§5.2) ------------------------------------------------------------------------------
+
+    private run_stmt(self) -> Option[SqlStmt] = self.current match
+        Some(st) -> st.kind match
+            PgRun(s) -> Some(s)
+            _ -> None
+        None -> None
+
+    private header(*self, h: ResultHeader)
+        self.result = h.result_type
+        val s = self.run_stmt()
+        if s.is_none() || !returns_rows(s.unwrap()) then return
+        h.result_type match
+            Some(t) -> self.send(PgRowDescription(row_fields(t, s.unwrap())))
+            None -> ()
+
+    private batch(*self, payload: Buf[u8])
+        val s = self.run_stmt()
+        if s.is_none() || !returns_rows(s.unwrap()) then return
+        val t = self.result
+        if t.is_none() then return
+        val decoded = column_tree(t.unwrap()) match
+            Ok(tree) -> decode_batch(tree, payload.view())
+            Err(e) -> Err(e)
+        val b = decoded match
+            Ok(b) -> b
+            Err(e) ->
+                self.send(PgErrorResponse(pg_error("ERROR", e.code, e.message)))
+                return
+        val elem = elem_type(t.unwrap())
+        s.unwrap() match
+            StExplain(_, _, verbose) ->
+                for r in b.rows()
+                    for line in explain_text(r, verbose).trim_end().split("\n")
+                        val values = buf[Option[Buf[u8]]]()
+                        values.push(Some(octets(line)))
+                        self.send(PgDataRow(values))
+                        self.rows += 1
+            _ ->
+                for r in b.rows()
+                    self.send(PgDataRow(row_values(elem, r, self.extra_float_digits)))
+                    self.rows += 1
+
+    private tag(self, counts: Buf[u64]) -> string = self.run_stmt() match
+        Some(s) -> pg_tag(s, counts, self.rows)
+        None -> ""
+
+    // -- SET, SHOW and RESET (§4, §5.6) --------------------------------------------------------------
+
+    private do_set(*self, name: string, value: Option[string])
+        if !is_pg_parameter(name) then
+            return self.set_error("42704", s"unrecognized configuration parameter \"$name\"")
+        if !is_settable(name) then return self.set_error("55P02", s"parameter \"$name\" cannot be changed")
+        val before = self.parameter(name)
+        self.set_parameter(name, value) match
+            Ok(_) ->
+                val after = self.parameter(name)
+                if after != before && reported_parameters().view().contains(display_name(name)) then
+                    self.send(PgParameterStatus(display_name(name), after))
+                self.send(PgCommandComplete(if value.is_none() then "RESET" else "SET"))
+            Err(why) -> self.set_error("22023", why)
+
+    private set_error(*self, sqlstate: string, message: string)
+        self.send(PgErrorResponse(pg_fields("ERROR", sqlstate, message, "terndb code W2011", None)))
+        self.failed = true
+
+    private do_show(*self, name: string)
+        if !is_pg_parameter(name) then
+            return self.set_error("42704", s"unrecognized configuration parameter \"$name\"")
+        val fields = buf[PgField]()
+        fields.push(PgField(name, 0, 0, PgTextOid, -1, -1, 0))
+        self.send(PgRowDescription(fields))
+        val values = buf[Option[Buf[u8]]]()
+        values.push(Some(octets(self.parameter(name))))
+        self.send(PgDataRow(values))
+        self.send(PgCommandComplete("SHOW"))
+
+    private do_show_all(*self)
+        val fields = buf[PgField]()
+        for col in ["name", "setting", "description"]
+            fields.push(PgField(col, 0, 0, PgTextOid, -1, -1, 0))
+        self.send(PgRowDescription(fields))
+        for name in all_parameters()
+            val values = buf[Option[Buf[u8]]]()
+            values.push(Some(octets(display_name(name))))
+            values.push(Some(octets(self.parameter(name))))
+            values.push(Some(octets("")))
+            self.send(PgDataRow(values))
+        self.send(PgCommandComplete("SHOW"))
+
+    /** A parameter's value now (§4 rule 1), by its lower-case name. */
+    private parameter(self, name: string) -> string = name.to_lower() match
+        "server_version" -> s"16.0 (TernDB ${self.config.version})"
+        "server_encoding" | "client_encoding" -> "UTF8"
+        "application_name" -> self.application
+        "datestyle" -> s"ISO, ${self.date_order}"
+        "intervalstyle" -> "postgres"
+        "timezone" -> "UTC"
+        "integer_datetimes" | "standard_conforming_strings" -> "on"
+        "is_superuser" -> if self.user == BootstrapRole then "on" else "off"
+        "session_authorization" -> self.user
+        "default_transaction_read_only" -> "off"
+        "in_hot_standby" -> self.config.native.role match
+            Primary -> "off"
+            _ -> "on"
+        "scram_iterations" -> "4096"
+        "extra_float_digits" -> self.extra_float_digits.to_string()
+        "search_path" -> "public"
+        "statement_timeout" -> self.statement_timeout_ms.to_string()
+        "lock_timeout" -> self.lock_timeout_ms.to_string()
+        "lc_monetary" -> "C"
+        "transaction_isolation" -> isolation_name(if self.txn != 0 then self.isolation else Serializable)
+        _ -> ""
+
+    /** Sets parameter `name` (lower case, known) to `value`, or to its default for `None`; answers why
+     * a value is refused.
+     */
+    private set_parameter(*self, name: string, value: Option[string]) -> Result[unit, string]
+        val v = value.unwrap_or("")
+        val dflt = value.is_none() || v.to_lower() == "default"
+        name match
+            "application_name" -> self.application = if dflt then "" else v
+            "client_encoding" ->
+                val e = v.to_lower()
+                if !dflt && e != "utf8" && e != "utf-8" && e != "unicode" && e != "sql_ascii" then
+                    return Err(s"invalid value for parameter \"client_encoding\": \"$v\"")
+            "datestyle" ->
+                if dflt then self.date_order = "MDY"
+                else
+                    var order = self.date_order
+                    for part in v.split(",")
+                        val w = part.trim().to_lower()
+                        if w == "mdy" || w == "us" || w == "noneuropean" || w == "non-european" then order = "MDY"
+                        elif w == "dmy" || w == "european" then order = "DMY"
+                        elif w == "ymd" then order = "YMD"
+                        elif w != "iso" then return Err(s"invalid value for parameter \"DateStyle\": \"$v\"")
+                    self.date_order = order
+            "intervalstyle" ->
+                if !dflt && v.to_lower() != "postgres" then return Err(s"invalid value for parameter \"IntervalStyle\": \"$v\"")
+            "timezone" ->
+                val z = v.to_lower()
+                if !dflt && z != "utc" && z != "etc/utc" && z != "gmt" && z != "z" && z != "+00" && z != "00:00" && z != "0" then
+                    return Err(s"invalid value for parameter \"TimeZone\": \"$v\"")
+            "standard_conforming_strings" ->
+                if !dflt && v.to_lower() != "on" && v.to_lower() != "true" then
+                    return Err("standard_conforming_strings must be on")
+            "search_path" ->
+                if !dflt && v.to_lower() != "public" then return Err(s"invalid value for parameter \"search_path\": \"$v\"")
+            "extra_float_digits" ->
+                if dflt then self.extra_float_digits = 1
+                else
+                    val n = parse_int(v.bytes) match
+                        Ok(n) -> n
+                        Err(_) -> return Err(s"invalid value for parameter \"extra_float_digits\": \"$v\"")
+                    if n < -15 || n > 3 then return Err(s"$n is outside the valid range for parameter \"extra_float_digits\" (-15 .. 3)")
+                    self.extra_float_digits = n
+            "statement_timeout" ->
+                self.statement_timeout_ms = if dflt then 0 else duration_ms(v).ok_or(s"invalid value for parameter \"statement_timeout\": \"$v\"")?
+            "lock_timeout" ->
+                self.lock_timeout_ms = if dflt then 0 else duration_ms(v).ok_or(s"invalid value for parameter \"lock_timeout\": \"$v\"")?
+            _ -> ()
+        Ok(())
+    end set_parameter
+end PgSession
+
+/** A session for a connection accepted at `now`, before its first octet. */
+pg_session(config: PgConfig, exec: &Executor, authority: &Authority, now: u64) -> PgSession
+    val no_params = encode_params(buf[Type]().view(), no_params()).expect("the empty parameter block")
+    PgSession(config, PgAwaitStartup, pg_framer(), exec, authority, server_session(config.native, exec, authority, now), now, "", "",
+        "", "MDY", 1, 0, 0, None, "", None, u8('I'), 0, false, Serializable, "", buf(), 0, None, WaitNothing, 0, 0, 0, None, 0,
+        false, false, buf(), false, no_params, buf(), false, None)
+
+// -- parameters (§4) ---------------------------------------------------------------------------------
+
+/** The parameters sent in `ParameterStatus`, by their PostgreSQL names. */
+private reported_parameters() -> Buf[string]
+    val b = buf[string]()
+    for n in ["server_version", "server_encoding", "client_encoding", "application_name", "DateStyle", "IntervalStyle",
+            "TimeZone", "integer_datetimes", "standard_conforming_strings", "is_superuser", "session_authorization",
+            "default_transaction_read_only", "in_hot_standby", "scram_iterations"]
+        b.push(n)
+    b
+
+/** Every parameter, by lower-case name. */
+private all_parameters() -> Buf[string]
+    val b = buf[string]()
+    for n in reported_parameters()
+        b.push(n.to_lower())
+    for n in ["extra_float_digits", "search_path", "statement_timeout", "lock_timeout", "lc_monetary", "transaction_isolation"]
+        b.push(n)
+    b
+
+private settable_parameters() -> Buf[string]
+    val b = buf[string]()
+    for n in all_parameters()
+        if is_settable(n) then b.push(n)
+    b
+
+private is_pg_parameter(name: string) -> bool = all_parameters().view().contains(name)
+
+private is_settable(name: string) -> bool = name match
+    "client_encoding" | "application_name" | "datestyle" | "intervalstyle" | "timezone" | "standard_conforming_strings" -> true
+    "extra_float_digits" | "search_path" | "statement_timeout" | "lock_timeout" -> true
+    _ -> false
+
+/** A parameter's PostgreSQL spelling, by its lower-case name. */
+private display_name(name: string) -> string
+    for n in reported_parameters()
+        if n.to_lower() == name then return n
+    name
+
+private isolation_name(i: Isolation) -> string = i match
+    Serializable -> "serializable"
+    Snapshot -> "repeatable read"
+    ReadCommitted -> "read committed"
+
+/** A duration in milliseconds: a bare number, or one with a unit `us`, `ms`, `s`, `min`, `h` or `d`. */
+private duration_ms(text: string) -> Option[u64]
+    val t = text.trim().to_lower()
+    var i: usize = 0
+    while i < t.len && t.bytes[i] >= u8('0') && t.bytes[i] <= u8('9')
+        i += 1
+    if i == 0 then return None
+    val n = parse_int(t[..<i].bytes) match
+        Ok(n) -> u64(n)
+        Err(_) -> return None
+    t[i..].trim() match
+        "" | "ms" -> Some(n)
+        "us" -> Some(n / 1000)
+        "s" -> Some(n * 1000)
+        "min" -> Some(n * 60000)
+        "h" -> Some(n * 3600000)
+        "d" -> Some(n * 86400000)
+        _ -> None
+
+// -- session-parameter statements (§5.6) -------------------------------------------------------------
+
+/** The session-parameter statement `piece` is, if it is one: `SET`, `RESET` or `SHOW` as their first
+ * word, case-insensitive. Anything else is left to TernDB's parser.
+ */
+private session_statement(piece: string) -> Option[PgKind]
+    val words = set_tokens(piece)
+    if words.len() == 0 then return None
+    val first = words[0].to_lower()
+    if first != "set" && first != "reset" && first != "show" then return None
+
+    if first == "show"
+        if words.len() == 4 && words[1].to_lower() == "transaction" && words[2].to_lower() == "isolation" &&
+                words[3].to_lower() == "level" then
+            return Some(PgShow("transaction_isolation"))
+        if words.len() != 2 then return None
+        val name = words[1].to_lower()
+        return Some(if name == "all" then PgShowAll else PgShow(name))
+
+    if first == "reset"
+        if words.len() != 2 then return None
+        val name = words[1].to_lower()
+        return Some(if name == "all" then PgResetAll else PgSet(name, None))
+
+    var i: usize = 1
+    if i < words.len() && (words[i].to_lower() == "session" || words[i].to_lower() == "local") then i += 1
+    if i + 1 < words.len() && words[i].to_lower() == "time" && words[i + 1].to_lower() == "zone"
+        return Some(PgSet("timezone", set_value(words, i + 2)))
+    if i < words.len() && words[i].to_lower() == "names" then return Some(PgSet("client_encoding", set_value(words, i + 1)))
+    if i + 2 > words.len() then return None
+    val name = words[i].to_lower()
+    val sep = words[i + 1].to_lower()
+    if sep != "=" && sep != "to" then return None
+    Some(PgSet(name, set_value(words, i + 2)))
+
+/** The value words from `at` on, joined by `, ` (a list, as `DateStyle` takes one); `DEFAULT` is `None`. */
+private set_value(words: Buf[string], at: usize) -> Option[string]
+    var out = ""
+    var first = true
+    for i in at..<words.len()
+        val w = words[i]
+        if w == "," then continue
+        if !first then out = out + ", "
+        out = out + unquote(w)
+        first = false
+    if first || (at + 1 == words.len() && words[at].to_lower() == "default") then None else Some(out)
+
+private unquote(w: string) -> string =
+    if w.len >= 2 && w.starts_with("'") then w[1..<w.len - 1].replace_all("''", "'")
+    elif w.len >= 2 && w.starts_with("\"") then w[1..<w.len - 1].replace_all("\"\"", "\"")
+    else w
+
+/** The tokens of a session-parameter statement: words, numbers, quoted strings (kept quoted), `=` and
+ * `,`; a trailing `;` and white space are dropped.
+ */
+private set_tokens(piece: string) -> Buf[string]
+    val out = buf[string]()
+    val b = piece.bytes
+    var i: usize = 0
+    while i < b.len
+        val c = b[i]
+        if c == u8(' ') || c == u8('\t') || c == u8('\n') || c == u8('\r') || c == u8(';')
+            i += 1
+        elif c == u8('=') || c == u8(',')
+            out.push(piece[i..<i + 1])
+            i += 1
+        elif c == u8('\'') || c == u8('"')
+            var j = i + 1
+            loop
+                if j >= b.len then break
+                if b[j] == c
+                    if j + 1 < b.len && b[j + 1] == c then j += 2 else break
+                else j += 1
+            val end = if j < b.len then j + 1 else b.len
+            out.push(piece[i..<end])
+            i = end
+        else
+            var j = i
+            while j < b.len && b[j] != u8(' ') && b[j] != u8('\t') && b[j] != u8('\n') && b[j] != u8('\r') && b[j] != u8(';') &&
+                    b[j] != u8('=') && b[j] != u8(',')
+                j += 1
+            out.push(piece[i..<j])
+            i = j
+    out
+
+// -- results ---------------------------------------------------------------------------------------
+
+/** Whether a statement returns rows (§5.2 rule 1). */
+private returns_rows(s: SqlStmt) -> bool = s match
+    StQuery(_) | StExplain(_, _, _, _) -> true
+    StInsert(_, _, _, _, _, returning, _) -> returning.len() > 0
+    StUpdate(_, _, _, _, _, returning, _) -> returning.len() > 0
+    StDelete(_, _, _, _, returning, _) -> returning.len() > 0
+    _ -> false
+
+/** The command tag of §5.2 rule 2. */
+pg_tag(s: SqlStmt, counts: Buf[u64], rows: u64) -> string
+    var n: u64 = 0
+    for c in counts
+        n += c
+    s match
+        StQuery(_) -> s"SELECT $rows"
+        StInsert(_, _, _, _, _, _, _) -> s"INSERT 0 $n"
+        StUpdate(_, _, _, _, _, _, _) -> s"UPDATE $n"
+        StDelete(_, _, _, _, _, _) -> s"DELETE $n"
+        StExplain(_, _, _, _) -> "EXPLAIN"
+        StCreateTable(_, _, _, _) -> "CREATE TABLE"
+        StDropTable(_, _, _, _) -> "DROP TABLE"
+        StAlterTable(_, _, _) -> "ALTER TABLE"
+        StCreateIndex(_, _, _, _, _, _, _) -> "CREATE INDEX"
+        StDropIndex(_, _, _) -> "DROP INDEX"
+        StCreateSchema(_, _, _) -> "CREATE SCHEMA"
+        StDropSchema(_, _, _, _) -> "DROP SCHEMA"
+        StCreateView(_, _, _, _) -> "CREATE VIEW"
+        StDropView(_, _, _, _) -> "DROP VIEW"
+        StCreateEnum(_, _, _) -> "CREATE TYPE"
+        StAlterType(_, _, _) -> "ALTER TYPE"
+        StDropType(_, _, _) -> "DROP TYPE"
+        StCreateCollation(_, _, _, _, _) -> "CREATE COLLATION"
+        StDropCollation(_, _, _) -> "DROP COLLATION"
+        StCreateDomain(_, _, _, _, _, _) -> "CREATE DOMAIN"
+        StAlterDomain(_, _, _) -> "ALTER DOMAIN"
+        StDropDomain(_, _, _) -> "DROP DOMAIN"
+        StTxn(_, _) -> ""
+end pg_tag
+
+/** The element type of a result type: a relation's element, or the type itself. */
+private elem_type(t: Type) -> Type = t.base() match
+    Bag(e) -> *e
+    List(e) -> *e
+    _ -> t
+
+/** The columns of a result (§5.2 rule 3): one per field of a record element, else `?column?`; an
+ * `EXPLAIN`'s one `text` column `QUERY PLAN`.
+ */
+private row_fields(t: Type, s: SqlStmt) -> Buf[PgField]
+    val out = buf[PgField]()
+    s match
+        StExplain(_, _, _, _) ->
+            out.push(PgField("QUERY PLAN", 0, 0, PgTextOid, -1, -1, 0))
+            return out
+        _ -> ()
+    val e = elem_type(t)
+    e.base() match
+        Record(fs) ->
+            for f in fs
+                val p = pg_type(f.ty)
+                out.push(PgField(f.name, 0, 0, p.oid, p.typlen, p.typmod, 0))
+        _ ->
+            val p = pg_type(e)
+            out.push(PgField("?column?", 0, 0, p.oid, p.typlen, p.typmod, 0))
+    out
+
+/** One row's `DataRow` values in text format. */
+private row_values(e: Type, r: Value, efd: int) -> Buf[Option[Buf[u8]]]
+    val out = buf[Option[Buf[u8]]]()
+    (e.base(), r) match
+        (Record(fs), Record(vs)) ->
+            for i in 0..<fs.len()
+                out.push(pg_cell(fs[i].ty, vs[i], efd).map(s -> octets(s)))
+        _ -> out.push(pg_cell(e, r, efd).map(s -> octets(s)))
+    out
+
+private octets(s: string) -> Buf[u8]
+    val b = buf[u8]()
+    b.extend(s.bytes)
+    b

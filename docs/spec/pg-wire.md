@@ -399,7 +399,7 @@ forms, which are also accepted).
      §2 and §3);
    - `C`: the SQLSTATE of §9.2;
    - `M`: the first entry's message;
-   - `D`: `terndb code <code> (<name>)`, then one line per detail `key: value` of the first entry, in its order;
+   - `D`: `terndb code <code>`, then one line per detail `key: value` of the first entry, in its order;
    - `P`: for an error with an `offset` detail (a front-end error, `wire-protocol.md` §4.7 rule 4), the 1-based
      character position in the `Query` text, counted from the start of the whole text, not the statement;
    - `H`: absent unless the listener has a hint of its own.

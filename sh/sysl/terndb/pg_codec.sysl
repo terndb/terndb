@@ -1,0 +1,449 @@
+module sh.sysl.terndb
+
+import sysl.buf.{Buf, buf}
+import sysl.text.from_utf8
+
+// The message codec of the PostgreSQL listener (`pg-wire.md` §2): the framer that cuts what a client
+// sends into messages and decodes each, and the encoder of what the server sends ([PG] §55.7). It is
+// pure: bytes in, messages out, and the session machine (`pg_session.sysl`) decides what each means.
+// Every defect is `W1001` (a malformed message), `W1003` (a length past the limit) or `W1004` (a
+// message the phase does not allow); all of them are fatal to the connection (§2 rule 3).
+
+/** The protocol version code of 3.0 in a `StartupMessage`. */
+const PgProtocol30: u32 = 196608
+
+/** The codes a startup-phase message carries in place of a protocol version ([PG] §55.7). */
+const PgCancelCode: u32 = 80877102
+const PgSslCode: u32 = 80877103
+const PgGssCode: u32 = 80877104
+
+/** The largest startup-phase or authentication message (§2 rules 1–2). */
+const PgStartupLimit: usize = 10000
+
+/** The largest message after authentication unless configured (§2 rule 2). */
+const PgMessageLimit: usize = 16777216
+
+/** One name/value pair of a `StartupMessage`. */
+struct PgParam derives Eq
+    name: string
+    value: string
+
+/** A message from a PostgreSQL client. */
+enum PgFront derives Eq
+    PgStartup(major: u16, minor: u16, params: Buf[PgParam])
+    PgSslRequest
+    PgGssRequest
+    PgCancelRequest(pid: u32, key: Buf[u8])
+    /** A first octet `0x16`: a TLS record, sent by a client that negotiates TLS directly (§1 rule 3). */
+    PgTlsRecord
+    PgQuery(sql: string)
+    PgTerminate
+    /** `p`: a password, `SASLInitialResponse` or `SASLResponse`, which the authentication state tells apart. */
+    PgAuthData(body: Buf[u8])
+    PgParse(name: string, sql: string, types: Buf[u32])
+    PgBind(portal: string, statement: string, formats: Buf[u16], values: Buf[Option[Buf[u8]]], results: Buf[u16])
+    PgDescribe(kind: u8, name: string)
+    PgExecute(portal: string, max_rows: u32)
+    PgSync
+    PgFlush
+    PgClose(kind: u8, name: string)
+    PgCopyData(data: Buf[u8])
+    PgCopyDone
+    PgCopyFail(message: string)
+    PgFunctionCall(body: Buf[u8])
+
+/** The framer: what a client has sent, cut into messages. Before the startup is over a message has no
+ * type octet; `typed` turns on with the `StartupMessage` itself, so a client that sends its first query
+ * in the same packet is framed correctly.
+ */
+struct PgFramer
+    typed: bool
+    /** The largest message length taken, its own four length octets included. */
+    limit: usize
+    private pending: Buf[u8]
+    private at: usize
+
+    /** Keeps `bytes` for `next`. */
+    feed(*self, bytes: []const u8)
+        if self.at > 0 && self.at == self.pending.len()
+            self.pending.clear()
+            self.at = 0
+        self.pending.extend(bytes)
+
+    /** How many octets have arrived and are not yet a message. */
+    buffered(self) -> usize = self.pending.len() - self.at
+
+    /** The next whole message, `None` while it has not all arrived, or the defect that ends the
+     * connection. A length is refused as soon as it has arrived, before its body does.
+     */
+    next(*self) -> Result[Option[PgFront], CodecError]
+        val left = self.pending.len() - self.at
+        if left == 0 then return Ok(None)
+
+        val v = self.pending.view()
+        if !self.typed
+            if v[self.at] == 0x16 then return Ok(Some(PgTlsRecord))
+            if left < 4 then return Ok(None)
+            val len = be32(v, self.at)
+            if len < 8 then return fail("W1001", s"a startup-phase message of length $len is shorter than 8 octets")
+            if usize(len) > PgStartupLimit then
+                return fail("W1003", s"a startup-phase message of length $len is longer than $PgStartupLimit octets")
+            if left < usize(len) then return Ok(None)
+            val body = v[self.at + 4..<self.at + usize(len)]
+            self.at += usize(len)
+            val m = decode_untyped(body)?
+            m match
+                PgStartup(_, _, _) -> self.typed = true
+                _ -> ()
+            return Ok(Some(m))
+
+        if left < 5 then return Ok(None)
+        val kind = v[self.at]
+        val len = be32(v, self.at + 1)
+        if len < 4 then return fail("W1001", s"a message of length $len is shorter than its length field")
+        if usize(len) > self.limit then return fail("W1003", s"a message of length $len is longer than ${self.limit} octets")
+        if left < usize(len) + 1 then return Ok(None)
+        val body = v[self.at + 5..<self.at + 1 + usize(len)]
+        self.at += usize(len) + 1
+        Ok(Some(decode_typed(kind, body)?))
+end PgFramer
+
+/** A framer at the start of a connection. */
+pg_framer() -> PgFramer = PgFramer(false, PgStartupLimit, buf(), 0)
+
+private be32(v: []const u8, at: usize) -> u32 =
+    (u32(v[at]) << 24) | (u32(v[at + 1]) << 16) | (u32(v[at + 2]) << 8) | u32(v[at + 3])
+
+/** A message body, read field by field; every shortfall is `W1001`. */
+struct PgIn
+    bytes: []const u8
+    at: usize
+
+    byte(*self) -> Result[u8, CodecError]
+        if self.at >= self.bytes.len then return malformed("the message ends inside a field")
+        self.at += 1
+        Ok(self.bytes[self.at - 1])
+
+    i16(*self) -> Result[i16, CodecError]
+        val hi = self.byte()?
+        val lo = self.byte()?
+        val u = (i32(hi) << 8) | i32(lo)
+        Ok(if u >= 32768 then i16(u - 65536) else i16(u))
+
+    u32(*self) -> Result[u32, CodecError]
+        if self.at + 4 > self.bytes.len then return malformed("the message ends inside a field")
+        self.at += 4
+        Ok(be32(self.bytes, self.at - 4))
+
+    i32(*self) -> Result[i32, CodecError]
+        val u = self.u32()?
+        Ok(if u >= 0x8000_0000 then i32(i64(u) - 0x1_0000_0000) else i32(u))
+
+    /** A count, which may not be negative. */
+    count(*self) -> Result[usize, CodecError]
+        val n = self.i16()?
+        if n < 0 then return malformed(s"a count of $n is negative")
+        Ok(usize(n))
+
+    /** A NUL-terminated UTF-8 string. */
+    cstr(*self) -> Result[string, CodecError]
+        var end = self.at
+        while end < self.bytes.len && self.bytes[end] != 0
+            end += 1
+        if end >= self.bytes.len then return malformed("a string has no terminating NUL")
+        val s = from_utf8(self.bytes[self.at..<end]) match
+            Ok(t) -> t
+            Err(_) -> return malformed("a string is not UTF-8")
+        self.at = end + 1
+        Ok(s)
+
+    take(*self, n: usize) -> Result[Buf[u8], CodecError]
+        if n > self.bytes.len - self.at then return malformed("the message ends inside a value")
+        val out = buf[u8]()
+        out.extend(self.bytes[self.at..<self.at + n])
+        self.at += n
+        Ok(out)
+
+    rest(*self) -> Buf[u8]
+        val out = buf[u8]()
+        out.extend(self.bytes[self.at..])
+        self.at = self.bytes.len
+        out
+
+    /** The message, which must have been read to its last octet. */
+    done[T](self, m: T) -> Result[T, CodecError] =
+        if self.at == self.bytes.len then Ok(m) else malformed(s"${self.bytes.len - self.at} octets are left over after the message")
+end PgIn
+
+private malformed[T](why: string) -> Result[T, CodecError] = fail("W1001", why)
+
+/** A startup-phase message: its body after the length. */
+private decode_untyped(body: []const u8) -> Result[PgFront, CodecError]
+    var r = PgIn(body, 0)
+    val code = r.u32()?
+
+    if code == PgSslCode then return r.done(PgSslRequest)
+    if code == PgGssCode then return r.done(PgGssRequest)
+    if code == PgCancelCode
+        val pid = r.u32()?
+        // Protocol 3.0's key is four octets; 3.2's is longer (§15 stage 7), and both end the message.
+        if r.bytes.len - r.at < 4 then return malformed("a CancelRequest's key is shorter than four octets")
+        return Ok(PgCancelRequest(pid, r.rest()))
+
+    val params = buf[PgParam]()
+    loop
+        if r.at >= r.bytes.len then return malformed("the startup parameters have no terminating NUL")
+        if r.bytes[r.at] == 0
+            r.at += 1
+            break
+        val name = r.cstr()?
+        val value = r.cstr()?
+        params.push(PgParam(name, value))
+
+    r.done(PgStartup(u16(code >> 16), u16(code & 0xffff), params))
+
+/** A typed message: its type octet and its body after the length. */
+private decode_typed(kind: u8, body: []const u8) -> Result[PgFront, CodecError]
+    var r = PgIn(body, 0)
+    kind match
+        0x51 ->
+            val sql = r.cstr()?
+            r.done(PgQuery(sql))
+        0x58 -> r.done(PgTerminate)
+        0x70 -> Ok(PgAuthData(r.rest()))
+        0x50 ->
+            val name = r.cstr()?
+            val sql = r.cstr()?
+            val n = r.count()?
+            val types = buf[u32]()
+            for _ in 0..<n
+                types.push(r.u32()?)
+            r.done(PgParse(name, sql, types))
+        0x42 ->
+            val portal = r.cstr()?
+            val statement = r.cstr()?
+            val formats = format_codes(&r)?
+            val nv = r.count()?
+            val values = buf[Option[Buf[u8]]]()
+            for _ in 0..<nv
+                val len = r.i32()?
+                if len == -1 then values.push(None)
+                elif len < 0 then return malformed(s"a parameter length of $len is negative")
+                else values.push(Some(r.take(usize(len))?))
+            val results = format_codes(&r)?
+            r.done(PgBind(portal, statement, formats, values, results))
+        0x44 ->
+            val k = describe_kind(&r)?
+            val name = r.cstr()?
+            r.done(PgDescribe(k, name))
+        0x45 ->
+            val portal = r.cstr()?
+            val max = r.i32()?
+            if max < 0 then return malformed(s"a row limit of $max is negative")
+            r.done(PgExecute(portal, u32(max)))
+        0x53 -> r.done(PgSync)
+        0x48 -> r.done(PgFlush)
+        0x43 ->
+            val k = describe_kind(&r)?
+            val name = r.cstr()?
+            r.done(PgClose(k, name))
+        0x64 -> Ok(PgCopyData(r.rest()))
+        0x63 -> r.done(PgCopyDone)
+        0x66 ->
+            val message = r.cstr()?
+            r.done(PgCopyFail(message))
+        0x46 -> Ok(PgFunctionCall(r.rest()))
+        _ -> malformed(s"the message type 0x${hex_digit(u128(kind >> 4))}${hex_digit(u128(kind & 0xf))} is not one a client sends")
+end decode_typed
+
+private format_codes(r: *PgIn) -> Result[Buf[u16], CodecError]
+    val n = r.count()?
+    val out = buf[u16]()
+    for _ in 0..<n
+        val f = r.i16()?
+        if f != 0 && f != 1 then return malformed(s"a format code of $f is neither 0 (text) nor 1 (binary)")
+        out.push(u16(f))
+    Ok(out)
+
+private describe_kind(r: *PgIn) -> Result[u8, CodecError]
+    val k = r.byte()?
+    if k != u8('S') && k != u8('P') then return malformed("a Describe or Close names neither 'S' nor 'P'")
+    Ok(k)
+
+// -- what the server sends ------------------------------------------------------------------------
+
+/** One column of a `RowDescription`. */
+struct PgField derives Eq
+    name: string
+    table_oid: u32
+    column: i16
+    type_oid: u32
+    typlen: i16
+    typmod: i32
+    format: i16
+
+/** One field of an `ErrorResponse` or `NoticeResponse`: its type octet and its text. */
+struct PgErrorField derives Eq
+    code: u8
+    value: string
+
+/** A message from the server. */
+enum PgBack derives Eq
+    /** The one octet answering `SSLRequest` or `GSSENCRequest`: `S` or `N`. */
+    PgSslAnswer(yes: bool)
+    PgAuthOk
+    PgAuthSasl(mechanisms: Buf[string])
+    PgAuthSaslContinue(data: Buf[u8])
+    PgAuthSaslFinal(data: Buf[u8])
+    PgParameterStatus(name: string, value: string)
+    PgBackendKeyData(pid: u32, key: Buf[u8])
+    /** `I`, `T` or `E` (§6 rule 1). */
+    PgReadyForQuery(status: u8)
+    PgRowDescription(fields: Buf[PgField])
+    PgDataRow(values: Buf[Option[Buf[u8]]])
+    PgCommandComplete(tag: string)
+    PgEmptyQuery
+    PgErrorResponse(fields: Buf[PgErrorField])
+    PgNoticeResponse(fields: Buf[PgErrorField])
+    PgNegotiateVersion(minor: u32, options: Buf[string])
+    PgParseComplete
+    PgBindComplete
+    PgCloseComplete
+    PgNoData
+    PgParameterDescription(oids: Buf[u32])
+    PgPortalSuspended
+
+/** `m`'s octets, appended to `out`. */
+pg_encode(out: Buf[u8], m: PgBack)
+    m match
+        PgSslAnswer(yes) -> out.push(if yes then u8('S') else u8('N'))
+        PgAuthOk -> auth_message(out, 0, [])
+        PgAuthSasl(mechs) ->
+            val b = buf[u8]()
+            for name in mechs
+                b.extend(name.bytes)
+                b.push(0)
+            b.push(0)
+            auth_message(out, 10, b.view())
+        PgAuthSaslContinue(data) -> auth_message(out, 11, data.view())
+        PgAuthSaslFinal(data) -> auth_message(out, 12, data.view())
+        PgParameterStatus(name, value) ->
+            val at = open_message(out, u8('S'))
+            push_cstr(out, name)
+            push_cstr(out, value)
+            close_message(out, at)
+        PgBackendKeyData(pid, key) ->
+            val at = open_message(out, u8('K'))
+            push_be32(out, pid)
+            out.extend(key.view())
+            close_message(out, at)
+        PgReadyForQuery(status) ->
+            val at = open_message(out, u8('Z'))
+            out.push(status)
+            close_message(out, at)
+        PgRowDescription(fields) ->
+            val at = open_message(out, u8('T'))
+            push_be16(out, u16(fields.len()))
+            for f in fields
+                push_cstr(out, f.name)
+                push_be32(out, f.table_oid)
+                push_be16(out, signed16(f.column))
+                push_be32(out, f.type_oid)
+                push_be16(out, signed16(f.typlen))
+                push_be32(out, signed32(f.typmod))
+                push_be16(out, signed16(f.format))
+            close_message(out, at)
+        PgDataRow(values) ->
+            val at = open_message(out, u8('D'))
+            push_be16(out, u16(values.len()))
+            for v in values
+                v match
+                    Some(b) ->
+                        push_be32(out, u32(b.len()))
+                        out.extend(b.view())
+                    None -> push_be32(out, 0xffff_ffff)
+            close_message(out, at)
+        PgCommandComplete(tag) ->
+            val at = open_message(out, u8('C'))
+            push_cstr(out, tag)
+            close_message(out, at)
+        PgEmptyQuery -> empty_message(out, u8('I'))
+        PgErrorResponse(fields) -> error_fields(out, u8('E'), fields)
+        PgNoticeResponse(fields) -> error_fields(out, u8('N'), fields)
+        PgNegotiateVersion(minor, options) ->
+            val at = open_message(out, u8('v'))
+            push_be32(out, minor)
+            push_be32(out, u32(options.len()))
+            for o in options
+                push_cstr(out, o)
+            close_message(out, at)
+        PgParseComplete -> empty_message(out, u8('1'))
+        PgBindComplete -> empty_message(out, u8('2'))
+        PgCloseComplete -> empty_message(out, u8('3'))
+        PgNoData -> empty_message(out, u8('n'))
+        PgParameterDescription(oids) ->
+            val at = open_message(out, u8('t'))
+            push_be16(out, u16(oids.len()))
+            for o in oids
+                push_be32(out, o)
+            close_message(out, at)
+        PgPortalSuspended -> empty_message(out, u8('s'))
+end pg_encode
+
+/** `m`'s octets on their own. */
+pg_bytes(m: PgBack) -> Buf[u8]
+    val out = buf[u8]()
+    pg_encode(out, m)
+    out
+
+/** The type octet and a length placeholder; answers where the length goes. */
+private open_message(out: Buf[u8], kind: u8) -> usize
+    out.push(kind)
+    val at = out.len()
+    push_be32(out, 0)
+    at
+
+/** Fills in the length of the message whose length field is at `at`. */
+private close_message(out: Buf[u8], at: usize)
+    val n = u32(out.len() - at)
+    out[at] = u8(n >> 24)
+    out[at + 1] = u8((n >> 16) & 0xff)
+    out[at + 2] = u8((n >> 8) & 0xff)
+    out[at + 3] = u8(n & 0xff)
+
+private empty_message(out: Buf[u8], kind: u8)
+    val at = open_message(out, kind)
+    close_message(out, at)
+
+private auth_message(out: Buf[u8], code: u32, data: []const u8)
+    val at = open_message(out, u8('R'))
+    push_be32(out, code)
+    out.extend(data)
+    close_message(out, at)
+
+private error_fields(out: Buf[u8], kind: u8, fields: Buf[PgErrorField])
+    val at = open_message(out, kind)
+    for f in fields
+        out.push(f.code)
+        push_cstr(out, f.value)
+    out.push(0)
+    close_message(out, at)
+
+private push_cstr(out: Buf[u8], s: string)
+    out.extend(s.bytes)
+    out.push(0)
+
+/** The two's-complement octets of a signed field. */
+private signed16(n: i16) -> u16 = if n < 0 then u16(i32(n) + 65536) else u16(n)
+
+private signed32(n: i32) -> u32 = if n < 0 then u32(i64(n) + 0x1_0000_0000) else u32(n)
+
+private push_be16(out: Buf[u8], n: u16)
+    out.push(u8(n >> 8))
+    out.push(u8(n & 0xff))
+
+private push_be32(out: Buf[u8], n: u32)
+    out.push(u8(n >> 24))
+    out.push(u8((n >> 16) & 0xff))
+    out.push(u8((n >> 8) & 0xff))
+    out.push(u8(n & 0xff))
