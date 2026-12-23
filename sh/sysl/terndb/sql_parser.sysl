@@ -117,8 +117,10 @@ enum SqlFrom derives Eq
     FrTable(name: SqlName, alias: Option[string], columns: Buf[string], at: u64)
     FrQuery(query: &SqlQuery, alias: Option[string], columns: Buf[string], at: u64)
     FrJoin(kind: SqlJoin, left: &SqlFrom, right: &SqlFrom, on: Option[SqlExpr], using: Buf[string], at: u64)
-    /** `UNNEST(a) [WITH ORDINALITY] [[AS] alias [(columns)]]`. */
-    FrUnnest(value: SqlExpr, ordinality: bool, alias: Option[string], columns: Buf[string], at: u64)
+    /** `[LATERAL] f(a) [WITH ORDINALITY] [[AS] alias [(columns)]]`, `f` being `unnest` or a set-returning
+     * `jsonb` function (`sql.md` §5.1 rule 1).
+     */
+    FrUnnest(func: string, value: SqlExpr, ordinality: bool, alias: Option[string], columns: Buf[string], at: u64)
 
 /** `SELECT [DISTINCT] items [FROM …] [WHERE …] [GROUP BY …] [HAVING …]`. */
 struct SqlSelect derives Eq
@@ -168,10 +170,19 @@ enum SqlQuery derives Eq
         QyWith(c, b, at) -> QyWith(c, *b, at)
 end SqlQuery
 
-/** `column = value` of an `UPDATE` or `ON CONFLICT DO UPDATE`. */
+/** `column [subscripts] = value` of an `UPDATE` or `ON CONFLICT DO UPDATE`. */
 struct SqlSet derives Eq
     column: string
+    subscripts: Buf[SqlIndex]
     value: SqlExpr
+    at: u64
+
+/** A subscript `[i]` of a `SET` target, or a slice `[i:j]`, which is refused once the column's type
+ * says how.
+ */
+struct SqlIndex derives Eq
+    index: Option[SqlExpr]
+    slice: bool
     at: u64
 
 /** `ON CONFLICT [target] DO NOTHING | DO UPDATE SET … [WHERE …]`; `sets` absent is `DO NOTHING`. */
@@ -366,6 +377,12 @@ private[terndb] sql_simple_type(w: string) -> Option[Type] = w match
     "tsrange" -> Some(RangeOf(Timestamp))
     "tstzrange" -> Some(RangeOf(TimestampTz))
     "daterange" -> Some(RangeOf(Date))
+    "int4multirange" -> Some(MultirangeOf(Int32))
+    "int8multirange" -> Some(MultirangeOf(Int64))
+    "nummultirange" -> Some(MultirangeOf(UnboundedNumeric))
+    "tsmultirange" -> Some(MultirangeOf(Timestamp))
+    "tstzmultirange" -> Some(MultirangeOf(TimestampTz))
+    "datemultirange" -> Some(MultirangeOf(Date))
     else None
 
 /** Whether `w` is a type name `type_name` reads with modifiers or refuses itself, beside the one-word
@@ -1038,7 +1055,7 @@ private sql_insert(p: *SqlParser, at: u64) -> Result[SqlStmt, SqlError]
     Ok(StInsert(table, alias, columns, source, conflict, sql_returning(p)?, at))
 end sql_insert
 
-/** `column = expr [, …]`. */
+/** `column [ "[" i "]" … ] = expr [, …]`. */
 private sql_sets(p: *SqlParser) -> Result[Buf[SqlSet], SqlError]
     val out = buf[SqlSet]()
 
@@ -1047,8 +1064,20 @@ private sql_sets(p: *SqlParser) -> Result[Buf[SqlSet], SqlError]
         if p.is_op("(") then return sql_fail("Q8005", "assigning a row of columns is not supported", at)
         val column = p.name()?
         if p.is_op(".") then return sql_fail("Q8005", "a SET target is a column name, without a qualifier", p.at())
+        val subscripts = buf[SqlIndex]()
+        loop
+            val sat = p.at()
+            if !p.eat_op("[") then break
+            var index: Option[SqlExpr] = None
+            if !p.is_op(":") then index = Some(sql_expr(p)?)
+            val slice = p.eat_op(":")
+            // A slice's upper bound is read only to refuse the slice once the column's type is known.
+            if slice && !p.is_op("]")
+                val _ = sql_expr(p)?
+            p.expect_op("]")?
+            subscripts.push(SqlIndex(index, slice, sat))
         p.expect_op("=")?
-        out.push(SqlSet(column, sql_value(p)?, at))
+        out.push(SqlSet(column, subscripts, sql_value(p)?, at))
         if !p.eat_op(",") then break
 
     Ok(out)
@@ -1914,7 +1943,10 @@ end sql_from_item
 /** A table, a parenthesised query or a parenthesised join, with its alias. */
 private sql_from_primary(p: *SqlParser) -> Result[SqlFrom, SqlError]
     val at = p.at()
-    if p.is_kw("lateral") then return sql_fail("Q8005", "LATERAL is not supported", at)
+    // A function in `FROM` always reads the items before it, so `LATERAL` before one changes nothing.
+    if p.is_kw("lateral")
+        if sql_from_function(p, 1).is_none() then return sql_fail("Q8005", "LATERAL is supported only before UNNEST or a set-returning function", at)
+        p.advance()
     if p.is_kw("only") then return sql_fail("Q8005", "ONLY is not supported", at)
 
     if p.is_op("(")
@@ -1933,11 +1965,15 @@ private sql_from_primary(p: *SqlParser) -> Result[SqlFrom, SqlError]
         if p.is_kw("as") || p.is_name() then return sql_fail("Q8005", "an alias on a parenthesised join is not supported", p.at())
         return Ok(inner)
 
-    if p.is_kw("unnest") && p.op_at(1, "(")
+    val func = sql_from_function(p, 0)
+    if func.is_some()
+        val f = func.unwrap()
         p.advance()
         p.advance()
         val value = sql_expr(p)?
-        if p.is_op(",") then return sql_fail("Q8005", "UNNEST takes one array", p.at())
+        if p.is_op(",")
+            if f == "unnest" then return sql_fail("Q8005", "UNNEST takes one array", p.at())
+            return sql_fail("Q3002", s"no overload of '$f' takes these arguments", p.at())
         p.expect_op(")")?
         var ordinality = false
         if p.eat_kw("with")
@@ -1946,7 +1982,7 @@ private sql_from_primary(p: *SqlParser) -> Result[SqlFrom, SqlError]
         val alias = p.alias()?
         var columns = buf[string]()
         if alias.is_some() && p.is_op("(") then columns = p.name_list()?
-        return Ok(FrUnnest(value, ordinality, alias, columns, at))
+        return Ok(FrUnnest(f, value, ordinality, alias, columns, at))
 
     // `regexp_split_to_table(…)` and `regexp_matches(…)` are `UNNEST` of `regexp_split_to_array(…)` and
     // of `regexp_matches(…)`, their column named after the function unless an alias names it.
@@ -1968,7 +2004,7 @@ private sql_from_primary(p: *SqlParser) -> Result[SqlFrom, SqlError]
         var columns = buf[string]()
         if alias.is_some() && p.is_op("(") then columns = p.name_list()?
         val call = SqCall(if fname == "regexp_matches" then fname else "regexp_split_to_array", args, false, false, None, buf[SqlOrder](), at)
-        return Ok(FrUnnest(call, ordinality, Some(alias.unwrap_or(fname)), columns, at))
+        return Ok(FrUnnest("unnest", call, ordinality, Some(alias.unwrap_or(fname)), columns, at))
 
     val name = p.qual_name()?
     if p.is_op("(") then return sql_fail("Q8005", "table functions are not supported", p.at())
@@ -1977,6 +2013,15 @@ private sql_from_primary(p: *SqlParser) -> Result[SqlFrom, SqlError]
     if alias.is_some() && p.is_op("(") then columns = p.name_list()?
     Ok(FrTable(name, alias, columns, at))
 end sql_from_primary
+
+/** The function a `FROM` item `k` tokens ahead calls, when it is `unnest` or a set-returning `jsonb`
+ * function followed by `(`.
+ */
+private sql_from_function(p: *SqlParser, k: usize) -> Option[string]
+    if !p.op_at(k + 1, "(") then return None
+    p.tok_at(k) match
+        TkIdent(n, q) -> if !q && (n == "unnest" || is_jsonb_set_function(n)) then Some(n) else None
+        _ -> None
 
 /** Whether the parentheses at the current token open a query (`((SELECT …) UNION …)`) rather than a
  * parenthesised join: the first token after the run of `(` starts a query.
