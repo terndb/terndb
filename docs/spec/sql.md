@@ -868,7 +868,8 @@ context item or a `RETURNING` type it is accepted and changes nothing.
    unique)` (under `not`), `kind` `'value'` and `unique` false when left out. It binds as `IS NULL` does.
 2. `JSON_VALUE(ctx, path [PASSING …] [RETURNING t] [b ON EMPTY] [b ON ERROR])` is `json_value(ctx, path,
    passing, t, on_empty, empty_default, on_error, error_default)`; `t` is `text` when left out, each `b` is
-   `ERROR`, `NULL` or `DEFAULT expr` (the default cast to `t`), and `NULL` when left out. In every form `ON
+   `ERROR`, `NULL` or `DEFAULT expr` (the default cast to `t`, evaluated only for a row that takes it, [QT]
+   §2.16 rule 5.5, Q288), and `NULL` when left out. In every form `ON
    EMPTY` comes at most once and before `ON ERROR`, which comes at most once; another order, or a behaviour
    the form does not take, is `Q8001`.
 3. `JSON_QUERY(ctx, path [PASSING …] [RETURNING t] [wrapper] [{KEEP | OMIT} QUOTES [ON SCALAR STRING]] [b ON

@@ -231,10 +231,25 @@ private sj_expr_item(e: Expr, name: string) -> Option[Expr] = e match
 
 // -- running ---------------------------------------------------------------------------------------
 
-/** An `ON EMPTY` or `ON ERROR` behaviour: its word and, for `default`, its value. */
+/** An `ON EMPTY` or `ON ERROR` behaviour: its word and, for `default`, its expression, which is
+ * evaluated only when the behaviour is taken (Q288).
+ */
 private struct SjBehaviour
     word: string
-    value: Value
+    fallback: Option[TExpr]
+
+/** Where a taken default is evaluated: row `row` of `env`. */
+private struct SjAt
+    env: Env
+    row: usize
+
+/** The default `d` at row `at`: a constant read off the tree, anything else evaluated over that one
+ * row, so its errors are raised only where it is used.
+ */
+private sj_default(d: TExpr, at: SjAt) -> Result[Value, CodecError] = d.e match
+    Literal(_, v) -> Ok(v)
+    Null(_) -> Ok(Null)
+    _ -> Ok(value_at(eval(d, at.env.take([at.row]))?, 0))
 
 /** What running a path gave: its items, or a soft error. */
 private enum SjItems
@@ -299,9 +314,11 @@ private sj_word(v: Value) -> string = if v.is_null() then "" else sj_text(v)
 /** A behaviour's outcome: its value, or the error itself for `error`. `empty` is the condition an
  * `ON EMPTY` handles, which has no error of its own: `ERROR ON EMPTY` raises `R0025`.
  */
-private sj_apply(b: SjBehaviour, e: Option[CodecError], returning: Type) -> Result[Value, CodecError] = b.word match
+private sj_apply(b: SjBehaviour, e: Option[CodecError], returning: Type, at: SjAt) -> Result[Value, CodecError] = b.word match
     "null" | "unknown" -> Ok(Null)
-    "default" -> Ok(b.value)
+    "default" -> b.fallback match
+        Some(d) -> sj_default(d, at)
+        None -> Ok(Null)
     "true" -> Ok(Bool(true))
     "false" -> Ok(Bool(false))
     "empty_array" -> sj_as_returning(JArr(buf[Jb]()), returning)
@@ -314,10 +331,10 @@ private sj_apply(b: SjBehaviour, e: Option[CodecError], returning: Type) -> Resu
 /** A query function's outcome after its behaviours: `ON EMPTY` for nothing, `ON ERROR` for a soft
  * error.
  */
-private sj_finish(o: SjOut, on_empty: SjBehaviour, on_error: SjBehaviour, returning: Type) -> Result[Value, CodecError] = o match
+private sj_finish(o: SjOut, on_empty: SjBehaviour, on_error: SjBehaviour, returning: Type, at: SjAt) -> Result[Value, CodecError] = o match
     SjValue(v) -> Ok(v)
-    SjEmpty -> sj_apply(on_empty, None, returning)
-    SjSoft(e) -> sj_apply(on_error, Some(e), returning)
+    SjEmpty -> sj_apply(on_empty, None, returning, at)
+    SjSoft(e) -> sj_apply(on_error, Some(e), returning, at)
 
 /** `j` as a value of `json`, `jsonb` or a character string `t`, which holds `j`'s text form. */
 private[terndb] sj_as_returning(j: Jb, t: Type) -> Result[Value, CodecError]
@@ -429,27 +446,97 @@ private sj_exists_of(path: JsonPath, doc: Json, vars: Json) -> Result[SjOut, Cod
         Ok(None) -> Ok(SjValue(Null))
         Err(e) -> if sj_hard(e) then Err(sj_eval_refusal(e)) else Ok(SjSoft(sj_eval_refusal(e)))
 
-/** The call of `f` over `rows` rows of `args`, giving a vector of type `result`. */
-private[terndb] sql_json_vector(f: string, args: []const ColumnVector, result: Type, rows: usize) -> Result[ColumnVector, CodecError]
+/** Whether argument `k` of a call of `f` is a behaviour's `DEFAULT` expression. */
+private sj_default_arg(f: string, k: usize) -> bool = f match
+    "json_value" -> k == 5 || k == 7
+    "json_query" -> k == 7 || k == 9
+    _ -> false
+
+/** Whether `name` is a `json_table` column's `DEFAULT` field. */
+private sj_default_field(name: string) -> bool = name == "empty_default" || name == "error_default"
+
+/** `json_table`'s plan `x` over `env`, every column's `DEFAULT` left null: a column evaluates its own
+ * where it is taken. A plan the tree does not spell as records is evaluated whole.
+ */
+private sj_plan_vector(x: TExpr, env: Env) -> Result[ColumnVector, CodecError]
+    val fs = x.e match
+        Record(_) -> fields_of_type(x.ty)
+        _ -> return eval(x, env)
+
+    if fs.len() != x.kids.len() then return eval(x, env)
+
+    val cs = buf[ColumnVector]()
+
+    for j in 0..<x.kids.len()
+        val k = x.kids[j]
+        val v = if sj_default_field(fs[j].name) then repeated(fs[j].ty, Null, env.n) else sj_plan_vector(k, env)?
+
+        cs.push(v.as_type(fs[j].ty))
+
+    Ok(ColumnVector(x.ty, env.n, buf[u8](), Members(cs)))
+
+/** The kid of record expression `x` (of record type `t`) holding field `name`, if `x` is spelled as a
+ * record.
+ */
+private sj_kid(t: Type, x: Option[TExpr], name: string) -> Option[TExpr]
+    val e = x match
+        Some(e) -> e
+        None -> return None
+
+    e.e match
+        Record(_) -> ()
+        _ -> return None
+
+    val fs = t.base() match
+        Record(fs) -> fs
+        _ -> return None
+
+    if fs.len() != e.kids.len() then return None
+
+    for i in 0..<fs.len()
+        if fs[i].name == name then return Some(e.kids[i])
+
+    None
+
+/** Kid `i` of record expression `x`, which has `n` fields, if `x` is spelled as such a record. */
+private sj_kid_at(x: Option[TExpr], i: usize, n: usize) -> Option[TExpr] = x match
+    Some(e) -> e.e match
+        Record(_) -> if e.kids.len() == n then Some(e.kids[i]) else None
+        _ -> None
+    None -> None
+
+/** The call `x` of `f` over the rows of `env`. Every argument is evaluated for every row but a
+ * behaviour's `DEFAULT`, which is evaluated only for the rows that take it (Q288).
+ */
+private[terndb] sql_json_vector(f: string, x: TExpr, env: Env) -> Result[ColumnVector, CodecError]
+    val args = buf[ColumnVector]()
+
+    for k in 0..<x.kids.len()
+        val kid = x.kids[k]
+
+        args.push(if sj_default_arg(f, k) then repeated(kid.ty, Null, env.n)
+            else if f == "json_table" && k == 2 then sj_plan_vector(kid, env)?
+            else eval(kid, env)?)
+
     val out = buf[Value]()
     val vals = buf[Value]()
     var paths = sj_paths()
 
-    for i in 0..<rows
+    for i in 0..<env.n
         vals.clear()
 
         for a in args
             vals.push(value_at(a, i))
 
-        out.push(sql_json_apply(f, vals.view(), args, result, &paths)?)
+        out.push(sql_json_apply(f, vals.view(), args.view(), x, x.ty, &paths, SjAt(env, i))?)
 
-    Ok(vector_of(result, out.view()))
+    Ok(vector_of(x.ty, out.view()))
 
-private sql_json_apply(f: string, v: []const Value, args: []const ColumnVector, result: Type, paths: *SjPaths) -> Result[Value, CodecError]
+private sql_json_apply(f: string, v: []const Value, args: []const ColumnVector, x: TExpr, result: Type, paths: *SjPaths, at: SjAt) -> Result[Value, CodecError]
     f match
         "json_object" -> return sj_object(v, args, result)
         "json_array" -> return sj_array(v, args, result)
-        "json_table" -> return sj_table(v, args, result)
+        "json_table" -> return sj_table(v, args, x.kids[2], result, at)
         _ -> ()
 
     if v[0].is_null() then return Ok(Null)
@@ -469,7 +556,7 @@ private sql_json_apply(f: string, v: []const Value, args: []const ColumnVector, 
                 "json_value" ->
                     val o = sj_value_of(path, doc, vars, result)?
 
-                    sj_finish(o, SjBehaviour(sj_word(v[4]), v[5]), SjBehaviour(sj_word(v[6]), v[7]), result)
+                    sj_finish(o, SjBehaviour(sj_word(v[4]), Some(x.kids[5])), SjBehaviour(sj_word(v[6]), Some(x.kids[7])), result, at)
                 "json_query" ->
                     val quotes = sj_word(v[5])
 
@@ -477,11 +564,11 @@ private sql_json_apply(f: string, v: []const Value, args: []const ColumnVector, 
 
                     val o = sj_query_of(path, doc, vars, result, sj_word(v[4]), quotes == "omit")?
 
-                    sj_finish(o, SjBehaviour(sj_word(v[6]), v[7]), SjBehaviour(sj_word(v[8]), v[9]), result)
+                    sj_finish(o, SjBehaviour(sj_word(v[6]), Some(x.kids[7])), SjBehaviour(sj_word(v[8]), Some(x.kids[9])), result, at)
                 "json_exists" ->
                     val o = sj_exists_of(path, doc, vars)?
 
-                    sj_finish(o, SjBehaviour("false", Null), SjBehaviour(sj_word(v[3]), Null), Bool)
+                    sj_finish(o, SjBehaviour("false", None), SjBehaviour(sj_word(v[3]), None), Bool, at)
                 _ -> panic(s"sql_json_apply: '$f' is not an SQL/JSON function")
 end sql_json_apply
 
@@ -605,9 +692,6 @@ private sj_plan_text(t: Type, v: Value, name: string) -> string = sj_value_field
     Some((_, x)) -> sj_word(x)
     None -> ""
 
-private sj_plan_value(t: Type, v: Value, name: string) -> Value = sj_value_field(t, v, name) match
-    Some((_, x)) -> x
-    None -> Null
 
 /** What a `json_table` call runs with: its variables, whether its errors are raised, and the width of
  * its rows.
@@ -616,11 +700,12 @@ private struct SjTable
     vars: Json
     raise: bool
     width: usize
+    at: SjAt
 
-/** `json_table` (rule 5.5.6): the rows the plan makes of the context item, each a record of the
+/** `json_table` (rule 5.5.6): the rows the plan `px` makes of the context item, each a record of the
  * columns. A null context item makes none.
  */
-private sj_table(v: []const Value, args: []const ColumnVector, result: Type) -> Result[Value, CodecError]
+private sj_table(v: []const Value, args: []const ColumnVector, px: TExpr, result: Type, at: SjAt) -> Result[Value, CodecError]
     val rows = buf[Value]()
 
     if v[0].is_null() then return Ok(Relation(rows))
@@ -638,35 +723,35 @@ private sj_table(v: []const Value, args: []const ColumnVector, result: Type) -> 
             Record(fs) -> fs.len()
             _ -> 0
         _ -> 0
-    var cx = SjTable(sj_vars(args[1].ty, v[1])?, raise, width)
+    var cx = SjTable(sj_vars(args[1].ty, v[1])?, raise, width, at)
     val made = buf[Buf[Value]]()
 
-    sj_table_path(&cx, pt, plan, doc, made, 0)?
+    sj_table_path(&cx, pt, plan, Some(px), doc, made, 0)?
 
     for r in made
         rows.push(Record(r))
 
     Ok(Relation(rows))
 
-/** The rows of plan `plan` (of type `pt`) over the item `item`, whose columns start at `first`, pushed
- * onto `out`: one per item its path yields. A path's error makes no rows, or is raised under `ERROR
- * ON ERROR`.
+/** The rows of plan `plan` (of type `pt`, spelled `px` in the tree) over the item `item`, whose columns
+ * start at `first`, pushed onto `out`: one per item its path yields. A path's error makes no rows, or
+ * is raised under `ERROR ON ERROR`.
  */
-private sj_table_path(cx: *SjTable, pt: Type, plan: Value, item: Json, out: Buf[Buf[Value]], first: usize) -> Result[(), CodecError]
+private sj_table_path(cx: *SjTable, pt: Type, plan: Value, px: Option[TExpr], item: Json, out: Buf[Buf[Value]], first: usize) -> Result[(), CodecError]
     val path = parse_json_path(sj_plan_text(pt, plan, "path"))?
     val items = sj_run(path, item, cx.vars)? match
         SjFound(xs) -> xs
         SjFailed(e) -> if cx.raise then return Err(e) else return Ok(())
 
     for k in 0..<items.len()
-        sj_table_row(cx, pt, plan, items[k], k + 1, out, first)?
+        sj_table_row(cx, pt, plan, px, items[k], k + 1, out, first)?
 
     Ok(())
 
 /** The rows of one item `row`, the `ordinal`th its plan's path yields: its columns, joined to the union
  * of its nested plans' rows, or alone with their columns null where they make none.
  */
-private sj_table_row(cx: *SjTable, pt: Type, plan: Value, row: Json, ordinal: usize, out: Buf[Buf[Value]], first: usize) -> Result[(), CodecError]
+private sj_table_row(cx: *SjTable, pt: Type, plan: Value, px: Option[TExpr], row: Json, ordinal: usize, out: Buf[Buf[Value]], first: usize) -> Result[(), CodecError]
     val own = buf[Value]()
     val mine = buf[bool]()
 
@@ -681,21 +766,23 @@ private sj_table_row(cx: *SjTable, pt: Type, plan: Value, row: Json, ordinal: us
     val xs = cols match
         Record(xs) -> xs
         _ -> panic("json_table: a plan's columns are a record")
+    val colsx = sj_kid(pt, px, "columns")
     var at = first
     val nested = buf[Buf[Buf[Value]]]()
 
     for i in 0..<fs.len()
         val (t, c) = (fs[i].ty, xs[i])
+        val cxp = sj_kid_at(colsx, i, fs.len())
 
         if sj_type_field(t, "columns").is_some()
             val made = buf[Buf[Value]]()
 
-            sj_table_path(cx, t, c, row, made, at)?
+            sj_table_path(cx, t, c, cxp, row, made, at)?
             nested.push(made)
             at += sj_plan_width(t)
             continue
 
-        own[at] = sj_table_column(cx, t, c, row, ordinal)?
+        own[at] = sj_table_column(cx, t, c, cxp, row, ordinal)?
         mine[at] = true
         at += 1
 
@@ -731,31 +818,32 @@ private sj_plan_width(pt: Type) -> usize
 /** One column of a row: its ordinal, or its path run against the row's item as `json_value`,
  * `json_query` or `json_exists` would. Its behaviours are its own.
  */
-private sj_table_column(cx: *SjTable, t: Type, c: Value, row: Json, ordinal: usize) -> Result[Value, CodecError]
+private sj_table_column(cx: *SjTable, t: Type, c: Value, cxp: Option[TExpr], row: Json, ordinal: usize) -> Result[Value, CodecError]
     val kind = sj_plan_text(t, c, "kind")
 
     if kind == "ordinality" then return Ok(Int(i128(ordinal)))
 
     val ty = sj_type_field(t, "type").unwrap().base()
     val path = parse_json_path(sj_plan_text(t, c, "path"))?
-    val on_error = SjBehaviour(sj_plan_text(t, c, "on_error"), sj_plan_value(t, c, "error_default"))
+    val on_error = SjBehaviour(sj_plan_text(t, c, "on_error"), sj_kid(t, cxp, "error_default"))
+    val on_empty = SjBehaviour(sj_plan_text(t, c, "on_empty"), sj_kid(t, cxp, "empty_default"))
 
     kind match
         "exists" ->
             val o = sj_exists_of(path, row, cx.vars)?
-            val b = sj_finish(o, SjBehaviour("false", Null), on_error, Bool)?
+            val b = sj_finish(o, SjBehaviour("false", None), on_error, Bool, cx.at)?
 
             if b.is_null() || ty == Bool then return Ok(b)
 
             sj_scalar_as(JBool(b == Bool(true)), ty) match
                 Ok(x) -> Ok(x)
-                Err(e) -> sj_apply(on_error, Some(e), ty)
+                Err(e) -> sj_apply(on_error, Some(e), ty, cx.at)
         "value" ->
             val o = sj_value_of(path, row, cx.vars, ty)?
 
-            sj_finish(o, SjBehaviour(sj_plan_text(t, c, "on_empty"), sj_plan_value(t, c, "empty_default")), on_error, ty)
+            sj_finish(o, on_empty, on_error, ty, cx.at)
         "query" ->
             val o = sj_query_of(path, row, cx.vars, ty, sj_plan_text(t, c, "wrapper"), sj_plan_text(t, c, "quotes") == "omit")?
 
-            sj_finish(o, SjBehaviour(sj_plan_text(t, c, "on_empty"), sj_plan_value(t, c, "empty_default")), on_error, ty)
+            sj_finish(o, on_empty, on_error, ty, cx.at)
         _ -> fail("R0006", s"'$kind' is no json_table column kind")

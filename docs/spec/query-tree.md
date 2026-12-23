@@ -711,8 +711,11 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
          string type, null when `j` is: a `json` value's canonical text, a `jsonb` value's text form, a
          character string as given once it reads as JSON (`R0006` when it does not). None of these is null
          when its other arguments are. `returning` is a typed null of `json`, `jsonb` or a character string
-         type (the text form, Q283). In SQL, `v FORMAT JSON` is `Cast(v, jsonb)` (Q284), and a default is an
-         argument, so it is evaluated whether or not its behaviour is taken (Q288).
+         type (the text form, Q283). In SQL, `v FORMAT JSON` is `Cast(v, jsonb)` (Q284). A `DEFAULT` argument
+         of `json_value` and `json_query`, and a `json_table` column's `empty_default` and `error_default`,
+         are the one exception to an argument's evaluation for every row: each is evaluated only for a row
+         whose behaviour takes it, over that row alone, so an error it would raise is raised only there
+         (Q288).
       6. `json_table(ctx, passing, plan)` → an array of records, one per row, which `Unnest` (§6.14) lays
          out; SQL writes it as a `FROM` item (`sql.md` §5.10). `plan` is a record of `path`, `on_error`
          (`'error'` or `'empty'`, the top plan only) and `columns`, a record with one field per column, named
