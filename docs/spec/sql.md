@@ -558,6 +558,9 @@ item      = "*" | name "." "*" | expr [[AS] name]
 from      = from_primary { [INNER | LEFT [OUTER] | RIGHT [OUTER] | FULL [OUTER]] JOIN from_primary (ON expr | USING names)
                          | CROSS JOIN from_primary }
 from_primary = qname [[AS] name] | "(" query ")" [[AS] name [names]] | "(" from ")"
+             | [LATERAL] srf "(" expr ")" [WITH ORDINALITY] [[AS] name [names]]
+srf       = UNNEST | jsonb_each | jsonb_each_text | jsonb_object_keys | jsonb_array_elements
+            | jsonb_array_elements_text
 order     = expr [ASC | DESC] [NULLS (FIRST | LAST)]
 ```
 
@@ -583,6 +586,18 @@ A `SELECT` is the tree below, bottom to top; a part that is absent leaves its no
    `UNNEST(regexp_split_to_array(s, p[, flags]))` and `UNNEST(regexp_matches(s, p[, flags]))` ([QT] §2.8
    rule 6), taking `WITH ORDINALITY`, an alias and names alike; without an alias the source is named after the
    function. They are no scalar functions: `regexp_split_to_table` in an expression is `Q2007`.
+   **The set-returning `jsonb` functions** `jsonb_each`, `jsonb_each_text`, `jsonb_object_keys`,
+   `jsonb_array_elements` and `jsonb_array_elements_text` are `FROM` items the same way: `f(j)` is
+   `Unnest(input, alias, Call(f, [j]), false, ordinality)` over the `list` the tree's function gives ([QT] §2.16
+   rule 5.1), `j` taking `jsonb`, with every rule of `UNNEST` above (joins, `ON`, `LEFT JOIN … ON TRUE`,
+   `WITH ORDINALITY`, names). `jsonb_each[_text]`'s columns are `key` and `value`; `jsonb_object_keys`'s one
+   column is named as an `UNNEST`'s scalar element, but `jsonb_object_keys` without an alias; and
+   `jsonb_array_elements[_text]`'s one column is `value`, whatever the alias, unless `names` renames it
+   (PostgreSQL's `OUT value`). Without an alias the source is named for the function. A null argument gives
+   no rows. More than one argument is `Q3002`. **`LATERAL`** may come before any of these functions or
+   `UNNEST`, and changes nothing: they always read the items before them (Q229). `LATERAL` before anything
+   else is `Q8005`. Called anywhere but as a `FROM` item — the select list, `WHERE`, any expression — a
+   set-returning function is `Q8005` (Q227).
 2. `WHERE` is `Filter(input, predicate)`.
 3. **Grouping** (§5.5): `Aggregate(input, group, keys, aggs)`, then `HAVING` as a `Filter`.
 4. `ORDER BY` (§5.6) is a `Sort` here, **below** the select list, so it may read columns the list does not output.
@@ -596,7 +611,8 @@ A `SELECT` is the tree below, bottom to top; a part that is absent leaves its no
 
 1. Each `SELECT` is a **level**; a subquery's level sees its own sources first, then the enclosing levels' (a
    **correlated** reference, [QT] §8.3). A subquery in `FROM` sees the enclosing queries' levels but not its
-   sibling `FROM` items (there is no `LATERAL`).
+   sibling `FROM` items (there is no `LATERAL` subquery; a function in `FROM` reads the items before it, §5.1
+   rule 1).
 2. A source is named by its alias, else its table (or CTE) name; two sources of one `FROM` with one name are
    `Q2004`. A subquery in `FROM` needs no alias; without one its columns are reached unqualified only.
 3. `t.c` is column `c` of the innermost source named `t`: `Col(binder, c)`. No source `t` is `Q2002`; a known
@@ -878,7 +894,9 @@ A call `f(args)` is `Call(f, args)` with `f` as written (folded), checked by val
 the aggregates of §5.5; `now()` and `current_timestamp` (no parentheses), which are `statement_timestamp()`; and
 `coalesce`, whose constants are typed by §5.9. The array functions of [QT] §2.13 rule 6 (`cardinality`,
 `array_append`, `array_to_string`, …) are plain calls, and `array_agg` is an aggregate of §5.5 taking `DISTINCT`,
-`ORDER BY` and `FILTER`; `UNNEST` is a `FROM` item (§5.1 rule 1), not a function. `DISTINCT`, `ORDER BY` and `FILTER` on a function that is not an
+`ORDER BY` and `FILTER`; `UNNEST` and the set-returning `jsonb` functions are `FROM` items (§5.1 rule 1), not functions: a call of
+`jsonb_each`, `jsonb_each_text`, `jsonb_object_keys`, `jsonb_array_elements` or `jsonb_array_elements_text` in
+an expression is `Q8005`. `DISTINCT`, `ORDER BY` and `FILTER` on a function that is not an
 aggregate are `Q8001`. A schema-qualified function name, `OVER` (window functions) and `WITHIN GROUP` are `Q8005`.
 
 The datetime keywords of ISO/IEC 9075-2 read the front end's **session time zone** (`UTC` unless the caller sets
@@ -976,8 +994,10 @@ Each of these is refused with `Q8005` (or `Q8006` for a type), so a script that 
 
 - window functions (`OVER`, `WINDOW`), `WITHIN GROUP`, grouping sets (`ROLLUP`, `CUBE`, `GROUPING SETS`);
 - nested-relation syntax: unions, relation-valued columns, `collect`, `Nest`;
-- `WITH RECURSIVE`, `MATERIALIZED`, `LATERAL`, `NATURAL JOIN`, aliases on a parenthesised join, column aliases on a
-  table, `ONLY`, table functions other than `UNNEST`, `regexp_split_to_table` and `regexp_matches`, `TABLE t`;
+- `WITH RECURSIVE`, `MATERIALIZED`, `LATERAL` before anything but a function of §5.1 rule 1, `NATURAL JOIN`,
+  aliases on a parenthesised join, column aliases on a table, `ONLY`, table functions other than `UNNEST`,
+  `regexp_split_to_table`, `regexp_matches` and the set-returning `jsonb` functions, set-returning functions
+  outside `FROM`, `TABLE t`;
 - `SELECT DISTINCT ON`, `SELECT INTO`, `IS TRUE` and
   kin, `ILIKE`, the `~` family of regular-expression operators (`regexp_like` is the function), the special
   syntax of `NORMALIZE` and `IS NORMALIZED`, `SUBSTRING(s SIMILAR p ESCAPE e)`, `BETWEEN SYMMETRIC`, `ORDER BY … USING`, `NULLIF`, the special syntax of
