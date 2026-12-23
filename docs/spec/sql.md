@@ -496,6 +496,40 @@ front end writes the collation it decided on each of these ([QT] §2.21 rule 2),
 An unknown name is `Q3021`. Without a resolver (§1 rule 4) a column's collation is unknown and taken as
 `ucs_basic`.
 
+1. **The default yields.** An implicit `ucs_basic` — a column that declares no collation or declares `ucs_basic`,
+   and a column without a known collation — is the default collation: beside another implicit collation the
+   other one is taken, as PostgreSQL's default collation is. Only two different collations other than
+   `ucs_basic` make a result indeterminate.
+2. **What propagates.** `||`, a `CASE`'s results, a row's fields, a cast to a character string type, a field or
+   element of a value, and the string functions that build their result from their arguments (`lower`, `upper`,
+   `substring`, `trim`, `replace`, `concat`, `coalesce`, `nullif`, `greatest`, `least`, `min`, `max`,
+   `string_agg` and the like, §5.10) take their operands' combined collation. Other functions and operators
+   have none. Two different explicit collations anywhere in an expression are `Q8014`, even where the result
+   is not used. An indeterminate result is refused (`Q8014`) only where it is compared, ordered or grouped.
+3. **Sites.** The comparisons `= <> < <= > >=`, `IS [NOT] DISTINCT FROM`, each comparison that `BETWEEN`, an
+   `IN` list and a simple `CASE` are made of, `LIKE`, `ANY`/`ALL`, `position`, `min` and `max` write the
+   collation as their trailing argument; an `ORDER BY` key (in a query and in an aggregate) as
+   `SortKey.collation`; `GROUP BY`, `DISTINCT` and a set operation as the node's per-key or per-column
+   `collations` ([QT] §2.21 rule 9); `JOIN … USING` on each column's equality. **A row comparison** takes one
+   collation, combined over every field on both sides.
+4. **`COLLATE`** binds at precedence 11 (§5.8), postfix and left to right: `a || b COLLATE c` collates `b`,
+   and an outer `COLLATE` overrides an inner one. On a value whose type the front end knows holds no character
+   string, or on a number or boolean constant, it is `Q3002` (so a select-list position cannot take one).
+5. **Across a query.** A subquery's, a CTE's, a derived table's or a set operation's column has its query's
+   collation, implicit: an explicit `COLLATE` inside is implicit outside. A scalar subquery's value has its
+   column's.
+6. **Set operations.** `UNION`, `INTERSECT [ALL]` and `EXCEPT [ALL]` decide each column's collation from the
+   inputs' (an explicit one in any input decides it). **`UNION ALL` compares nothing** and decides none; its
+   column keeps the combined collation, refused only where it is then compared, ordered or grouped.
+7. **`x IN (query)`** under a collation other than `ucs_basic` is `x = ANY (query)` (§5.8 rule 2), since `In`
+   names no collation ([QT] §7.11); a row `(x, y) IN (query)` under one is `Q8005`.
+8. **DDL.** A column's `COLLATE` in `CREATE TABLE` and `ALTER TABLE … ADD COLUMN` is `ColumnDef.collation`
+   (a second one is `Q8013`), and the rest of the script derives with it, through `RENAME COLUMN` and
+   `DROP COLUMN`. A `CREATE INDEX` key's `col COLLATE c` or `(expr) COLLATE c` is `IndexKey.collation`.
+9. **Names.** A collation name is known when it is one of [QT] §2.21 rule 3 (`ucs_basic`, `unicode`, a
+   well-formed BCP 47 tag), one an earlier `CREATE COLLATION` of the script made and no later `DROP COLLATION`
+   dropped, or one the resolver reports defined.
+
 ## 5. Queries and expressions
 
 ```
@@ -594,8 +628,9 @@ columns (§5.6).
    column `Col(group, aᵢ)`; any other column of the input, at any depth (also from a correlated subquery), is
    `Q8009`.
 4. The aggregates are `count(*)` → `count()`, `count(x)`, `sum`, `avg`, `min`, `max`, `bool_and`, `bool_or`,
-   `string_agg`, `array_agg`, `var_samp`, `var_pop`, `stddev_samp`, `stddev_pop`, `range_agg` and
-   `range_intersect_agg`, and `variance` → `var_samp` and
+   `string_agg`, `array_agg`, `xmlagg`, `jsonb_agg`, `jsonb_object_agg`, `json_agg`, `json_object_agg` ([QT] §2.16
+   rule 5.6), `var_samp`, `var_pop`, `stddev_samp`, `stddev_pop`, `range_agg` and `range_intersect_agg` ([QT] §2.19
+   rule 5), and `variance` → `var_samp` and
    `stddev` → `stddev_samp` (PostgreSQL's aliases), each `AggCall { function, args, distinct, filter, order }` ([QT]
    §6.7): `DISTINCT` sets `distinct`, `FILTER (WHERE e)` `filter`, and `ORDER BY` inside the call `order`. An aggregate inside an aggregate's
    arguments is `Q3013`; `f(*)` for another `f` and an aggregate without arguments are `Q8001`.
@@ -639,12 +674,12 @@ From lowest to highest; all binary operators are left-associative except the com
 | 8 | `+ -` | `add sub` |
 | 9 | `* / %` | `mul div mod` |
 | 10 | unary `-`, `+`, `~` | `neg` (a negated number is a constant, §2.6) ; `+` is nothing; `~` is `bitnot` |
-| 11 | `::`, `a[i]`, `a[i:j]`, `(x).f` | `Cast`, `element`, `slice` (rule 9), `Field` (rule 11) |
+| 11 | `::`, `a[i]`, `a[i:j]`, `(x).f`, `COLLATE c` | `Cast`, `element`, `slice` (rule 9), `Field` (rule 11); `COLLATE` is no node: the collation goes to the site that uses it (§4.2) |
 
 1. `x BETWEEN a AND b` is `and(ge(x, a), le(x, b))`; `NOT BETWEEN` is `not` of that.
 2. `x IN (a, b, …)` is `or(or(eq(x, a), eq(x, b)), …)` (one item: `eq(x, a)`), which has SQL's three-valued
    result; `NOT IN` is `not` of that. `x IN (query)` and `(x, y) IN (query)` are `In([x…], rel)` ([QT] §7.11);
-   `NOT IN` is `not(In(…))`. A row constructor `(x, y)` anywhere else is a row (rule 11).
+   `NOT IN` is `not(In(…))`; under a collation `x IN (query)` is `x = ANY (query)` (§4.2 rule 7). A row constructor `(x, y)` anywhere else is a row (rule 11).
 3. `x LIKE p` is `like(x, p, '')`; with `ESCAPE e` it is `like(x, p, e)`. **There is no default escape
    character**, as in standard SQL (PostgreSQL's default is `\`).
 4. `CAST(x AS T)` and `x::T` are `Cast(x, T?, strict)`: the target is nullable, because a nullable value casts

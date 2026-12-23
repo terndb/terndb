@@ -1,0 +1,446 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{exists, remove_dir_all}
+import sysl.net.{peer_closed, unix, unix_connect, would_block}
+import sysl.signal
+import sysl.time.millis
+
+// A server's graceful shutdown over real sockets (`server.sysl`, `wire-protocol.md` §3.4 rules 4–5):
+// `Goodbye` to every connection, no new request after it, a grace for what is in flight, then
+// `cancelled` with `details.reason = "shutdown"` and the close; the listeners closed and the socket
+// file removed. A statement parked on a row lock is the in-flight request: the lock is held by a
+// session on the same engine that the server does not own (`ew_duo`), so the shutdown cannot end it.
+
+/** A server over the doctors' engine on `clock`, giving `grace_ms` of grace at a signal. */
+sd_server(name: string, clock: &ManualClock, grace_ms: u64 = 1000) -> (Server, string)
+    var (srv, dir) = sv_server(name, clock)
+    srv.settings.shutdown_grace_ms = grace_ms
+    (srv, dir)
+
+/** How many `Goodbye`s `c` heard, and the last one. */
+sd_goodbyes(c: &NetClient) -> (usize, Option[Event])
+    var n: usize = 0
+    var last: Option[Event] = None
+    for e in c.events
+        e match
+            Departing(_, _, _) ->
+                n += 1
+                last = Some(e)
+            _ -> ()
+    (n, last)
+
+sd_ponged(c: &NetClient) -> bool
+    for e in c.events
+        e match
+            Ponged(_) -> return true
+            _ -> ()
+    false
+
+/** A session of `e`'s own, outside the server, holding the row lock on doctor 1 in transaction 1. */
+sd_holder(e: &Engine) -> Duo
+    var h = ew_duo(e)
+    h.send(Begin(1, no_txn_options()))
+    assert_eq(ew_kinds(h.seen(h.send(ew_exec(1, ew_add_on(1, 10))))), "header complete")
+    h
+
+/** `c` asks to add 100 to doctor 1, which parks behind `sd_holder`'s lock: a request in flight. */
+sd_parked(srv: *Server, c: &NetClient, implicit: Option[TxnOptions] = None) -> u64
+    val s = c.send(ew_exec(0, ew_add_on(1, 100), [], no_exec_options(), implicit))
+    sv_pump(srv, [c])
+    assert_eq(ew_kinds(c.seen(s)), "header")
+    s
+
+/** `stream`'s request was cancelled by the shutdown (§3.4 rule 5). */
+sd_assert_cancelled(c: &NetClient, stream: u64)
+    val e = ew_error(c.seen(stream))
+    assert_eq(e.entries[0].code, "T1007")
+    assert(e.entries[0].details[0] == Detail("reason", "shutdown"), "details.reason is shutdown")
+
+/** `m` sent on `stream` straight onto `c`'s socket, past its client session's own refusal, and the
+ * messages the server answered on it. Everything earlier must already have been drained.
+ */
+sd_raw(srv: *Server, c: &NetClient, stream: u64, m: Message) -> Buf[Message]
+    c.sock.send_all(encode_frames(m, stream, c.minor, usize(c.frame)).unwrap().view()).unwrap()
+    var r = reassembler(Client)
+    r.minor = c.minor
+    r.limits = c.cr.limits
+    r.sent(stream)
+    val got = buf[Message]()
+    var into = [0u8; 65536]
+    for _ in 0..<200
+        srv.turn(Some(millis(1))).unwrap()
+        c.sock.recv(into[..]) match
+            Ok(0) -> return got
+            Ok(n) ->
+                for a in r.push(into[0..<n]).unwrap()
+                    a match
+                        Whole(raw) ->
+                            val msg = raw.decode(c.minor).unwrap()
+                            got.push(msg)
+                            if is_terminal(msg) then return got
+                        _ -> ()
+            Err(e) ->
+                if peer_closed(e) then return got
+                assert(would_block(e), "a read either has bytes or would block")
+    got
+
+// -- Goodbye and the close ------------------------------------------------------------------------
+
+@test
+an_idle_connection_hears_goodbye_and_is_closed_at_once()
+    val clock: &ManualClock = ManualClock(0)
+    var (srv, dir) = sd_server("idle", clock)
+    val a = sv_login(&srv)
+
+    srv.shutdown(1000)
+    sv_pump(&srv, [a])
+    val (n, last) = sd_goodbyes(a)
+    assert_eq(n, 1)
+    assert(last == Some(Departing("W4001", "the server is shutting down", 1000)), "Goodbye with W4001 and the grace")
+    assert(a.eof, "nothing in flight: the connection closes without waiting for the grace")
+    assert_eq(srv.connections(), 0)
+    val _ = remove_dir_all(dir)
+
+@test
+the_socket_file_is_removed_and_no_new_connection_is_accepted()
+    val clock: &ManualClock = ManualClock(0)
+    var (srv, dir) = sd_server("socket", clock)
+    val at = srv.settings.unix_path.unwrap()
+    assert(exists(at), "the socket file is made")
+
+    srv.shutdown(1000)
+    assert(!exists(at), "the socket file is removed")
+    assert(unix_connect(unix(at).unwrap()).is_err(), "nothing listens at the path any more")
+    assert(srv.shutting_down(), "the shutdown has begun")
+    val _ = remove_dir_all(dir)
+
+@test
+a_request_after_goodbye_is_refused_with_w4001()
+    val clock: &ManualClock = ManualClock(0)
+    var (srv, dir) = sd_server("refuse", clock)
+    var h = sd_holder(srv.engine)
+    val b = sv_login(&srv)
+    val s = sd_parked(&srv, b)
+    val on2 = ew_on_of(srv.engine, 2)
+
+    srv.shutdown(1000)
+    sv_pump(&srv, [b])
+    assert_eq(sd_goodbyes(b).0, 1)
+    assert(!b.eof, "a request in flight keeps the connection through the grace")
+
+    // The client session refuses a request itself once it has heard Goodbye; sent past it, the server
+    // refuses it too, and the request in flight is untouched.
+    assert_eq(code_of(b.c.request(ew_exec(0, ew_add_on(2, 1)), 0)), "W4001")
+    val answer = sd_raw(&srv, b, 1000, ew_exec(0, ew_add_on(2, 1)))
+    assert_eq(answer.len(), 1)
+    assert_eq(sx_code(answer[0]), "W4001")
+    assert_eq(ew_kinds(b.seen(s)), "header")
+    assert_eq(ew_on_of(srv.engine, 2), on2)
+
+    h.send(Rollback(1))
+    val _ = remove_dir_all(dir)
+
+// -- the grace ------------------------------------------------------------------------------------
+
+@test
+a_request_that_finishes_within_the_grace_completes_and_then_the_connection_closes()
+    val clock: &ManualClock = ManualClock(0)
+    var (srv, dir) = sd_server("finish", clock)
+    var h = sd_holder(srv.engine)
+    val b = sv_login(&srv)
+    // At read committed the resumed statement reads the holder's commit rather than failing on it.
+    val s = sd_parked(&srv, b, Some(ew_level(ReadCommitted)))
+
+    srv.shutdown(1000)
+    sv_pump(&srv, [b])
+    clock.ms = 500
+    assert_eq(ew_kinds(h.seen(h.send(Commit(1)))), "committed")
+    sv_pump(&srv, [b])
+
+    assert_eq(ew_kinds(b.seen(s)), "header complete")
+    assert_eq(ew_on_of(srv.engine, 1), 111)
+    assert(b.eof, "closed once nothing is in flight, before the grace is over")
+    assert_eq(srv.connections(), 0)
+    val _ = remove_dir_all(dir)
+
+@test
+a_request_still_in_flight_when_the_grace_ends_is_cancelled_with_reason_shutdown()
+    val clock: &ManualClock = ManualClock(0)
+    var (srv, dir) = sd_server("cancel", clock)
+    var h = sd_holder(srv.engine)
+    val b = sv_login(&srv)
+    val s = sd_parked(&srv, b)
+
+    srv.shutdown(1000)
+    clock.ms = 999
+    sv_pump(&srv, [b])
+    assert_eq(ew_kinds(b.seen(s)), "header")
+    assert(!b.eof, "the grace is not over")
+
+    clock.ms = 1000
+    sv_pump(&srv, [b])
+    sd_assert_cancelled(b, s)
+    assert(b.eof, "closed after the grace")
+    assert_eq(srv.connections(), 0)
+
+    // The cancelled statement left no write and no lock behind.
+    assert_eq(ew_kinds(h.seen(h.send(Commit(1)))), "committed")
+    assert_eq(ew_on_of(srv.engine, 1), 11)
+    val _ = remove_dir_all(dir)
+
+@test
+a_zero_grace_cancels_what_is_in_flight_at_once()
+    val clock: &ManualClock = ManualClock(0)
+    var (srv, dir) = sd_server("zero", clock)
+    var h = sd_holder(srv.engine)
+    val b = sv_login(&srv)
+    val s = sd_parked(&srv, b)
+
+    srv.shutdown(0)
+    sv_pump(&srv, [b])
+    assert(sd_goodbyes(b).1 == Some(Departing("W4001", "the server is shutting down", 0)), "Goodbye with no grace")
+    sd_assert_cancelled(b, s)
+    assert(b.eof, "closed")
+    h.send(Rollback(1))
+    val _ = remove_dir_all(dir)
+
+@test
+several_connections_each_hear_goodbye_and_close_as_their_work_ends()
+    val clock: &ManualClock = ManualClock(0)
+    var (srv, dir) = sd_server("several", clock)
+    var h = sd_holder(srv.engine)
+    val a = sv_login(&srv)
+    val b = sv_login(&srv)
+    val c = sv_login(&srv)
+    val d = sv_login(&srv)
+    val sb = sd_parked(&srv, b)
+    val sd = sd_parked(&srv, d)
+    assert_eq(srv.connections(), 4)
+
+    srv.shutdown(1000)
+    sv_pump(&srv, [a, b, c, d])
+    for x in [a, b, c, d]
+        assert_eq(sd_goodbyes(x).0, 1)
+    assert(a.eof && c.eof, "the idle ones close at once")
+    assert(!b.eof && !d.eof, "the busy ones wait out their requests")
+    assert_eq(srv.connections(), 2)
+
+    clock.ms = 1000
+    sv_pump(&srv, [a, b, c, d])
+    sd_assert_cancelled(b, sb)
+    sd_assert_cancelled(d, sd)
+    assert(b.eof && d.eof, "every connection is closed")
+    assert_eq(srv.connections(), 0)
+    h.send(Rollback(1))
+    val _ = remove_dir_all(dir)
+
+@test
+a_ping_during_the_grace_is_still_answered()
+    val clock: &ManualClock = ManualClock(0)
+    var (srv, dir) = sd_server("ping", clock)
+    var h = sd_holder(srv.engine)
+    val b = sv_login(&srv)
+    val _ = sd_parked(&srv, b)
+
+    srv.shutdown(1000)
+    sv_pump(&srv, [b])
+    b.take(b.c.tick(60000))
+    sv_pump(&srv, [b])
+    assert(sd_ponged(b), "every Ping is answered (§3.4 rule 6)")
+    h.send(Rollback(1))
+    val _ = remove_dir_all(dir)
+
+@test
+a_connection_still_in_its_handshake_is_closed_without_goodbye()
+    val clock: &ManualClock = ManualClock(0)
+    var (srv, dir) = sd_server("handshake", clock)
+    val a = sv_dial(&srv)
+    srv.turn(Some(millis(50))).unwrap()
+    assert_eq(srv.connections(), 1)
+
+    srv.shutdown(1000)
+    sv_pump(&srv, [a])
+    assert(a.eof, "closed")
+    assert(a.c.phase != Open, "never connected")
+    assert_eq(sd_goodbyes(a).0, 0)
+    assert_eq(srv.connections(), 0)
+    val _ = remove_dir_all(dir)
+
+// -- signals --------------------------------------------------------------------------------------
+
+@test
+a_second_signal_during_the_grace_cancels_what_is_in_flight_at_once()
+    val clock: &ManualClock = ManualClock(0)
+    var (srv, dir) = sd_server("second", clock, 60000)
+    var h = sd_holder(srv.engine)
+    val b = sv_login(&srv)
+    val s = sd_parked(&srv, b)
+
+    srv.signalled()
+    sv_pump(&srv, [b])
+    assert(sd_goodbyes(b).1 == Some(Departing("W4001", "the server is shutting down", 60000)), "the configured grace")
+    assert_eq(ew_kinds(b.seen(s)), "header")
+
+    // No time passes: the second signal alone ends the grace.
+    srv.signalled()
+    sv_pump(&srv, [b])
+    sd_assert_cancelled(b, s)
+    assert(b.eof, "closed")
+    assert_eq(sd_goodbyes(b).0, 1)
+    h.send(Rollback(1))
+    val _ = remove_dir_all(dir)
+
+@test
+a_second_shutdown_sends_no_second_goodbye()
+    val clock: &ManualClock = ManualClock(0)
+    var (srv, dir) = sd_server("twice", clock)
+    var h = sd_holder(srv.engine)
+    val b = sv_login(&srv)
+    val s = sd_parked(&srv, b)
+
+    srv.shutdown(1000)
+    srv.shutdown(0)
+    sv_pump(&srv, [b])
+    assert_eq(sd_goodbyes(b).0, 1)
+    assert_eq(ew_kinds(b.seen(s)), "header")
+    assert(!b.eof, "the first shutdown's grace stands")
+    h.send(Rollback(1))
+    val _ = remove_dir_all(dir)
+
+@test
+hurrying_before_any_shutdown_changes_nothing()
+    val clock: &ManualClock = ManualClock(0)
+    var (srv, dir) = sd_server("hurry", clock)
+    val a = sv_login(&srv)
+    srv.hurry()
+    sv_pump(&srv, [a])
+    assert(!srv.shutting_down(), "no shutdown")
+    assert_eq(sd_goodbyes(a).0, 0)
+    assert(a.c.phase == Open, "still connected")
+    assert_eq(srv.connections(), 1)
+    val _ = remove_dir_all(dir)
+
+@test
+a_signal_that_arrives_during_the_wait_is_seen_before_what_woke_the_loop()
+    val clock: &ManualClock = ManualClock(0)
+    var (srv, dir) = sd_server("order", clock)
+    val a = sv_login(&srv)
+
+    // The Ping wakes the loop; the signal is read first, so the connection hears Goodbye and the
+    // Ping, arriving after it on a connection with nothing in flight, is never answered.
+    a.take(a.c.tick(60000))
+    srv.watch_turn(Some(millis(1000)), () -> true).unwrap()
+    sv_pump(&srv, [a])
+    assert_eq(sd_goodbyes(a).0, 1)
+    assert(!sd_ponged(a), "nothing is served after Goodbye on an idle connection")
+    assert(a.eof, "closed")
+    val _ = remove_dir_all(dir)
+
+@test
+run_with_no_connections_returns_at_the_first_signal_and_removes_the_socket()
+    val clock: &ManualClock = ManualClock(0)
+    var (srv, dir) = sd_server("empty", clock)
+    val at = srv.settings.unix_path.unwrap()
+    srv.run(() -> true).unwrap()
+    assert(!exists(at), "the socket file is removed")
+    assert_eq(srv.connections(), 0)
+    val _ = remove_dir_all(dir)
+
+@test
+run_answers_a_real_sigterm_with_goodbye_and_returns()
+    val clock: &ManualClock = ManualClock(0)
+    var (srv, dir) = sd_server("sigterm", clock)
+    val a = sv_login(&srv)
+    var term = signal.watch(signal.TERM).unwrap()
+    signal.raise(signal.TERM).unwrap()
+
+    srv.run(() -> term.take()).unwrap()
+    a.drain()
+    assert(sd_goodbyes(a).1 == Some(Departing("W4001", "the server is shutting down", 1000)), "Goodbye")
+    assert(a.eof, "closed")
+    assert(!exists(srv.settings.unix_path.unwrap()), "the socket file is removed")
+    val _ = remove_dir_all(dir)
+
+@test
+run_cancels_what_is_in_flight_once_the_grace_is_over_and_returns()
+    val clock: &ManualClock = ManualClock(0)
+    var (srv, dir) = sd_server("rungrace", clock, 0)
+    var h = sd_holder(srv.engine)
+    val b = sv_login(&srv)
+    val s = sd_parked(&srv, b)
+
+    srv.run(() -> true).unwrap()
+    b.drain()
+    sd_assert_cancelled(b, s)
+    assert(b.eof, "closed")
+    assert_eq(srv.connections(), 0)
+    h.send(Rollback(1))
+    val _ = remove_dir_all(dir)
+
+// -- Terminate (§3.4 rule 4) ------------------------------------------------------------------------
+
+@test
+terminate_rolls_back_the_open_transaction_and_closes_without_a_reply()
+    val clock: &ManualClock = ManualClock(0)
+    var (srv, dir) = sv_server("terminate", clock)
+    val a = sv_login(&srv)
+    val b = sv_login(&srv)
+
+    val begun = a.send(Begin(1, no_txn_options()))
+    a.send(ew_exec(1, ew_add_on(1, 10)))
+    sv_pump(&srv, [a, b])
+    assert_eq(ew_kinds(a.seen(begun)), "begun")
+    val s = b.send(ew_exec(0, ew_add_on(1, 100)))
+    sv_pump(&srv, [a, b])
+    assert_eq(ew_kinds(b.seen(s)), "header")
+
+    val before = a.events.len()
+    a.take(a.c.terminate(0))
+    sv_pump(&srv, [a, b])
+    assert(a.eof, "the server closed the connection")
+    for e in a.events.view()[before..<a.events.len()]
+        e match
+            Response(_, _) -> assert(false, "the server sends nothing after Terminate")
+            Departing(_, _, _) -> assert(false, "no Goodbye after Terminate")
+            _ -> ()
+    assert_eq(srv.connections(), 1)
+    // a's write was rolled back and its lock released, so b's statement ran over the original value.
+    assert_eq(ew_kinds(b.seen(s)), "header complete")
+    assert_eq(ew_on_of(srv.engine, 1), 101)
+    val _ = remove_dir_all(dir)
+
+@test
+terminate_cancels_a_request_in_flight_and_leaves_no_lock_waiting()
+    val clock: &ManualClock = ManualClock(0)
+    var (srv, dir) = sv_server("terminateflight", clock)
+    var h = sd_holder(srv.engine)
+    val b = sv_login(&srv)
+    val _ = sd_parked(&srv, b)
+
+    b.take(b.c.terminate(0))
+    sv_pump(&srv, [b])
+    assert(b.eof, "closed")
+    assert_eq(srv.connections(), 0)
+    assert_eq(ew_kinds(h.seen(h.send(Commit(1)))), "committed")
+    assert_eq(ew_on_of(srv.engine, 1), 11)
+    val _ = remove_dir_all(dir)
+
+// -- the --shutdown-grace option ------------------------------------------------------------------
+
+@test
+the_default_shutdown_grace_is_five_seconds()
+    assert_eq(server_settings("p").shutdown_grace_ms, 5000)
+
+@test
+a_shutdown_grace_is_a_whole_number_of_milliseconds_zero_or_more()
+    assert(grace_ms_of("0") == Some(0), "zero")
+    assert(grace_ms_of("1") == Some(1), "one")
+    assert(grace_ms_of("5000") == Some(5000), "five seconds")
+    assert(grace_ms_of("2147483647") == Some(2147483647), "the largest")
+
+@test
+a_shutdown_grace_that_is_not_a_whole_non_negative_number_is_refused()
+    for bad in ["", "-1", "abc", "1.5", "5s", " 5", "99999999999999999999999"]
+        assert(grace_ms_of(bad).is_none(), f"refused: '$bad'")

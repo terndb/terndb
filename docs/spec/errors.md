@@ -131,8 +131,8 @@ during the handshake.
 | `Q8010` | `sql_columns_unknown` | A construct needs a table's column list and the front end does not have it (`sql.md` §1 rule 4). |
 | `Q8011` | `sql_order_not_in_select` | An `ORDER BY` or `GROUP BY` position out of range, or an `ORDER BY` that must name an output column and does not (`sql.md` §5.5, §5.6). |
 | `Q8012` | `sql_column_count_mismatch` | A column list or `VALUES` row of the wrong length (`sql.md` §3.2, §5.3, §5.4). |
-| `Q8013` | `sql_invalid_table_definition` | Two primary keys, a column given twice, `NULL` with `NOT NULL`, or two defaults, of a table or a domain (`sql.md` §3.4, §3.9). |
-| `Q8014` | `sql_collation_conflict` | Two operands whose implicit collations differ and no `COLLATE` decides (`sql.md` §4.2). SQLSTATE 42P21. |
+| `Q8013` | `sql_invalid_table_definition` | Two primary keys, a column given twice, `NULL` with `NOT NULL`, two defaults or two `COLLATE` clauses, of a table or a domain (`sql.md` §3.4, §3.9, §4.2). |
+| `Q8014` | `sql_collation_conflict` | A collation conflict (`sql.md` §4.2): two different explicit `COLLATE`s in one expression, or a comparison, `LIKE`, `ORDER BY` or `GROUP BY` key, `DISTINCT`, set operation, `USING` or `IN` whose operands have different implicit collations and no `COLLATE` decides. SQLSTATE 42P21 (42P22 for an indeterminate collation). |
 | `Q8015` | `sql_no_statement` | The SQL text of an `ExecuteSql` or `PrepareSql` holds no statement: it is empty, or only white space, comments and `;` (`wire-protocol.md` §4.7 rule 2). SQLSTATE 42601. |
 | `Q8016` | `sql_multiple_statements` | The SQL text of an `ExecuteSql` or `PrepareSql` holds more than one statement (`wire-protocol.md` §4.7 rule 2). SQLSTATE 42601. |
 | `Q8017` | `sql_transaction_control` | The SQL text of an `ExecuteSql` or `PrepareSql` is a transaction-control statement (`BEGIN`, `COMMIT`, `ROLLBACK`, a savepoint statement), which is a request of its own (`wire-protocol.md` §4.7 rule 3). SQLSTATE 25000. |

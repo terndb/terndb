@@ -661,8 +661,17 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
       array and an object for a record. A float's NaN and infinities are the strings `"NaN"`, `"Infinity"` and
       `"-Infinity"`.
    4. **Refusals** at run time are `R0006` with PostgreSQL 17's message (Q154).
-   5. Not yet in the tree: `jsonb_each`, `jsonb_object_keys`, `jsonb_array_elements`, `jsonb_agg`,
-      `jsonb_object_agg`, subscripts, `@?`, `@@` and the `jsonb_path_*` functions.
+   5. Not yet in the tree: `jsonb_each`, `jsonb_object_keys`, `jsonb_array_elements`, subscripts, `@?`, `@@` and
+      the `jsonb_path_*` functions.
+   6. **Aggregates** (§6.7), each honouring `order`, `filter` and `distinct`, and each null over no rows:
+      `jsonb_agg(v) → jsonb?`, an array of the values in the call's reading order, each as `to_jsonb` makes it,
+      so SQL null is JSON `null` (Q230); `jsonb_object_agg(k, v) → jsonb?`, an object of the pairs, where the
+      last of a key read twice wins, as in any `jsonb` object (Q232), and a null key is `R0006` (`field name
+      must not be null`; Q231). `v` is of any type with a JSON form; `k` is a scalar one, written as its text
+      as `jsonb_build_object` writes a key, so an array, a record, `json` or `jsonb` key is `Q3002` (Q233).
+      `json_agg(v) → json?` and `json_object_agg(k, v) → json?` are the same values in `json`'s RFC 8785 form
+      (rule 4), and `json_object_agg` refuses a key read twice with `R0006` (`duplicate JSON object key value`),
+      since `json` holds no such object (rule 1; Q234). A result nesting deeper than 256 is `R0006`.
 6. **Encoding.** `jsonb`: a binary form in rows (DISK §4.4: a kind tag, then a number's `numeric` encoding, a
    string's octets, or a container's count, little-endian `u32` end offsets counted from its first element, and
    the elements; an object's members in stored key order), its text form in parameters and results.
@@ -1035,7 +1044,8 @@ These are named in the catalog (`ddl.md` §2.8).
      `on` as written, with the same result. TernDB has no merge join (`docs/design/executor.md` §4).
    - **Mixed collations.** The tree names one collation per comparison, key and column, so it holds no
      mixture; deciding one from columns of different collations, and refusing two different implicit
-     ones (`Q8014`, as PostgreSQL 17 refuses with 42P21/42P22), is the SQL front end's (`sql.md` §4.2).
+     ones (`Q8014`, as PostgreSQL 17 refuses with 42P21/42P22), is the SQL front end's, which derives
+     each expression's collation and writes the one it decided at every site (`sql.md` §4.2).
 10. *Required by:* ISO/IEC 9075-2:2023 `<collate clause>`, `<collation definition>`; PostgreSQL 17
    §24.2.
 
@@ -1510,7 +1520,8 @@ conceptually. Output columns follow §6.5 with `cross` as `inner` and `outer` as
    under binder `as`. With no keys, it emits **exactly one row**, also for empty input.
 2. `AggCall = { function, args: [Expr], distinct: bool, filter: Expr?, order: [SortKey] }`. `filter`
    restricts the rows the call sees. `order` is honoured by order-sensitive aggregates (`collect`,
-   `string_agg`, `array_agg`) and refused on the others (`Q3002`).
+   `string_agg`, `array_agg`, `xmlagg`, `jsonb_agg`, `jsonb_object_agg`, `json_agg`, `json_object_agg`) and
+   refused on the others (`Q3002`).
 3. Aggregate calls MUST appear only in `Aggregate.aggs` and `Window.items` (`Q3013`). `HAVING` is a
    `Filter` above the `Aggregate`.
 4. Core aggregates: `count()` (rows) and `count(x)` (non-null `x`) → `int64`; `sum` → `int128` for
@@ -1522,8 +1533,10 @@ conceptually. Output columns follow §6.5 with `cross` as `inner` and `outer` as
    `stddev_samp` and `stddev_pop` → `numeric` for integer, `decimal` and `numeric` inputs and `float64`
    for floats, any other argument being `Q3002`; `min`, `max` (any type
    with `cmp`); `bool_and`, `bool_or`; `collect(x)` where `x` is a record, union or scalar (§2.5) → `bag<X>`, or
-   `list<X>` when `order` is non-empty; `array_agg(x)` → `array<X>?` (§2.13 rule 6); `range_agg` and
-   `range_intersect_agg` of a range or a multirange (§2.19 rule 5). Over an empty set every core aggregate except `count` and
+   `list<X>` when `order` is non-empty; `array_agg(x)` → `array<X>?` (§2.13 rule 6); `xmlagg(x)` → `xml?`
+   (§2.17 rule 4); `jsonb_agg(v)`, `jsonb_object_agg(k, v)` → `jsonb?` and `json_agg(v)`,
+   `json_object_agg(k, v)` → `json?` (§2.16 rule 5.6); `range_agg` and `range_intersect_agg` of a range or a
+   multirange (§2.19 rule 5). Over an empty set every core aggregate except `count` and
    `collect` (empty relation) yields null, so its result type is nullable.
 5. A group's key is the value of its first row in input order (it matters where `same` values differ:
    `−0.0` and `+0.0`, two NaN payloads). `filter` is evaluated on every row; the call sees a row on
@@ -1532,8 +1545,9 @@ conceptually. Output columns follow §6.5 with `cross` as `inner` and `outer` as
    row. A call reads its rows in its `order` (stably), or in input order without one.
 6. `distinct` drops every row whose arguments are all `same` (§3.1) as those of a row read before it,
    keeping the first; `count()` with `distinct` is therefore 1 over a non-empty set.
-7. Every core aggregate but `count()`, `collect` and `array_agg` ignores a null argument; `collect` and
-   `array_agg` keep nulls.
+7. Every core aggregate but `count()`, `collect`, `array_agg` and the JSON aggregates ignores a null argument;
+   `collect` and `array_agg` keep nulls, and the JSON aggregates keep a null value as JSON `null` (§2.16 rule
+   5.6).
    `sum` of integers or decimals is exact and is `R0001` exactly when the sum lies outside the result
    type (`int128`, or an unscaled value beyond `10³⁸ − 1`, or `10¹⁰⁰⁰ − 1`, in magnitude), whatever
    the order of the rows. `sum` of `numeric` is exact at the largest display scale among its finite
