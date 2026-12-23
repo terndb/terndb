@@ -2,10 +2,12 @@ module sh.sysl.terndb
 @tests
 
 import sysl.buf.{Buf, buf}
-import sysl.fs.{exists, remove_dir_all}
-import sysl.net.{peer_closed, unix, unix_connect, would_block}
+import sysl.fs.{exists, make_temp_dir, remove_dir_all}
+import sysl.net.{Socket, ipv4, peer_closed, socket, unix, unix_connect, would_block}
+import sysl.path.join
+import sysl.process.pid
 import sysl.signal
-import sysl.time.millis
+import sysl.time.{millis, sleep}
 
 // A server's graceful shutdown over real sockets (`server.sysl`, `wire-protocol.md` §3.4 rules 4–5):
 // `Goodbye` to every connection, no new request after it, a grace for what is in flight, then
@@ -425,6 +427,371 @@ terminate_cancels_a_request_in_flight_and_leaves_no_lock_waiting()
     assert_eq(srv.connections(), 0)
     assert_eq(ew_kinds(h.seen(h.send(Commit(1)))), "committed")
     assert_eq(ew_on_of(srv.engine, 1), 11)
+    val _ = remove_dir_all(dir)
+
+// -- abandoning what is left ----------------------------------------------------------------------
+
+// `run` abandons what a last turn could not close: a connection whose output cannot be written, and a
+// TCP probe that has not spoken. By then every session has been ticked, so what `abandon` promises of
+// a session with work open is checked by abandoning directly.
+
+/** A server with a Unix socket and a TCP listener on a port of the system's choosing. */
+sd_tcp_server(name: string, clock: &ManualClock) -> (Server, string)
+    val dir = make_temp_dir(f"terndb-sd-${pid()}-${name}-").unwrap()
+    var settings = server_settings("pencil")
+    settings.database = "app"
+    settings.unix_path = Some(join(dir, "s.sock"))
+    settings.tcp = Some(ipv4(127, 0, 0, 1, 0))
+    (serve(ew_doctors(clock), settings).unwrap(), dir)
+
+/** A TCP connection `srv` has accepted and that has sent nothing. */
+sd_probe(srv: *Server) -> Socket
+    val at = srv.tcp_address().unwrap()
+    var sock = socket(at).unwrap()
+    sock.connect(at).unwrap()
+    sock.non_blocking().unwrap()
+    val before = sd_probes(srv)
+    for _ in 0..<200
+        if sd_probes(srv) > before then break
+        srv.turn(Some(millis(1))).unwrap()
+    assert_eq(sd_probes(srv), before + 1)
+    sock
+
+/** Whether the other end of `sock` has closed it, having sent nothing; waits a little for it to. */
+sd_ended(sock: *Socket, tries: usize = 200) -> bool
+    var into = [0u8; 64]
+    for _ in 0..<tries
+        sock.recv(into[..]) match
+            Ok(n) ->
+                assert_eq(n, 0)
+                return true
+            Err(e) ->
+                if peer_closed(e) then return true
+                assert(would_block(e), "a read either has bytes or would block")
+        sleep(millis(1))
+    false
+
+/** How many wire messages and `Goodbye`s `c` has heard. */
+sd_heard(c: &NetClient) -> usize
+    var n: usize = 0
+    for e in c.events
+        e match
+            Response(_, _) -> n += 1
+            Departing(_, _, _) -> n += 1
+            _ -> ()
+    n
+
+/** Abandons `srv`: it holds no connection and no probe, and each of `clients` finds its connection
+ * closed without having been sent anything more.
+ */
+sd_abandon(srv: *Server, clients: []const &NetClient)
+    val heard = buf[usize]()
+    for c in clients
+        heard.push(sd_heard(c))
+    sd_abandon_now(srv)
+    assert_eq(srv.connections(), 0)
+    assert_eq(sd_probes(srv), 0)
+    for i in 0..<clients.len
+        val c = clients[i]
+        c.drain()
+        assert(c.eof, "the connection is closed")
+        assert_eq(sd_heard(c), heard[i])
+
+/** A session outside `e`'s server can write doctor `id` at once, so no lock is left on it. */
+sd_assert_unlocked(e: &Engine, id: i128)
+    var h = ew_duo(e)
+    h.send(Begin(1, no_txn_options()))
+    assert_eq(ew_kinds(h.seen(h.send(ew_exec(1, ew_add_on(id, 1000))))), "header complete")
+    h.send(Rollback(1))
+
+/** Fills `c`'s connection with `Pong`s it does not read, until the server can write no more. */
+sd_stuff(srv: *Server, c: &NetClient)
+    val batch = buf[u8]()
+    for _ in 0..<100
+        batch.extend(encode_frames(Ping(7), 0, c.minor, usize(c.frame)).unwrap().view())
+    for _ in 0..<400
+        c.sock.send_all(batch.view()).unwrap()
+        srv.turn(Some(millis(0))).unwrap()
+
+@test
+abandoning_a_server_with_no_connections_does_nothing()
+    val clock: &ManualClock = ManualClock(0)
+    var (srv, dir) = sd_server("abnone", clock)
+    sd_abandon(&srv, [])
+    // It is not a shutdown: the listener is untouched.
+    assert(!srv.shutting_down(), "no shutdown has begun")
+    val a = sv_login(&srv)
+    assert_eq(srv.connections(), 1)
+    val _ = remove_dir_all(dir)
+
+@test
+abandoning_closes_an_idle_connection_without_a_word()
+    val clock: &ManualClock = ManualClock(0)
+    var (srv, dir) = sd_server("abone", clock)
+    val a = sv_login(&srv)
+    sd_abandon(&srv, [a])
+    assert_eq(sd_goodbyes(a).0, 0)
+    // The server still turns, and what the closed socket was registered for is gone.
+    srv.turn(Some(millis(0))).unwrap()
+    val _ = remove_dir_all(dir)
+
+@test
+abandoning_closes_every_one_of_many_connections()
+    val clock: &ManualClock = ManualClock(0)
+    var (srv, dir) = sd_server("abmany", clock)
+    val clients = buf[&NetClient]()
+    for _ in 0..<25
+        clients.push(sv_login(&srv))
+    assert_eq(srv.connections(), 25)
+    sd_abandon(&srv, clients.view())
+    val _ = remove_dir_all(dir)
+
+@test
+abandoning_closes_a_connection_still_in_its_handshake()
+    val clock: &ManualClock = ManualClock(0)
+    var (srv, dir) = sd_server("abhello", clock)
+    val a = sv_dial(&srv)
+    srv.turn(Some(millis(0))).unwrap()
+    assert_eq(srv.connections(), 1)
+    sd_abandon(&srv, [a])
+    assert(a.c.phase != Open, "never logged in")
+    val _ = remove_dir_all(dir)
+
+@test
+abandoning_drops_a_request_that_has_only_half_arrived()
+    val clock: &ManualClock = ManualClock(0)
+    var (srv, dir) = sd_server("abhalf", clock)
+    val e = srv.engine
+    val a = sv_login(&srv)
+    val frames = encode_frames(ew_exec(0, ew_add_on(1, 100)), 1000, a.minor, usize(a.frame)).unwrap()
+    a.sock.send_all(frames.view()[0..<frames.len() / 2]).unwrap()
+    srv.turn(Some(millis(1))).unwrap()
+    assert_eq(srv.connections(), 1)
+
+    sd_abandon(&srv, [a])
+    assert_eq(ew_on_of(e, 1), 1)
+    sd_assert_unlocked(e, 1)
+    val _ = remove_dir_all(dir)
+
+@test
+abandoning_never_runs_a_request_the_server_has_not_read()
+    val clock: &ManualClock = ManualClock(0)
+    var (srv, dir) = sd_server("abunread", clock)
+    val e = srv.engine
+    val a = sv_login(&srv)
+    a.send(ew_exec(0, ew_add_on(1, 100)))
+
+    sd_abandon(&srv, [a])
+    srv.turn(Some(millis(1))).unwrap()
+    assert_eq(ew_on_of(e, 1), 1)
+    val _ = remove_dir_all(dir)
+
+@test
+abandoning_cancels_a_request_in_flight_so_that_it_never_writes()
+    val clock: &ManualClock = ManualClock(0)
+    var (srv, dir) = sd_server("abflight", clock)
+    val e = srv.engine
+    var h = sd_holder(e)
+    val b = sv_login(&srv)
+    // At read committed the statement would go on to write once the holder commits.
+    val s = sd_parked(&srv, b, Some(ew_level(ReadCommitted)))
+
+    sd_abandon(&srv, [b])
+    assert_eq(ew_kinds(b.seen(s)), "header")
+    assert_eq(ew_kinds(h.seen(h.send(Commit(1)))), "committed")
+    srv.turn(Some(millis(1))).unwrap()
+    assert_eq(ew_on_of(e, 1), 11)
+    sd_assert_unlocked(e, 1)
+    val _ = remove_dir_all(dir)
+
+@test
+abandoning_rolls_back_an_open_transaction_and_releases_its_locks()
+    val clock: &ManualClock = ManualClock(0)
+    var (srv, dir) = sd_server("abtxn", clock)
+    val e = srv.engine
+    val a = sv_login(&srv)
+    a.send(ew_exec(0, ew_add_on(2, 5)))
+    sv_pump(&srv, [a])
+    a.send(Begin(1, no_txn_options()))
+    val s = a.send(ew_exec(1, ew_add_on(1, 10)))
+    sv_pump(&srv, [a])
+    assert_eq(ew_kinds(a.seen(s)), "header complete")
+
+    sd_abandon(&srv, [a])
+    assert_eq(ew_on_of(e, 1), 1)
+    // What was committed before stays.
+    assert_eq(ew_on_of(e, 2), 6)
+    sd_assert_unlocked(e, 1)
+    val _ = remove_dir_all(dir)
+
+@test
+abandoning_a_transaction_with_a_statement_in_flight_releases_what_it_already_held()
+    val clock: &ManualClock = ManualClock(0)
+    var (srv, dir) = sd_server("abtxnflight", clock)
+    val e = srv.engine
+    var h = sd_holder(e)
+    val a = sv_login(&srv)
+    a.send(Begin(1, no_txn_options()))
+    val first = a.send(ew_exec(1, ew_add_on(2, 10)))
+    sv_pump(&srv, [a])
+    assert_eq(ew_kinds(a.seen(first)), "header complete")
+    val second = a.send(ew_exec(1, ew_add_on(1, 100)))
+    sv_pump(&srv, [a])
+    assert_eq(ew_kinds(a.seen(second)), "header")
+
+    sd_abandon(&srv, [a])
+    sd_assert_unlocked(e, 2)
+    h.send(Rollback(1))
+    assert_eq(ew_on_of(e, 1), 1)
+    assert_eq(ew_on_of(e, 2), 1)
+    val _ = remove_dir_all(dir)
+
+@test
+abandoning_rolls_back_every_transaction_of_every_connection()
+    val clock: &ManualClock = ManualClock(0)
+    var (srv, dir) = sd_server("abtxns", clock)
+    val e = srv.engine
+    val a = sv_login(&srv)
+    val b = sv_login(&srv)
+    a.send(Begin(1, no_txn_options()))
+    a.send(Begin(2, no_txn_options()))
+    val s1 = a.send(ew_exec(1, ew_add_on(1, 10)))
+    val s2 = a.send(ew_exec(2, ew_add_on(2, 10)))
+    b.send(Begin(1, no_txn_options()))
+    val third = ew_insert("doc", [Field("id", Int64), Field("on", Int64)], [rec([Int(3), Int(1)])])
+    val s3 = b.send(ew_exec(1, third))
+    sv_pump(&srv, [a, b])
+    assert_eq(ew_kinds(a.seen(s1)), "header complete")
+    assert_eq(ew_kinds(a.seen(s2)), "header complete")
+    assert_eq(ew_kinds(b.seen(s3)), "header complete")
+
+    sd_abandon(&srv, [a, b])
+    assert_eq(ew_on_of(e, 1), 1)
+    assert_eq(ew_on_of(e, 2), 1)
+    sd_assert_unlocked(e, 1)
+    sd_assert_unlocked(e, 2)
+    // The inserted row is gone with its transaction, so its key is free.
+    var h = ew_duo(e)
+    assert_eq(ew_kinds(h.seen(h.send(ew_exec(0, third)))), "header complete")
+    val _ = remove_dir_all(dir)
+
+@test
+abandoning_a_lock_holder_and_its_waiter_leaves_neither_write_whichever_connected_first()
+    for waiter_first in [false, true]
+        val clock: &ManualClock = ManualClock(0)
+        var (srv, dir) = sd_server(if waiter_first then "abwaiter" else "abholder", clock)
+        val e = srv.engine
+        val first = sv_login(&srv)
+        val second = sv_login(&srv)
+        val a = if waiter_first then second else first
+        val b = if waiter_first then first else second
+        a.send(Begin(1, no_txn_options()))
+        a.send(ew_exec(1, ew_add_on(1, 10)))
+        sv_pump(&srv, [a, b])
+        val s = sd_parked(&srv, b, Some(ew_level(ReadCommitted)))
+
+        sd_abandon(&srv, [a, b])
+        assert_eq(ew_kinds(b.seen(s)), "header")
+        srv.turn(Some(millis(1))).unwrap()
+        assert_eq(ew_on_of(e, 1), 1)
+        sd_assert_unlocked(e, 1)
+        val _ = remove_dir_all(dir)
+
+@test
+abandoning_within_the_grace_sends_no_cancellation_and_rolls_back()
+    val clock: &ManualClock = ManualClock(0)
+    var (srv, dir) = sd_server("abdrain", clock)
+    val e = srv.engine
+    var h = sd_holder(e)
+    val b = sv_login(&srv)
+    val s = sd_parked(&srv, b)
+    srv.shutdown(1000)
+    sv_pump(&srv, [b])
+    assert_eq(sd_goodbyes(b).0, 1)
+
+    sd_abandon(&srv, [b])
+    assert_eq(ew_kinds(b.seen(s)), "header")
+    h.send(Rollback(1))
+    assert_eq(ew_on_of(e, 1), 1)
+    sd_assert_unlocked(e, 1)
+    val _ = remove_dir_all(dir)
+
+@test
+abandoning_twice_is_harmless()
+    val clock: &ManualClock = ManualClock(0)
+    var (srv, dir) = sd_server("abtwice", clock)
+    val e = srv.engine
+    val a = sv_login(&srv)
+    a.send(Begin(1, no_txn_options()))
+    a.send(ew_exec(1, ew_add_on(1, 10)))
+    sv_pump(&srv, [a])
+
+    sd_abandon(&srv, [a])
+    sd_abandon(&srv, [a])
+    assert_eq(ew_on_of(e, 1), 1)
+    sd_assert_unlocked(e, 1)
+    val _ = remove_dir_all(dir)
+
+@test
+abandoning_closes_tcp_probes_along_with_the_connections()
+    val clock: &ManualClock = ManualClock(0)
+    var (srv, dir) = sd_tcp_server("abprobes", clock)
+    var p = sd_probe(&srv)
+    var q = sd_probe(&srv)
+    var r = sd_probe(&srv)
+    val a = sv_login(&srv)
+    assert(!sd_ended(&p, 3), "a probe that has sent nothing is kept")
+
+    sd_abandon(&srv, [a])
+    assert(sd_ended(&p), "the first probe is closed")
+    assert(sd_ended(&q), "the second probe is closed")
+    assert(sd_ended(&r), "the third probe is closed")
+    val _ = remove_dir_all(dir)
+
+@test
+run_abandons_a_tcp_probe_that_never_spoke_once_the_grace_is_over()
+    val clock: &ManualClock = ManualClock(0)
+    var (srv, dir) = sd_tcp_server("runprobe", clock)
+    srv.settings.shutdown_grace_ms = 1000
+    var p = sd_probe(&srv)
+    srv.shutdown(1000)
+    srv.turn(Some(millis(1))).unwrap()
+    assert_eq(sd_probes(&srv), 1)
+
+    clock.ms = 1000
+    srv.run(() -> false).unwrap()
+    assert_eq(sd_probes(&srv), 0)
+    assert(sd_ended(&p), "closed")
+    // Running it again finds nothing to serve or to abandon.
+    srv.run(() -> false).unwrap()
+    val _ = remove_dir_all(dir)
+
+@test
+run_abandons_connections_that_do_not_read_once_the_grace_is_over()
+    val clock: &ManualClock = ManualClock(0)
+    var (srv, dir) = sd_server("stuck", clock)
+    val a = sv_login(&srv)
+    val b = sv_login(&srv)
+    val reader = sv_login(&srv)
+    sd_stuff(&srv, a)
+    sd_stuff(&srv, b)
+
+    srv.shutdown(1000)
+    sv_pump(&srv, [reader])
+    clock.ms = 1000
+    srv.turn(Some(millis(1))).unwrap()
+    // Their output cannot be written, so ending the grace does not close them.
+    assert_eq(srv.connections(), 2)
+
+    srv.run(() -> false).unwrap()
+    assert_eq(srv.connections(), 0)
+    for c in [a, b]
+        c.drain()
+        assert(c.eof, "closed")
+        assert_eq(sd_goodbyes(c).0, 0)
+    reader.drain()
+    assert(reader.eof, "closed")
+    assert_eq(sd_goodbyes(reader).0, 1)
     val _ = remove_dir_all(dir)
 
 // -- the --shutdown-grace option ------------------------------------------------------------------
