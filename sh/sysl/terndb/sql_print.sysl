@@ -185,10 +185,16 @@ private struct SpOut
 
 /** What the printer knows of a binder. */
 private enum SpKind
-    /** A scanned table, `VALUES` list or definition row: its columns, where the resolver knows them. */
-    SpSource(columns: Option[Buf[Field]])
+    /** A scanned table, `VALUES` list or definition row: its columns, where the resolver knows them,
+     * and the collations they declare.
+     */
+    SpSource(columns: Option[Buf[Field]], collations: Buf[SqlColumnCollation] = buf[SqlColumnCollation]())
     /** An `Aggregate`'s output: its keys and aggregates, which SQL writes in place. */
     SpGroup(keys: Buf[Item], aggs: Buf[NamedAgg])
+    /** A select list, set operation or CTE read by name: `rel`, whose columns' collations a reference
+     * reads back with (`sql.md` §4.2 rule 5).
+     */
+    SpRows(rel: Rel)
     /** A query read as a derived table, a CTE or a match arm: its columns' types are the front end's. */
     SpDerived
     /** An `UNNEST` written `AS b`: its scalar element, the tree's column `value`, is SQL's `b.b`. */
@@ -199,7 +205,7 @@ private struct SpBinder
     kind: SpKind
 
 private sql_printer(schema: string, tables: &SqlTables, definition: bool) -> SqlPrinter =
-    SqlPrinter(schema, tables, definition, buf[SpBinder](), buf[string](), "", None, buf[string](), buf[Option[string]]())
+    SqlPrinter(schema, tables, definition, buf[SpBinder](), buf[string](), "", None, buf[string](), buf[Option[string]](), buf[SpBinder]())
 
 private struct SqlPrinter
     schema: string
@@ -220,10 +226,13 @@ private struct SqlPrinter
      * (`sql.md` §4.2).
      */
     collated_columns: Buf[string]
-    /** The collations a set operation groups its columns by, which the select list of its first input
-     * writes as `COLLATE` on its items; taken by the next select list written.
+    /** The `COLLATE` each item of the next select list written takes: a set operation's for the first
+     * of its inputs, the collation it groups each column by or `ucs_basic` where that column would
+     * otherwise read back under another.
      */
     item_collations: Buf[Option[string]]
+    /** Each CTE in scope, by name, as the `SpRows` of its query, which a `CteRef` binder reads. */
+    cte_rows: Buf[SpBinder]
 
     // -- scopes -----------------------------------------------------------------------------------
 
@@ -237,7 +246,9 @@ private struct SqlPrinter
     /** Every binder `r` introduces, at any depth, with what is known of its columns. */
     scope_rel(*self, r: Rel)
         r match
-            Scan(table, b) -> self.binders.push(SpBinder(b, SpSource(self.tables.sql_table(table).map(t -> t.columns))))
+            Scan(table, b) -> self.tables.sql_table(table) match
+                Some(t) -> self.binders.push(SpBinder(b, SpSource(Some(t.columns), t.collations)))
+                None -> self.binders.push(SpBinder(b, SpSource(None)))
             Values(b, columns, rows) ->
                 self.binders.push(SpBinder(b, SpSource(Some(columns))))
                 for row in rows
@@ -249,7 +260,7 @@ private struct SqlPrinter
                 self.scope_expr(p)
             Project(input, b, items) ->
                 self.scope_rel(*input)
-                self.binders.push(SpBinder(b, SpDerived))
+                self.binders.push(SpBinder(b, SpRows(r)))
                 for it in items
                     self.scope_expr(it.expr)
             Join(_, l, rr, on, mark, b) ->
@@ -283,12 +294,17 @@ private struct SqlPrinter
             SetOp(_, _, b, inputs, _) ->
                 for x in inputs
                     self.scope_rel(x)
-                self.binders.push(SpBinder(b, SpDerived))
+                self.binders.push(SpBinder(b, SpRows(r)))
             With(_, ctes, body) ->
                 for c in ctes
+                    self.cte_rows.push(SpBinder(c.name, SpRows(c.rel)))
                     self.scope_rel(c.rel)
                 self.scope_rel(*body)
-            CteRef(_, b) -> self.binders.push(SpBinder(b, SpDerived))
+            CteRef(name, b) ->
+                var kind: SpKind = SpDerived
+                for c in self.cte_rows
+                    if c.name == name then kind = c.kind
+                self.binders.push(SpBinder(b, kind))
             Nest(input, b, _, _, _, _) ->
                 self.scope_rel(*input)
                 self.binders.push(SpBinder(b, SpDerived))
@@ -414,7 +430,7 @@ private struct SqlPrinter
         val qualified = sql_ident(b) + "." + sql_ident(name)
 
         self.binder(b) match
-            Some(SpSource(columns)) ->
+            Some(SpSource(columns, _)) ->
                 val text = if self.definition && b == "row" then sql_ident(name) else qualified
                 SpOut(text, SpPrimary, sp_known(columns, name), false)
             Some(SpGroup(keys, aggs)) ->
@@ -440,6 +456,7 @@ private struct SqlPrinter
         sp_trailing_collation(f, args) match
             Some(c) -> return self.collated(f, args, false, sp_collate(c))
             None -> ()
+        if self.binary_over_collated(f, args) then return self.collated(f, args, false, sp_collate(UcsBasic))
 
         if n == 2
             val op = sp_binary_op(f)
@@ -624,15 +641,18 @@ private struct SqlPrinter
 
     quantified_text(*self, op: string, x: Expr, all: bool, inside: string) -> SpOut
         val xo = self.ex(x, SpOwn)
-        SpOut(sp_wrap(xo, SpPred) + " " + op + (if all then " ALL (" else " ANY (") + inside + ")", SpCmp, SpNoType, false)
+        // The tree compares by `ucs_basic` (`sql.md` §4.2): a collated `x` says so.
+        val left = if self.carries(x) then sp_wrap(xo, SpCast) + sp_collate(UcsBasic) else sp_wrap(xo, SpPred)
+        SpOut(left + " " + op + (if all then " ALL (" else " ANY (") + inside + ")", SpCmp, SpNoType, false)
 
     /** `NOT x`, or `x NOT IN (q)` and `x NOT LIKE p` for the forms SQL negates in place. */
     not_of(*self, x: Expr) -> SpOut
         x match
             In(xs, r) -> return self.in_query(x, xs, *r, true)
             Call(f, args) ->
-                if f == "like" && args.len() == 3 then return self.like(args, true)
-                if f == "same" && args.len() == 2 then return self.distinct_from(args[0], args[1], true)
+                val tag = if self.binary_over_collated(f, args) then sp_collate(UcsBasic) else ""
+                if f == "like" && args.len() == 3 then return self.like(args, true, tag)
+                if f == "same" && args.len() == 2 then return self.distinct_from(args[0], args[1], true, tag)
                 if f == "like" || f == "same"
                     sp_trailing_collation(f, args) match
                         Some(c) -> return self.collated(f, args, true, sp_collate(c))
@@ -679,14 +699,16 @@ private struct SqlPrinter
     in_query(*self, e: Expr, xs: Buf[Expr], r: Rel, negated: bool) -> SpOut
         if xs.len() == 0 then return sp_fallback(e)
         val outs = self.each(xs, SpOwn)
+        // `In` compares by `ucs_basic` (`sql.md` §4.2 rule 7): each collated operand says so, or it
+        // would read back as `= ANY` under its collation.
         var left = ""
         if outs.len() == 1
-            left = sp_wrap(outs[0], SpConcat)
+            left = if self.carries(xs[0]) then sp_wrap(outs[0], SpCast) + sp_collate(UcsBasic) else sp_wrap(outs[0], SpConcat)
         else
             left = "("
             for i in 0..<outs.len()
                 if i > 0 then left = left + ", "
-                left = left + outs[i].text
+                left = left + (if self.carries(xs[i]) then sp_wrap(outs[i], SpCast) + sp_collate(UcsBasic) else outs[i].text)
             left = left + ")"
         SpOut(left + (if negated then " NOT IN (" else " IN (") + self.query(r) + ")", SpPred, SpNoType, false)
 
@@ -816,6 +838,8 @@ private struct SqlPrinter
                     tag = sp_collate(c)
                     args = items_of([a.args[0]])
                 _ -> ()
+        // One with none compares by `ucs_basic`, which a collated argument says.
+        if (a.function == "min" || a.function == "max") && a.args.len() == 1 && self.carries(a.args[0]) then tag = sp_collate(UcsBasic)
         for i in 0..<args.len()
             if i > 0 then text = text + ", "
             val o = self.ex(args[i], SpOwn)
@@ -827,15 +851,116 @@ private struct SqlPrinter
             None -> ()
         Some(text)
 
-    /** Whether `e` names a column of the output that reads back under a collation. */
-    names_collated(self, e: Expr) -> bool
+    // -- the collation printed SQL reads back with (`sql.md` §4.2) ----------------------------------
+
+    /** Whether `e`, written as SQL, reads back with an implicit collation other than `ucs_basic`: a
+     * column that declares one, a query's column it decided or combined one for, and what a string
+     * operator or function, a `CASE`, a field or a cast to a character string makes of them. A site
+     * the tree compares, orders or groups by `ucs_basic` writes `COLLATE "ucs_basic"` on such an
+     * operand, or it would read back under that collation.
+     */
+    carries(self, e: Expr) -> bool = self.carries_at(e, 0)
+
+    carries_at(self, e: Expr, depth: usize) -> bool
+        if depth > SpCarryDepth then return false
+        val d = depth + 1
         e match
-            Col(b, c) ->
-                if b != self.output then return false
-                for n in self.collated_columns
-                    if n == c then return true
+            Col(b, c) -> self.column_carries(b, c, d)
+            Call(f, args) -> sp_propagates_collation(f) && self.any_carries(args, d)
+            Cast(x, ty, _) -> sp_may_hold_string(ty) && self.carries_at(*x, d)
+            If(arms, other) ->
+                for a in arms
+                    if self.carries_at(a.value, d) then return true
+                other match
+                    Some(o) -> self.carries_at(*o, d)
+                    None -> false
+            Match(_, arms, other) ->
+                for a in arms
+                    if self.carries_at(a.expr, d) then return true
+                other match
+                    Some(o) -> self.carries_at(*o, d)
+                    None -> false
+            Field(x, _) -> self.carries_at(*x, d)
+            Scalar(r) -> self.rel_carries(*r, 0, d)
+            _ -> false
+
+    any_carries(self, es: Buf[Expr], depth: usize) -> bool
+        for e in es
+            if self.carries_at(e, depth) then return true
+        false
+
+    /** Whether column `c` of binder `b` reads back with a collation other than `ucs_basic`. */
+    column_carries(self, b: string, c: string, depth: usize) -> bool
+        if b == self.output
+            for n in self.collated_columns
+                if n == c then return true
+            return false
+        self.binder(b) match
+            Some(SpSource(_, colls)) ->
+                for k in colls
+                    if k.column == c then return !is_binary_collation(k.collation)
+                false
+            Some(SpGroup(keys, aggs)) ->
+                for k in keys
+                    if k.name == c then return self.carries_at(k.expr, depth)
+                for a in aggs
+                    if a.name == c
+                        val f = a.call.function
+                        // `min` and `max` write the collation they compare by, explicit inside them.
+                        if f == "min" || f == "max" then return a.call.args.len() == 2
+                        return sp_propagates_collation(f) && self.any_carries(a.call.args, depth)
+                false
+            Some(SpRows(r)) ->
+                val names = sp_output_names(r)
+                for i in 0..<names.len()
+                    if names[i] == c then return self.rel_carries(r, i, depth)
                 false
             _ -> false
+
+    /** Whether column `i` of query `r` reads back with a collation other than `ucs_basic`: the one a
+     * `DISTINCT` or set operation decided for it, the inputs' combined one for `UNION ALL`, which
+     * decides none, and a select list's item's own.
+     */
+    rel_carries(self, r: Rel, i: usize, depth: usize) -> bool
+        if depth > SpCarryDepth then return false
+        val d = depth + 1
+        r match
+            Project(_, _, items) -> i < items.len() && self.carries_at(items[i].expr, d)
+            Distinct(_, cs) -> i < cs.len() && cs[i].is_some()
+            SetOp(op, all, _, inputs, cs) ->
+                if !(all && sp_is_union(op)) then return i < cs.len() && cs[i].is_some()
+                for x in inputs
+                    if self.rel_carries(x, i, d) then return true
+                false
+            Sort(x, _) -> self.rel_carries(*x, i, d)
+            Limit(x, _, _, _, _) -> self.rel_carries(*x, i, d)
+            Filter(x, _) -> self.rel_carries(*x, i, d)
+            With(_, _, body) -> self.rel_carries(*body, i, d)
+            CteRef(_, b) -> self.binder(b) match
+                Some(SpRows(q)) -> self.rel_carries(q, i, d)
+                _ -> false
+            _ -> false
+
+    /** The output columns of `below`, a query an `ORDER BY` reads by name, that read back with a
+     * collation other than `ucs_basic`, so that a key naming one writes even a binary collation.
+     */
+    collated_outputs(self, below: Rel) -> Buf[string]
+        val out = buf[string]()
+        val names = sp_output_names(below)
+        for i in 0..<names.len()
+            if self.rel_carries(below, i, 0) then out.push(names[i])
+        out
+
+    /** Whether `f(args)` is a comparison, `same`, `like` or `position` the tree makes by `ucs_basic`
+     * (no trailing collation) over an operand that reads back with another collation.
+     */
+    binary_over_collated(self, f: string, args: Buf[Expr]) -> bool
+        val n = args.len()
+        val site = f match
+            "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "same" | "position" -> n == 2
+            "like" -> n == 3
+            _ -> false
+        site && (self.carries(args[0]) || self.carries(args[1]))
 
     sort_keys(*self, keys: Buf[SortKey]) -> string
         var text = ""
@@ -845,7 +970,7 @@ private struct SqlPrinter
             val o = self.ex(k.expr, SpUnsure)
             val written = k.collation match
                 Some(c) -> sp_wrap(o, SpCast) + sp_collate(c)
-                None -> if self.names_collated(k.expr) then sp_wrap(o, SpCast) + sp_collate(UcsBasic) else o.text
+                None -> if self.carries(k.expr) then sp_wrap(o, SpCast) + sp_collate(UcsBasic) else o.text
             text = text + written
             if k.desc then text = text + " DESC"
             if k.nulls_first != k.desc then text = text + (if k.nulls_first then " NULLS FIRST" else " NULLS LAST")
@@ -880,7 +1005,7 @@ private struct SqlPrinter
                 if outputs
                     val ob = sp_out_binder(below).unwrap_or("")
                     val was = self.collated_columns.copy()
-                    self.collated_columns = sp_collated_columns(below)
+                    self.collated_columns = self.collated_outputs(below)
                     val tail = self.tail(keys, lim, ob)
                     self.collated_columns = was
                     if tail.is_some() then return self.query(below) + tail.unwrap()
@@ -922,10 +1047,13 @@ private struct SqlPrinter
         // `DISTINCT`'s (`sql.md` §4.2).
         var item_colls = self.item_collations
         self.item_collations = buf[Option[string]]()
+        var distinct_colls = false
         cur match
             Distinct(x, cs) ->
                 distinct = true
-                if item_colls.len() == 0 then item_colls = cs.copy()
+                if item_colls.len() == 0
+                    item_colls = cs.copy()
+                    distinct_colls = true
                 cur = *x
             _ -> ()
 
@@ -939,6 +1067,12 @@ private struct SqlPrinter
                 items = its
                 cur = *input
             _ -> ()
+        // A `DISTINCT` that compares an item by `ucs_basic` says so on an item that would read back
+        // under another collation.
+        if distinct_colls
+            for i in 0..<items.len()
+                if i >= item_colls.len() then item_colls.push(None)
+                if item_colls[i].is_none() && self.carries(items[i].expr) then item_colls[i] = Some(UcsBasic)
 
         var tail = ""
         var stuck: Option[string] = None
@@ -985,7 +1119,9 @@ private struct SqlPrinter
                                 for i in 0..<keys.len()
                                     if i > 0 then group = group + ", "
                                     val o = self.ex(keys[i].expr, SpUnsure)
-                                    val tag = sp_collate_at(gcs, i)
+                                    var tag = sp_collate_at(gcs, i)
+                                    // A key grouped by `ucs_basic` that would read back under another collation.
+                                    if tag.len == 0 && self.carries(keys[i].expr) then tag = sp_collate(UcsBasic)
                                     group = group + (if tag.len > 0 then sp_wrap(o, SpCast) + tag else o.text)
                             cur = *input
                         else
@@ -1135,15 +1271,28 @@ private struct SqlPrinter
      */
     set_op(*self, r: Rel, op: SetOpKind, all: bool, inputs: Buf[Rel], colls: Buf[Option[string]]) -> string
         if inputs.len() < 2 then return rel_text(r)
-        if colls.len() > 0
+        // A column it compares by `ucs_basic` that an input's column would read back under another
+        // collation takes `COLLATE "ucs_basic"`; `UNION ALL` compares nothing.
+        var tags = colls.copy()
+        if !(all && sp_is_union(op))
+            val n = sp_output_names(inputs[0]).len()
+            for i in 0..<n
+                if i >= tags.len() then tags.push(None)
+                if tags[i].is_none()
+                    for x in inputs
+                        if self.rel_carries(x, i, 0) then tags[i] = Some(UcsBasic)
+        var tagged = false
+        for t in tags
+            if t.is_some() then tagged = true
+        if tagged
             val listed = inputs[0] match
-                Project(_, _, items) -> items.len() == colls.len()
+                Project(_, _, items) -> items.len() == tags.len()
                 Distinct(x, _) -> *x match
-                    Project(_, _, items) -> items.len() == colls.len()
+                    Project(_, _, items) -> items.len() == tags.len()
                     _ -> false
                 _ -> false
             if !listed then return rel_text(r)
-            self.item_collations = colls
+            self.item_collations = tags
         var word = op match
             Union -> " UNION "
             Intersect -> " INTERSECT "
@@ -1228,25 +1377,6 @@ private sp_trailing_collation(f: string, args: Buf[Expr]) -> Option[string]
     args[n - 1] match
         Literal(Text, Value.Text(s)) -> Some(s)
         _ -> None
-
-/** The output columns of `r`, a `DISTINCT` over a select list or a set operation whose first input is
- * one, that `r` groups by a collation other than binary.
- */
-private sp_collated_columns(r: Rel) -> Buf[string]
-    val out = buf[string]()
-    val (cs, first) = r match
-        Distinct(x, cs) -> (cs, *x)
-        SetOp(_, _, _, inputs, cs) -> if inputs.len() == 0 then return out else (cs, inputs[0])
-        _ -> return out
-    val items = first match
-        Project(_, _, its) -> its
-        Distinct(x, _) -> *x match
-            Project(_, _, its) -> its
-            _ -> return out
-        _ -> return out
-    for i in 0..<items.len()
-        if i < cs.len() && cs[i].is_some() then out.push(items[i].name)
-    out
 
 /** ` COLLATE "name"`: the name quoted, so that it reads back in its own case. */
 private sp_collate(name: string) -> string
@@ -1449,6 +1579,50 @@ private sp_out_binder(r: Rel) -> Option[string] = r match
     Distinct(i, _) -> sp_out_binder(*i)
     With(_, _, body) -> sp_out_binder(*body)
     _ -> None
+
+/** The names of query `r`'s output columns, in order, where a select list or set operation gives
+ * them; none for any other relation.
+ */
+private sp_output_names(r: Rel) -> Buf[string]
+    val out = buf[string]()
+    r match
+        Project(_, _, items) ->
+            for it in items
+                out.push(it.name)
+        Values(_, columns, _) ->
+            for c in columns
+                out.push(c.name)
+        SetOp(_, _, _, inputs, _) -> if inputs.len() > 0 then return sp_output_names(inputs[0])
+        Filter(i, _) -> return sp_output_names(*i)
+        Sort(i, _) -> return sp_output_names(*i)
+        Limit(i, _, _, _, _) -> return sp_output_names(*i)
+        Distinct(i, _) -> return sp_output_names(*i)
+        With(_, _, body) -> return sp_output_names(*body)
+        _ -> ()
+    out
+
+private sp_is_union(op: SetOpKind) -> bool = op match
+    Union -> true
+    _ -> false
+
+/** How deep `carries` looks through queries and expressions; a recursive CTE reads itself. */
+private const SpCarryDepth: usize = 64
+
+/** Whether tree function `f`'s result takes its arguments' combined collation (`sql.md` §4.2 rule 2):
+ * `concat` is `||`.
+ */
+private sp_propagates_collation(f: string) -> bool = f match
+    "lower" | "upper" | "reverse" | "initcap" | "substring" | "substr" | "overlay" | "trim" | "ltrim" | "rtrim" | "btrim" -> true
+    "replace" | "split_part" | "left" | "right" | "repeat" | "lpad" | "rpad" | "concat" | "coalesce" | "nullif" -> true
+    "greatest" | "least" | "min" | "max" | "string_agg" -> true
+    _ -> false
+
+/** Whether a value of type `t` may hold a character string: a cast to one keeps its operand's
+ * collation.
+ */
+private sp_may_hold_string(t: Type) -> bool = t.base() match
+    Named(_, _) -> true
+    else holds_character_string(t)
 
 /** The one empty row a `SELECT` without `FROM` reads (§5.1 rule 1). */
 private sp_no_from(r: Rel) -> bool = r match
