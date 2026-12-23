@@ -7,6 +7,8 @@ import sysl.io.poll.{Event as PollEvent, Poller}
 import sysl.io.wait.{Readable, Writable}
 import sysl.net.{Address, Socket, UnixListener, socket, unix, unix_listen, would_block}
 import sysl.posix.rand.entropy_from_os
+import sysl.signal.Listener
+import sysl.text.parse_int
 import sysl.time.{Duration, millis}
 
 // The `terndb` server: one in-memory `Engine` shared by every connection, and one `ServerSession` per
@@ -51,11 +53,28 @@ struct ServerSettings
     handshake_timeout_ms: u64
     /** How long a connection may carry no traffic before `Goodbye` (§7.4); `None` is for ever. */
     idle_timeout_ms: Option[u64]
+    /** How long requests in flight at a shutdown may run before they are cancelled; the `grace_ms`
+     * of the `Goodbye` (§3.4 rule 5).
+     */
+    shutdown_grace_ms: u64
+
+/** The grace a shutdown gives requests in flight unless told otherwise: five seconds, which ends well
+ * inside the ten seconds a container runtime waits after SIGTERM before it sends SIGKILL.
+ */
+const DefaultShutdownGraceMs: u64 = 5000
+
+/** A shutdown grace as `terndb serve --shutdown-grace` takes it: a whole number of milliseconds, zero
+ * or more, in decimal; `None` for anything else.
+ */
+grace_ms_of(text: string) -> Option[u64] = parse_int(text) match
+    Ok(ms) -> if ms >= 0 then Some(u64(ms)) else None
+    Err(_) -> None
 
 /** The settings a server takes unless told otherwise: no listener, the database `terndb`, a
- * ten-second handshake and no idle limit.
+ * ten-second handshake, no idle limit and a five-second shutdown grace.
  */
-server_settings(password: string) -> ServerSettings = ServerSettings(None, None, "terndb", password, 10000, None)
+server_settings(password: string) -> ServerSettings =
+    ServerSettings(None, None, "terndb", password, 10000, None, DefaultShutdownGraceMs)
 
 /** The server's own credentials, which `CatalogAuthority` narrows to the catalog's login roles: the
  * bootstrap role's SCRAM verifier, made from the configured password with a salt drawn at start; no
@@ -128,6 +147,13 @@ struct Server
     private next_token: u64
     private next_connection: u64
     private stopping: bool
+    /** When the grace of a shutdown ends, by the engine's clock. */
+    private stop_at: u64
+    /** The signals that stop the server (`stop_on`), each watched by the poller. */
+    private stop_signals: Buf[&Listener]
+
+    /** Whether a shutdown has begun. */
+    shutting_down(self) -> bool = self.stopping
 
     /** Where TCP is listened on, with the port the system chose for port 0. */
     tcp_address(self) -> Option[Address] = self.tcp_listener match
@@ -143,26 +169,77 @@ struct Server
             if c.session.in_flight() > 0 then return true
         false
 
-    /** Serves until `stop` is asked: each turn waits at most 10 ms while a request is in flight and a
-     * second otherwise, since a parked statement must be resumed or timed out promptly and nothing
-     * else needs the loop sooner than the handshake deadline.
+    /** Serves until `stop` answers that a stop signal has arrived, then shuts down (§3.4 rule 5) and
+     * answers once every connection is closed. `stop` is a flag read, as `sysl.signal.Watch.take` is:
+     * it is asked before each wait and again as soon as the wait ends, before anything that arrived
+     * is served, so a request that wakes the loop after a signal is treated as one after `Goodbye`.
+     * The first signal is `signalled`'s shutdown with `settings.shutdown_grace_ms`; a later one ends
+     * the grace at once. Once the grace is over, one more turn cancels and closes what is left, and a
+     * connection whose output still cannot be written after it is dropped.
+     *
+     * A signal given to `stop_on` is a stop as `stop` is, and it also ends the wait the moment it
+     * arrives.
+     *
+     * Each turn waits at most 10 ms while a request is in flight or a shutdown is under way, since a
+     * parked statement must be resumed or timed out promptly, and a second otherwise, which is also
+     * the longest an idle server takes to notice a `stop` that is not a `stop_on` signal: a flag does
+     * not end a wait.
      */
     run(*self, stop: () -> bool) -> Result[unit, IoError]
         loop
-            if stop() then
-                self.shutdown(5000)
-                while self.conns.len() > 0 || self.probes.len() > 0
-                    self.turn(Some(millis(10)))?
+            if self.stop_asked(stop) then self.signalled()
+            if self.stopping && self.conns.len() == 0 && self.probes.len() == 0 then return Ok(())
+            val late = self.stopping && self.engine.clock.now_ms() >= self.stop_at
+            self.watch_turn(Some(if self.stopping || self.busy() then millis(10) else millis(1000)), stop)?
+            if late
+                self.abandon()
                 return Ok(())
-            self.turn(Some(if self.busy() then millis(10) else millis(1000)))?
+
+    /** A stop signal has arrived. The first begins the shutdown with `settings.shutdown_grace_ms` of
+     * grace; any later one ends that grace at once, cancelling every request still in flight with
+     * `details.reason = "shutdown"` and closing its connection.
+     */
+    signalled(*self)
+        if self.stopping then self.hurry() else self.shutdown(self.settings.shutdown_grace_ms)
+
+    /** Makes the arrival of `listener`'s signal a stop, as `run`'s and `watch_turn`'s `stop` answering
+     * `true` is, and has the poller watch its descriptor, so a wait ends the moment the signal lands
+     * rather than at the end of the turn. The first arrival begins the shutdown and a later one ends
+     * its grace (`signalled`). The server holds the listener from here on; a signal that arrived after
+     * `listen` and before this call is a stop at the next turn. Refused with the poller's error where
+     * the descriptor cannot be registered.
+     */
+    stop_on(*self, listener: &Listener) -> Result[unit, IoError]
+        self.poller.register(listener.fd(), [Readable], self.token())?
+        self.stop_signals.push(listener)
+        Ok(())
+
+    /** How many signals stop the server (`stop_on`). */
+    stop_signal_count(self) -> usize = self.stop_signals.len()
+
+    /** Whether a stop has arrived since the last look: a `stop_on` signal, each of which is taken so
+     * its descriptor is no longer readable, or `stop`. Every listener is taken and `stop` is always
+     * asked, so arrivals from several sources in one turn are one stop.
+     */
+    private stop_asked(*self, stop: () -> bool) -> bool
+        var arrived = false
+        for l in self.stop_signals
+            if l.take() then arrived = true
+        stop() || arrived
 
     /** One turn of the loop: wait at most `wait` for readiness, serve what is ready, tick every
      * session, and write what they answered.
      */
-    turn(*self, wait: Option[Duration]) -> Result[unit, IoError]
+    turn(*self, wait: Option[Duration]) -> Result[unit, IoError] = self.watch_turn(wait, () -> false)
+
+    /** `turn`, asking `stop` and the `stop_on` signals once the wait is over and `signalled` if a stop
+     * has arrived, before anything that arrived is served.
+     */
+    watch_turn(*self, wait: Option[Duration], stop: () -> bool) -> Result[unit, IoError]
         var events = [PollEvent.none; 64]
         val n = self.poller.wait(events[..], wait)?
         self.engine.now = sysl.time.now().us
+        if self.stop_asked(stop) then self.signalled()
 
         for e in events[0..<n]
             if e.token == UnixToken then self.accept_unix()
@@ -205,8 +282,29 @@ struct Server
         self.tcp_listener = None
 
         val now = self.engine.clock.now_ms()
+        self.stop_at = now + grace_ms
         for c in self.conns
             if !c.gone then self.take(c, c.session.shutdown(now, grace_ms))
+
+    /** The grace of the shutdown ends now: what is still in flight is cancelled and its connection
+     * closes once that is written. Nothing happens before a shutdown has begun.
+     */
+    hurry(*self)
+        if !self.stopping then return
+        val now = self.engine.clock.now_ms()
+        if now < self.stop_at then self.stop_at = now
+        for c in self.conns
+            if !c.gone then self.take(c, c.session.hurry(now))
+
+    /** Every connection still open is dropped, its session's transactions rolled back, and every TCP
+     * probe closed: the end of a shutdown whose grace is over.
+     */
+    private abandon(*self)
+        for c in self.conns
+            if !c.gone then self.lost(c)
+        for p in self.probes
+            if !p.gone then self.drop_probe(p)
+        self.reap()
 
     // -- accepting -------------------------------------------------------------------------------
 
@@ -449,4 +547,4 @@ serve(engine: &Engine, settings: ServerSettings) -> Result[Server, IoError]
         None -> ()
 
     Ok(Server(engine, settings, catalog_authority(engine, credentials), poller, unix_listener, tcp_listener, buf(), buf(),
-        TcpToken, 0, false))
+        TcpToken, 0, false, 0, buf()))
