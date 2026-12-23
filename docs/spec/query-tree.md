@@ -565,6 +565,14 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    has none or the sum passes 2³¹ − 1. Each is strict: a null argument gives null, and the result is
    nullable when an argument is. `concat` names this function when either argument is an array, and the
    character-string one (§2.8 rule 6) otherwise.
+   **Assignment through subscripts** (SQL's `SET a[i₁]…[iₙ] = x`, `sql.md` §3.3 rule 4; Q237, Q239):
+   `element_assign(a, x, i₁, …, iₙ) → array<T, m>`, `n ≥ 1`, each `iₖ` an integer and `a` an array to depth
+   `n`, whose element type there `x` fits (its common type with `x`'s is that type; else `Q3002`); never null,
+   and not strict. It is `a` with element `i₁` replaced by `x` when `n = 1`, and by `element_assign(a[i₁], x,
+   i₂, …, iₙ)` otherwise. A null `a`, and a null or missing array on the way, is `{}`; an index past the end
+   pads with null elements, as PostgreSQL's one-dimensional arrays do, and past `m` (or 2³¹ − 1) is `R0012`.
+   An index below 1 (PostgreSQL would move the lower bound, which TernDB arrays do not have), a null index,
+   and a null element — `x` or the padding — where the element type is not nullable are `R0011`.
 7. **Encoding.** As a relation of `T` (DISK §4.5, WIRE §6.2 relation node); the key form is in DISK §4.6.
 8. **Nulls and edges.** A null array and an empty array differ: `cardinality(null)` is null, of `{}` 0.
    PostgreSQL's multi-dimensional arrays (one value of fixed rank and rectangular shape) and its non-1 lower
@@ -662,7 +670,26 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
       `"-Infinity"`.
    4. **Refusals** at run time are `R0006` with PostgreSQL 17's message (Q154).
    5. Not yet in the tree: `jsonb_each`, `jsonb_object_keys`, `jsonb_array_elements`, `jsonb_agg`,
-      `jsonb_object_agg`, subscripts, `@?`, `@@` and the `jsonb_path_*` functions.
+      `jsonb_object_agg`, `@?`, `@@` and the `jsonb_path_*` functions.
+   6. **Subscripts** are PostgreSQL 14's, as `element` and `element_assign` on a `jsonb` first argument
+      (Q235–Q238). A subscript is a key of a character string type or an index of an integer type (any
+      width; PostgreSQL takes only those that convert to `integer` implicitly), else `Q3002`, and it is
+      passed on as its text: an integer as its decimal digits, so `j[0]` of an object reads the key `"0"`
+      and `j['1']` of an array its element 1. `element(j, k) → jsonb?` (SQL `j[k]`) is one step of `#>`
+      (rule 5.2): an object's member, an array's element by an index read as `strtoint` reads one (negative
+      from the end), and SQL null for a missing one, for a step into a scalar (JSON `null` included) and for
+      a null `j` or `k`; a chain `j[a][b]` is `element(element(j, a), b)`. `slice` of a `jsonb` value is
+      `Q3002`, *jsonb subscript does not support slices*. `element_assign(j, x, k₁, …, kₙ) → jsonb` (SQL
+      `SET j[k₁]…[kₙ] = x`, `sql.md` §3.3 rule 4), `x` a `jsonb`, `n ≥ 1`, is PostgreSQL's
+      `jsonb_set_element`, never null and not strict: a null `j` starts as `[]` when `k₁` is of an integer
+      type and as `{}` otherwise; a null `x` is JSON `null`. Along the path an object's missing key is
+      added, an array index past the end pads with JSON `null`s, and a missing rest of the path is created,
+      each remaining step an array when it reads as an integer (holding that many `null`s before the next
+      step, none for a negative one) and an object of that key otherwise. Refused, `R0006` with
+      PostgreSQL's message: a null subscript (*jsonb subscript in assignment must not be null*), a step into
+      a scalar, a scalar `j` included (*cannot replace existing key*), a step into an array that reads as no
+      integer (*path element at position N is not an integer*), and a negative index before the start (*path
+      element at position N is out of range*). A scalar at the last step is replaced.
 6. **Encoding.** `jsonb`: a binary form in rows (DISK §4.4: a kind tag, then a number's `numeric` encoding, a
    string's octets, or a container's count, little-endian `u32` end offsets counted from its first element, and
    the elements; an object's members in stored key order), its text form in parameters and results.

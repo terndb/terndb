@@ -119,7 +119,7 @@ during the handshake.
 | `Q7002` | `substrait_type_unsupported` | Substrait type not supported. |
 | `Q7003` | `substrait_function_unmapped` | Substrait function not in the mapping. |
 | `Q7004` | `substrait_version_unsupported` | Substrait plan version is not the one this release pins. |
-| `Q8001` | `sql_syntax_error` | SQL text has a token the grammar does not allow there, or ends too early (`sql.md` §3–§6). |
+| `Q8001` | `sql_syntax_error` | SQL text has a token the grammar does not allow there, or ends too early (`sql.md` §3–§6), or an `UPDATE` assigns one column more than once other than through subscripts (`sql.md` §3.3 rule 4). |
 | `Q8002` | `sql_unterminated` | A string constant, quoted identifier or block comment is not terminated (`sql.md` §2). |
 | `Q8003` | `sql_invalid_token` | A character that starts no token, a malformed number, parameter or escape, or an empty quoted identifier (`sql.md` §2). |
 | `Q8004` | `sql_invalid_constant` | A constant that is not a value of its type: out of range, or a text that does not parse (`sql.md` §2.5, §2.6, §5.9). |
@@ -153,7 +153,7 @@ Raised during evaluation. None is retryable or fatal.
 | `R0008` | `sequence_exhausted` | `next_value` or an identity column would pass a non-cycling sequence's bound, or draws from one already exhausted (`ddl.md` §2.7 rules 4 and 6). |
 | `R0009` | `string_data_right_truncation` | A value stored into a `varchar(n)`, `char(n)`, `varbinary(n)`, `binary(n)` or `varbit(n)` is longer than `n` beyond trailing spaces (or X'00') (`query-tree.md` §2.8 rule 2, §2.9, §2.18). SQLSTATE 22001. |
 | `R0010` | `string_data_length_mismatch` | A `bit(n)` value stored of another length, or bitwise operands of different lengths (`query-tree.md` §2.18 rule 3). SQLSTATE 22026. |
-| `R0011` | `array_element_error` | An array subscript outside the array's bounds (`query-tree.md` §2.13 rule 6). SQLSTATE 2202E. |
+| `R0011` | `array_element_error` | An array subscript outside the array's bounds; in a subscripted assignment, a null subscript, one below 1, or a null element where the element type is not nullable (`query-tree.md` §2.13 rule 6). SQLSTATE 2202E. |
 | `R0012` | `array_data_right_truncation` | An array stored into, or cast to, an array type of smaller maximum cardinality (`query-tree.md` §2.13 rule 3). SQLSTATE 2202F. |
 | `R0013` | `invalid_xml_document` | A text parsed as an XML document is not one (`query-tree.md` §2.17 rule 3). SQLSTATE 2200M. |
 | `R0014` | `invalid_xml_content` | A text parsed as XML content is not well-formed (`query-tree.md` §2.17 rule 3). SQLSTATE 2200N. |

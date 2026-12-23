@@ -790,6 +790,8 @@ struct SqlTr
             for i in 0..<items.len()
                 fs.push(Field(s"f${i + 1}", self.peek_type(items[i])?))
             Some(Type.Record(fs))
+        // A subscript of a `jsonb` value is one; a slice of one is refused.
+        SqSubscript(a, _, _, slice, _) -> if !slice && self.peek_type(*a) == Some(Jsonb) then Some(Jsonb) else None
         _ -> None
 
     /** The base type translated expression `x` is known to have (`sql.md` §5.8 rule 7): a constant's,
@@ -825,6 +827,8 @@ struct SqlTr
                         val t = self.known(a)
                         if t.is_some() then return t
                     None
+                // A subscript of a `jsonb` value is one (`sql.md` §5.8 rule 9).
+                "element" -> if args.len() == 2 && self.known(args[0]) == Some(Jsonb) then Some(Jsonb) else None
                 else range_constructor_subtype(f).map(s -> RangeOf(s))
             _ -> None
 
@@ -941,9 +945,6 @@ struct SqlTr
                     Err(_) -> ()
         self.expr_inner(e)
 
-    /** `e` where a constant takes type `ty`, if given (`sql.md` §5.9). In an assignment (`strict`) a
-     * constant that is not a value of `ty` is `Q8004`; elsewhere it keeps its own type.
-     */
     /** `l op r` for a `jsonb` operator: the left a `jsonb` value, the right a key, an index, a path (a
      * text array) or another `jsonb` value as `op` takes (`sql.md` §5.8 rule 10).
      */
@@ -969,6 +970,19 @@ struct SqlTr
             else "jsonb_delete"
         Ok(sql_call2(f, a, b))
 
+    /** Subscript `i` of `a[i]` (`sql.md` §5.8 rule 9). Of a value known to be `jsonb`, a `NULL` or a
+     * parameter is `text`, as PostgreSQL reads a subscript of unknown type.
+     */
+    subscript(*self, i: SqlExpr, jsonb: bool) -> Result[Expr, SqlError]
+        if !jsonb then return self.expr(i)
+        val ty: Option[Type] = i match
+            SqNull(_) | SqParam(_, _) -> Some(Text)
+            _ -> None
+        self.typed(i, ty, false)
+
+    /** `e` where a constant takes type `ty`, if given (`sql.md` §5.9). In an assignment (`strict`) a
+     * constant that is not a value of `ty` is `Q8004`; elsewhere it keeps its own type.
+     */
     typed(*self, e: SqlExpr, ty: Option[Type], strict: bool) -> Result[Expr, SqlError]
         ty match
             Some(t) ->
@@ -1239,7 +1253,7 @@ struct SqlTr
                 val x = self.expr(*a)?
                 if !slice
                     return lower match
-                        Some(i) -> Ok(sql_call2("element", x, self.expr(*i)?))
+                        Some(i) -> Ok(sql_call2("element", x, self.subscript(*i, self.known(x) == Some(Jsonb))?))
                         None -> sql_fail("Q8001", "a subscript needs an index", at)
                 val lo = lower match
                     Some(i) -> self.expr(*i)?
@@ -2240,6 +2254,8 @@ struct SqlTr
      */
     assignments(*self, sets: Buf[SqlSet], target: SqlSource, where: Option[SqlExpr]) -> Result[(Buf[Item], Option[Expr]), SqlError]
         val out = buf[Item]()
+        // The columns assigned whole; a subscripted column may be assigned again, through subscripts.
+        val whole = buf[string]()
         for s in sets
             if target.columns.is_some() && sql_known(target.columns, s.column).is_none()
                 return sql_fail("Q2003", s"column ${s.column} of ${target.name} does not exist", s.at)
@@ -2247,11 +2263,63 @@ struct SqlTr
                 SqDefault(dat) -> return sql_fail("Q8005", "SET column = DEFAULT is not supported", dat)
                 _ -> ()
             val ty = sql_known(target.columns, s.column).map(c -> c.ty).unwrap_or(None)
-            out.push(Item(s.column, self.typed(s.value, ty, true)?))
+            var prior: Option[usize] = None
+            for k in 0..<out.len()
+                if out[k].name == s.column then prior = Some(k)
+            var again = prior.is_some() && s.subscripts.len() == 0
+            for w in whole
+                if w == s.column then again = true
+            if again then return sql_fail("Q8001", s"multiple assignments to the same column ${s.column}", s.at)
+            if s.subscripts.len() == 0
+                whole.push(s.column)
+                out.push(Item(s.column, self.typed(s.value, ty, true)?))
+                continue
+            // Subscripted assignments of one column apply in turn, each to the value the last gave.
+            val old = prior match
+                Some(k) -> out[k].expr
+                None -> self.expr(SqColumn(Some(target.name), s.column, s.at))?
+            val e = self.subscripted(old, ty, s)?
+            prior match
+                Some(k) -> out[k] = Item(s.column, e)
+                None -> out.push(Item(s.column, e))
         val w = where match
             Some(e) -> Some(self.cond(e)?)
             None -> None
         Ok((out, w))
+
+    /** `SET c[k₁]…[kₙ] = v` (`sql.md` §3.3 rule 4) as `element_assign(old, v, k₁, …, kₙ)`, `old` the
+     * column's value so far and `ty` its type when known: beside `jsonb` the value is `jsonb` and a
+     * `NULL` or parameter subscript `text`; beside an array the value takes the element type at depth
+     * `n` and a `NULL` subscript is `int64`. A slice is `Q3002` on `jsonb`, as in PostgreSQL, and
+     * `Q8005` otherwise.
+     */
+    subscripted(*self, old: Expr, ty: Option[Type], s: SqlSet) -> Result[Expr, SqlError]
+        val base: Option[Type] = ty.map(t -> t.base())
+        val jsonb = base == Some(Jsonb)
+        var elem: Option[Type] = if jsonb then Some(Jsonb) else base
+        val keys = buf[Expr]()
+        for ix in s.subscripts
+            if ix.slice
+                if jsonb then return sql_fail("Q3002", "jsonb subscript does not support slices", ix.at)
+                return sql_fail("Q8005", "assigning to an array slice is not supported", ix.at)
+            val k = ix.index.unwrap()
+            if jsonb
+                keys.push(self.subscript(k, true)?)
+            else
+                val kty: Option[Type] = k match
+                    SqNull(_) | SqParam(_, _) -> Some(Int64)
+                    _ -> None
+                keys.push(self.typed(k, kty, false)?)
+                elem = elem match
+                    Some(t) -> t.base() match
+                        ArrayOf(e, _) -> Some(*e)
+                        _ -> None
+                    None -> None
+        val args = buf[Expr]()
+        args.push(old)
+        args.push(self.typed(s.value, elem, true)?)
+        args.extend(keys.view())
+        Ok(Call("element_assign", args))
 
     /** `RETURNING` items, over the target and any `FROM`/`USING` sources. */
     returning(*self, target: SqlSource, others: Buf[SqlSource], items: Buf[SqlItem]) -> Result[Buf[Item], SqlError]

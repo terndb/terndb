@@ -228,6 +228,7 @@ set      = name "=" expr
 ```
 update = UPDATE qname [[AS] name] SET set {"," set} [FROM from {"," from}] [WHERE expr] [RETURNING item {"," item}]
 delete = DELETE FROM qname [[AS] name] [USING from {"," from}] [WHERE expr] [RETURNING item {"," item}]
+set    = name {"[" expr "]"} "=" expr
 ```
 
 1. `UPDATE` is `Update { table, as, old: absent, from, filter, set, returning }` and `DELETE` is `Delete { table, as,
@@ -236,6 +237,15 @@ delete = DELETE FROM qname [[AS] name] [USING from {"," from}] [WHERE expr] [RET
 2. A `SET` target names a column of the table (`Q2003` when the table is known and has none). `SET c = DEFAULT`
    and assigning a parenthesised row of columns are `Q8005`.
 3. The `FROM`/`USING` items and the target are one scope; a `FROM` item named as the target is `Q2004`.
+4. **Subscripted assignment** (Q237). `SET c[k₁]…[kₙ] = v` assigns `element_assign(c, v, k₁, …, kₙ)` to `c`
+   ([QT] §2.16 rule 5.6 for a `jsonb` column, §2.13 rule 6 for an array), `c` read from the target row, so
+   `UPDATE t SET j['a']['b'] = '1'` creates the path in `j` and `SET a[3] = 0` sets one element of an array.
+   Beside a `jsonb` column `v` is read as `jsonb` and a `NULL` or parameter subscript as `text`; beside an
+   array `v` takes the element type at depth `n` and a `NULL` subscript is `int64`. Several subscripted
+   assignments of one column apply in turn, left to right, each to the value the last gave, as in
+   PostgreSQL; a column assigned whole and assigned again, whole or through subscripts, is `Q8001`, as
+   PostgreSQL's *multiple assignments to same column*. A slice target `c[i:j]` is `Q3002` on `jsonb` (as in
+   PostgreSQL) and `Q8005` on an array. The same holds in `ON CONFLICT … DO UPDATE SET` (§3.2).
 
 ### 3.4 CREATE TABLE
 
@@ -693,6 +703,10 @@ From lowest to highest; all binary operators are left-associative except the com
 9. **Subscripts.** `a[i]` is `element(a, i)` ([QT] §2.13 rule 6: 1-based, `R0011` outside the bounds, not
    PostgreSQL's null, which `try_element(a, i)` gives); `a[i:j]` is `slice(a, i, j)`, clamped, `i` left out being
    `1::int64` and `j` left out `2147483647::int64`. Subscripts follow a primary, any number of them, as `::` does.
+   Of a `jsonb` value `j[k]` is the same `element(j, k)`, which the tree reads as PostgreSQL's `jsonb`
+   subscript ([QT] §2.16 rule 5.6: a missing key or index is null); a `NULL` or parameter subscript beside a
+   value known to be `jsonb` is `text`, a subscript of one is known to be `jsonb` (rules 7 and 10), and its
+   slices are refused (`Q3002`).
 10. **An operator token can name several functions; its operands' types pick one**, as PostgreSQL picks an
    operator by its operands' types. After the constants are typed (§5.9 rule 2, so `c >>= '10.1.2.3'` reads the
    string as `c`'s type, and `b << 1` with `b` a bit string reads `1` as `int32`), with each operand's type known
