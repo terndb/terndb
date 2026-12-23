@@ -1412,7 +1412,11 @@ All three **rebuild** the table into a new clustered tree under a new oid.
   is checked over the shadow (`T3003`), since a `using` can change a referenced or referencing value. An engine
   that runs a job before its starting commit returns (§7 rule 7) makes the shadow in the job itself and needs no
   dual writing, since no statement runs between the steps; it rolls back with `schema_changed` every live
-  transaction holding a row lock in the table first, as §8.2 does. **Step 2** (the job's final
+  transaction holding a row lock in the table first, as §8.2 does. Until step 2 the table keeps the key its tree is
+  written under: after `set_primary_key`, the primary-key constraint names the new columns while
+  `catalog.tables.primary_key` names the old ones, and a column of either key may not be made nullable, retyped to a
+  nullable or unkeyable type, or dropped (`Q6005`, `Q6007`); the table must fit (§2.2 rule 3, §2.13 rule 6) under
+  both. A `set_primary_key` naming the key the table already has starts no job. **Step 2** (the job's final
   transaction): the shadow takes the table's name, grants, constraints, dependents and foreign keys referencing it
   (repointed to the new oid), its state becomes `ready`, and the old table's `sys.objects` row is deleted.
 - **Locks:** the table's catalog row in both steps. Step 2 also locks the catalog rows of tables whose foreign
