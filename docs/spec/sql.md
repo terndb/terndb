@@ -594,7 +594,8 @@ columns (§5.6).
    column `Col(group, aᵢ)`; any other column of the input, at any depth (also from a correlated subquery), is
    `Q8009`.
 4. The aggregates are `count(*)` → `count()`, `count(x)`, `sum`, `avg`, `min`, `max`, `bool_and`, `bool_or`,
-   `string_agg`, `array_agg`, `var_samp`, `var_pop`, `stddev_samp` and `stddev_pop`, and `variance` → `var_samp` and
+   `string_agg`, `array_agg`, `xmlagg`, `jsonb_agg`, `jsonb_object_agg`, `json_agg`, `json_object_agg` ([QT] §2.16
+   rule 5.6), `var_samp`, `var_pop`, `stddev_samp` and `stddev_pop`, and `variance` → `var_samp` and
    `stddev` → `stddev_samp` (PostgreSQL's aliases), each `AggCall { function, args, distinct, filter, order }` ([QT]
    §6.7): `DISTINCT` sets `distinct`, `FILTER (WHERE e)` `filter`, and `ORDER BY` inside the call `order`. An aggregate inside an aggregate's
    arguments is `Q3013`; `f(*)` for another `f` and an aggregate without arguments are `Q8001`.
