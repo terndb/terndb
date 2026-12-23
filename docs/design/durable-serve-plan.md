@@ -1,0 +1,167 @@
+# A durable `terndb serve`
+
+`terndb serve` (`cli/main.sysl`) serves one anonymous in-memory database: `engine(sql_catalog(), …)` builds an
+`Engine` over `mem_store(catalog)`, and nothing reaches a file. An avin server using TernDB through `terndb-avin`
+needs its data to survive a restart. This plan takes the server to `on-disk-format.md` (DISK) as written: the
+§2 data directory, the §6 physical WAL, §6.9 recovery, §8 memory mode with `log` durability and then on-disk mode
+through the buffer pool. Decisions are Q200–Q219 in `docs/decisions.md`.
+
+## Where things stand
+
+| piece | file | what it does | tested by | under the store? |
+|---|---|---|---|---|
+| table store | `store.sysl`, `undo.sysl`, `btree.sysl`, `page.sysl` | MVCC rows in §4 row format in one B+tree per table over 16 KiB in-memory frames (§8.1); old versions in the §5 undo space; PIDs from in-memory allocation bitmaps | `store_*_tests`, `undo_*_tests`, `btree_*_tests` | yes |
+| page map | `page_map.sysl` | persistent radix tree PID → frame (§8.1 rule 4) | `page_map_tests`, `page_map_fuzz_tests` | yes (inside `PageSpace`) |
+| catalog | `catalog*.sysl`, `catalog_mvcc.sysl` | `MemCatalog` objects and `CatalogVersions`: a heap structure, not §3.9 trees | `catalog_*_tests` | yes |
+| secondary indexes | `store_index.sysl` | sorted `Buf[IxEntry]` in memory, not §4.9 trees | `store_constraint_tests`, `store_index_build_tests` | yes |
+| WAL records | `wal_record.sysl` | every §6.4 kind, encode/decode/frame check | `wal_record_tests` | no |
+| WAL writer/reader | `wal.sysl`, `wal_segment.sysl`, `wal_reader.sysl` | appends, mini-transactions, group commit, segments, recycling, end of log, reopen (§6.1–§6.7, §6.9 end rule) over host files or `SimWalDir` | `wal_tests`, `wal_crash_tests`, `wal_group_tests`, `wal_property_tests` | no |
+| block device, page I/O | `block_device.sysl`, `page_io.sysl`, `sim_disk.sysl` | page reads/writes/syncs with checksums and PIDs, fault simulator | `block_device_tests`, `page_io_tests`, `sim_disk_*` | no |
+| buffer pool | `buffer_pool.sysl` | fix/unfix, eviction, WAL-before-data via `WalHorizon`, segment files via `SegmentSource` | `buffer_pool_tests`, `buffer_pool_property_tests` | no |
+
+## The gaps
+
+1. **No data directory.** Nothing creates or opens §2's layout, reads or writes `CONTROL` (§2.2), takes the §2
+   rule 4 lock, refuses a newer format (§7.2), deletes a stale generation (§2 rule 2) or syncs a directory after a
+   create (§2 rule 3).
+2. **No page change is logged.** `PageSpace`, the B+tree and the undo space change frame bytes directly. §6.3
+   requires every change as one-page records grouped in mini-transactions, and no redo applier exists.
+3. **The catalog is not on pages.** §3.9 puts it in `sys.*` B+trees at PIDs 1–8 whose rows are versioned by undo;
+   today it is a heap structure with nothing to write or read back.
+4. **Secondary indexes are not on pages** (§4.9); unique keys and indexes are in-memory sorted buffers.
+5. **Commit is not durable.** No `TXN_COMMIT` is written, so nothing waits for `durable_lsn` (§6.5 rule 2,
+   `isolation.md` §6).
+6. **No recovery** (§6.9 analysis, redo, undo of losers with COMPENSATION records) and no rebuilding of the
+   store's own state (transaction counter, horizon, `TableData`) from what was recovered.
+7. **No snapshot or checkpoint** (§8.2 for memory mode, §6.8 for disk mode), so the WAL grows without bound and
+   recovery replays from LSN 4,096.
+8. **The buffer pool is not under the store.** On-disk mode (§8.3 promotion, D23) needs the store's trees reached
+   through `fix`/`unfix`, FPIs (§6.5 rule 3) and `FILE_*` records.
+9. **The server has no startup or shutdown path**: no `--data`, no clean close (`c-api.md` §4.3), no fatal-sync
+   stop (D14).
+
+No sysl capability is missing for any of this: `flock` (`File.try_lock`), `full_sync`/`sync_data`, directory sync,
+`O_EXCL` creation (`open_with(…create_new())`) and CRC32C are all in sysl 0.20.0.
+
+## Stages
+
+Each stage is one landable item with its own tests and acceptance check. Until stage 5, `terndb serve` is
+unchanged; `--data` arrives with the first stage at which a committed row survives a restart, so the server never
+offers a directory that does not keep its data.
+
+### Stage 1 — the data directory (`data_dir.sysl`)
+
+`open_data_dir(path, create)` and `DataDir.close()`. The §2 layout for a new database: the directory (its parent
+must exist), `CONTROL`, `data.0/`, `undo.0/`, `wal/` with segment 0; every create followed by a sync of its parent
+(§2 rule 3). `CONTROL` encode/decode with both slots, CRC32C, newest valid slot wins (§2.2, D13). The exclusive
+`flock` on `CONTROL` for the life of the open, `D4001` when held — by another process or another open in this one
+(§2 rule 4, CAPI §4.2 rule 7). `create = never | if_missing | always` with `D4002`/`D4003` (CAPI §4.2 rule 2).
+Refusals: `format_current` above this release's, an unknown feature flag, a page size other than 16,384 →
+`D3001`; neither slot valid, or `format_min` above `format_current` → `D1001`; any I/O failure → `D4004` naming
+the file. A `data.<g>`/`undo.<g>` of another generation is deleted (§2 rule 2); unknown files are left alone. The
+WAL is created or reopened through `wal_create`/`wal_open` (§6.9's reopen: later segments removed, the end's
+segment padded). `state` is written 1 on open and 0 on a clean close; `sequence` rises on every write.
+**Tests:** an empty directory, a missing one under each create mode, an existing database under each create mode,
+a reopen keeping `db_uuid` and raising `sequence`, a clean close writing `state` 0, an unclean one leaving 1, the
+newer format, unknown flag, wrong page size, both slots torn, either slot torn alone (the other wins), a stale
+generation deleted and an unknown file kept, two opens of one directory (`D4001`) and a reopen after the first
+closes, a zero-length `CONTROL` left by a crash during creation, the WAL appended to across a reopen, and a torn
+WAL tail truncated at every byte of its last record reopening at that record's start.
+**Acceptance:** `sysl test . --file data_dir_tests.sysl` green; `error_registry_tests` green.
+
+### Stage 2 — page changes as WAL records (`mtr.sysl`, `redo.sysl`)
+
+A `Mtr` (mini-transaction) that every frame mutation of `PageSpace`, `btree.sysl` and `undo.sysl` goes through,
+emitting the §6.4 page records (`PAGE_INIT`, `PAGE_ALLOC`/`PAGE_FREE` on bitmaps, `NODE_INSERT`, `NODE_DELETE`,
+`NODE_PATCH`, `ROW_HEADER`, `NODE_SLOT_FLAGS`, `NODE_TRUNCATE`, `NODE_BULK`, `NODE_SET_EXTRA`, `NODE_COMPACT`,
+`UNDO_APPEND`) into a `RedoSink`: the WAL, or a null sink for an anonymous database, which then pays nothing (Q205).
+`redo_apply(frame, record)` applies each kind deterministically (§6.4 last paragraph) and sets `page_lsn` (§6.5
+rule 4). A freed page is not reused before the commit that freed it is durable (`page.sysl` notes this; §3.7
+rule 3). **Tests:** per kind, apply-equals-mutate on a page; a property test over random store workloads (inserts,
+updates, deletes, splits, merges, rollbacks, savepoints) whose log replayed onto zero frames gives byte-identical
+pages to the live ones (D8, D9), and replayed twice gives the same again. **Acceptance:** the property test over
+80 seeds, every existing store/btree/undo suite still green with the null sink and with the WAL sink.
+
+### Stage 3 — the catalog on pages (`catalog_pages.sysl`)
+
+The catalog as §3.9's `sys.*` trees at PIDs 1–8, rows in the §4 row format versioned by undo like any table, so
+DDL is transactional on disk exactly as it is in memory. A DDL commit writes its changed objects, columns, names,
+dependencies, grants, jobs and sequence state as row writes of the same transaction; `sys.sequence_state` is
+written outside versioning (`ddl.md` §2.7 rules 5–6). `CatalogVersions` is rebuilt from the trees at open: the
+newest committed catalog plus the versions a recovered snapshot can see (none at open). The initial catalog of a
+new database (`sql_catalog()`, with the `terndb` superuser role, CAPI §4.2 rule 2) is the first committed
+transaction (Q215). **Tests:** a round trip of every catalog object kind in the existing catalog corpora, old
+schema versions kept while rows carry them (§3.9), a rolled-back DDL leaving the trees as they were, oids never
+reused across a reopen (D19). **Acceptance:** round-trip suites green; DDL suites green with the trees under them.
+
+### Stage 4 — secondary indexes on pages
+
+Unique keys and secondary indexes as §4.9 B+trees with SECONDARY undo records and delete marks, replacing the
+sorted buffers (`store.md` § Deferred), their page changes logged through stage 2. **Tests:** the constraint and
+index-build suites, plus index trees checked by D22 after random workloads. **Acceptance:** those suites green
+with the buffers gone.
+
+### Stage 5 — durable commit and recovery in memory mode; `terndb serve --data`
+
+Memory mode with `log` durability (§8.1). Commit appends `TXN_COMMIT` (commit time, last undo, commit sequence,
+the `CATALOG` flag) and, at `synchronous = on`, waits for `durable_lsn` past it before answering (§6.7 rule 2,
+`isolation.md` §6, Q202); `off` answers once published. Rollback writes COMPENSATION records and `TXN_ABORT`
+(§6.10). Open runs §6.9: analysis from `redo_lsn`, redo onto the loaded generation's frames, undo of losers with
+COMPENSATION records, then the store's own state is rebuilt (transaction counter, horizon, `TableData` from the
+catalog; Q208). `terndb serve --data <dir>` opens the directory; without `--data` the server stays the anonymous
+in-memory one (Q200, Q201). **Tests:** a committed INSERT survives a restart; an uncommitted transaction is gone
+after one; a crash mid-commit simulated by truncating the WAL at every byte boundary of the last record (the
+commit present only when its record is whole); DDL survives a restart; sequences never repeat a value; a crash
+during recovery's undo recovers again to the same pages (D9); every D-invariant of §9 that applies, under
+`SimWalDir` crashes at every flush point. **Acceptance:** the restart suite green, and a two-process check: a
+`terndb serve --data` killed with SIGKILL after an acknowledged commit serves the row on restart.
+
+### Stage 6 — snapshots as checkpoints
+
+§8.2 generations: barrier, copy-on-write by epoch, stream every allocated page into `data.<g+1>`/`undo.<g+1>`,
+seal with `CHECKPOINT_END`, CONTROL, then delete the old generation and recycle WAL below `snapshot_lsn`. Taken
+every `snapshot_interval_ms` (60 s) or after 1 GiB of WAL, and on close (Q209). Undo truncation and the purge
+horizon logged (`UNDO_TRUNCATE`, `PURGE_HORIZON`). **Tests:** a crash at each step of a snapshot recovers from the
+previous one (D24); recovery after a snapshot replays only what followed it; WAL below the bound is recycled.
+
+### Stage 7 — on-disk mode through the buffer pool
+
+The store's trees reached through `BufferPool.fix`/`unfix` with swizzling on fix (`buffer.md` § Swizzling), FPIs
+on the first change after `redo_lsn` (§6.5 rule 3, D7), `FILE_CREATE`/`FILE_EXTEND` for segments, the fuzzy
+checkpoint of §6.8, eviction honouring WAL-before-data (D5). `--mode disk|memory`; the default for `--data` becomes
+`disk`, matching CAPI §4.1 (Q201). **Tests:** promotion both ways (§8.3, D23); torn page writes restored from FPIs
+(D11); a pool far smaller than the data; every stage-5 restart test in both modes.
+
+### Stage 8 — startup, shutdown and failure in the server
+
+SIGINT/SIGTERM close every session (`T1007`, reason `shutdown`), take the final snapshot or checkpoint, write
+`state` 0 and release the lock (CAPI §4.3); a second signal exits at once, which recovery makes safe (Q210). A
+failed sync stops the server: in-flight commits answer `D4004`, nothing is retried, the process exits non-zero
+(D14, Q217). Startup prints the directory, mode, recovered LSN range and time taken. **Tests:** the server-level
+suite (`server_tests.sysl`) over a data directory, a sync failure injected through `SimWalDir`, a clean stop
+followed by an open that runs no redo.
+
+## Open design questions (answered in `docs/decisions.md`)
+
+| Id | Question | Recommended answer |
+|---|---|---|
+| Q200 | What does `terndb serve` do without `--data`? | The anonymous in-memory database, as today (memory mode, `durability = none`, CAPI §4.2 rule 3). |
+| Q201 | Which mode does `--data` open? | Memory mode with `log` durability from stage 5; `disk` becomes the default at stage 7, matching CAPI §4.1, with `--mode` to choose. |
+| Q202 | The fsync policy | `synchronous = on` waits for the commit record to be durable through group commit; `off` answers once published; the sync is `F_FULLFSYNC` on macOS and `fdatasync` elsewhere, as `block_device.sysl` already does. |
+| Q203 | How is a new database created without a race? | `CONTROL` is opened create-if-missing without truncation and locked before it is read; a zero-length `CONTROL` under the lock is a creation that never finished and is created again. |
+| Q204 | What does a new database's directory hold? | `CONTROL`, empty `data.0/` and `undo.0/`, and `wal/` with segment 0: generation 0 is an empty image. |
+| Q205 | Who pays for logging in an anonymous database? | Nobody: the mini-transaction writes into a null sink. |
+| Q206 | Secondary indexes before durable restart? | §4.9 trees land first (stage 4); no rebuild-at-open interim. |
+| Q207 | How are recovery's losers undone? | With the store's own rollback over `UndoRows`, emitting COMPENSATION records, not a second undo path. |
+| Q208 | Where do the store's counters come from after a restart? | `CHECKPOINT_END` and CONTROL as lower bounds, raised by analysis over every value seen (D19). |
+| Q209 | When is a snapshot taken? | Every `snapshot_interval_ms` (60 s), after 1 GiB of WAL since the last, and on close. |
+| Q210 | How does `serve` stop? | First signal: clean close with a final snapshot or checkpoint; second: immediate exit. |
+| Q211 | When does recovery run? | Memory mode always loads the generation and replays from `redo_lsn` (empty after a clean close); disk mode runs §6.9 when `state` ≠ 0. |
+| Q212 | What does creation write in `CONTROL`? | Slot 0 with `sequence` 1 and slot 1 all zeros, so exactly one slot is valid. |
+| Q213 | Where does `db_uuid` come from? | 16 random octets from the operating system (`random_octets`). |
+| Q214 | Is the WAL segment size configurable? | No: 64 MiB, the format's. Only tests pass a smaller one, through the internal open. |
+| Q215 | What is a new database's catalog? | `sql_catalog()`'s, the one the anonymous server starts from, with the `terndb` superuser role, committed as the first transaction. |
+| Q216 | What does open do with files it does not know? | Leaves them; deletes only a `data.<g>`/`undo.<g>` of another generation, then syncs the directory. |
+| Q217 | What does the server do when a sync fails? | Stops: in-flight commits answer `D4004`, nothing is retried, exit non-zero; the next start recovers. |
+| Q218 | Does `--data` create missing parents? | No. It creates the directory itself (`create = if_missing`); a missing parent is `D4004`. `--create never|if_missing|always` mirrors CAPI. |
+| Q219 | Which `CONTROL` contents refuse an open, with which code? | `format_current` above this release's, an unknown feature-flag bit, or a page size other than 16,384: `D3001`. Neither slot valid, or `format_min` above `format_current`: `D1001`. |
