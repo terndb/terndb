@@ -834,6 +834,37 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    - A constructor's content of type `xml` contributes its nodes, its XML declaration and DOCTYPE left out
      and entities expanded; any other value its text form (§3.5), a binary string in base64. Every
      constructor's result is the serializer's text, so it parses and serialises back to itself.
+   - **Queries** (decisions Q290–Q299). Every path is XPath 1.0, run over the `xml` value parsed as content,
+     so a value that is not a document is queried too, its root the context node (Q290). A path that does
+     not compile, or fails as it runs, is `R0029` (*invalid XPath*), with details `offset` and `reason`. A
+     result that is not a node-set (a number, string or boolean) is one item, and a node-set is as many
+     items as it has nodes (Q291). An item is written as XML: an element or other tree node serialised, an
+     attribute or namespace node, a number, string or boolean as its string value, escaped as text.
+     `PASSING` variables are a `Record` named by the variables, each a scalar other than `xml` (an `xml`
+     variable is `Q3002`, Q293), bound by its text form: a number as an XPath number, a boolean as a
+     boolean, anything else as a string. A null path, context item, namespace array or variable makes the
+     result null (`xmltable`: no rows).
+   - `xpath(path: text, x: xml[, namespaces: text[][]]) → xml[]`: the items, in document order.
+     `namespaces` is an array of `[prefix, uri]` arrays; a pair that is null, not of two, or holding a
+     null is `R0006`. `xpath_exists(…) → bool`, the same arguments: whether there is an item, so
+     `xpath_exists('1=0', x)` is true, as in PostgreSQL (Q291).
+   - `xmlexists(path: text, x: xml, variables: record) → bool`: whether there is an item.
+   - `xmlquery(path: text, x: xml, variables: record[, null_on_empty: bool]) → xml`: the items written one
+     after another; no item gives the empty `xml` unless `null_on_empty` is true, when it gives null (the
+     result is then `xml?`). SQL's default is `EMPTY ON EMPTY` (Q292). `null_on_empty` is never nullable.
+   - `xmltable(row: text, x: xml, variables: record, namespaces: record, columns: record) → list of
+     record`: one record per node `row` selects from the root, in document order. `namespaces` names
+     each URI by its prefix. Each field of `columns` is a column of that name: `Record()` is the
+     ordinality, an `int64` counting the row's nodes from 1 (one at most); `Record(path: text, default:
+     T[, not_null: bool])` a column of type `T`, `xml` or a scalar, nullable unless `not_null` is there.
+     The column path runs with the row node as context. An `xml` column takes the items written one
+     after another, null when there are none; any other column the string value of the one node, or the
+     string of a number, string or boolean, cast from text to `T` (a type text does not cast to is
+     `Q3012`), null when the node-set is empty and `R0030` (*more than one XML item*) when it has more
+     than one node. An empty cell takes `default`, which is evaluated only for empty cells, once each
+     (Q294); one still null in a `not_null` column is `R0004` (Q296). A null row path, column path or
+     namespace URI is `R0006` (Q297); every column path is compiled before the row nodes are read
+     (Q298). SQL's `XMLTABLE` is an `Unnest` of this call (§6.14, Q295).
 5. **Encoding.** Its text everywhere.
 6. *Required by:* ISO/IEC 9075-14:2023 (SQL/XML) `<XML type>` (features X010 onward); PostgreSQL 17 §8.13.
 

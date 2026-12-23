@@ -582,6 +582,10 @@ A `SELECT` is the tree below, bottom to top; a part that is absent leaves its no
    else the alias, else `unnest` (the tree's column `value`); a record element's columns are its fields, renamed by
    `names` in order. The ordinality follows, named by the next name, else `ordinality`. More names than columns is
    `Q8012`. Without an alias the source is named `unnest`.
+   **`XMLTABLE(…) [[AS] alias [(names)]]`** (§5.10) is the same `Unnest`, of the `xmltable` call, which returns a
+   list of records (decision Q295): it is laid over, and joined to, the items before it as `UNNEST` is, its columns
+   are the `COLUMNS` in order, renamed by `names` (more names than columns is `Q8012`), and without an alias the
+   source is named `xmltable`. It takes no `WITH ORDINALITY`: its ordinality is a `FOR ORDINALITY` column.
    **`regexp_split_to_table(s, p[, flags])`** and **`regexp_matches(s, p[, flags])`** are the `FROM` items
    `UNNEST(regexp_split_to_array(s, p[, flags]))` and `UNNEST(regexp_matches(s, p[, flags]))` ([QT] §2.8
    rule 6), taking `WITH ORDINALITY`, an alias and names alike; without an alias the source is named after the
@@ -954,6 +958,21 @@ taking `ORDER BY`. Names are identifiers, folded unless quoted, and reach the tr
 maps them to XML names ([QT] §2.17 rule 4, decision Q123), so `NAME "a b"` writes `<a_x0020_b/>`. A
 `[NO] INDENT` before `AS t` is `Q8001`.
 
+The query forms ([QT] §2.17 rule 4). `PASSING [BY REF | BY VALUE] v [BY REF | BY VALUE] [AS n], …` names the
+context item, the one value without `AS` (none, or two, is `Q8001`), and the variables, which are a record
+`Record(n: v, …)`; `BY REF` and `BY VALUE` change nothing, since an `xml` value is its text. The path is typed
+`text` and the context item `xml`, so an untyped string constant there is `xml` (decision Q299).
+`XMLEXISTS(path PASSING …)` is `xmlexists(path, x, Record(…))`. `XMLQUERY(path PASSING … [RETURNING
+CONTENT] [NULL | EMPTY ON EMPTY])` is `xmlquery(path, x, Record(…))`, with a fourth argument `TRUE` for `NULL
+ON EMPTY`; `EMPTY ON EMPTY` is the default (decision Q292), and `RETURNING SEQUENCE` is `Q8005` (there is no
+`XML(SEQUENCE)`). `xpath(path, x[, namespaces])` and `xpath_exists(…)` are plain calls. `XMLTABLE(
+[XMLNAMESPACES(uri AS p, …),] row PASSING … COLUMNS c …, …)` is a `FROM` item (§5.1 rule 1) whose value is
+`xmltable(row, x, Record(…), Record(p: uri, …), Record(c: col, …))`: a column `c FOR ORDINALITY` is
+`Record()`, and `c t [PATH p] [DEFAULT d] [NOT NULL | NULL]` (the clauses in any order, each once, else
+`Q8001`) is `Record(path: p, default: Cast(d, t)[, not_null: TRUE])`, `p` being the column's name as a string
+and `d` `NULL` where left out. Two columns of one name are `Q2005`; `XMLNAMESPACES(DEFAULT uri)` is `Q8005`,
+since an XPath 1.0 name without a prefix is in no namespace.
+
 ### 5.11 Set operations and WITH
 
 1. `UNION`, `INTERSECT` and `EXCEPT` are `SetOp(op, all, select, inputs)` ([QT] §6.12); `INTERSECT` binds tighter.
@@ -1016,8 +1035,8 @@ Each of these is refused with `Q8005` (or `Q8006` for a type), so a script that 
 - nested-relation syntax: unions, relation-valued columns, `collect`, `Nest`;
 - `WITH RECURSIVE`, `MATERIALIZED`, `LATERAL` before anything but a function of §5.1 rule 1, `NATURAL JOIN`,
   aliases on a parenthesised join, column aliases on a table, `ONLY`, table functions other than `UNNEST`,
-  `regexp_split_to_table`, `regexp_matches` and the set-returning `jsonb` functions, set-returning functions
-  outside `FROM`, `TABLE t`;
+  `XMLTABLE`, `regexp_split_to_table`, `regexp_matches`, `jsonb_path_query` and the set-returning `jsonb`
+  functions, set-returning functions outside `FROM`, `TABLE t`;
 - `SELECT DISTINCT ON`, `SELECT INTO`, `IS TRUE` and
   kin, `ILIKE`, the `~` family of regular-expression operators (`regexp_like` is the function), the special
   syntax of `NORMALIZE` and `IS NORMALIZED`, `SUBSTRING(s SIMILAR p ESCAPE e)`, `BETWEEN SYMMETRIC`, `ORDER BY … USING`, `NULLIF`, the special syntax of
