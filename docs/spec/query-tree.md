@@ -595,7 +595,8 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    `bag<E>` of the common element `E`; `all` keeps counts (the sum, the lesser, the difference), and distinct
    is `set` of the union and of the intersection and, for except, one of each element of `m₁` absent from
    `m₂`; a kept element is its first occurrence in `m₁`, then `m₂`. Every operator gives null where an
-   argument is null. The predicates compare elements under `eq` where it is defined and, through a relation
+   argument is null, except the value `x` of `member_of(x, m)`, which is compared like any other (so
+   `member_of(null, m)` is false for an empty `m` and null otherwise; decision Q266). The predicates compare elements under `eq` where it is defined and, through a relation
    inside the element, a record's fields and a list's or array's elements pairwise and a bag's `multiset_eq`;
    "could pair" means one of the two holds a null and that comparison is not false. `member_of(x, m)` is
    false for an empty `m`, true where an element equals `x`, else null where a comparison is, else false.
