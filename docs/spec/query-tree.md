@@ -1019,7 +1019,8 @@ These are named in the catalog (`ddl.md` §2.8).
      `on` as written, with the same result. TernDB has no merge join (`docs/design/executor.md` §4).
    - **Mixed collations.** The tree names one collation per comparison, key and column, so it holds no
      mixture; deciding one from columns of different collations, and refusing two different implicit
-     ones (`Q8014`, as PostgreSQL 17 refuses with 42P21/42P22), is the SQL front end's (`sql.md` §4.2).
+     ones (`Q8014`, as PostgreSQL 17 refuses with 42P21/42P22), is the SQL front end's, which derives
+     each expression's collation and writes the one it decided at every site (`sql.md` §4.2).
 10. *Required by:* ISO/IEC 9075-2:2023 `<collate clause>`, `<collation definition>`; PostgreSQL 17
    §24.2.
 
