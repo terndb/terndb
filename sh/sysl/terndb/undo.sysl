@@ -253,6 +253,8 @@ struct UndoSpace
     low: u64
     /** Pages dropped so far. */
     freed: u64
+    /** Where every change to the undo pages is logged (`mtr.sysl`). */
+    sink: &RedoSink
 
     /** Where the log ends: the lane's position, or the first address of the next page. */
     end(self) -> u64 = if self.lane != 0 then self.lane else undo_page_first(self.next_page)
@@ -264,41 +266,55 @@ struct UndoSpace
     /** Appends record `rec` and answers its address. A record goes on the lane's page when it fills
      * the page exactly or leaves at least a PAD's room; otherwise the lane covers the tail with PAD
      * and takes the next page (§5.1 rules 2 and 3). A record longer than a page holds is
-     * `entry_too_large`.
+     * `entry_too_large`. Written for no transaction (`append_for`).
      */
-    append(*self, rec: []const u8) -> Result[u64, CodecError]
+    append(*self, rec: []const u8) -> Result[u64, CodecError] = self.append_for(0, rec)
+
+    /** `append`, in one mini-transaction whose `UNDO_APPEND` carries transaction `txn`, which is
+     * how recovery's analysis learns each transaction's `last_undo` (§6.9).
+     */
+    append_for(*self, txn: u64, rec: []const u8) -> Result[u64, CodecError]
         val n = rec.len
         if n > UndoPageRoom then return fail("D2002", "an undo record longer than an undo page holds")
+        var m = mtr(self.sink, txn)
 
         if self.lane != 0
             val room = DbPageSize - usize(self.lane % 16384)
-            if n != room && n + UndoPadMin > room then self.leave_page()
+            if n != room && n + UndoPadMin > room then self.leave_page_in(&m)
 
-        if self.lane == 0 then self.take_page()
+        if self.lane == 0 then self.take_page(&m)
         val addr = self.lane
         val f = self.frame(addr / 16384).unwrap()
-        val p = &*f
-        val off = usize(addr % 16384)
-        copy(p.page[off..<off + n], rec)
+        m.undo_append(&*f, usize(addr % 16384), rec)
         self.lane = addr + u64(n)
         if self.lane % 16384 == 0 then self.lane = 0
+        m.commit()
         Ok(addr)
 
-    /** The lane leaves its page, covering the unused tail with one PAD record (§5.1 rule 2). */
+    /** The lane leaves its page, covering the unused tail with one PAD record (§5.1 rule 2), in a
+     * mini-transaction of its own.
+     */
     leave_page(*self)
+        var m = mtr(self.sink, 0)
+        self.leave_page_in(&m)
+        m.commit()
+
+    /** `leave_page` through `m`. The PAD is its 2-byte length: a page is written only forward from
+     * its header, so the bytes past the lane are already zeros.
+     */
+    private leave_page_in(*self, m: *Mtr)
         if self.lane == 0 then return
         val p = &*self.frame(self.lane / 16384).unwrap()
         val off = usize(self.lane % 16384)
-        val room = DbPageSize - off
-        fill(p.page[off..<DbPageSize], 0)
-        wr16(p, off, room)
+        val room: [2]u8 = [u8((DbPageSize - off) & 0xff), u8((DbPageSize - off) >> 8)]
+        m.undo_append(p, off, room[..])
         self.lane = 0
 
-    /** The lane takes the page at the high-water mark. */
-    take_page(*self)
+    /** The lane takes the page at the high-water mark: `PAGE_INIT` through `m`. */
+    private take_page(*self, m: *Mtr)
         val n = self.next_page
         val f: &PageFrame = PageFrame(UndoSpaceTag | n, 0, [0; 16384])
-        write_page_header(&*f, PageTypeUndo, 0, 0)
+        m.init_page(&*f, PageTypeUndo, 0)
         self.pages.push(f)
         self.next_page = n + 1
         self.lane = undo_page_first(n)
@@ -338,7 +354,10 @@ struct UndoSpace
         self.low = to
 
 /** An empty undo space: no page yet, and `undo_low` at the first address of page 0. */
-undo_space() -> &UndoSpace = UndoSpace(buf[&PageFrame](), 0, 0, 0, undo_page_first(0), 0)
+undo_space() -> &UndoSpace = undo_space_with(default_redo_sink())
+
+/** An empty undo space logging into `sink`. */
+undo_space_with(sink: &RedoSink) -> &UndoSpace = UndoSpace(buf[&PageFrame](), 0, 0, 0, undo_page_first(0), 0, sink)
 
 // -- rows over the undo log -------------------------------------------------------------------------
 
@@ -601,7 +620,9 @@ struct UndoRows
         for i in 0..<self.trees.len()
             if self.trees[i].oid == oid
                 val t = self.trees[i].tree
-                free_tree_pages(self.data, t.root_frame())
+                var m = mtr(self.data.sink, 0)
+                free_tree_pages(self.data, &m, t.root_frame())
+                m.commit()
                 self.trees.remove(i)
                 break
 
@@ -628,7 +649,7 @@ struct UndoRows
 
     /** Appends `rec` for transaction `txn` and makes it the head of its rollback chain. */
     log(*self, txn: u64, rec: UndoRecord) -> Result[u64, CodecError]
-        val addr = self.space.append(encode_undo_record(rec).view())?
+        val addr = self.space.append_for(txn, encode_undo_record(rec).view())?
         val t = self.txns[usize(txn - 1)]
         self.txns[usize(txn - 1)] = UndoTxn(t.state, t.commit, addr)
         Ok(addr)
@@ -989,8 +1010,11 @@ private undo_columns_back(img: RowImage, rec: UndoRecord) -> Result[Buf[ColumnIm
     Ok(out)
 
 /** Rows with no versions, over an empty undo space and an empty data space. */
-undo_rows() -> &UndoRows =
-    UndoRows(undo_space(), page_space(), buf[LeafTree](), buf[RowLayout](), buf[UndoTxn](), 0, buf[u64](), 0, buf[u64]())
+undo_rows() -> &UndoRows = undo_rows_with(default_redo_sink())
+
+/** `undo_rows` with both spaces logging into `sink`, one log for the database. */
+undo_rows_with(sink: &RedoSink) -> &UndoRows =
+    UndoRows(undo_space_with(sink), page_space_with(sink), buf[LeafTree](), buf[RowLayout](), buf[UndoTxn](), 0, buf[u64](), 0, buf[u64]())
 
 // -- the leaf row ------------------------------------------------------------------------------------
 
@@ -1131,10 +1155,10 @@ leaf_spans(bytes: []const u8, widths: []const usize, spans: Buf[ColumnSpan]) -> 
     if area + start != bytes.len then return corrupt("bytes follow the last variable column")
     Ok(hd)
 
-/** Frees every page of the tree under `p`, children first. */
-private[terndb] free_tree_pages(space: &PageSpace, p: *PageFrame)
+/** Frees every page of the tree under `p` through `m`, children first. */
+private[terndb] free_tree_pages(space: &PageSpace, m: *Mtr, p: *PageFrame)
     if !node_is_leaf(p)
         for c in 0..<node_count(p) + 1
-            free_tree_pages(space, unswizzle(node_child(p, c)))
+            free_tree_pages(space, m, unswizzle(node_child(p, c)))
 
-    space.release(p.pid)
+    m.free(space, p.pid)

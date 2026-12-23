@@ -92,43 +92,89 @@ const SegmentPages: u64 = 65536
 struct PageSpace
     bitmaps: Buf[&PageFrame]
     map: PageMap
-    /** Every page number below this one is allocated, so a search for a free page starts here. */
+    /** Every page number below this one is allocated or held, so a search for a free page starts
+     * here.
+     */
     first_free: u64
+    /** Where every change to the space's pages is logged (`mtr.sysl`). */
+    sink: &RedoSink
+    /** Freed pages not yet reusable: their `PAGE_FREE` is not yet durable (§3.7 rule 3). */
+    held: Buf[FreedPage]
 
-    /** A free data page, marked allocated in its segment's bitmap: the lowest free page number,
-     * opening a new segment when every one is full. A freed page is reused at once, which is sound
-     * while one thread runs and nothing is logged (§3.7 rule 3; `docs/design/btree.md` § Deferred).
+    /** A free data page, marked allocated in its segment's bitmap, in a mini-transaction of its own
+     * (`Mtr.allocate`).
      */
     allocate(*self) -> u64
+        var m = mtr(self.sink, 0)
+        val pid = m.allocate(self)
+        m.commit()
+        pid
+
+    /** Marks data page `pid` free and drops its frame, in a mini-transaction of its own
+     * (`Mtr.free`).
+     */
+    release(*self, pid: u64)
+        var m = mtr(self.sink, 0)
+        m.free(self, pid)
+        m.commit()
+
+    /** The lowest free data page that is not held, marked allocated through `m`, opening a new
+     * segment when every one is full. With no log a freed page is reused at once; with one, a freed
+     * page is held until the log is durable past the mini-transaction that freed it (§3.7 rule 3).
+     */
+    private[terndb] take(*self, m: *Mtr) -> u64
+        self.release_held()
         var n = self.first_free
 
         loop
             val seg = n / SegmentPages
 
-            if seg >= u64(self.bitmaps.len()) then self.add_segment()
+            if seg >= u64(self.bitmaps.len()) then self.add_segment(m)
 
             val bm = &*self.bitmaps[usize(seg)]
             val bit = usize(n % SegmentPages)
 
             if bm.page[64 + bit / 8] == 0xff
                 n = (n | 7) + 1
-            elif bm.page[64 + bit / 8] & (u8(1) << u8(bit % 8)) != 0
+            elif bm.page[64 + bit / 8] & (u8(1) << u8(bit % 8)) != 0 || self.is_held(n)
                 n += 1
             else
-                bm.page[64 + bit / 8] = bm.page[64 + bit / 8] | u8(1) << u8(bit % 8)
-                wr32(bm, 52, rd32(bm, 52) + 1)
-                self.first_free = n + 1
+                m.mark(bm, bit, true)
+                if n == self.first_free || self.held.len() == 0 then self.first_free = n + 1
                 return n
 
-    /** Marks data page `pid` free in its bitmap and drops its frame. */
-    release(*self, pid: u64)
-        val seg = usize(pid / SegmentPages)
-        val bit = usize(pid % SegmentPages)
-        val bm = &*self.bitmaps[seg]
-        bm.page[64 + bit / 8] = bm.page[64 + bit / 8] & ~(u8(1) << u8(bit % 8))
-        wr32(bm, 52, rd32(bm, 52) - 1)
+    /** Marks data page `pid` free through `m` and drops its frame; with a log, holds it. */
+    private[terndb] give_back(*self, m: *Mtr, pid: u64)
+        val bm = &*self.bitmaps[usize(pid / SegmentPages)]
+        m.mark(bm, usize(pid % SegmentPages), false)
         self.map = self.map.remove(pid)
+        if m.logging then self.held.push(FreedPage(pid, MtrOpen))
         if pid < self.first_free then self.first_free = pid
+
+    /** The pages held by a mini-transaction that has just reached the log, ending at `end`, wait for
+     * the log to be durable through `end`.
+     */
+    private[terndb] settle(*self, end: u64)
+        for i in 0..<self.held.len()
+            if self.held[i].lsn == MtrOpen then self.held[i] = FreedPage(self.held[i].pid, end)
+
+    /** Drops every hold the log is now durable past. */
+    private release_held(*self)
+        if self.held.len() == 0 then return
+        val durable = self.sink.durable_lsn()
+        val kept = buf[FreedPage]()
+
+        for h in self.held
+            if h.lsn == MtrOpen || h.lsn > durable then kept.push(h)
+
+        self.held = kept
+
+    /** Whether freed page `n` is still held. */
+    is_held(self, n: u64) -> bool
+        for h in self.held
+            if h.pid == n then return true
+
+        false
 
     /** Whether data page `pid` is marked allocated. */
     is_allocated(self, pid: u64) -> bool
@@ -156,22 +202,27 @@ struct PageSpace
     frame(self, pid: u64) -> Option[&PageFrame] = self.map.get(pid)
 
     /** Opens segment `bitmaps.len()`: its page 0 is its bitmap, which marks itself allocated
-     * (§3.7 rule 1).
+     * (§3.7 rule 1). `PAGE_INIT` through `m`.
      */
-    add_segment(*self)
+    private[terndb] add_segment(*self, m: *Mtr)
         val seg = u64(self.bitmaps.len())
         val f = self.new_frame(seg * SegmentPages)
-        val p = &*f
-        write_page_header(p, PageTypeBitmap, 0, 0)
-        wr32(p, 48, u32(seg))
-        wr32(p, 52, 1)
-        p.page[64] = 1
+        m.init_page(&*f, PageTypeBitmap, 0)
         self.bitmaps.push(f)
 
-/** An empty data space: segment 0 and its bitmap. */
-page_space() -> &PageSpace
-    val s: &PageSpace = PageSpace(buf(), page_map(), 0)
-    s.add_segment()
+/** An empty data space logging into the default sink (`default_redo_sink`): segment 0 and its
+ * bitmap.
+ */
+page_space() -> &PageSpace = page_space_with(default_redo_sink())
+
+/** An empty data space logging into `sink`: segment 0 and its bitmap, opened in the first
+ * mini-transaction, so that a log replayed from its start rebuilds every page.
+ */
+page_space_with(sink: &RedoSink) -> &PageSpace
+    val s: &PageSpace = PageSpace(buf(), page_map(), 0, sink, buf())
+    var m = mtr(sink, 0)
+    s.add_segment(&m)
+    m.commit()
     s
 
 // -- the B+tree node layout -------------------------------------------------------------------------
@@ -185,6 +236,7 @@ const SlotSize: usize = 12
 const NodeLowerInfinite: u8 = 0x01
 const NodeUpperInfinite: u8 = 0x02
 const NodeHintsValid: u8 = 0x04
+const NodeSecondary: u8 = 0x08
 
 /** The longest encoded key, before prefix removal (§3.6). */
 const MaxKeyLen: usize = 1024
@@ -377,16 +429,6 @@ private[terndb] node_remove(p: *PageFrame, pos: usize)
     wr16(p, 34, n - 1)
     refresh_hints(p)
 
-/** Replaces slot `pos`'s value in place with one no longer than it; the bytes it frees become
- * fragmented space.
- */
-private[terndb] node_shrink_value(p: *PageFrame, pos: usize, value: []const u8)
-    val at = slot_offset(p, pos) + slot_key_len(p, pos)
-    val old = slot_value_len(p, pos)
-    copy(p.page[at..<at + value.len], value)
-    wr16(p, slot_at(pos) + 4, value.len)
-    wr16(p, 38, node_frag(p) + old - value.len)
-
 /** Inner node `p`'s child `c`: slot `c`'s, or the upper child when `c` is the slot count. */
 private[terndb] node_child(p: *PageFrame, c: usize) -> u64 =
     if c == node_count(p) then node_extra(p) else get_u64_le(slot_value(p, c)).unwrap()
@@ -501,5 +543,13 @@ private[terndb] write_image(p: *PageFrame, owner: u64, img: NodeImage)
     wr64(p, 56, img.extra)
     refresh_hints(p)
 
+/** Writes `img` over node `p` as `write_image` does, keeping its owner and its secondary-index flag
+ * (§3.3 flags bit 3), which an image does not carry.
+ */
+private[terndb] node_rewrite(p: *PageFrame, img: NodeImage)
+    val secondary = p.page[7] & NodeSecondary
+    write_image(p, page_owner(p), img)
+    p.page[7] = p.page[7] | secondary
+
 /** Rewrites `p`'s heap with no fragmented space (§3.3). */
-private[terndb] compact_node(p: *PageFrame) = write_image(p, page_owner(p), read_image(p))
+private[terndb] compact_node(p: *PageFrame) = node_rewrite(p, read_image(p))

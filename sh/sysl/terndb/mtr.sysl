@@ -1,0 +1,403 @@
+module sh.sysl.terndb
+
+import sysl.buf.{Buf, buf}
+import sysl.encoding.push_u64_le
+import sysl.slices.copy
+
+// Mini-transactions (`on-disk-format.md` §6.3, §6.4): the one path by which the page space, the
+// B+tree and the undo space change a frame. Each change is made through a page primitive of
+// `redo.sysl` and, when the sink keeps records, described by the §6.4 page record that makes the same
+// change when `redo_apply` applies it. `commit` hands the records to the sink as one mini-transaction
+// and stamps each page with the LSN of the last record that changed it (§6.5 rule 4). An anonymous
+// database's sink keeps nothing, and then no record is ever built (Q205).
+
+/** Where mini-transactions go: the WAL, or nowhere. */
+trait RedoSink
+    /** Whether records are kept. When false no record is built and `append` is never called. */
+    logging(self) -> bool
+
+    /** Appends one mini-transaction's records, contiguous and in order (§6.3 rule 2), and answers
+     * their LSNs. A sink that fails keeps its first failure for `failure` and refuses every later
+     * append (D14).
+     */
+    append(*self, recs: []const WalRecord) -> Result[WalAppended, CodecError]
+
+    /** After a successful `append`, the frames its records changed, each stamped with its LSN. A sink
+     * that checks the log against the pages compares them here.
+     */
+    committed(*self, pages: []const *PageFrame)
+
+    /** The end of the prefix of the log known durable (§6.7): what a freed page waits for before it
+     * is reused (§3.7 rule 3).
+     */
+    durable_lsn(*self) -> u64
+
+    /** The first failure of an append, kept: once it is set the log has stopped and nothing more
+     * may be acknowledged (D14, Q217).
+     */
+    failure(*self) -> Option[CodecError]
+
+/** The sink of an anonymous in-memory database (`durability = none`): it keeps nothing, and every
+ * freed page is reusable at once.
+ */
+struct NullSink
+end NullSink
+
+impl RedoSink for NullSink
+    logging(self) -> bool = false
+    append(*self, recs: []const WalRecord) -> Result[WalAppended, CodecError] = Ok(WalAppended(buf(), 0))
+    committed(*self, pages: []const *PageFrame) = ()
+    durable_lsn(*self) -> u64 = 0xFFFFFFFFFFFFFFFF
+    failure(*self) -> Option[CodecError] = None
+
+/** A sink that keeps nothing. */
+null_sink() -> &RedoSink
+    val s: &RedoSink = NullSink()
+    s
+
+/** The sink of a database with a log: every mini-transaction is appended to `wal`. */
+struct WalSink
+    wal: &Wal
+    failed: Option[CodecError]
+end WalSink
+
+impl RedoSink for WalSink
+    logging(self) -> bool = true
+
+    append(*self, recs: []const WalRecord) -> Result[WalAppended, CodecError]
+        if self.failed.is_some() then return Err(self.failed.unwrap())
+
+        self.wal.append_mtr(recs) match
+            Ok(a) -> Ok(a)
+            Err(e) ->
+                self.failed = Some(e)
+                Err(e)
+
+    committed(*self, pages: []const *PageFrame) = ()
+    durable_lsn(*self) -> u64 = self.wal.durable_lsn()
+    failure(*self) -> Option[CodecError] = self.failed
+
+/** A sink appending to `wal`. */
+wal_sink(wal: &Wal) -> &RedoSink
+    val s: &RedoSink = WalSink(wal, None)
+    s
+
+/** A sink that appends to a log and checks it: each mini-transaction is made durable at once (so a
+ * freed page is reusable at once, as with no log), the log below it is recycled, and every record is
+ * encoded, decoded and applied to a page of its own, which must then equal the frame the
+ * mini-transaction changed, byte for byte as written out. What `--option redo_wal=true` gives every
+ * page space and undo space built without a sink, so that a suite run under it checks D8 on every
+ * change it makes.
+ */
+struct CheckedSink
+    wal: &Wal
+    shadow: &RedoPages
+    failed: Option[CodecError]
+
+    private checked_append(*self, recs: []const WalRecord) -> Result[WalAppended, CodecError]
+        val a = self.wal.append_mtr(recs)?
+        self.wal.flush()?
+        val _ = self.wal.recycle(self.wal.durable_lsn())?
+
+        for i in 0..<recs.len
+            val r = recs[i]
+            val stamped = WalRecord(a.lsns[i], r.txn, r.flags, r.undo_next, r.body)
+            val back = wal_decode(wal_encoded(stamped)?.view())?
+            val _ = self.shadow.apply(back)?
+
+        Ok(a)
+end CheckedSink
+
+impl RedoSink for CheckedSink
+    logging(self) -> bool = true
+
+    append(*self, recs: []const WalRecord) -> Result[WalAppended, CodecError]
+        if self.failed.is_some() then return Err(self.failed.unwrap())
+
+        self.checked_append(recs) match
+            Ok(a) -> Ok(a)
+            Err(e) ->
+                self.failed = Some(e)
+                Err(e)
+
+    committed(*self, pages: []const *PageFrame)
+        for p in pages
+            self.shadow.frame(p.pid) match
+                None -> panic(s"page ${p.pid} changed with no record of it")
+                Some(f) ->
+                    page_difference(p, &*f) match
+                        Some(d) -> panic(s"a mini-transaction's records do not rebuild its page: $d")
+                        None -> ()
+
+    durable_lsn(*self) -> u64 = self.wal.durable_lsn()
+    failure(*self) -> Option[CodecError] = self.failed
+
+/** A checking sink over a log of its own in a simulated directory, in 1 MiB segments. */
+checked_sink() -> &RedoSink
+    val uuid: [16]u8 = [0; 16]
+    val dir: &WalDir = sim_wal_dir(0x52454430)
+    val s: &RedoSink = CheckedSink(wal_create(dir, wal_config_sized(uuid[..], 1, 20)).unwrap(), redo_pages(), None)
+    s
+
+/** The sink of a page space or undo space built without one: none, unless the package is built with
+ * `redo_wal`, which only a test run sets (`sysl.hocon`).
+ */
+default_redo_sink() -> &RedoSink = if option_redo_wal then checked_sink() else null_sink()
+
+/** A data page freed by a logged mini-transaction, not to be reused until the log is durable
+ * through `lsn` (§3.7 rule 3). `lsn` is the largest LSN while the mini-transaction is open.
+ */
+struct FreedPage derives Eq
+    pid: u64
+    lsn: u64
+
+const MtrOpen: u64 = 0xFFFFFFFFFFFFFFFF
+
+/** One mini-transaction (§6.3): the records it has made so far, the frame each changed, and the
+ * data pages it freed. Build one with `mtr`, change frames only through its methods, and end it
+ * with `commit`. With a sink that keeps nothing it records nothing and costs a flag test per change.
+ */
+struct Mtr
+    sink: &RedoSink
+    txn: u64
+    logging: bool
+    recs: Buf[WalRecord]
+    pages: Buf[*PageFrame]
+    pids: Buf[u64]
+    freed: Buf[u64]
+    freed_in: Option[&PageSpace]
+
+    private log(*self, p: *PageFrame, body: WalBody)
+        self.recs.push(WalRecord(0, self.txn, 0, 0, body))
+        self.pages.push(p)
+        self.pids.push(p.pid)
+
+    /** Initializes `p` as a page of type `ty` that is not a node: an undo page (§5.1) or a bitmap
+     * page (§3.7). `PAGE_INIT`.
+     */
+    init_page(*self, p: *PageFrame, ty: u8, owner: u64)
+        page_init(p, ty, 0, owner, 0, None, None)
+        if self.logging then self.log(p, WbPageInit(p.pid, ty, 0, owner, u16(DbPageFormat), 0, buf(), buf()))
+
+    /** Writes node `p` afresh as `img` (`write_image`), with `secondary` setting the
+     * secondary-index flag (§3.3). `PAGE_INIT`, then `NODE_BULK` when it has entries and
+     * `NODE_SET_EXTRA` when its extra field is not 0.
+     */
+    write_node(*self, p: *PageFrame, owner: u64, img: NodeImage, secondary: bool = false)
+        write_image(p, owner, img)
+        if secondary then p.page[7] = p.page[7] | NodeSecondary
+        if !self.logging then return
+        val ty = if img.level == 0 then PageTypeLeaf else PageTypeInner
+        var flags: u8 = if secondary then NodeSecondary else 0
+        if img.lower.is_none() then flags = flags | NodeLowerInfinite
+        if img.upper.is_none() then flags = flags | NodeUpperInfinite
+        val lower = img.lower match
+            Some(l) -> l
+            None -> buf[u8]()
+        val upper = img.upper match
+            Some(u) -> u
+            None -> buf[u8]()
+        self.log(p, WbPageInit(p.pid, ty, flags, owner, u16(DbPageFormat), u16(img.level), lower, upper))
+
+        if img.entries.len() > 0
+            val plen = node_prefix_len(p)
+            val es = buf[WalEntry]()
+
+            for i in 0..<img.entries.len()
+                es.push(self.entry(p, i, 0, img.entries[i].key.view()[plen..], img.entries[i].value.view()))
+
+            self.log(p, WbNodeBulk(p.pid, es))
+
+        if img.extra != 0 then self.log(p, WbNodeSetExtra(p.pid, self.ref_of(p, img.extra)))
+
+    /** An entry as a record carries it: an inner node's value as its child's PID. */
+    private entry(self, p: *PageFrame, slot: usize, flags: u16, suffix: []const u8, value: []const u8) -> WalEntry
+        val k = buf[u8]()
+        k.extend(suffix)
+        val v = if p.page[6] == PageTypeInner then ref_value(value) else copy_bytes(value)
+        WalEntry(u16(slot), flags, k, v)
+
+    private ref_of(self, p: *PageFrame, r: u64) -> u64 = if p.page[6] == PageTypeInner then ref_pid(r) else r
+
+    /** Inserts `suffix` + `value` as slot `slot` of node `p` (`node_try_insert`): false, with nothing
+     * changed or logged, when it does not fit. `NODE_INSERT`.
+     */
+    insert(*self, p: *PageFrame, slot: usize, suffix: []const u8, value: []const u8) -> bool
+        if !node_try_insert(p, slot, suffix, value) then return false
+        if self.logging then self.log(p, WbNodeInsert(p.pid, self.entry(p, slot, 0, suffix, value)))
+        true
+
+    /** Removes slot `slot` of node `p`. `NODE_DELETE`. */
+    remove(*self, p: *PageFrame, slot: usize)
+        node_remove(p, slot)
+        if self.logging then self.log(p, WbNodeDelete(p.pid, u16(slot)))
+
+    /** Overwrites slot `slot`'s value with `value`, of the same length, in place. Only the runs of
+     * bytes that change are logged, in one `NODE_PATCH`; a value that does not change logs nothing.
+     */
+    patch_value(*self, p: *PageFrame, slot: usize, value: []const u8)
+        val old = slot_value(p, slot)
+        require old.len == value.len, "a patched value keeps its length"
+        val patches = buf[WalPatch]()
+        var i: usize = 0
+
+        while i < value.len
+            if old[i] == value[i]
+                i += 1
+                continue
+
+            // A run ends where 8 unchanged bytes follow: a shorter gap costs less than a new patch's
+            // 4-byte head.
+            var j = i + 1
+            var same: usize = 0
+
+            while j < value.len && same < 8
+                if old[j] == value[j] then same += 1 else same = 0
+                j += 1
+
+            val end = j - same
+            patches.push(WalPatch(u16(i), copy_bytes(value[i..<end])))
+            i = end
+
+        if patches.len() == 0 then return
+
+        for x in patches
+            node_patch(p, slot, usize(x.offset), x.bytes.view())
+
+        if self.logging then self.log(p, WbNodePatch(p.pid, u16(slot), patches))
+
+    /** Points inner node `p`'s child `c` at `r` (`set_node_child`): `NODE_PATCH` of the slot's value,
+     * or `NODE_SET_EXTRA` for the upper child.
+     */
+    set_child(*self, p: *PageFrame, c: usize, r: u64)
+        set_node_child(p, c, r)
+        if !self.logging then return
+
+        if c == node_count(p)
+            self.log(p, WbNodeSetExtra(p.pid, ref_pid(r)))
+        else
+            val v = buf[u8]()
+            push_u64_le(v, ref_pid(r))
+            val patches = buf[WalPatch]()
+            patches.push(WalPatch(0, v))
+            self.log(p, WbNodePatch(p.pid, u16(c), patches))
+
+    /** Sets the row header fields of leaf slot `slot` (§4.1). `ROW_HEADER`. */
+    set_row_header(*self, p: *PageFrame, slot: usize, txn: u64, undo: u64, flags: u16)
+        node_row_header(p, slot, txn, undo, flags)
+        if self.logging then self.log(p, WbRowHeader(p.pid, u16(slot), txn, undo, flags))
+
+    /** Sets slot `slot`'s flags (§3.4: bit 0 delete-marks a secondary entry). `NODE_SLOT_FLAGS`. */
+    set_slot_flags(*self, p: *PageFrame, slot: usize, flags: u16)
+        node_slot_flags(p, slot, flags)
+        if self.logging then self.log(p, WbNodeSlotFlags(p.pid, u16(slot), flags))
+
+    /** Keeps slots `..<from` of node `p` under the new upper fence `upper`, with extra field `extra`
+     * (a child reference in an inner node). `NODE_TRUNCATE`: the left half of a split.
+     */
+    truncate(*self, p: *PageFrame, from: usize, upper: Buf[u8], extra: u64)
+        val x = self.ref_of(p, extra)
+        node_truncate(p, from, upper, extra)
+        if self.logging then self.log(p, WbNodeTruncate(p.pid, u16(from), upper, x))
+
+    /** Appends `entries`, whole keys in order above every key of node `p`, and lays it out afresh.
+     * `NODE_BULK`.
+     */
+    bulk(*self, p: *PageFrame, entries: []const BtEntry)
+        val first = node_count(p)
+        node_bulk(p, entries)
+        if !self.logging then return
+        val plen = node_prefix_len(p)
+        val es = buf[WalEntry]()
+
+        for i in 0..<entries.len
+            es.push(self.entry(p, first + i, 0, entries[i].key.view()[plen..], entries[i].value.view()))
+
+        self.log(p, WbNodeBulk(p.pid, es))
+
+    /** Sets node `p`'s extra field (§3.3). `NODE_SET_EXTRA`. */
+    set_extra(*self, p: *PageFrame, extra: u64)
+        val x = self.ref_of(p, extra)
+        wr64(p, 56, extra)
+        if self.logging then self.log(p, WbNodeSetExtra(p.pid, x))
+
+    /** Rewrites node `p`'s heap with no fragmented space. `NODE_COMPACT`. */
+    compact(*self, p: *PageFrame)
+        compact_node(p)
+        if self.logging then self.log(p, WbNodeCompact(p.pid))
+
+    /** Writes `bytes` at `offset` of undo page `p`. `UNDO_APPEND`. */
+    undo_append(*self, p: *PageFrame, offset: usize, bytes: []const u8)
+        copy(p.page[offset..<offset + bytes.len], bytes)
+        if self.logging then self.log(p, WbUndoAppend(p.pid, u16(offset), copy_bytes(bytes)))
+
+    /** Takes a free data page of `space` and marks it allocated (`PageSpace.take`): `PAGE_ALLOC` on
+     * its bitmap page, and `PAGE_INIT` of a new bitmap page when a segment is opened.
+     */
+    allocate(*self, space: &PageSpace) -> u64 = space.take(self)
+
+    /** Marks data page `pid` of `space` free and drops its frame: `PAGE_FREE` on its bitmap page.
+     * With a log, the page is not handed out again until the log is durable past this
+     * mini-transaction (§3.7 rule 3).
+     */
+    free(*self, space: &PageSpace, pid: u64)
+        space.give_back(self, pid)
+        self.freed.push(pid)
+        if self.logging then self.freed_in = Some(space)
+
+    /** A bit of bitmap page `bm` set or cleared, logged. */
+    private[terndb] mark(*self, bm: *PageFrame, index: usize, allocated: bool)
+        bitmap_mark(bm, index, allocated)
+        if !self.logging then return
+        if allocated then self.log(bm, WbPageAlloc(bm.pid, u16(index))) else self.log(bm, WbPageFree(bm.pid, u16(index)))
+
+    /** Ends the mini-transaction: its records go to the sink as one, each changed page is stamped
+     * with the LSN of the last record that changed it (§6.5 rule 4), and the pages it freed wait for
+     * the log to be durable past it. A sink that fails keeps the failure (`RedoSink.failure`); the
+     * frames keep their changes, which nothing acknowledges and recovery discards (D14).
+     */
+    commit(*self)
+        if !self.logging || self.recs.len() == 0 then return
+
+        self.sink.append(self.recs.view()) match
+            Err(_) -> return
+            Ok(a) ->
+                val live = buf[*PageFrame]()
+
+                // A page freed in this mini-transaction has lost its frame, so its PID is read from
+                // the record, never through the frame.
+                for i in 0..<self.recs.len()
+                    if self.was_freed(self.pids[i]) then continue
+                    val p = self.pages[i]
+                    wr64(p, 8, a.lsns[i])
+                    var seen = false
+
+                    for q in live
+                        if q.pid == p.pid then seen = true
+
+                    if !seen then live.push(p)
+
+                self.freed_in match
+                    Some(space) -> space.settle(a.end)
+                    None -> ()
+
+                self.sink.committed(live.view())
+
+        self.recs.clear()
+        self.pages.clear()
+        self.pids.clear()
+        self.freed.clear()
+
+    private was_freed(self, pid: u64) -> bool
+        for x in self.freed
+            if x == pid then return true
+
+        false
+
+/** A mini-transaction into `sink`, its records carrying transaction `txn` (0 for none). */
+mtr(sink: &RedoSink, txn: u64) -> Mtr = Mtr(sink, txn, sink.logging(), buf(), buf(), buf(), buf(), None)
+
+private copy_bytes(b: []const u8) -> Buf[u8]
+    val out = buf[u8]()
+    out.extend(b)
+    out
