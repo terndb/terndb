@@ -1,0 +1,445 @@
+module sh.sysl.terndb
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.checksum.crc32c
+import sysl.encoding.{get_u16_le, get_u32_le, get_u64_le, put_u16_le, put_u32_le, put_u64_le}
+import sysl.fs.{File, IoError, LockKind, entries, exists, is_dir, make_dir, open_options, open_with, remove_dir_all}
+import sysl.io.{Positioned, ReadAt, WriteAt}
+import sysl.text.from_utf8
+
+// The data directory of one database (`on-disk-format.md` §2): its layout, the control file and its
+// two slots (§2.2), the exclusive lock that keeps a second opener out (§2 rule 4), and the WAL it
+// holds, created or reopened at its end (§6.6, §6.9). What the pages and the log hold is the
+// business of the layers above; this is the directory they live in.
+
+/** `CONTROL`'s length: two slots of 4,096 bytes (§2.2). */
+const ControlFileSize: usize = 8192
+
+/** One slot of `CONTROL`. */
+const ControlSlotSize: usize = 4096
+
+/** The page size every database of this release has (§1 rule 5). */
+const ControlPageSize: u32 = 16384
+
+/** The `feature_flags` bits this release reads: none, since both defined bits are reserved for
+ * features it does not have (§3.10, §3.1).
+ */
+const ControlKnownFlags: u64 = 0
+
+/** The `mode` byte: on disk, or in memory (§2.2). */
+const ControlModeDisk: u8 = 0
+const ControlModeMemory: u8 = 1
+
+/** The `durability` byte of a memory-mode database; on-disk mode writes `log` (§2.2, §8.1). */
+const ControlDurabilityNone: u8 = 0
+const ControlDurabilitySnapshot: u8 = 1
+const ControlDurabilityLog: u8 = 2
+
+/** The `state` byte (§2.2). */
+const ControlStateClean: u8 = 0
+const ControlStateOpen: u8 = 1
+const ControlStateRecovery: u8 = 2
+const ControlStateReplica: u8 = 3
+
+/** The timeline a new database writes its WAL on (`replication.md` §1.2). */
+const FirstTimeline: u32 = 1
+
+private control_magic() -> []const u8 = "TERNCTL1".bytes
+
+/** The fields of one `CONTROL` slot (§2.2), every one as the table names it. */
+struct ControlData derives Eq
+    format_current: u16
+    format_min: u16
+    sequence: u64
+    db_uuid: Buf[u8]
+    mode: u8
+    durability: u8
+    page_size: u32
+    generation: u32
+    timeline: u32
+    checkpoint_lsn: u64
+    redo_lsn: u64
+    next_txn_id: u64
+    next_oid: u64
+    undo_low: u64
+    min_recovery_lsn: u64
+    snapshot_lsn: u64
+    state: u8
+    feature_flags: u64
+    fence_term: u32
+    fence_promotion_id: Buf[u8]
+
+/** The control data of a database created now with id `db_uuid`: generation 0, the first timeline,
+ * no checkpoint, `sequence` 1 (Q212), and the counters at their first values (object ids 1–1023 are
+ * the system's, §3.9).
+ */
+control_new(db_uuid: []const u8, mode: u8, durability: u8) -> ControlData
+    val id = buf[u8]()
+    id.extend(db_uuid)
+    ControlData(u16(DbPageFormat), u16(DbPageFormat), 1, id, mode, durability, ControlPageSize, 0, FirstTimeline,
+        0, 0, 1, 1024, 0, 0, 0, ControlStateClean, 0, FirstTimeline, buf_filled(16, u8(0)))
+
+/** One slot's bytes for `c`, sealed with the CRC over [4, 4096); every reserved byte is zero. */
+control_encode(c: ControlData) -> Buf[u8]
+    var s = buf_filled(ControlSlotSize, u8(0))
+    val v = s.view_mut()
+
+    for i in 0..<8
+        v[4 + i] = control_magic()[i]
+
+    put_u16_le(v[12..<14], c.format_current)
+    put_u16_le(v[14..<16], c.format_min)
+    put_u64_le(v[16..<24], c.sequence)
+
+    for i in 0..<16
+        v[24 + i] = c.db_uuid[i]
+
+    v[40] = c.mode
+    v[41] = c.durability
+    put_u32_le(v[44..<48], c.page_size)
+    put_u32_le(v[48..<52], c.generation)
+    put_u32_le(v[52..<56], c.timeline)
+    put_u64_le(v[56..<64], c.checkpoint_lsn)
+    put_u64_le(v[64..<72], c.redo_lsn)
+    put_u64_le(v[72..<80], c.next_txn_id)
+    put_u64_le(v[80..<88], c.next_oid)
+    put_u64_le(v[88..<96], c.undo_low)
+    put_u64_le(v[96..<104], c.min_recovery_lsn)
+    put_u64_le(v[104..<112], c.snapshot_lsn)
+    v[112] = c.state
+    put_u64_le(v[120..<128], c.feature_flags)
+    put_u32_le(v[128..<132], c.fence_term)
+
+    for i in 0..<16
+        v[132 + i] = c.fence_promotion_id[i]
+
+    put_u32_le(v[0..<4], crc32c(v[4..<ControlSlotSize]))
+    s
+
+/** The control data in one slot, or `None` when the slot is not valid: shorter than a slot, a CRC
+ * that fails, or a magic that is not `TERNCTL1` (§2.2). Its values are not checked here.
+ */
+control_decode(slot: []const u8) -> Option[ControlData]
+    if slot.len < ControlSlotSize then return None
+    if get_u32_le(slot[0..<4]).unwrap() != crc32c(slot[4..<ControlSlotSize]) then return None
+
+    for i in 0..<8
+        if slot[4 + i] != control_magic()[i] then return None
+
+    val id = buf[u8]()
+    id.extend(slot[24..<40])
+    val promotion = buf[u8]()
+    promotion.extend(slot[132..<148])
+
+    Some(ControlData(get_u16_le(slot[12..<14]).unwrap(), get_u16_le(slot[14..<16]).unwrap(), get_u64_le(slot[16..<24]).unwrap(),
+        id, slot[40], slot[41], get_u32_le(slot[44..<48]).unwrap(), get_u32_le(slot[48..<52]).unwrap(),
+        get_u32_le(slot[52..<56]).unwrap(), get_u64_le(slot[56..<64]).unwrap(), get_u64_le(slot[64..<72]).unwrap(),
+        get_u64_le(slot[72..<80]).unwrap(), get_u64_le(slot[80..<88]).unwrap(), get_u64_le(slot[88..<96]).unwrap(),
+        get_u64_le(slot[96..<104]).unwrap(), get_u64_le(slot[104..<112]).unwrap(), slot[112],
+        get_u64_le(slot[120..<128]).unwrap(), get_u32_le(slot[128..<132]).unwrap(), promotion))
+
+/** Whether this release can open a database whose valid slot holds `c` (§2.2, §7.2, Q219): a newer
+ * format, a feature flag it does not know or another page size is `format_unsupported` (`D3001`);
+ * values no writer produces are `data_corrupted` (`D1001`).
+ */
+control_check(c: ControlData, file: string) -> Result[unit, CodecError]
+    val at = [Detail("file", file)]
+
+    if usize(c.format_current) > DbPageFormat
+        return Err(refusal("D3001", s"$file is format ${c.format_current}; this release reads format $DbPageFormat and below", at))
+
+    if c.feature_flags & ~ControlKnownFlags != 0
+        return Err(refusal("D3001", s"$file sets feature flags ${c.feature_flags} this release does not have", at))
+
+    if c.page_size != ControlPageSize
+        return Err(refusal("D3001", s"$file has pages of ${c.page_size} bytes; this release reads $ControlPageSize", at))
+
+    if c.format_min > c.format_current
+        return Err(refusal("D1001", s"$file has format_min ${c.format_min} above format_current ${c.format_current}", at))
+
+    if c.mode > ControlModeMemory || c.durability > ControlDurabilityLog || c.state > ControlStateReplica
+        return Err(refusal("D1001", s"$file has mode ${c.mode}, durability ${c.durability}, state ${c.state}", at))
+
+    Ok(())
+
+/** The control data `CONTROL`'s bytes hold and the slot it is in: the valid slot with the higher
+ * `sequence` (§2.2, D13), checked by `control_check`. Bytes short of two slots read as zeros, which
+ * is no slot. Neither slot valid is `data_corrupted`.
+ */
+control_pick(bytes: []const u8, file: string) -> Result[(ControlData, usize), CodecError]
+    var whole = buf_filled(ControlFileSize, u8(0))
+    val n = if bytes.len < ControlFileSize then bytes.len else ControlFileSize
+
+    for i in 0..<n
+        whole[i] = bytes[i]
+
+    val a = control_decode(whole.view()[0..<ControlSlotSize])
+    val b = control_decode(whole.view()[ControlSlotSize..<ControlFileSize])
+
+    var slot: usize = 0
+
+    if b.is_some() && (a.is_none() || b.unwrap().sequence > a.unwrap().sequence)
+        slot = 1
+    elif a.is_none()
+        return Err(refusal("D1001", s"neither slot of $file is valid", [Detail("file", file)]))
+
+    val c = if slot == 1 then b.unwrap() else a.unwrap()
+    control_check(c, file)?
+    Ok((c, slot))
+
+// -- the directory ---------------------------------------------------------------------------------
+
+/** What an open does when the directory holds no database, or holds one (`c-api.md` §4.2 rule 2). */
+enum CreateMode
+    CreateNever
+    CreateIfMissing
+    CreateAlways
+
+/** The name of generation `g`'s directory of `space` (`data` or `undo`): lowercase hex, no padding. */
+generation_dir_name(space: string, g: u32) -> string
+    val digits = "0123456789abcdef".bytes
+    var out = buf[u8]()
+    var x = g
+
+    loop
+        out.insert(0, digits[usize(x & 0xf)])
+        x = x >> 4
+        if x == 0 then break
+
+    s"$space.${from_utf8(out.view()).unwrap()}"
+
+/** The generation a `data.<g>` or `undo.<g>` name gives, or `None` for any other name (Q216). */
+parse_generation_dir(name: string) -> Option[u32]
+    val b = name.bytes
+    val dot: usize = 5
+    if !name.starts_with("data.") && !name.starts_with("undo.") then return None
+    if b.len == dot || b.len - dot > 8 then return None
+    Some(u32(parse_hex(b[dot..<b.len])?))
+
+private io_error(what: string, file: string, e: IoError) -> CodecError = wal_io_error(what, file, e)
+
+private answered[T](r: Result[T, IoError], what: string, file: string) -> Result[T, CodecError] = r match
+    Ok(v) -> Ok(v)
+    Err(e) -> Err(io_error(what, file, e))
+
+/** An open database directory: `CONTROL`, held under its exclusive lock for as long as this lives,
+ * the control data last written, and the WAL, reopened at its end.
+ *
+ * `clean` says whether the database was shut down cleanly before this open (`state` was 0), which
+ * decides whether recovery has work to do (Q211); `created` whether this open made the database.
+ */
+struct DataDir
+    path: string
+    file: File
+    control: ControlData
+    slot: usize
+    wal: &Wal
+    clean: bool
+    created: bool
+    shut: bool
+
+    /** The `CONTROL` file's path. */
+    control_path(self) -> string = s"${self.path}/CONTROL"
+
+    /** Writes `c` with the next `sequence` into the slot that does not hold the current control
+     * data, and syncs it (§2.2). A failed write or sync is `D4004`, after which the slot written is
+     * in an unknown state and the other one still holds what was there.
+     */
+    write_control(*self, c: ControlData) -> Result[unit, CodecError]
+        var next = c
+        next.sequence = self.control.sequence + 1
+        val target = 1 - self.slot
+        write_slot(&self.file, target, next, self.control_path())?
+        self.control = next
+        self.slot = target
+        Ok(())
+
+    /** A clean close (`c-api.md` §4.3): every WAL record appended is made durable, `CONTROL` is
+     * written with `state` 0 and synced, and the lock is released. A failure is `D4004`; the lock goes
+     * all the same, and the database is then as a crash at that moment would leave it.
+     */
+    close(*self) -> Result[unit, CodecError]
+        if self.shut then return Ok(())
+        self.shut = true
+        val flushed = self.wal.flush()
+
+        // Closing `CONTROL` only releases the lock: every byte of it was synced by `write_control`,
+        // so a failed close loses nothing, and the error that matters is the flush's or the write's.
+        if flushed.is_err()
+            _ = self.file.close()
+            return flushed
+
+        var c = self.control
+        c.state = ControlStateClean
+        val written = self.write_control(c)
+        _ = self.file.close()
+        written
+
+    /** Lets go of the directory as a crash would: `CONTROL` is closed, which releases the lock, and
+     * nothing more is written. What the WAL had not made durable is lost.
+     */
+    abandon(*self)
+        if self.shut then return
+        self.shut = true
+        _ = self.file.close()
+end DataDir
+
+private write_slot(f: *File, slot: usize, c: ControlData, file: string) -> Result[unit, CodecError]
+    val bytes = control_encode(c)
+    var done: usize = 0
+
+    while done < ControlSlotSize
+        done += answered(f.write_at(u64(slot * ControlSlotSize + done), bytes.view()[done..<ControlSlotSize]), "a write", file)?
+
+    answered(durable_sync(f), "a sync", file)
+
+private read_control(f: *File, file: string) -> Result[Buf[u8], CodecError]
+    val size = answered(f.extent(), "a read", file)?
+    val n = if size < u64(ControlFileSize) then usize(size) else ControlFileSize
+    var bytes = buf_filled(n, u8(0))
+    var done: usize = 0
+
+    while done < n
+        val got = answered(f.read_at(u64(done), bytes.view_mut()[done..<n]), "a read", file)?
+        if got.len == 0 then break
+        done += got.len
+
+    bytes.truncate(done)
+    Ok(bytes)
+
+/** Makes directory `dir`, which may already be there from a creation that did not finish. */
+private make_fresh_dir(dir: string) -> Result[unit, CodecError]
+    if exists(dir) then answered(remove_dir_all(dir), "a removal", dir)?
+    answered(make_dir(dir), "a create", dir)
+
+/** Opens the database in directory `path`, creating it as `create` says, with the format's WAL
+ * segment size. `open_data_dir_sized` is the same with segments of 2^`wal_shift` bytes, which only
+ * tests use (Q214).
+ */
+open_data_dir(path: string, create: CreateMode) -> Result[&DataDir, CodecError] = open_data_dir_sized(path, create, WalFormatShift)
+
+/** The open of `open_data_dir`, step by step:
+ *
+ * 1. A missing directory is `D4002` under `CreateNever`; otherwise it is made, its parent being
+ *    required to exist (Q218).
+ * 2. `CONTROL` is opened, made when missing and never truncated, and locked without waiting; a lock
+ *    another open file holds is `D4001` (§2 rule 4, Q203).
+ * 3. A `CONTROL` with no bytes holds no database: `D4002` under `CreateNever`, else the database is
+ *    created (§2 rule 5, Q204) — generation directories and WAL made afresh, the directory synced,
+ *    then slot 0 written and synced, which is the moment the database exists. A `CONTROL` with bytes
+ *    is `D4003` under `CreateAlways`, else its newest valid slot is read and checked (`control_pick`).
+ * 4. Any `data.<g>`/`undo.<g>` of another generation is deleted and the directory synced (§2 rule 2).
+ * 5. The WAL is reopened at its end from the checkpoint's `redo_lsn` (or LSN 4,096), the end of the
+ *    checkpoint record being what must be reached (§6.9).
+ * 6. `CONTROL` is written with `state` 1.
+ */
+open_data_dir_sized(path: string, create: CreateMode, wal_shift: u64) -> Result[&DataDir, CodecError]
+    if !exists(path)
+        if create == CreateNever
+            return Err(refusal("D4002", s"$path holds no database", [Detail("file", path)]))
+
+        answered(make_dir(path), "a create", path)?
+        answered(dir_sync(parent_of(path)), "a sync", parent_of(path))?
+    elif !is_dir(path)
+        return Err(refusal("D4004", s"$path is not a directory", [Detail("errno", "20"), Detail("file", path)]))
+
+    val control_file = s"$path/CONTROL"
+    val had_control = exists(control_file)
+
+    if !had_control && create == CreateNever
+        return Err(refusal("D4002", s"$path holds no database", [Detail("file", path)]))
+
+    var f = answered(open_with(control_file, open_options().read().write().create()), "an open", control_file)?
+
+    f.try_lock(LockKind.Exclusive) match
+        Ok(_) -> ()
+        Err(e) ->
+            _ = f.close()
+            if e.would_block() then return Err(refusal("D4001", s"another open holds the lock on $control_file", [Detail("file", control_file)]))
+            return Err(io_error("a lock", control_file, e))
+
+    if !had_control then answered(dir_sync(path), "a sync", path)?
+
+    val opened = open_locked(path, f, create, wal_shift)
+
+    opened match
+        Ok(d) -> Ok(d)
+        Err(e) ->
+            _ = f.close()
+            Err(e)
+
+private open_locked(path: string, f: File, create: CreateMode, wal_shift: u64) -> Result[&DataDir, CodecError]
+    val control_file = s"$path/CONTROL"
+    var file = f
+    val bytes = read_control(&file, control_file)?
+    val created = bytes.len() == 0
+    if created && create == CreateNever then return Err(refusal("D4002", s"$path holds no database", [Detail("file", path)]))
+    if !created && create == CreateAlways then return Err(refusal("D4003", s"$path already holds a database", [Detail("file", control_file)]))
+
+    if created
+        val (fresh, log) = create_database(path, &file, wal_shift)?
+        return opened_as(path, file, fresh, 0, log, true)
+
+    val (control, slot) = control_pick(bytes.view(), control_file)?
+    remove_stale_generations(path, control.generation)?
+    val cfg = wal_config_sized(control.db_uuid.view(), control.timeline, wal_shift)
+    val from = if control.redo_lsn == 0 then WalFirstLsn else control.redo_lsn
+    val wal = wal_open(file_wal_dir(s"$path/wal"), cfg, from, control.checkpoint_lsn)?
+    opened_as(path, file, control, slot, wal, false)
+
+/** The open directory, once `CONTROL` is written with `state` 1. */
+private opened_as(path: string, file: File, control: ControlData, slot: usize, wal: &Wal, created: bool) -> Result[&DataDir, CodecError]
+    var d: &DataDir = DataDir(path, file, control, slot, wal, control.state == ControlStateClean, created, false)
+    var c = control
+    c.state = ControlStateOpen
+    d.write_control(c)?
+    Ok(d)
+
+/** Creates a new database in `path`, whose `CONTROL` is open and locked as `f` and empty: the
+ * generation-0 directories and the WAL made afresh (anything a creation that did not finish left
+ * there goes), the directories synced, then slot 0 written and synced, which is the moment the
+ * database exists (§2 rule 5, Q204, Q212).
+ */
+private create_database(path: string, f: *File, wal_shift: u64) -> Result[(ControlData, &Wal), CodecError]
+    val id = answered(random_octets(16), "a read of random octets for", path)?
+    val c = control_new(id.view(), ControlModeMemory, ControlDurabilityLog)
+    make_fresh_dir(s"$path/${generation_dir_name("data", 0)}")?
+    make_fresh_dir(s"$path/${generation_dir_name("undo", 0)}")?
+    make_fresh_dir(s"$path/wal")?
+    val wal = wal_create(file_wal_dir(s"$path/wal"), wal_config_sized(c.db_uuid.view(), c.timeline, wal_shift))?
+    answered(dir_sync(s"$path/wal"), "a sync", s"$path/wal")?
+    answered(dir_sync(path), "a sync", path)?
+    write_slot(f, 0, c, s"$path/CONTROL")?
+    Ok((c, wal))
+
+/** Deletes every `data.<g>` and `undo.<g>` directory whose `g` is not `live`, then syncs `path` if
+ * anything went (§2 rule 2, Q216). Every other name is left alone.
+ */
+private remove_stale_generations(path: string, live: u32) -> Result[unit, CodecError]
+    var removed = false
+
+    for name in answered(entries(path), "a listing", path)?
+        parse_generation_dir(name) match
+            Some(g) ->
+                if g != live
+                    answered(remove_dir_all(s"$path/$name"), "a removal", s"$path/$name")?
+                    removed = true
+            None -> ()
+
+    if removed then answered(dir_sync(path), "a sync", path)?
+    Ok(())
+
+/** The directory `path` is in: `.` for a bare name, `/` for a top-level one. */
+private parent_of(path: string) -> string
+    val b = path.bytes
+    var i = b.len
+
+    while i > 0 && b[i - 1] == 0x2f
+        i -= 1
+
+    while i > 0 && b[i - 1] != 0x2f
+        i -= 1
+
+    if i == 0 then return "."
+    if i == 1 then return "/"
+    from_utf8(b[0..<i - 1]).unwrap()
