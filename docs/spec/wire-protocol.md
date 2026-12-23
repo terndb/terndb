@@ -38,9 +38,13 @@ RFC 9266 (TLS channel binding `tls-exporter`), RFC 8446 (TLS 1.3), RFC 7301 (ALP
 1. A server MUST accept connections on TCP and SHOULD accept them on a Unix-domain stream socket. The default TCP
    port is **7365**.
 2. On TCP the connection MUST be **direct TLS 1.3**: the client's first bytes are a TLS ClientHello, with ALPN
-   protocol id `terndb`. There is no in-band upgrade request.
+   protocol id `terndb`. There is no in-band upgrade request. The server negotiates TLS 1.3 and nothing older: a
+   client that offers no TLS 1.3 fails the handshake. A ClientHello whose ALPN list does not name `terndb`,
+   including one with no ALPN extension at all, MUST be refused with the fatal alert `no_application_protocol`
+   (120, RFC 7301 §3.2). The server keeps no session cache; TLS 1.3 resumption uses session tickets.
    *Rationale: direct TLS costs no extra round trip (Postgres's `SSLRequest` costs one) and leaves no plaintext
-   prefix for a downgrade attack.*
+   prefix for a downgrade attack. TLS 1.3 alone gives the `tls-exporter` channel binding of RFC 9266 its
+   intended meaning (§2.4), and requiring ALPN stops a client of another protocol from reaching the preface.*
 3. A server MUST NOT accept **plaintext TCP**, on any address, loopback included. A TCP connection whose first
    octet is `0x54` (`T`, the first octet of the preface, §1.2) is a plaintext client: the server MUST answer it
    with a plaintext `Error` `W3003` on stream 0 and close. Any first octet other than `0x16` (a TLS record) or
@@ -156,7 +160,8 @@ client                                        server
    When no offered method is permitted at all, no credential was checked and the code is `W3002` (§2.4 rule 4).
    *Rationale: one code reveals nothing about which part was wrong.*
 4. A server SHOULD close a connection that has not reached `Ready` within 10 seconds. It closes it without a
-   message.
+   message. The 10 seconds count from when the connection was accepted, so on TCP they include the TLS
+   handshake, and a TCP connection that has sent nothing, or stalls in its handshake, is closed at the same time.
 
 ### 2.2 Version negotiation
 
@@ -376,6 +381,8 @@ Credit        := uvar octets
 5. `Goodbye` announces that the server will close: it accepts no new request after sending it (a request that
    arrives later is refused with `W4001`), lets in-flight requests run for up to `grace_ms`, cancels the rest with
    `cancelled` (`details.reason = "shutdown"`), and closes. `code` is a `W4…` code; any other is `W1001`.
+   `grace_ms` is the server's configuration (`terndb serve --shutdown-grace`, default 5000); `0` cancels every
+   in-flight request at once. A connection still in its handshake is closed without `Goodbye`.
 6. The server MUST answer every `Ping` with a `Pong` carrying the same value, in the order the pings arrived.
 
 ### 3.5 Request messages
@@ -408,7 +415,8 @@ ExecuteSql      := uvar txn                                           (0 = an im
                    bin  params                                        (§4.2)
                    opt<uvar> prepare_as                               (register the translated tree under a handle)
 
-PrepareSql      := uvar handle                                        (0 = describe only, do not register; from 1.2)
+PrepareSql      := uvar txn                                           (0 = no transaction; from wire 1.2)
+                   uvar handle                                        (0 = describe only, do not register)
                    str  sql
 
 ExecOptions     := opt<uvar> credit                                   (§7.2; absent = unlimited)
@@ -554,9 +562,12 @@ params := uvar tuple_count                    (≥ 1)
    cost a round trip before the first execution.*
 3. `ClosePrepared` releases a handle and always answers `Ok`, even for an unknown handle (it is idempotent).
 4. `ExecutePrepared` with `PlanRef.handle` runs the registered statement with new parameters. An unknown handle is
-   `W2005`. Before running, the server MUST re-validate the statement if the catalog version has changed since it
-   was registered: a validation failure is reported with its [QT] code; a result type different from the one in
-   `Prepared` is `W2007`, and the handle is released. The server MAY re-plan at any time.
+   `W2005`. Before running, the server MUST re-validate the statement against the catalog the `ExecutePrepared`'s
+   own transaction sees (an explicit transaction's view, with its uncommitted DDL; the newest committed catalog
+   for an implicit one) whenever that catalog's version is not the one the statement was last validated against,
+   so a transaction's own DDL counts as a change even though no committed version moves: a validation failure is
+   reported with its [QT] code; a result type different from the one in `Prepared` is `W2007`, and the handle is
+   released. The server MAY re-plan at any time.
 5. `ExecutePrepared` with `PlanRef.digest` runs the statement whose shape digest is given, **from the plan cache of
    the connection's role**, on any connection of that role. The digest cache is keyed by (role, digest): a digest
    that only another role has sent is unknown here, so a digest reveals nothing about other roles' queries. The
@@ -606,13 +617,18 @@ From wire 1.2 (§2.2 rule 6). Each carries one statement of SQL text in TernDB's
 tree envelope.
 
 1. **Translation.** The server translates `sql` with the SQL front end the shell uses, unqualified names in the
-   schema `public`, against the catalog the request's transaction sees: for `ExecuteSql` on an explicit
-   transaction, that transaction's view ([ISO] §4.1; at read committed, as of the statement snapshot the
-   statement then runs at, §4.3 rule 2), so the transaction's own uncommitted DDL is visible; for an implicit
-   transaction and for `PrepareSql`, the newest committed catalog. The result is a tree envelope, which is then
+   schema `public`, against the catalog the request's transaction sees: for an `ExecuteSql` or `PrepareSql`
+   naming an explicit transaction, that transaction's view ([ISO] §4.1; at read committed, as of a statement
+   snapshot taken for it, which for `ExecuteSql` is the one the statement then runs at, §4.3 rule 2), so the
+   transaction's own uncommitted DDL is visible to it and to nothing else; for an implicit transaction and for
+   a `PrepareSql` with `txn` 0, the newest committed catalog. The result is a tree envelope, which is then
    handled exactly as `Execute` (§4.3) or `Prepare` (§4.4) handle a sent one: the same validation and [QT] codes,
    the same `ResultHeader`, `Batch`es and `Complete`, the same `Prepared`, the same `prepare_as` and handle
-   rules. DDL in SQL is a DDL tree like any other (§0 rule 4).
+   rules. `PrepareSql` validates its tree against the same catalog it translated against, and its
+   `Prepared.catalog_version` is that catalog's version. DDL in SQL is a DDL tree like any other (§0 rule 4).
+   A `PrepareSql` on a transaction runs nothing and changes no data, but it is a request on that transaction:
+   a handle that is not open is `W2001` and an aborted one `W2003` (§5.1 rule 2, §5.3 rule 2), checked before
+   anything is translated, and a handle it registers outlives the transaction like any other (rule 7).
 2. **One statement.** `sql` MUST hold exactly one statement; one trailing `;`, and white space and comments
    around it, are allowed. Text with no statement (empty, or only white space, comments and `;`) is `Q8015`; text
    with more than one is `Q8016`. The statements are counted after the whole text has lexed and parsed, so a
@@ -624,9 +640,10 @@ tree envelope.
    that names a table or view the catalog does not hold is `Q2001`, as in the shell. Its entry has an empty
    `path`, no `span`, and the `details` `column`, `line` and `offset`: the fault's byte offset into `sql` (from
    0) and its line and column (from 1, the column in Unicode scalar values). Inside an explicit transaction a
-   translation error aborts it like any other error (§5.3 rule 1); for an implicit transaction and for
-   `PrepareSql` the state is `unaffected`. An `ExecuteSql` on an aborted transaction is `W2003`, and on an
-   unknown handle `W2001`, before anything is translated.
+   translation or validation error, and a `PrepareSql`'s `W2006`, aborts it like any other error (§5.3 rule
+   1); for an implicit transaction and for a `PrepareSql` with `txn` 0 the state is `unaffected`. An
+   `ExecuteSql` or `PrepareSql` on an aborted transaction is `W2003`, and on an unknown handle `W2001`, before
+   anything is translated.
 5. **Text.** `sql` is a `str`, so octets that are not UTF-8 make the message malformed (`W1001`, fatal, §1.6);
    a client checks its text before sending. The message size limits of §2.3 bound its length. A NUL character is
    valid UTF-8 and reaches the front end, which refuses it as a character that starts no token (`Q8003`) unless
@@ -1352,8 +1369,8 @@ reads them after the preface; a `reject` vector of a parameter block (V11) is a 
 file has one direction; V13's `txn-committed` without `commit` is `txn-committed-empty`; V14's states are
 `txn-status-committed`, `txn-status-aborted` and `txn-status-in-progress`; V16's no-null variant is
 `batch-nullable-no-null`. `wal-data` and `replica-status` are `replication.md` §15.1 and §15.2, at wire 1.1.
-At wire 1.2 (§4.7): `execute-sql` and `prepare-sql` (both refused as unknown types at 1.1),
-`prepare-sql-invalid-utf8` (`W1001`), and `prepared-params`, the answer to `prepare` with its parameter types.
+At wire 1.2 (§4.7): `execute-sql` and `prepare-sql` (both refused as unknown types at 1.1; `prepare-sql` names
+transaction 3), `prepare-sql-describe-only` (`txn` and `handle` both 0), `prepare-sql-invalid-utf8` (`W1001`), and `prepared-params`, the answer to `prepare` with its parameter types.
 V17–V21 and V25 are batch payloads of §6, checked by the result codec's own tests until their files are
 written.
 

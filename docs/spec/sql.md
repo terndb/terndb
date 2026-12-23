@@ -228,6 +228,7 @@ set      = name "=" expr
 ```
 update = UPDATE qname [[AS] name] SET set {"," set} [FROM from {"," from}] [WHERE expr] [RETURNING item {"," item}]
 delete = DELETE FROM qname [[AS] name] [USING from {"," from}] [WHERE expr] [RETURNING item {"," item}]
+set    = name {"[" expr "]"} "=" expr
 ```
 
 1. `UPDATE` is `Update { table, as, old: absent, from, filter, set, returning }` and `DELETE` is `Delete { table, as,
@@ -236,6 +237,15 @@ delete = DELETE FROM qname [[AS] name] [USING from {"," from}] [WHERE expr] [RET
 2. A `SET` target names a column of the table (`Q2003` when the table is known and has none). `SET c = DEFAULT`
    and assigning a parenthesised row of columns are `Q8005`.
 3. The `FROM`/`USING` items and the target are one scope; a `FROM` item named as the target is `Q2004`.
+4. **Subscripted assignment** (Q237). `SET c[k₁]…[kₙ] = v` assigns `element_assign(c, v, k₁, …, kₙ)` to `c`
+   ([QT] §2.16 rule 5.8 for a `jsonb` column, §2.13 rule 6 for an array), `c` read from the target row, so
+   `UPDATE t SET j['a']['b'] = '1'` creates the path in `j` and `SET a[3] = 0` sets one element of an array.
+   Beside a `jsonb` column `v` is read as `jsonb` and a `NULL` or parameter subscript as `text`; beside an
+   array `v` takes the element type at depth `n` and a `NULL` subscript is `int64`. Several subscripted
+   assignments of one column apply in turn, left to right, each to the value the last gave, as in
+   PostgreSQL; a column assigned whole and assigned again, whole or through subscripts, is `Q8001`, as
+   PostgreSQL's *multiple assignments to same column*. A slice target `c[i:j]` is `Q3002` on `jsonb` (as in
+   PostgreSQL) and `Q8005` on an array. The same holds in `ON CONFLICT … DO UPDATE SET` (§3.2).
 
 ### 3.4 CREATE TABLE
 
@@ -491,10 +501,47 @@ define them: a column reference is **implicit** with its column's collation; `x 
 constant or parameter is **default** (`ucs_basic`). An operator's or function's string result, and a comparison,
 takes the explicit collation of its operands (two different explicit ones are `Q8014`), else their common implicit
 one (two different implicit ones make the result **indeterminate**), else the default. A comparison, `LIKE`,
-`ORDER BY` key, `GROUP BY` key, `DISTINCT` or set operation whose collation is indeterminate is `Q8014`. The
+`ORDER BY` key, `GROUP BY` key, `DISTINCT` (of a query or of an aggregate's argument) or set operation whose
+collation is indeterminate is `Q8014`. The
 front end writes the collation it decided on each of these ([QT] §2.21 rule 2), and writes none for `ucs_basic`.
 An unknown name is `Q3021`. Without a resolver (§1 rule 4) a column's collation is unknown and taken as
 `ucs_basic`.
+
+1. **The default yields.** An implicit `ucs_basic` — a column that declares no collation or declares `ucs_basic`,
+   and a column without a known collation — is the default collation: beside another implicit collation the
+   other one is taken, as PostgreSQL's default collation is. Only two different collations other than
+   `ucs_basic` make a result indeterminate.
+2. **What propagates.** `||`, a `CASE`'s results, a row's fields, a cast to a character string type, a field or
+   element of a value, and the string functions that build their result from their arguments (`lower`, `upper`,
+   `substring`, `trim`, `replace`, `concat`, `coalesce`, `nullif`, `greatest`, `least`, `min`, `max`,
+   `string_agg` and the like, §5.10) take their operands' combined collation. Other functions and operators
+   have none. Two different explicit collations anywhere in an expression are `Q8014`, even where the result
+   is not used. An indeterminate result is refused (`Q8014`) only where it is compared, ordered or grouped.
+3. **Sites.** The comparisons `= <> < <= > >=`, `IS [NOT] DISTINCT FROM`, each comparison that `BETWEEN`, an
+   `IN` list and a simple `CASE` are made of, `LIKE`, `ANY`/`ALL`, `position`, `min` and `max` write the
+   collation as their trailing argument; an `ORDER BY` key (in a query and in an aggregate) as
+   `SortKey.collation`; `GROUP BY`, `DISTINCT` and a set operation as the node's per-key or per-column
+   `collations` ([QT] §2.21 rule 9); a DISTINCT aggregate (`count(DISTINCT x)`, `string_agg(DISTINCT v, s)`)
+   decides each argument's own collation and writes them as the call's `collations`, one per argument, none at
+   all where every one is `ucs_basic`; `JOIN … USING` on each column's equality. **A row comparison** takes one
+   collation, combined over every field on both sides.
+4. **`COLLATE`** binds at precedence 11 (§5.8), postfix and left to right: `a || b COLLATE c` collates `b`,
+   and an outer `COLLATE` overrides an inner one. On a value whose type the front end knows holds no character
+   string, or on a number or boolean constant, it is `Q3002` (so a select-list position cannot take one).
+5. **Across a query.** A subquery's, a CTE's, a derived table's or a set operation's column has its query's
+   collation, implicit: an explicit `COLLATE` inside is implicit outside. A scalar subquery's value has its
+   column's.
+6. **Set operations.** `UNION`, `INTERSECT [ALL]` and `EXCEPT [ALL]` decide each column's collation from the
+   inputs' (an explicit one in any input decides it). **`UNION ALL` compares nothing** and decides none; its
+   column keeps the combined collation, refused only where it is then compared, ordered or grouped.
+7. **`x IN (query)`** under a collation other than `ucs_basic` is `x = ANY (query)` (§5.8 rule 2), since `In`
+   names no collation ([QT] §7.11); a row `(x, y) IN (query)` under one is `Q8005`.
+8. **DDL.** A column's `COLLATE` in `CREATE TABLE` and `ALTER TABLE … ADD COLUMN` is `ColumnDef.collation`
+   (a second one is `Q8013`), and the rest of the script derives with it, through `RENAME COLUMN` and
+   `DROP COLUMN`. A `CREATE INDEX` key's `col COLLATE c` or `(expr) COLLATE c` is `IndexKey.collation`.
+9. **Names.** A collation name is known when it is one of [QT] §2.21 rule 3 (`ucs_basic`, `unicode`, a
+   well-formed BCP 47 tag), one an earlier `CREATE COLLATION` of the script made and no later `DROP COLLATION`
+   dropped, or one the resolver reports defined.
 
 ## 5. Queries and expressions
 
@@ -511,6 +558,9 @@ item      = "*" | name "." "*" | expr [[AS] name]
 from      = from_primary { [INNER | LEFT [OUTER] | RIGHT [OUTER] | FULL [OUTER]] JOIN from_primary (ON expr | USING names)
                          | CROSS JOIN from_primary }
 from_primary = qname [[AS] name] | "(" query ")" [[AS] name [names]] | "(" from ")"
+             | [LATERAL] srf "(" expr ")" [WITH ORDINALITY] [[AS] name [names]]
+srf       = UNNEST | jsonb_each | jsonb_each_text | jsonb_object_keys | jsonb_array_elements
+            | jsonb_array_elements_text
 order     = expr [ASC | DESC] [NULLS (FIRST | LAST)]
 ```
 
@@ -538,6 +588,22 @@ A `SELECT` is the tree below, bottom to top; a part that is absent leaves its no
    `jsonb_path_query` (or `jsonb_path_query_tz`) without an alias or names, as in PostgreSQL;
    `UNNEST(jsonb_path_query(…))` is the same item. Written anywhere else, either is `Q8005`: a set-returning
    function in an expression is not supported (Q241).
+   **`regexp_split_to_table(s, p[, flags])`** and **`regexp_matches(s, p[, flags])`** are the `FROM` items
+   `UNNEST(regexp_split_to_array(s, p[, flags]))` and `UNNEST(regexp_matches(s, p[, flags]))` ([QT] §2.8
+   rule 6), taking `WITH ORDINALITY`, an alias and names alike; without an alias the source is named after the
+   function. They are no scalar functions: `regexp_split_to_table` in an expression is `Q2007`.
+   **The set-returning `jsonb` functions** `jsonb_each`, `jsonb_each_text`, `jsonb_object_keys`,
+   `jsonb_array_elements` and `jsonb_array_elements_text` are `FROM` items the same way: `f(j)` is
+   `Unnest(input, alias, Call(f, [j]), false, ordinality)` over the `list` the tree's function gives ([QT] §2.16
+   rule 5.1), `j` taking `jsonb`, with every rule of `UNNEST` above (joins, `ON`, `LEFT JOIN … ON TRUE`,
+   `WITH ORDINALITY`, names). `jsonb_each[_text]`'s columns are `key` and `value`; `jsonb_object_keys`'s one
+   column is named as an `UNNEST`'s scalar element, but `jsonb_object_keys` without an alias; and
+   `jsonb_array_elements[_text]`'s one column is `value`, whatever the alias, unless `names` renames it
+   (PostgreSQL's `OUT value`). Without an alias the source is named for the function. A null argument gives
+   no rows. More than one argument is `Q3002`. **`LATERAL`** may come before any of these functions or
+   `UNNEST`, and changes nothing: they always read the items before them (Q229). `LATERAL` before anything
+   else is `Q8005`. Called anywhere but as a `FROM` item — the select list, `WHERE`, any expression — a
+   set-returning function is `Q8005` (Q227).
 2. `WHERE` is `Filter(input, predicate)`.
 3. **Grouping** (§5.5): `Aggregate(input, group, keys, aggs)`, then `HAVING` as a `Filter`.
 4. `ORDER BY` (§5.6) is a `Sort` here, **below** the select list, so it may read columns the list does not output.
@@ -551,7 +617,8 @@ A `SELECT` is the tree below, bottom to top; a part that is absent leaves its no
 
 1. Each `SELECT` is a **level**; a subquery's level sees its own sources first, then the enclosing levels' (a
    **correlated** reference, [QT] §8.3). A subquery in `FROM` sees the enclosing queries' levels but not its
-   sibling `FROM` items (there is no `LATERAL`).
+   sibling `FROM` items (there is no `LATERAL` subquery; a function in `FROM` reads the items before it, §5.1
+   rule 1).
 2. A source is named by its alias, else its table (or CTE) name; two sources of one `FROM` with one name are
    `Q2004`. A subquery in `FROM` needs no alias; without one its columns are reached unqualified only.
 3. `t.c` is column `c` of the innermost source named `t`: `Col(binder, c)`. No source `t` is `Q2002`; a known
@@ -600,7 +667,9 @@ columns (§5.6).
    column `Col(group, aᵢ)`; any other column of the input, at any depth (also from a correlated subquery), is
    `Q8009`.
 4. The aggregates are `count(*)` → `count()`, `count(x)`, `sum`, `avg`, `min`, `max`, `bool_and`, `bool_or`,
-   `string_agg`, `array_agg`, `var_samp`, `var_pop`, `stddev_samp` and `stddev_pop`, and `variance` → `var_samp` and
+   `string_agg`, `array_agg`, `xmlagg`, `jsonb_agg`, `jsonb_object_agg`, `json_agg`, `json_object_agg` ([QT] §2.16
+   rule 5.7), `var_samp`, `var_pop`, `stddev_samp`, `stddev_pop`, `range_agg` and `range_intersect_agg` ([QT] §2.19
+   rule 5), and `variance` → `var_samp` and
    `stddev` → `stddev_samp` (PostgreSQL's aliases), each `AggCall { function, args, distinct, filter, order }` ([QT]
    §6.7): `DISTINCT` sets `distinct`, `FILTER (WHERE e)` `filter`, and `ORDER BY` inside the call `order`. An aggregate inside an aggregate's
    arguments is `Q3013`; `f(*)` for another `f` and an aggregate without arguments are `Q8001`.
@@ -639,19 +708,20 @@ From lowest to highest; all binary operators are left-associative except the com
 | 3 | `NOT` | `not` |
 | 4 | `IS [NOT] NULL`, `IS [NOT] DISTINCT FROM` | `is_null`, `is_not_null` (rule 12); `not(same)`, `same` |
 | 5 | `= <> < <= > >=` | `eq ne lt le gt ge` |
-| 6 | `[NOT] BETWEEN a AND b`, `[NOT] IN (…)`, `[NOT] LIKE p [ESCAPE e]` | see below |
+| 6 | `[NOT] BETWEEN a AND b`, `[NOT] IN (…)`, `[NOT] LIKE p [ESCAPE e]`, `[NOT] SIMILAR TO p [ESCAPE e]` | see below |
 | 7 | `\|\|`, `@>`, `<@`, `<<`, `<<=`, `>>`, `>>=`, `&&`, `&`, `\|`, `#`, `&<`, `&>`, `-\|-`, `->`, `->>`, `#>`, `#>>`, `#-`, `?`, `?\|`, `?&` | `concat`, `contained_by`; the others by operand type (rule 10) |
 | 8 | `+ -` | `add sub` |
 | 9 | `* / %` | `mul div mod` |
 | 10 | unary `-`, `+`, `~` | `neg` (a negated number is a constant, §2.6) ; `+` is nothing; `~` is `bitnot` |
-| 11 | `::`, `a[i]`, `a[i:j]`, `(x).f` | `Cast`, `element`, `slice` (rule 9), `Field` (rule 11) |
+| 11 | `::`, `a[i]`, `a[i:j]`, `(x).f`, `COLLATE c` | `Cast`, `element`, `slice` (rule 9), `Field` (rule 11); `COLLATE` is no node: the collation goes to the site that uses it (§4.2) |
 
 1. `x BETWEEN a AND b` is `and(ge(x, a), le(x, b))`; `NOT BETWEEN` is `not` of that.
 2. `x IN (a, b, …)` is `or(or(eq(x, a), eq(x, b)), …)` (one item: `eq(x, a)`), which has SQL's three-valued
    result; `NOT IN` is `not` of that. `x IN (query)` and `(x, y) IN (query)` are `In([x…], rel)` ([QT] §7.11);
-   `NOT IN` is `not(In(…))`. A row constructor `(x, y)` anywhere else is a row (rule 11).
+   `NOT IN` is `not(In(…))`; under a collation `x IN (query)` is `x = ANY (query)` (§4.2 rule 7). A row constructor `(x, y)` anywhere else is a row (rule 11).
 3. `x LIKE p` is `like(x, p, '')`; with `ESCAPE e` it is `like(x, p, e)`. **There is no default escape
-   character**, as in standard SQL (PostgreSQL's default is `\`).
+   character**, as in standard SQL (PostgreSQL's default is `\`). `x SIMILAR TO p [ESCAPE e]` is
+   `similar_to(x, p, e)` the same way, `''` without `ESCAPE`; `NOT SIMILAR TO` is `not` of that.
 4. `CAST(x AS T)` and `x::T` are `Cast(x, T?, strict)`: the target is nullable, because a nullable value casts
    only to a nullable type ([QT] §7.6) and the front end does not know whether `x` is one. A constant is the
    exception, read as a `T` where it can be (§5.9): `'2024-01-01'::date` is `Literal(date, …)`, `NULL::int64` is
@@ -699,6 +769,10 @@ From lowest to highest; all binary operators are left-associative except the com
 9. **Subscripts.** `a[i]` is `element(a, i)` ([QT] §2.13 rule 6: 1-based, `R0011` outside the bounds, not
    PostgreSQL's null, which `try_element(a, i)` gives); `a[i:j]` is `slice(a, i, j)`, clamped, `i` left out being
    `1::int64` and `j` left out `2147483647::int64`. Subscripts follow a primary, any number of them, as `::` does.
+   Of a `jsonb` value `j[k]` is the same `element(j, k)`, which the tree reads as PostgreSQL's `jsonb`
+   subscript ([QT] §2.16 rule 5.8: a missing key or index is null); a `NULL` or parameter subscript beside a
+   value known to be `jsonb` is `text`, a subscript of one is known to be `jsonb` (rules 7 and 10), and its
+   slices are refused (`Q3002`).
 10. **An operator token can name several functions; its operands' types pick one**, as PostgreSQL picks an
    operator by its operands' types. After the constants are typed (§5.9 rule 2, so `c >>= '10.1.2.3'` reads the
    string as `c`'s type, and `b << 1` with `b` a bit string reads `1` as `int32`), with each operand's type known
@@ -733,7 +807,13 @@ From lowest to highest; all binary operators are left-associative except the com
       and `+`, `-`, `*` and `range_merge` of ranges of one known type are known to be ranges, as rule 7.1 knows
       other types. Beside a range, a number constant on the other side of `@>` or `<@` is an element of the
       range's subtype (`r @> 3`, `3 <@ r`) and any other constant a range of the range's type (`r @> '[2,3)'`),
-      as PostgreSQL reads them.
+      as PostgreSQL reads them. A **multirange operand** (`multirange<T>`) is a range operand for this table:
+      a column or cast of a multirange type, a named multirange constructor (`int4multirange(…)`),
+      `multirange(r)` of a known range, `+`, `-` and `*` of multiranges of one known type, and `range_agg` and
+      `range_intersect_agg` of a known value are known; `range_merge(m)` of a known multirange is a known range;
+      a number beside `@>`/`<@` is an element of its subtype and any other constant a multirange of its type
+      (Q273, Q274). The constructors' arguments are ranges of their range type, so `int4multirange('[1,3)')`
+      reads the string as an `int4range`. `UNNEST(m)` of a multirange yields its ranges in order.
    3. Nothing is widened (rule 7): `bitand`, `bitor` and `bitxor` of two integers of different widths give their
       common type in the tree, as PostgreSQL's implicit casts do (`int16 & int64` is `int64`), and a shift count
       is an `int32` (an `int64` count is `Q3002`, as PostgreSQL's `integer << bigint`).
@@ -828,7 +908,9 @@ A call `f(args)` is `Call(f, args)` with `f` as written (folded), checked by val
 the aggregates of §5.5; `now()` and `current_timestamp` (no parentheses), which are `statement_timestamp()`; and
 `coalesce`, whose constants are typed by §5.9. The array functions of [QT] §2.13 rule 6 (`cardinality`,
 `array_append`, `array_to_string`, …) are plain calls, and `array_agg` is an aggregate of §5.5 taking `DISTINCT`,
-`ORDER BY` and `FILTER`; `UNNEST` is a `FROM` item (§5.1 rule 1), not a function. `DISTINCT`, `ORDER BY` and `FILTER` on a function that is not an
+`ORDER BY` and `FILTER`; `UNNEST` and the set-returning `jsonb` functions are `FROM` items (§5.1 rule 1), not functions: a call of
+`jsonb_each`, `jsonb_each_text`, `jsonb_object_keys`, `jsonb_array_elements` or `jsonb_array_elements_text` in
+an expression is `Q8005`. `DISTINCT`, `ORDER BY` and `FILTER` on a function that is not an
 aggregate are `Q8001`. A schema-qualified function name, `OVER` (window functions) and `WITHIN GROUP` are `Q8005`.
 
 The datetime keywords of ISO/IEC 9075-2 read the front end's **session time zone** (`UTC` unless the caller sets
@@ -974,10 +1056,13 @@ Each of these is refused with `Q8005` (or `Q8006` for a type), so a script that 
 
 - window functions (`OVER`, `WINDOW`), `WITHIN GROUP`, grouping sets (`ROLLUP`, `CUBE`, `GROUPING SETS`);
 - nested-relation syntax: unions, relation-valued columns, `collect`, `Nest`;
-- `WITH RECURSIVE`, `MATERIALIZED`, `LATERAL`, `NATURAL JOIN`, aliases on a parenthesised join, column aliases on a
-  table, `ONLY`, table functions other than `UNNEST`, `JSON_TABLE` and `jsonb_path_query`, `TABLE t`;
+- `WITH RECURSIVE`, `MATERIALIZED`, `LATERAL` before anything but a function of §5.1 rule 1, `NATURAL JOIN`,
+  aliases on a parenthesised join, column aliases on a table, `ONLY`, table functions other than `UNNEST`,
+  `JSON_TABLE`, `jsonb_path_query`, `regexp_split_to_table`, `regexp_matches` and the set-returning `jsonb`
+  functions, set-returning functions outside `FROM`, `TABLE t`;
 - `SELECT DISTINCT ON`, `SELECT INTO`, `IS TRUE` and
-  kin, `ILIKE`, `SIMILAR TO`, `BETWEEN SYMMETRIC`, `ORDER BY … USING`, `NULLIF`, the special syntax of
+  kin, `ILIKE`, the `~` family of regular-expression operators (`regexp_like` is the function), the special
+  syntax of `NORMALIZE` and `IS NORMALIZED`, `SUBSTRING(s SIMILAR p ESCAPE e)`, `BETWEEN SYMMETRIC`, `ORDER BY … USING`, `NULLIF`, the special syntax of
   `POSITION`, `SUBSTRING` and `TRIM`;
 - `DEFAULT` as a `VALUES` or `SET` value, row assignments in `SET`, data-modifying CTEs, `RETURNING` with `old`;
 - `CREATE TABLE AS`, `LIKE`/`EXCLUDE` in `CREATE TABLE`, identity options, `CREATE INDEX CONCURRENTLY`, index
