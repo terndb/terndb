@@ -1,0 +1,353 @@
+module sh.sysl.terndb
+
+import sysl.buf.{Buf, buf}
+
+// The constructors, operators, functions and aggregates of multiranges (`query-tree.md` §2.19 rule 5),
+// as PostgreSQL 17 §9.20 defines them. A function of a multirange is null where an argument is; a
+// constructor of two or more ranges refuses a null one.
+
+/** The subtype a named multirange constructor makes multiranges of. */
+multirange_constructor_subtype(f: string) -> Option[Type] = f match
+    "int4multirange" -> Some(Int32)
+    "int8multirange" -> Some(Int64)
+    "nummultirange" -> Some(UnboundedNumeric)
+    "tsmultirange" -> Some(Timestamp)
+    "tstzmultirange" -> Some(TimestampTz)
+    "datemultirange" -> Some(Date)
+    _ -> None
+
+private is_multirange_constructor(f: string) -> bool = f == "multirange" || multirange_constructor_subtype(f).is_some()
+
+private is_multirange_set_function(f: string) -> bool = f match
+    "add" | "mul" | "sub" -> true
+    _ -> false
+
+// A function a multirange argument makes this file's: the range predicates and accessors, the set
+// operations and `range_merge`.
+private is_multirange_function(f: string) -> bool =
+    is_range_predicate(f) || is_range_accessor(f) || is_multirange_set_function(f) || f == "range_merge"
+
+private any_multirange(args: []const Type) -> bool
+    for a in args
+        if multirange_subtype(a).is_some() then return true
+
+    false
+
+/** The type of a call of a multirange function, or `None` when `f` on `args` is none: a constructor of
+ * any arguments, and a range predicate or accessor, `add`, `mul`, `sub` or `range_merge` when an
+ * argument is a multirange. A wrong argument is `Q3002`.
+ */
+multirange_call_type(f: string, args: Buf[Type]) -> Option[Result[Type, CodecError]]
+    if is_multirange_constructor(f) then return Some(multirange_constructor_type(f, args))
+    if !any_multirange(args.view()) || !is_multirange_function(f) then return None
+
+    var nulls = false
+
+    for a in args
+        if a.is_nullable() then nulls = true
+
+    val result: Result[Type, CodecError] =
+        if is_range_accessor(f) || f == "range_merge"
+            if args.len() != 1 then return Some(fail("Q3002", s"'$f' takes one multirange"))
+
+            val sub = multirange_subtype(args[0]).unwrap()
+
+            if f == "lower" || f == "upper" then return Some(Ok(nullable(sub)))
+
+            if f == "range_merge" then Ok(RangeOf(sub)) else Ok(Bool)
+        elif args.len() != 2
+            return Some(fail("Q3002", s"'$f' takes two arguments"))
+        else
+            val a = args[0].base()
+            val b = args[1].base()
+            val sa = rangelike_subtype(a)
+            val sb = rangelike_subtype(b)
+
+            if is_multirange_set_function(f)
+                if multirange_subtype(a).is_none() || a != b then
+                    return Some(fail("Q3002", s"'$f' of ${type_text(a)} and ${type_text(b)}: it takes two multiranges of one type"))
+
+                Ok(a)
+            elif sa.is_some() && sb.is_some()
+                if sa.unwrap().base() != sb.unwrap().base() then
+                    return Some(fail("Q3002", s"'$f' of ${type_text(a)} and ${type_text(b)}: the ranges are of different subtypes"))
+
+                Ok(Bool)
+            elif f == "contains" && multirange_subtype(a).is_some() && coerces(b, sa.unwrap())
+                Ok(Bool)
+            elif f == "contained_by" && multirange_subtype(b).is_some() && coerces(a, sb.unwrap())
+                Ok(Bool)
+            else
+                return Some(fail("Q3002", s"'$f' takes ranges and multiranges of one subtype"))
+
+    Some(result.map(t -> if nulls then nullable(t) else t))
+end multirange_call_type
+
+// `multirange(r…)` takes its type from its first range; a named constructor's ranges are of its own
+// range type. Every argument is a range of that type. One argument gives a multirange null where it
+// is null; more than one, a multirange that is never null (a null one is `R0006` when it runs).
+private multirange_constructor_type(f: string, args: Buf[Type]) -> Result[Type, CodecError]
+    val sub = multirange_constructor_subtype(f) match
+        Some(s) -> s
+        None ->
+            if args.len() == 0 then return fail("Q3002", "'multirange' takes one range or more")
+
+            range_subtype(args[0]) match
+                Some(s) -> s
+                None -> return fail("Q3002", s"'multirange' of ${type_text(args[0].base())}: it takes ranges")
+
+    for a in args
+        if a.base() != RangeOf(sub) then return fail("Q3002", s"an argument of '$f' is a ${type_text(a.base())}, not a ${type_text(RangeOf(sub))}")
+
+    val t = MultirangeOf(sub)
+
+    Ok(if args.len() == 1 && args[0].is_nullable() then nullable(t) else t)
+
+/** Whether the call of `f` on `args` runs here: `multirange_call_type`'s calls. */
+is_multirange_call(f: string, args: []const ColumnVector) -> bool
+    if is_multirange_constructor(f) then return true
+
+    for a in args
+        if multirange_subtype(a.ty).is_some() then return is_multirange_function(f)
+
+    false
+
+/** The multirange function `f` over `args`, typed `result`, slot by slot over `rows` rows. */
+multirange_function(f: string, args: []const ColumnVector, result: Type, rows: usize) -> Result[ColumnVector, CodecError]
+    val out = vector_builder(result)
+    val ctor = is_multirange_constructor(f)
+
+    for i in 0..<rows
+        val vals = buf[Value]()
+        var null_arg = false
+
+        for a in args
+            val v = if a.is_valid(i) then value_at(a, i) else Value.Null
+            if v.is_null() then null_arg = true
+            vals.push(v)
+
+        if ctor && null_arg && vals.len() > 1
+            return fail("R0006", "a multirange constructor was given a null range")
+        elif null_arg
+            out.push_null()
+        elif ctor
+            out.push_value(make_multirange(multirange_subtype(result).unwrap(), vals.view())?)
+        else
+            out.push_value(multirange_call(f, args, vals.view())?)
+
+    Ok(out.finish())
+end multirange_function
+
+// `f` of non-null arguments.
+private multirange_call(f: string, args: []const ColumnVector, vals: []const Value) -> Result[Value, CodecError]
+    val sub = rangelike_subtype(args[0].ty) match
+        Some(s) -> s
+        None -> rangelike_subtype(args[args.len - 1].ty).unwrap()
+
+    if is_range_accessor(f) || f == "range_merge"
+        val span = multirange_span(sub, vals[0])?
+
+        if f == "range_merge" then return Ok(span)
+
+        val (fl, lo, hi) = range_parts(span)
+        val empty = fl & RangeEmpty != 0
+
+        return Ok(f match
+            "lower" -> if empty || lo.inf then Null else lo.v
+            "upper" -> if empty || hi.inf then Null else hi.v
+            "isempty" -> Bool(empty)
+            "lower_inc" -> Bool(!empty && lo.inc)
+            "upper_inc" -> Bool(!empty && hi.inc)
+            "lower_inf" -> Bool(!empty && lo.inf)
+            _ -> Bool(!empty && hi.inf))
+
+    val ma = multirange_subtype(args[0].ty).is_some()
+    val mb = multirange_subtype(args[1].ty).is_some()
+    val ra = rangelike_subtype(args[0].ty).is_some()
+    val rb = rangelike_subtype(args[1].ty).is_some()
+
+    // A multirange and an element (`@>` and `<@` of an element).
+    if !ra || !rb
+        val (m, x, from) = if ra then (vals[0], vals[1], args[1].ty.base()) else (vals[1], vals[0], args[0].ty.base())
+        return Ok(Bool(multirange_contains_element(sub, m, coerce(x, from, sub)?)))
+
+    f match
+        "add" -> multirange_union(sub, vals[0], vals[1])
+        "mul" -> multirange_intersection(sub, vals[0], vals[1])
+        "sub" -> multirange_difference(sub, vals[0], vals[1])
+        _ -> Ok(Bool(multirange_predicate(f, sub, vals[0], ma, vals[1], mb)?))
+
+/** The ranges of `v`, a multirange when `multi`, else a range: a range's own, none when it is empty. */
+private ranges_of(v: Value, multi: bool) -> Buf[Value]
+    if multi then return multirange_ranges(v)
+
+    val out = buf[Value]()
+    if !is_empty_range(v) then out.push(v)
+    out
+
+/** Whether multirange `m` of `sub` holds the element `x`. */
+multirange_contains_element(sub: Type, m: Value, x: Value) -> bool
+    for r in multirange_ranges(m)
+        if contains_element(sub, r, x) then return true
+
+    false
+
+/** The predicate `f` of `a` and `b`, each a range or (`ma`, `mb`) a multirange of `sub`, as PostgreSQL
+ * 17 §9.20 defines it: `contains` when every range of `b` lies in one of `a` (so always of an empty
+ * `b`), `contained_by` the converse, `overlaps` when a range of each overlaps, and the position
+ * predicates (`strictly_left`, `strictly_right`, `not_extends_right`, `not_extends_left`, `adjacent`)
+ * as of the least ranges holding each, which makes every one of them false beside an empty operand.
+ */
+multirange_predicate(f: string, sub: Type, a: Value, ma: bool, b: Value, mb: bool) -> Result[bool, CodecError]
+    f match
+        "contains" ->
+            val xs = ranges_of(a, ma)
+
+            for y in ranges_of(b, mb)
+                var inside = false
+
+                for x in xs
+                    if range_predicate("contains", sub, x, y) then inside = true
+
+                if !inside then return Ok(false)
+
+            Ok(true)
+        "contained_by" -> multirange_predicate("contains", sub, b, mb, a, ma)
+        "overlaps" ->
+            val ys = ranges_of(b, mb)
+
+            for x in ranges_of(a, ma)
+                for y in ys
+                    if range_predicate("overlaps", sub, x, y) then return Ok(true)
+
+            Ok(false)
+        _ ->
+            val sa = if ma then multirange_span(sub, a)? else a
+            val sb = if mb then multirange_span(sub, b)? else b
+            Ok(range_predicate(f, sub, sa, sb))
+
+/** `add`: the values either multirange holds. */
+multirange_union(sub: Type, a: Value, b: Value) -> Result[Value, CodecError]
+    val all = buf[Value]()
+    all.extend(multirange_ranges(a).view())
+    all.extend(multirange_ranges(b).view())
+    make_multirange(sub, all.view())
+
+/** `mul`: the values both multiranges hold. */
+multirange_intersection(sub: Type, a: Value, b: Value) -> Result[Value, CodecError]
+    val out = buf[Value]()
+    val ys = multirange_ranges(b)
+
+    for x in multirange_ranges(a)
+        for y in ys
+            if range_predicate("overlaps", sub, x, y) then out.push(range_intersection(sub, x, y)?)
+
+    make_multirange(sub, out.view())
+
+/** `sub`: the values of `a` that `b` does not hold. */
+multirange_difference(sub: Type, a: Value, b: Value) -> Result[Value, CodecError]
+    val out = buf[Value]()
+    val ys = multirange_ranges(b)
+
+    for x in multirange_ranges(a)
+        var pieces = buf[Value]()
+        pieces.push(x)
+
+        for y in ys
+            val next = buf[Value]()
+
+            for p in pieces
+                next.extend(range_minus(sub, p, y)?.view())
+
+            pieces = next
+
+        out.extend(pieces.view())
+
+    make_multirange(sub, out.view())
+
+// The values of non-empty range `p` that range `y` does not hold: none, one or two ranges.
+private range_minus(sub: Type, p: Value, y: Value) -> Result[Buf[Value], CodecError]
+    val out = buf[Value]()
+
+    if !range_predicate("overlaps", sub, p, y)
+        out.push(p)
+        return Ok(out)
+
+    val (_, lp, up) = range_parts(p)
+    val (_, ly, uy) = range_parts(y)
+
+    // `p` begins before `y`: the piece up to where `y` begins, the bound's inclusivity flipped.
+    if bound_order(sub, lp, ly) < 0 then out.push(range_of(sub, lp, RangeBound(ly.v, ly.inf, !ly.inc, false))?)
+
+    // `p` ends after `y`: the piece from where `y` ends.
+    if bound_order(sub, up, uy) > 0 then out.push(range_of(sub, RangeBound(uy.v, uy.inf, !uy.inc, true), up)?)
+
+    Ok(out)
+
+// -- the aggregates ----------------------------------------------------------------------------------
+
+/** The type of `range_agg` or `range_intersect_agg` of an argument of type `x`, or `None` when `f` is
+ * neither. `range_agg` of a range or a multirange is the multirange of their union;
+ * `range_intersect_agg` of ranges is their intersection, of multiranges theirs. Each is null over no
+ * non-null values; any other argument is `Q3002`.
+ */
+range_aggregate_type(f: string, x: Type) -> Option[Result[Type, CodecError]]
+    if f != "range_agg" && f != "range_intersect_agg" then return None
+
+    val sub = rangelike_subtype(x) match
+        Some(s) -> s
+        None -> return Some(fail("Q3002", s"'$f' takes a range or a multirange"))
+
+    if f == "range_agg" then return Some(Ok(nullable(MultirangeOf(sub))))
+
+    Some(Ok(nullable(x.base())))
+
+/** `range_agg`: each group's non-null ranges, or the ranges of its non-null multiranges, as one
+ * multirange; null for a group with none.
+ */
+private[terndb] range_agg_column(x: ColumnVector, ty: Type, seen: Seen) -> Result[ColumnVector, CodecError]
+    val sub = multirange_subtype(ty).unwrap()
+    val multi = multirange_subtype(x.ty).is_some()
+    val out = buf[Value]()
+
+    for g in 0..<seen.groups()
+        val ranges = buf[Value]()
+        var any = false
+
+        for p in seen.of(g)
+            val v = value_at(x, p)
+
+            if !v.is_null()
+                any = true
+                ranges.extend(ranges_of(v, multi).view())
+
+        out.push(if any then make_multirange(sub, ranges.view())? else Null)
+
+    Ok(vector_of(ty, out.view()))
+
+/** `range_intersect_agg`: the values every non-null range (multirange) of a group holds, as a range
+ * (multirange); null for a group with none.
+ */
+private[terndb] range_intersect_agg_column(x: ColumnVector, ty: Type, seen: Seen) -> Result[ColumnVector, CodecError]
+    val multi = multirange_subtype(ty).is_some()
+    val sub = rangelike_subtype(ty).unwrap()
+    val out = buf[Value]()
+
+    for g in 0..<seen.groups()
+        var acc = Value.Null
+
+        for p in seen.of(g)
+            val v = value_at(x, p)
+
+            if v.is_null()
+                continue
+            elif acc.is_null()
+                acc = v
+            elif multi
+                acc = multirange_intersection(sub, acc, v)?
+            else
+                acc = range_intersection(sub, acc, v)?
+
+        out.push(acc)
+
+    Ok(vector_of(ty, out.view()))
