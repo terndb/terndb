@@ -9,7 +9,7 @@ One binary, `terndb`, built from `cli/` with `sysl build cli` (through marshal).
 that depends on the package by path. It used to be called `server/`; it was renamed because it now holds more
 than the server.
 
-- `terndb serve [--socket p] [--port n] [--database name] [--password-file p]` is the server, with the flags and
+- `terndb serve [--socket p] [--listen host:port --tls-cert p --tls-key p] [--database name] [--password-file p]` is the server, with the flags and
   behaviour of `engine.md` § The server, unchanged.
 - `terndb [options]` and `terndb shell [options]` run the shell:
   - `-h`/`--socket <path>`, or `TERNDB_SOCKET`: connect to the server on that Unix socket. The password is
