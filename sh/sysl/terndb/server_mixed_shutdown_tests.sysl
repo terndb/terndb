@@ -1,0 +1,172 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{exists, make_temp_dir, remove_dir_all}
+import sysl.net.{ipv4, socket, unix, unix_connect}
+import sysl.path.join
+import sysl.process.pid
+
+// A shutdown of a server with every listener at once (`server.sysl`): the native protocol on the Unix
+// socket and over TLS on TCP, and the PostgreSQL listener (`pg-wire.md`) on its own socket and port.
+// Each client hears its own goodbye -- `Goodbye` natively, followed by a close-notify over TLS, and
+// `FATAL` `57P01` (`W4001`, `pg-wire.md` §9.2) on the PostgreSQL listener -- and every kind gets the
+// same grace and the same hurry (`wire-protocol.md` §3.4 rule 5, decisions Q180, Q181), while a TLS
+// connection still in its handshake is closed at once (Q395).
+
+/** A server over the doctors' engine on `clock` with a native Unix socket, TLS on loopback TCP, and
+ * the PostgreSQL listener on a Unix socket (trust) and loopback TCP, giving `grace_ms` at a signal.
+ */
+mx_server(name: string, clock: &ManualClock, grace_ms: u64 = 1000) -> (Server, string)
+    val dir = make_temp_dir(f"terndb-mx-${pid()}-${name}-").unwrap()
+    var settings = server_settings("pencil")
+    settings.database = "app"
+    settings.unix_path = Some(join(dir, "s.sock"))
+    settings.tcp = Some(TcpListen(ipv4(127, 0, 0, 1, 0), tl_identity()))
+    settings.pg_unix_path = Some(join(dir, ".s.PGSQL.5432"))
+    settings.pg_tcp = Some(ipv4(127, 0, 0, 1, 0))
+    settings.pg_trust_local = true
+    settings.shutdown_grace_ms = grace_ms
+    (serve(ew_doctors(clock), settings).unwrap(), dir)
+
+/** A PostgreSQL client logged in by trust over `srv`'s PostgreSQL Unix socket to database `app`. */
+mx_pg_login(srv: *Server) -> &PgNet
+    val c = pn_unix(srv)
+    c.put(pgs_startup(["user", BootstrapRole, "database", "app"]))
+    pn_pump(srv, [c])
+    assert_eq(pgs_status(c.take()), "I")
+    c
+
+/** The SQLSTATE of every ErrorResponse in `ms`, in order, joined by `;`. */
+mx_states(ms: Buf[PgsMsg]) -> string
+    var out = ""
+    for m in ms
+        if m.kind == u8('E')
+            val one = buf[PgsMsg]()
+            one.push(m)
+            val state = pgs_state(one)
+            out = if out.len == 0 then state else s"$out;$state"
+    out
+
+@test
+a_shutdown_gives_tls_pg_and_native_clients_each_its_own_goodbye_and_run_returns()
+    val clock: &ManualClock = ManualClock(0)
+    var (srv, dir) = mx_server("all", clock)
+    val t = st_dial(&srv)
+    st_login(&srv, [t])
+    val n = sv_login(&srv)
+    val p = mx_pg_login(&srv)
+    assert_eq(srv.connections(), 2)
+    assert_eq(srv.pg_connections(), 1)
+
+    // Nothing is in flight, so every connection closes at once; `run` returns once the TLS connection
+    // has also finished lingering.
+    srv.run(() -> true).unwrap()
+    assert_eq(srv.connections(), 0)
+    assert_eq(srv.pg_connections(), 0)
+
+    assert(st_pump_closed(&srv, [t, n]), "both native clients' streams ended")
+    assert(sd_goodbyes(t).1 == Some(Departing("W4001", "the server is shutting down", 1000)), "Goodbye over TLS")
+    assert(t.tls_closed, "the TLS client read the close-notify")
+    assert(!t.reset, "the TLS stream ended in order, not in a reset")
+    assert(sd_goodbyes(n).1 == Some(Departing("W4001", "the server is shutting down", 1000)), "Goodbye on the Unix socket")
+    assert(n.eof, "the Unix client was closed")
+    assert(!n.reset, "the Unix stream ended in order")
+
+    val _ = p.drain()
+    val ms = p.take()
+    assert_eq(mx_states(ms), "57P01")
+    assert_eq(pgs_field(ms, u8('S')), "FATAL")
+    assert(p.eof, "the PostgreSQL client was closed")
+
+    assert(!exists(srv.settings.unix_path.unwrap()), "the native socket file is removed")
+    assert(!exists(srv.settings.pg_unix_path.unwrap()), "the PostgreSQL socket file is removed")
+    val _ = remove_dir_all(dir)
+
+@test
+a_second_signal_hurries_tls_pg_and_native_requests_alike()
+    val clock: &ManualClock = ManualClock(0)
+    var (srv, dir) = mx_server("hurry", clock, 60000)
+    var h = sd_holder(srv.engine)
+    val t = st_dial(&srv)
+    st_login(&srv, [t])
+    val n = sv_login(&srv)
+    val p = mx_pg_login(&srv)
+    val ts = sd_parked(&srv, t)
+    val ns = sd_parked(&srv, n)
+    p.put(pgs_query("DELETE FROM app.doc WHERE id = 1"))
+    pn_pump(&srv, [p])
+    assert_eq(p.take().len(), 0)
+
+    // The first signal: every kind keeps its request for the grace, which the clock never reaches.
+    srv.signalled()
+    sv_pump(&srv, [t, n])
+    pn_pump(&srv, [p])
+    assert(sd_goodbyes(t).1 == Some(Departing("W4001", "the server is shutting down", 60000)), "the TLS client's grace")
+    assert(sd_goodbyes(n).1 == Some(Departing("W4001", "the server is shutting down", 60000)), "the Unix client's grace")
+    assert_eq(ew_kinds(t.seen(ts)), "header")
+    assert_eq(ew_kinds(n.seen(ns)), "header")
+    assert_eq(p.take().len(), 0)
+    assert(!t.eof && !n.eof && !p.eof, "every connection is still open within the grace")
+    assert_eq(srv.connections(), 2)
+    assert_eq(srv.pg_connections(), 1)
+
+    // No time passes: the second signal alone ends the grace for all three.
+    srv.signalled()
+    assert(st_pump_closed(&srv, [t, n]), "both native clients' streams ended")
+    pn_pump(&srv, [p])
+    sd_assert_cancelled(t, ts)
+    sd_assert_cancelled(n, ns)
+    assert(t.tls_closed && !t.reset, "the TLS client read the close-notify and ended in order")
+    assert_eq(sd_goodbyes(t).0, 1)
+    assert_eq(sd_goodbyes(n).0, 1)
+    val ms = p.take()
+    assert_eq(mx_states(ms), "57014;57P01")
+    assert(p.eof, "the PostgreSQL client was closed")
+    assert_eq(srv.connections(), 0)
+    assert_eq(srv.pg_connections(), 0)
+    h.send(Rollback(1))
+    val _ = remove_dir_all(dir)
+
+@test
+a_pg_connection_after_the_shutdown_is_refused_on_both_listeners()
+    val clock: &ManualClock = ManualClock(0)
+    var (srv, dir) = mx_server("late", clock)
+    val at = srv.settings.pg_unix_path.unwrap()
+    val tcp_at = srv.pg_tcp_address().unwrap()
+    assert(exists(at), "the PostgreSQL socket file is made")
+
+    srv.shutdown(1000)
+    assert(!exists(at), "the PostgreSQL socket file is removed")
+    assert(unix_connect(unix(at).unwrap()).is_err(), "nothing listens on the PostgreSQL socket any more")
+    assert(srv.pg_tcp_address().is_none(), "the PostgreSQL TCP listener is closed")
+    var sock = socket(tcp_at).unwrap()
+    assert(sock.connect(tcp_at).is_err(), "nothing listens on the PostgreSQL port any more")
+    val _ = sock.close()
+    assert_eq(srv.pg_connections(), 0)
+    val _ = remove_dir_all(dir)
+
+@test
+a_tls_handshake_is_closed_at_once_while_a_pg_query_keeps_its_grace()
+    val clock: &ManualClock = ManualClock(0)
+    var (srv, dir) = mx_server("probe", clock, 60000)
+    var h = sd_holder(srv.engine)
+    val p = mx_pg_login(&srv)
+    p.put(pgs_query("DELETE FROM app.doc WHERE id = 1"))
+    pn_pump(&srv, [p])
+    assert_eq(p.take().len(), 0)
+    val half = st_half_way(&srv)
+
+    srv.shutdown(60000)
+    assert(st_closed(&srv, half), "the half-done handshake was closed at the shutdown")
+    pn_pump(&srv, [p])
+    assert_eq(p.take().len(), 0)
+    assert(!p.eof, "the running query keeps its grace")
+    assert_eq(srv.pg_connections(), 1)
+
+    srv.hurry()
+    pn_pump(&srv, [p])
+    assert_eq(mx_states(p.take()), "57014;57P01")
+    assert(p.eof, "closed once hurried")
+    h.send(Rollback(1))
+    val _ = remove_dir_all(dir)

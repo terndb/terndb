@@ -55,8 +55,9 @@ TERNDB_PASSWORD=secret cli/terndb --socket /tmp/terndb.sock
 ```
 
 The server stops on Ctrl-C, and its data goes with it. A client logs in as the role `terndb` with the server's
-password (SCRAM-SHA-256) and speaks the [native protocol](docs/spec/wire-protocol.md). TCP needs TLS, which is
-not served yet. Flags and design: [the server](docs/design/engine.md#the-server) and
+password (SCRAM-SHA-256) and speaks the [native protocol](docs/spec/wire-protocol.md). TCP is served over TLS 1.3
+only, given a certificate and its key (`--listen 0.0.0.0:7365 --tls-cert cert.pem --tls-key key.pem`), and a
+client there can log in with SCRAM-SHA-256-PLUS, bound to the TLS session. Flags and design: [the server](docs/design/engine.md#the-server) and
 [the shell](docs/design/shell.md).
 
 ## What it does differently
