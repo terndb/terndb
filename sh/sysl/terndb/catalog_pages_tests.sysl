@@ -1,0 +1,277 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.slices.sort_by
+
+// The catalog on pages (`catalog_pages.sysl`, `on-disk-format.md` §3.9): every object kind round
+// trips through its rows, a store opened over the pages finds the catalog, the rows and the schema
+// versions those rows were written in, a rolled-back DDL statement leaves the trees as they were, and
+// no oid or sequence value is handed out twice across a reopen.
+
+// -- fixtures ----------------------------------------------------------------------------------------
+
+/** A session over a new engine holding one object of every kind, several schema versions of `p`, and
+ * a grant.
+ */
+private cp_db() -> SqSession
+    val e = ew_engine()
+    var s = SqSession(e, ew_duo(e), 0)
+    s.ok("CREATE SCHEMA public")
+    s.ok("CREATE ROLE r")
+    s.ok("CREATE COLLATION ci (locale = 'und-u-ks-level2', deterministic = false)")
+    s.ok("CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')")
+    s.ok("CREATE DOMAIN pos AS int64 CHECK (VALUE > 0)")
+    s.ok("CREATE TYPE pt AS (x int64, y int64)")
+    s.ok("CREATE SEQUENCE seq START 5 INCREMENT 2 CACHE 3")
+    s.ok("CREATE TABLE p (id int64 PRIMARY KEY, name text COLLATE ci, m mood, q pos, n int64 DEFAULT 7 CHECK (n < 100), UNIQUE (name))")
+    s.ok("CREATE TABLE c (id int64 GENERATED ALWAYS AS IDENTITY PRIMARY KEY, p int64 REFERENCES p (id) ON DELETE CASCADE, at pt)")
+    s.ok("CREATE INDEX p_n ON p (n DESC) WHERE n > 1")
+    s.ok("CREATE VIEW pv AS SELECT id, name FROM p WHERE n > 3")
+    s.ok("GRANT SELECT, INSERT ON p TO r WITH GRANT OPTION")
+    s.ok("INSERT INTO p (id, name, m, q) VALUES (1, 'one', 'ok', 4)")
+    s.ok("ALTER TABLE p ADD COLUMN extra int64 DEFAULT 3")
+    s.ok("INSERT INTO p (id, name, m, q, extra) VALUES (2, 'two', 'sad', 5, 9)")
+    s.ok("ALTER TABLE p RENAME COLUMN extra TO more")
+    s.ok("ALTER TABLE p DROP COLUMN m")
+    s.ok("INSERT INTO p (id, name, q) VALUES (3, 'three', 6)")
+    s
+
+/** A store opened over the pages of `s`'s, as a restart would find them. */
+private cp_reopen(s: &Store) -> &Store = open_store(reopened_rows(s.rows)).unwrap()
+
+/** A session over an engine around `st`, a store opened over existing pages. */
+private cp_session(st: &Store) -> SqSession
+    val e: &Engine = Engine(st, 1700000000000000, ManualClock(0), 1, buf(), buf(), buf())
+    SqSession(e, ew_duo(e), 0)
+
+/** Whether `a` holds what `b` does, its counters aside. */
+private cp_same(a: MemCatalog, b: MemCatalog) -> bool
+    var x = a
+    x.next_oid = b.next_oid
+    x.version = b.version
+    same_catalog(x, b)
+
+/** The rows of `c` grouped by tree, objects ascending by oid, rebuilt into a catalog. */
+private cp_rebuilt(c: MemCatalog) -> Result[RebuiltCatalog, CodecError]
+    val rows = catalog_rows(c, undo_rows())?
+    val objects = buf[Buf[Value]]()
+    val cols = buf[Buf[Value]]()
+    val grants = buf[Buf[Value]]()
+
+    for r in rows
+        if r.tree == SysObjects then objects.push(r.values)
+        if r.tree == SysColumns then cols.push(r.values)
+        if r.tree == SysGrants then grants.push(r.values)
+
+    sort_by(objects.view_mut(), (a, b) -> cp_oid(a) < cp_oid(b))
+    catalog_from_rows(objects.view(), cols.view(), grants.view(), buf[Buf[Value]]().view())
+
+private cp_oid(v: Buf[Value]) -> u64 = v[0] match
+    UInt(n) -> n
+    _ -> 0
+
+/** The leaf of each system tree but `sys.sequence_state`: its keys and images. */
+private cp_leaves(s: &Store) -> Buf[LeafRow]
+    val out = buf[LeafRow]()
+
+    for i in 0..<8
+        val oid = SysObjects + u64(i)
+        if oid != SysSequenceState then out.extend(s.rows.table_rows(oid, KeyAny, KeyAny).unwrap().view())
+
+    out
+
+private cp_state(s: &Store, oid: u64) -> Buf[Value]
+    for v in s.sys_rows(SysSequenceState, s.horizon, true).unwrap()
+        if cp_oid(v) == oid then return v
+
+    buf()
+
+private cp_int(v: Value) -> i64 = v match
+    Int(n) -> i64(n)
+    UInt(n) -> i64(n)
+    _ -> -1
+
+/** The one integer `sql` selects in `s`. */
+private cp_one(s: *SqSession, sql: string) -> i64
+    val rows = s.rows(sql)
+    if rows.len() == 0 then return -1
+
+    rows[0] match
+        Record(fs) -> cp_int(fs[0])
+        _ -> -1
+
+private cp_ddl(s: &Store, t: &Txn, st: Statement, file: string = __FILE__, line: long = __LINE__)
+    s.ddl(t, envelope([], st), BootstrapRole) match
+        Ok(Done(_)) -> ()
+        Ok(Wait(h)) -> assert(false, s"the statement waits for $h", file, line)
+        Err(e) -> assert(false, s"the statement is refused with ${e.code}: ${e.message}", file, line)
+
+private cp_x(name: string) -> Statement = cat_table(name, [cat_col("id", Int64)], ["id"])
+
+// -- the trees ---------------------------------------------------------------------------------------
+
+@test
+the_system_trees_are_at_pids_1_to_8_owned_by_1000_plus_their_pid()
+    val s = mem_store(cat_base())
+
+    for i in 0..<8
+        val t = s.rows.tree_of(SysObjects + u64(i)).unwrap()
+        assert_eq(t.root, u64(i + 1))
+        assert_eq(t.owner, SysObjects + u64(i))
+
+@test
+user_oids_start_at_1024_past_the_reserved_range()
+    val c = mem_catalog()
+    assert_eq(c.next_oid, FirstUserOid)
+
+    for r in c.roles
+        assert(r.oid < 5, "a bootstrap role keeps its oid")
+
+    val q = sql_catalog()
+    assert_eq(q.namespaces[q.namespaces.len() - 1].oid, FirstUserOid)
+    assert_eq(q.next_oid, FirstUserOid + 1)
+
+@test
+a_new_database_commits_its_catalog_as_commit_1()
+    val s = durable_store().unwrap()
+    assert_eq(s.horizon, u64(1))
+    val o = cp_reopen(s)
+    assert(cp_same(o.latest_catalog(), sql_catalog()), "the reopened catalog is the bootstrap's")
+    assert_eq(o.cat.next_oid, FirstUserOid + 1)
+
+@test
+a_memory_store_commits_its_catalog_at_0()
+    val s = mem_store(sql_catalog())
+    assert_eq(s.horizon, u64(0))
+    val o = cp_reopen(s)
+    assert(cp_same(o.latest_catalog(), sql_catalog()), "the catalog is in the trees")
+
+// -- round trips -------------------------------------------------------------------------------------
+
+@test
+every_object_kind_round_trips_through_its_rows()
+    var db = cp_db()
+    val c = db.e.store.latest_catalog()
+    assert(c.collations.len() > 0 && c.types.len() > 2 && c.views.len() > 0 && c.indexes.len() > 0 && c.sequences.len() > 1, "the corpus has every kind")
+    assert(c.grants.len() > 0 && c.roles.len() > 2 && c.constraints.len() > 2, "and grants, roles and constraints")
+    val back = cp_rebuilt(c).unwrap()
+
+    // A sequence's position is in `sys.sequence_state`, not in its definition.
+    var x = back.catalog
+    x.sequences = c.sequences.copy()
+    assert(cp_same(x, c), "rebuilt from rows")
+
+@test
+a_reopened_store_finds_every_object()
+    var db = cp_db()
+    val s = db.e.store
+    val o = cp_reopen(s)
+    assert(cp_same(o.latest_catalog(), s.latest_catalog()), "the catalog")
+    assert_eq(o.cat.next_oid, s.cat.next_oid)
+    assert_eq(o.cat.version, s.cat.version)
+    assert_eq(o.jobs.len(), s.jobs.len())
+
+@test
+old_schema_versions_survive_a_reopen_and_their_rows_still_decode()
+    var db = cp_db()
+    val s = db.e.store
+    val p = s.latest_catalog().tables[s.latest_catalog().table_at(QualName("public", "p")).unwrap()]
+    assert(p.versions.len() >= 3, "p has had three versions")
+    val want = db.rows("SELECT id, name, q, n, more FROM p ORDER BY id")
+    var o = cp_session(cp_reopen(s))
+    val got = o.rows("SELECT id, name, q, n, more FROM p ORDER BY id")
+    assert_eq(got.len(), 3)
+    assert(got == want, "every row reads as before, whichever version it was written in")
+    o.ok("INSERT INTO p (id, name, q) VALUES (4, 'four', 7)")
+    assert_eq(o.rows("SELECT id FROM p").len(), 4)
+
+@test
+a_reopened_store_draws_identity_and_reads_through_a_view()
+    var db = cp_db()
+    db.ok("INSERT INTO c (p) VALUES (1)")
+    val want = db.rows("SELECT id, name FROM pv ORDER BY id")
+    var o = cp_session(cp_reopen(db.e.store))
+    assert(o.rows("SELECT id, name FROM pv ORDER BY id") == want, "the view")
+    o.ok("INSERT INTO c (p) VALUES (2)")
+    val ids = o.rows("SELECT id FROM c ORDER BY id")
+    assert_eq(ids.len(), 2)
+    assert(ids[0] != ids[1], "the identity hands out a new value")
+
+// -- rollback ----------------------------------------------------------------------------------------
+
+@test
+a_rolled_back_ddl_leaves_the_trees_unchanged()
+    val s = mem_store(cat_base())
+    val before = cp_leaves(s)
+    val t = s.begin(Serializable)
+    cp_ddl(s, t, cp_x("x"))
+    s.abort(t).unwrap()
+    assert(cp_leaves(s) == before, "no catalog row changed")
+    s.check_pages().unwrap()
+
+@test
+a_committed_ddl_changes_the_trees_and_a_rolled_back_one_does_not()
+    val s = mem_store(cat_base())
+    val start = cp_leaves(s)
+    val t = s.begin(Serializable)
+    cp_ddl(s, t, cp_x("x"))
+    st_commit(s, t)
+    val after = cp_leaves(s)
+    assert(after != start, "the committed table's rows are written")
+    val u = s.begin(Serializable)
+    cp_ddl(s, u, cp_x("y"))
+    s.abort(u).unwrap()
+    assert(cp_leaves(s) == after, "the rolled-back table left nothing")
+    assert(cp_same(cp_reopen(s).latest_catalog(), s.latest_catalog()), "and a reopen finds x alone")
+    s.check_pages().unwrap()
+
+// -- oids and sequences across a reopen ---------------------------------------------------------------
+
+@test
+oids_are_not_reused_after_a_reopen()
+    val s = mem_store(cat_base())
+    val t = s.begin(Serializable)
+    cp_ddl(s, t, cp_x("x"))
+    s.enter(t).unwrap()
+    val gone = st_oid(s, "x")
+    s.abort(t).unwrap()
+    assert_eq(cp_int(cp_state(s, SysNextOid)[1]), i64(gone + 1))
+    val o = cp_reopen(s)
+    assert_eq(o.cat.next_oid, gone + 1)
+    val u = o.begin(Serializable)
+    cp_ddl(o, u, cp_x("y"))
+    st_commit(o, u)
+    o.enter_latest()
+    assert(st_oid(o, "y") > gone, "the rolled-back statement's oid is not handed out again")
+
+@test
+a_dropped_objects_oid_is_not_reused_after_a_reopen()
+    var db = cp_db()
+    val c0 = db.e.store.latest_catalog()
+    val top = c0.next_oid
+    db.ok("DROP VIEW pv")
+    var o = cp_session(cp_reopen(db.e.store))
+    o.ok("CREATE TABLE z (id int64 PRIMARY KEY)")
+    val c = o.e.store.latest_catalog()
+    assert(c.tables[c.table_at(QualName("public", "z")).unwrap()].oid >= top, "past every oid handed out before")
+
+@test
+a_sequence_resumes_past_every_value_drawn_after_a_reopen()
+    var db = cp_db()
+    db.ok("CREATE SEQUENCE one CACHE 1")
+    assert_eq(cp_one(&db, "SELECT nextval('one')"), i64(1))
+    assert_eq(cp_one(&db, "SELECT nextval('one')"), i64(2))
+    var o = cp_session(cp_reopen(db.e.store))
+    assert_eq(cp_one(&o, "SELECT nextval('one')"), i64(3))
+
+@test
+a_cached_sequence_skips_its_cache_after_a_reopen()
+    var db = cp_db()
+    db.ok("CREATE SEQUENCE ten CACHE 10")
+
+    for k in 1..<4
+        assert_eq(cp_one(&db, "SELECT nextval('ten')"), i64(k))
+
+    var o = cp_session(cp_reopen(db.e.store))
+    assert_eq(cp_one(&o, "SELECT nextval('ten')"), i64(11))

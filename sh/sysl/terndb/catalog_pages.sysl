@@ -1,0 +1,1325 @@
+module sh.sysl.terndb
+
+import sysl.buf.{Buf, buf}
+import sysl.slices.sort_by
+
+// The catalog on pages (`on-disk-format.md` §3.9): the `sys.*` trees at PIDs 1–8 of data segment 0,
+// each a system table with a fixed definition, whose rows are written, versioned and rolled back by
+// the same `UndoRows` paths as every table's (Q365). A DDL commit writes the difference between the
+// newest committed catalog and the one it publishes as row writes of the committing transaction
+// (Q371); `sys.sequence_state` is rewritten in place, outside versioning (Q372, Q373). A store opened
+// over existing pages rebuilds its catalog from the rows visible at the newest commit (Q374).
+//
+// `sys.objects.definition` is a catalog record (Q367): a format octet, then the object's state beyond
+// the typed columns in `query-tree.md` §12.1 primitives. Booleans, counts, oids and enum ordinals are
+// `uvar`s, signed integers `svar`s; an embedded expression or statement is its encoding behind a
+// `uvar` length.
+
+/** The oid owning each system tree: 1000 plus its PID (Q366). */
+const SysObjects: u64 = 1001
+const SysColumns: u64 = 1002
+const SysNames: u64 = 1003
+const SysDepends: u64 = 1004
+const SysGrants: u64 = 1005
+const SysJobs: u64 = 1006
+const SysSequenceState: u64 = 1007
+const SysStatistics: u64 = 1008
+
+/** The `sys.names` namespace of roles and of collations (Q370). */
+const SysRoleNames: u64 = 1009
+const SysCollationNames: u64 = 1010
+
+/** The two reserved `sys.sequence_state` rows: the catalog's next oid and its version (Q372). */
+const SysNextOid: u64 = 1011
+const SysCatalogVersion: u64 = 1012
+
+/** The first oid a user object gets: 1–1023 are reserved for system objects (§3.9, Q366). */
+const FirstUserOid: u64 = 1024
+
+/** The format octet that begins every catalog record (Q367). */
+const CatalogRecordFormat: u64 = 1
+
+/** Whether `oid` owns one of the eight system trees. */
+is_system_tree(oid: u64) -> bool = oid >= SysObjects && oid <= SysStatistics
+
+// -- the system tables ------------------------------------------------------------------------------
+
+private sys_col(id: u32, name: string, ty: Type) -> CatColumn = CatColumn(id, name, ty, None, None, NoIdentity, 0, ColumnReady, None, None, None)
+
+/** A system table: `names` and `types` in ordinal order, the first `keys` of them its primary key,
+ * at schema version 1.
+ */
+private sys_def(oid: u64, name: string, keys: usize, names: []const string, types: []const Type) -> CatTable
+    val cols = buf[CatColumn]()
+
+    for i in 0..<names.len
+        cols.push(sys_col(u32(i + 1), names[i], types[i]))
+
+    val pk = buf[u32]()
+
+    for i in 0..<keys
+        pk.push(u32(i + 1))
+
+    val vs = buf[SchemaVersion]()
+    vs.push(SchemaVersion(1, cols, buf[u32]()))
+    CatTable(oid, 0, name, 0, cols, pk, u32(names.len + 1), vs)
+
+/** The fixed definition of system tree `oid` (§3.9, Q365, Q369), or none for any other oid. */
+sys_table(oid: u64) -> Option[CatTable]
+    if oid == SysObjects
+        return Some(sys_def(oid, "objects", 1, ["oid", "kind", "namespace_oid", "name", "parent_oid", "root_pid", "schema_version", "key_spec", "definition", "state", "owner_oid"],
+            [Type.UInt64, Type.Int8, Type.Int64, Type.Text, Type.Int64, Type.Int64, Type.UInt16, Type.Bytes, Type.Bytes, Type.Int8, Type.Int64]))
+    if oid == SysColumns
+        return Some(sys_def(oid, "columns", 3, ["table_oid", "schema_version", "ordinal", "column_id", "name", "type", "nullable", "type_oid", "default", "fill", "generated",
+            "identity", "state", "sequence_oid", "collation", "target", "using", "completes"],
+            [Type.UInt64, Type.UInt16, Type.UInt16, Type.UInt32, Type.Text, Type.Bytes, Type.Bool, Type.Int64, Type.Bytes, Type.Bytes, Type.Bytes,
+            Type.Int8, Type.Int8, Type.Int64, nullable(Type.Text), Type.Bytes, Type.Bytes, Type.Bool]))
+    if oid == SysNames
+        return Some(sys_def(oid, "names", 2, ["namespace_oid", "name", "oid"], [Type.UInt64, Type.Text, Type.Int64]))
+    if oid == SysDepends
+        return Some(sys_def(oid, "depends", 2, ["oid", "ref_oid", "kind", "ref_kind"], [Type.UInt64, Type.UInt64, Type.Int8, Type.Int8]))
+    if oid == SysGrants
+        return Some(sys_def(oid, "grants", 3, ["object_oid", "grantee_oid", "privilege", "object_kind", "grantable", "grantor_oid"],
+            [Type.UInt64, Type.UInt64, Type.UInt8, Type.Int8, Type.Bool, Type.Int64]))
+    if oid == SysJobs
+        return Some(sys_def(oid, "jobs", 1, ["job_id", "txid", "kind", "object_oid", "state", "code", "message"],
+            [Type.UInt64, Type.Int64, Type.Text, Type.Int64, Type.Int8, Type.Text, Type.Text]))
+    if oid == SysSequenceState
+        return Some(sys_def(oid, "sequence_state", 1, ["oid", "next", "cached_to", "exhausted"], [Type.UInt64, Type.Int64, Type.Int64, Type.UInt8]))
+    if oid == SysStatistics
+        return Some(sys_def(oid, "statistics", 6, ["object_oid", "column_id", "type_epoch", "kind", "path", "ordinal", "payload", "commit"],
+            [Type.UInt64, Type.UInt32, Type.UInt32, Type.UInt8, Type.Text, Type.UInt32, Type.Bytes, Type.UInt64]))
+    None
+
+/** A catalog with no object at all: what the trees of a new data space hold before the bootstrap. */
+blank_catalog() -> MemCatalog =
+    MemCatalog(FirstUserOid, 0, buf[CatNamespace](), buf[CatTable](), buf[CatView](), buf[CatIndex](), buf[CatConstraint](),
+        buf[CatSequence](), buf[CatType](), buf[CatRole](), buf[CatGrant](), buf[CatCollation]())
+
+// -- object kinds and enum ordinals -----------------------------------------------------------------
+
+/** The `sys.objects.kind` of `k` (§3.9; a collation is 9, Q368). */
+kind_code(k: ObjKind) -> i64 = k match
+    KindTable -> 1
+    KindIndex -> 2
+    KindSequence -> 3
+    KindType -> 4
+    KindNamespace -> 5
+    KindConstraint -> 6
+    KindView -> 7
+    KindRole -> 8
+
+private kind_of(code: i64) -> Result[ObjKind, CodecError]
+    if code == 1 then return Ok(KindTable)
+    if code == 2 then return Ok(KindIndex)
+    if code == 3 then return Ok(KindSequence)
+    if code == 4 then return Ok(KindType)
+    if code == 5 then return Ok(KindNamespace)
+    if code == 6 then return Ok(KindConstraint)
+    if code == 7 then return Ok(KindView)
+    if code == 8 then return Ok(KindRole)
+    corrupt(s"a catalog object of unknown kind $code")
+
+/** The kind code of a collation (Q368). */
+const KindCodeCollation: i64 = 9
+
+private privilege_code(p: Privilege) -> u64 = p match
+    PrivSelect -> 0
+    PrivInsert -> 1
+    PrivUpdate -> 2
+    PrivDelete -> 3
+    PrivReferences -> 4
+    PrivUsage -> 5
+    PrivCreate -> 6
+
+private privilege_of(n: u64) -> Result[Privilege, CodecError]
+    if n == 0 then return Ok(PrivSelect)
+    if n == 1 then return Ok(PrivInsert)
+    if n == 2 then return Ok(PrivUpdate)
+    if n == 3 then return Ok(PrivDelete)
+    if n == 4 then return Ok(PrivReferences)
+    if n == 5 then return Ok(PrivUsage)
+    if n == 6 then return Ok(PrivCreate)
+    corrupt(s"a grant of unknown privilege $n")
+
+private identity_code(i: Identity) -> i64 = i match
+    NoIdentity -> 0
+    Always -> 1
+    ByDefault -> 2
+
+private identity_of(n: i64) -> Result[Identity, CodecError]
+    if n == 0 then return Ok(NoIdentity)
+    if n == 1 then return Ok(Always)
+    if n == 2 then return Ok(ByDefault)
+    corrupt(s"a column of unknown identity $n")
+
+private column_state_code(s: ColumnState) -> i64 = s match
+    ColumnReady -> 0
+    ColumnFilling -> 1
+    ColumnConverting -> 2
+
+private column_state_of(n: i64) -> Result[ColumnState, CodecError]
+    if n == 0 then return Ok(ColumnReady)
+    if n == 1 then return Ok(ColumnFilling)
+    if n == 2 then return Ok(ColumnConverting)
+    corrupt(s"a column of unknown state $n")
+
+/** An index's `sys.objects.state` (§3.9): 0 ready, 1 building, 3 failed. */
+private index_state_code(s: IndexState) -> i64 = s match
+    IndexReady -> 0
+    IndexBuilding -> 1
+    IndexFailed -> 3
+
+private index_state_of(n: i64) -> Result[IndexState, CodecError]
+    if n == 0 then return Ok(IndexReady)
+    if n == 1 then return Ok(IndexBuilding)
+    if n == 3 then return Ok(IndexFailed)
+    corrupt(s"an index of unknown state $n")
+
+private fk_code(a: FkAction) -> u64 = a match
+    FkNoAction -> 0
+    FkRestrict -> 1
+    FkCascade -> 2
+    FkSetNull -> 3
+    FkSetDefault -> 4
+
+private fk_of(n: u64) -> Result[FkAction, CodecError]
+    if n == 0 then return Ok(FkNoAction)
+    if n == 1 then return Ok(FkRestrict)
+    if n == 2 then return Ok(FkCascade)
+    if n == 3 then return Ok(FkSetNull)
+    if n == 4 then return Ok(FkSetDefault)
+    corrupt(s"a foreign key of unknown action $n")
+
+// -- catalog records: writing -----------------------------------------------------------------------
+
+private record_start() -> Buf[u8]
+    val b = buf[u8]()
+    push_uvar(b, CatalogRecordFormat)
+    b
+
+private push_flag(out: Buf[u8], b: bool) = push_uvar(out, if b then 1 else 0)
+
+private push_bytes(out: Buf[u8], b: []const u8)
+    push_uvar(out, u64(b.len))
+    out.extend(b)
+
+private push_expr(out: Buf[u8], e: Expr) -> Result[unit, CodecError]
+    val b = encode_expr(e)?
+    push_bytes(out, b.view())
+    Ok(())
+
+private push_opt_expr(out: Buf[u8], e: Option[Expr]) -> Result[unit, CodecError]
+    e match
+        Some(x) ->
+            push_flag(out, true)
+            push_expr(out, x)?
+        None -> push_flag(out, false)
+
+    Ok(())
+
+private push_ids(out: Buf[u8], ids: Buf[u32])
+    push_uvar(out, u64(ids.len()))
+
+    for id in ids
+        push_uvar(out, u64(id))
+
+private push_opt_str(out: Buf[u8], s: Option[string])
+    s match
+        Some(x) ->
+            push_flag(out, true)
+            push_str(out, x)
+        None -> push_flag(out, false)
+
+/** `v` in a form that needs no type to read back: a tag, then the value's parts. A type's fill is
+ * kept this way, since the type its field had when the fill was made is not recorded (Q367).
+ */
+private push_value(out: Buf[u8], v: Value)
+    v match
+        Null -> push_uvar(out, 0)
+        Bool(b) ->
+            push_uvar(out, 1)
+            push_flag(out, b)
+        Int(n) ->
+            push_uvar(out, 2)
+            push_svar(out, i64(n >> 64))
+            push_uvar(out, u64(n & 0xFFFF_FFFF_FFFF_FFFF))
+        UInt(n) ->
+            push_uvar(out, 3)
+            push_uvar(out, n)
+        Float(x) ->
+            push_uvar(out, 4)
+            push_uvar(out, x.bits())
+        Text(s) ->
+            push_uvar(out, 5)
+            push_str(out, s)
+        Bytes(b) ->
+            push_uvar(out, 6)
+            push_bytes(out, b.view())
+        Interval(m, d, us) ->
+            push_uvar(out, 7)
+            push_svar(out, i64(m))
+            push_svar(out, i64(d))
+            push_svar(out, us)
+        Uuid(bits) ->
+            push_uvar(out, 8)
+            push_uvar(out, u64(bits >> 64))
+            push_uvar(out, u64(bits & 0xFFFF_FFFF_FFFF_FFFF))
+        Record(fs) ->
+            push_uvar(out, 9)
+            push_values(out, fs)
+        Variant(tag, payload) ->
+            push_uvar(out, 10)
+            push_uvar(out, u64(tag))
+            push_value(out, *payload)
+        Relation(es) ->
+            push_uvar(out, 11)
+            push_values(out, es)
+
+private push_values(out: Buf[u8], vs: Buf[Value])
+    push_uvar(out, u64(vs.len()))
+
+    for v in vs
+        push_value(out, v)
+
+// -- catalog records: reading -----------------------------------------------------------------------
+
+/** A reader over catalog record `b`, past its format octet; a format other than this one is
+ * `format_unsupported`.
+ */
+private record_reader(b: []const u8) -> Result[Reader, CodecError]
+    var r = Reader(b, 0)
+    val f = r.uvar().map_err(e -> refusal("D1001", "a catalog record with no format", []))?
+    if f != CatalogRecordFormat then return fail("D3001", s"a catalog record of format $f, which this release does not read")
+    Ok(r)
+
+private record_end(r: *Reader) -> Result[unit, CodecError]
+    if r.left() != 0 then return corrupt("octets follow a catalog record")
+    Ok(())
+
+private read_flag(r: *Reader) -> Result[bool, CodecError]
+    val n = r.uvar()?
+    if n > 1 then return corrupt("a catalog record's flag is neither 0 nor 1")
+    Ok(n == 1)
+
+private read_bytes(r: *Reader) -> Result[[]const u8, CodecError]
+    val n = r.uvar()?
+    r.take(n)
+
+private read_expr_of(r: *Reader) -> Result[Expr, CodecError] = decode_expr(read_bytes(r)?)
+
+private read_opt_expr(r: *Reader) -> Result[Option[Expr], CodecError]
+    if read_flag(r)? then Ok(Some(read_expr_of(r)?)) else Ok(None)
+
+private read_ids(r: *Reader) -> Result[Buf[u32], CodecError]
+    val n = r.uvar()?
+    val out = buf[u32]()
+
+    for _ in 0..<n
+        out.push(u32(r.uvar()?))
+
+    Ok(out)
+
+private read_opt_str(r: *Reader) -> Result[Option[string], CodecError]
+    if read_flag(r)? then Ok(Some(r.str()?)) else Ok(None)
+
+private read_type_of(r: *Reader) -> Result[Type, CodecError] = read_tree_type(r, 0, TreeMinor)
+
+private read_value(r: *Reader, depth: usize) -> Result[Value, CodecError]
+    if depth > MaxTreeDepth then return corrupt("a catalog value nested too deep")
+    val tag = r.uvar()?
+
+    if tag == 0 then return Ok(Value.Null)
+    if tag == 1 then return Ok(Value.Bool(read_flag(r)?))
+    if tag == 2
+        val hi = r.svar()?
+        val lo = r.uvar()?
+        return Ok(Value.Int((i128(hi) << 64) | i128(lo)))
+    if tag == 3 then return Ok(Value.UInt(r.uvar()?))
+    if tag == 4 then return Ok(Value.Float(real.from_bits(r.uvar()?)))
+    if tag == 5 then return Ok(Value.Text(r.str()?))
+    if tag == 6
+        val b = buf[u8]()
+        b.extend(read_bytes(r)?)
+        return Ok(Value.Bytes(b))
+    if tag == 7
+        val m = r.svar()?
+        val d = r.svar()?
+        return Ok(Value.Interval(i32(m), i32(d), r.svar()?))
+    if tag == 8
+        val hi = r.uvar()?
+        val lo = r.uvar()?
+        return Ok(Value.Uuid((u128(hi) << 64) | u128(lo)))
+    if tag == 9 then return Ok(Value.Record(read_values(r, depth + 1)?))
+    if tag == 10
+        val t = r.uvar()?
+        val p: &Value = read_value(r, depth + 1)?
+        return Ok(Value.Variant(usize(t), p))
+    if tag == 11 then return Ok(Value.Relation(read_values(r, depth + 1)?))
+    corrupt(s"a catalog value of unknown tag $tag")
+
+private read_values(r: *Reader, depth: usize) -> Result[Buf[Value], CodecError]
+    val n = r.uvar()?
+    val out = buf[Value]()
+
+    for _ in 0..<n
+        out.push(read_value(r, depth)?)
+
+    Ok(out)
+
+// -- rows ---------------------------------------------------------------------------------------------
+
+/** One row of a system tree: the tree, the row's values in ordinal order (its key columns first),
+ * and, once `keyed`, the §4.6 encoding of its key.
+ */
+struct SysRow
+    tree: u64
+    values: Buf[Value]
+    kb: Buf[u8]
+
+private vi(x: i64) -> Value = Value.Int(i128(x))
+private vu(x: u64) -> Value = Value.UInt(x)
+private vt(s: string) -> Value = Value.Text(s)
+private vbytes(b: Buf[u8]) -> Value = Value.Bytes(b)
+private vbool(b: bool) -> Value = Value.Bool(b)
+
+private as_i(v: Value) -> i64 = v match
+    Int(n) -> i64(n)
+    UInt(n) -> i64(n)
+    _ -> 0
+
+private as_u(v: Value) -> u64 = v match
+    UInt(n) -> n
+    Int(n) -> u64(n)
+    _ -> 0
+
+private as_s(v: Value) -> string = v match
+    Text(s) -> s
+    _ -> ""
+
+private as_b(v: Value) -> Buf[u8] = v match
+    Bytes(b) -> b
+    _ -> buf[u8]()
+
+private as_bool(v: Value) -> bool = v match
+    Bool(b) -> b
+    _ -> false
+
+private sys_row(tree: u64, vals: []const Value) -> SysRow
+    val b = buf[Value]()
+    b.extend(vals)
+    SysRow(tree, b, buf[u8]())
+
+/** The encoding of `e`, or none: how a column row holds an optional expression. */
+private opt_expr_bytes(e: Option[Expr]) -> Result[Buf[u8], CodecError] = e match
+    Some(x) -> encode_expr(x)
+    None -> Ok(buf[u8]())
+
+private opt_type_bytes(t: Option[Type]) -> Buf[u8]
+    val out = buf[u8]()
+
+    t match
+        Some(x) -> encode_type(x, out)
+        None -> ()
+
+    out
+
+private ns_name(c: MemCatalog, oid: u64) -> string
+    for n in c.namespaces
+        if n.oid == oid then return n.name
+
+    ""
+
+/** The oid of the named type `ty` is declared with, or 0 (§3.9 `type_oid`). */
+private type_oid_of(c: MemCatalog, ty: Type) -> u64
+    ty.base() match
+        Named(schema, name) ->
+            for n in c.namespaces
+                if n.name == schema
+                    for t in c.types
+                        if t.ns == n.oid && t.name == name then return t.oid
+        _ -> ()
+
+    0
+
+private table_of(c: MemCatalog, oid: u64) -> Option[CatTable]
+    c.table_by_oid(oid) match
+        Some(i) -> Some(c.tables[i])
+        None -> None
+
+/** The ordinal of column `id` among `t`'s current columns, 0xFFFF when there is none. */
+private ordinal_of(t: Option[CatTable], id: u32) -> u64
+    t match
+        Some(ct) ->
+            for i in 0..<ct.columns.len()
+                if ct.columns[i].id == id then return u64(i)
+        None -> ()
+
+    0xFFFF
+
+private push_key_part(out: Buf[u8], ordinal: u64, flags: u8)
+    out.push(u8(ordinal & 0xff))
+    out.push(u8((ordinal >> 8) & 0xff))
+    out.push(flags)
+
+private object_row(oid: u64, kind: i64, ns: u64, name: string, parent: u64, root: u64, schema: u64, key_spec: Buf[u8], definition: Buf[u8], state: i64, owner: u64) -> SysRow =
+    sys_row(SysObjects, [vu(oid), vi(kind), vi(i64(ns)), vt(name), vi(i64(parent)), vi(i64(root)), vu(schema), vbytes(key_spec), vbytes(definition), vi(state), vi(i64(owner))])
+
+private column_row(table: u64, schema: u64, ordinal: usize, c: MemCatalog, col: CatColumn, completes: bool) -> Result[SysRow, CodecError]
+    val ty = encode_type_bytes(col.ty.base())
+    val coll = col.collation match
+        Some(s) -> vt(s)
+        None -> Value.Null
+
+    Ok(sys_row(SysColumns, [vu(table), vu(schema), vu(u64(ordinal)), vu(u64(col.id)), vt(col.name), vbytes(ty), vbool(col.ty.is_nullable()),
+        vi(i64(type_oid_of(c, col.ty))), vbytes(opt_expr_bytes(col.default)?), vbytes(opt_expr_bytes(col.fill)?), vbytes(opt_expr_bytes(col.generated)?),
+        vi(identity_code(col.identity)), vi(column_state_code(col.state)), vi(i64(col.sequence)), coll, vbytes(opt_type_bytes(col.target)),
+        vbytes(opt_expr_bytes(col.using)?), vbool(completes)]))
+
+private encode_type_bytes(t: Type) -> Buf[u8]
+    val out = buf[u8]()
+    encode_type(t, out)
+    out
+
+/** The rows `ct` contributes to `sys.objects` and `sys.columns`: its current columns under version 0
+ * and each retained version under its number (Q369).
+ */
+private table_rows_of(c: MemCatalog, ct: CatTable, root: u64, out: Buf[SysRow]) -> Result[unit, CodecError]
+    val spec = buf[u8]()
+
+    for id in ct.primary_key
+        var flags: u8 = 0
+
+        ct.column_by_id(id) match
+            Some(col) -> if col.collation.is_some() then flags = 4
+            None -> ()
+
+        push_key_part(spec, ordinal_of(Some(ct), id), flags)
+
+    val def = record_start()
+    push_ids(def, ct.primary_key)
+    push_uvar(def, u64(ct.next_column))
+    out.push(object_row(ct.oid, kind_code(KindTable), ct.ns, ct.name, 0, root, ct.schema_version(), spec, def, 0, ct.owner))
+
+    for i in 0..<ct.columns.len()
+        out.push(column_row(ct.oid, 0, i, c, ct.columns[i], false)?)
+
+    for v in ct.versions
+        for i in 0..<v.columns.len()
+            out.push(column_row(ct.oid, v.number, i, c, v.columns[i], contains(v.completes.view(), v.columns[i].id))?)
+
+    Ok(())
+
+private index_row(c: MemCatalog, x: CatIndex) -> Result[SysRow, CodecError]
+    val t = table_of(c, x.table)
+    val spec = buf[u8]()
+    val def = record_start()
+    push_flag(def, x.unique)
+    push_uvar(def, u64(x.keys.len()))
+
+    for k in x.keys
+        var flags: u8 = 0
+        if k.descending then flags = flags | 1
+        if x.unique then flags = flags | 2
+        if k.collation.is_some() then flags = flags | 4
+
+        k.key match
+            KeyOn(col) ->
+                push_key_part(spec, ordinal_of(t, col), flags)
+                push_uvar(def, 0)
+                push_uvar(def, u64(col))
+            KeyOver(e) ->
+                push_key_part(spec, 0xFFFF, flags)
+                push_uvar(def, 1)
+                push_expr(def, e)?
+
+        push_flag(def, k.descending)
+        push_opt_str(def, k.collation)
+
+    push_opt_expr(def, x.predicate)?
+    push_uvar(def, u64(index_state_code(x.state)))
+    push_uvar(def, x.constraint)
+
+    val (ns, owner) = t match
+        Some(ct) -> (ct.ns, ct.owner)
+        None -> (u64(0), u64(0))
+
+    Ok(object_row(x.oid, kind_code(KindIndex), ns, x.name, x.table, 0, 0, spec, def, index_state_code(x.state), owner))
+
+private push_con_kind(out: Buf[u8], k: ConKind) -> Result[unit, CodecError]
+    k match
+        ConPrimaryKey(cols) ->
+            push_uvar(out, 0)
+            push_ids(out, cols)
+        ConCheck(e) ->
+            push_uvar(out, 1)
+            push_expr(out, e)?
+        ConUnique(cols) ->
+            push_uvar(out, 2)
+            push_ids(out, cols)
+        ConForeignKey(cols, ref_table, ref_cols, on_delete, on_update, deferred) ->
+            push_uvar(out, 3)
+            push_ids(out, cols)
+            push_uvar(out, ref_table)
+            push_ids(out, ref_cols)
+            push_uvar(out, fk_code(on_delete))
+            push_uvar(out, fk_code(on_update))
+            push_flag(out, deferred)
+
+    Ok(())
+
+private read_con_kind(r: *Reader) -> Result[ConKind, CodecError]
+    val tag = r.uvar()?
+    if tag == 0 then return Ok(ConPrimaryKey(read_ids(r)?))
+    if tag == 1 then return Ok(ConCheck(read_expr_of(r)?))
+    if tag == 2 then return Ok(ConUnique(read_ids(r)?))
+
+    if tag == 3
+        val cols = read_ids(r)?
+        val ref_table = r.uvar()?
+        val ref_cols = read_ids(r)?
+        val on_delete = fk_of(r.uvar()?)?
+        val on_update = fk_of(r.uvar()?)?
+        return Ok(ConForeignKey(cols, ref_table, ref_cols, on_delete, on_update, read_flag(r)?))
+
+    corrupt(s"a constraint of unknown kind $tag")
+
+private constraint_row(c: MemCatalog, k: CatConstraint) -> Result[SysRow, CodecError]
+    val def = record_start()
+    push_con_kind(def, k.kind)?
+    push_flag(def, k.validated)
+    push_flag(def, k.job)
+    push_uvar(def, k.index)
+
+    k.not_null match
+        Some(id) ->
+            push_flag(def, true)
+            push_uvar(def, u64(id))
+        None -> push_flag(def, false)
+
+    val (ns, owner) = table_of(c, k.table) match
+        Some(ct) -> (ct.ns, ct.owner)
+        None -> (u64(0), u64(0))
+
+    Ok(object_row(k.oid, kind_code(KindConstraint), ns, k.name, k.table, 0, 0, buf[u8](), def, if k.validated then 0 else 2, owner))
+
+/** A sequence's definition: every option, and the identity column owning it. Its position is not
+ * here but in `sys.sequence_state`, which draws rewrite outside versioning (Q373).
+ */
+private sequence_row(q: CatSequence) -> SysRow
+    val def = record_start()
+    encode_type(q.ty, def)
+    push_svar(def, q.start)
+    push_svar(def, q.increment)
+    push_svar(def, q.min)
+    push_svar(def, q.max)
+    push_flag(def, q.cycle)
+    push_uvar(def, q.cache)
+    push_uvar(def, q.owner_table)
+    push_uvar(def, u64(q.owner_column))
+    object_row(q.oid, kind_code(KindSequence), q.ns, q.name, 0, 0, 0, buf[u8](), def, 0, q.owner)
+
+private type_row(c: MemCatalog, t: CatType) -> Result[SysRow, CodecError]
+    val def = record_start()
+    val stmt = encode_statement(CreateType(QualName(ns_name(c, t.ns), t.name), t.ty, false, t.def))?
+    push_bytes(def, stmt.view())
+    push_values(def, t.fills)
+    push_flag(def, t.equals_only_by_state)
+    push_uvar(def, u64(t.stamps.len()))
+
+    for s in t.stamps
+        push_uvar(def, s)
+
+    push_uvar(def, u64(t.checks_due.len()))
+
+    for s in t.checks_due
+        push_str(def, s)
+
+    push_flag(def, t.not_null_due)
+    Ok(object_row(t.oid, kind_code(KindType), t.ns, t.name, 0, 0, 0, buf[u8](), def, 0, t.owner))
+
+private view_row(c: MemCatalog, v: CatView) -> Result[SysRow, CodecError]
+    val def = record_start()
+    val q = encode_statement(Query(v.query))?
+    push_bytes(def, q.view())
+    push_uvar(def, u64(v.columns.len()))
+
+    for f in v.columns
+        push_str(def, f.name)
+        encode_type(f.ty, def)
+
+    Ok(object_row(v.oid, kind_code(KindView), v.ns, v.name, 0, 0, 0, buf[u8](), def, 0, v.owner))
+
+private role_row(r: CatRole) -> SysRow
+    val def = record_start()
+    push_flag(def, r.login)
+    push_flag(def, r.superuser)
+    push_uvar(def, u64(r.member_of.len()))
+
+    for m in r.member_of
+        push_uvar(def, m)
+
+    object_row(r.oid, kind_code(KindRole), 0, r.name, 0, 0, 0, buf[u8](), def, 0, 0)
+
+private collation_row(k: CatCollation) -> SysRow
+    val def = record_start()
+    push_str(def, k.def.locale)
+    push_flag(def, k.def.deterministic)
+    object_row(k.oid, KindCodeCollation, 0, k.name, 0, 0, 0, buf[u8](), def, 0, k.owner)
+
+private name_row(ns: u64, name: string, oid: u64) -> SysRow = sys_row(SysNames, [vu(ns), vt(name), vi(i64(oid))])
+
+/** Every versioned row `c` stores, in no particular order: its objects, columns, names, dependencies
+ * and grants. A table's root PID is its tree's in `rows`, 0 while it has none. `sys.sequence_state`
+ * and `sys.jobs` are written by their own writers.
+ */
+catalog_rows(c: MemCatalog, rows: &UndoRows) -> Result[Buf[SysRow], CodecError]
+    val out = buf[SysRow]()
+
+    for n in c.namespaces
+        out.push(object_row(n.oid, kind_code(KindNamespace), 0, n.name, 0, 0, 0, buf[u8](), record_start(), 0, n.owner))
+        out.push(name_row(0, n.name, n.oid))
+
+    for r in c.roles
+        out.push(role_row(r))
+        out.push(name_row(SysRoleNames, r.name, r.oid))
+
+    for k in c.collations
+        out.push(collation_row(k))
+        out.push(name_row(SysCollationNames, k.name, k.oid))
+
+    for t in c.tables
+        val root = rows.tree_of(t.oid) match
+            Some(tr) -> tr.root
+            None -> 0
+
+        table_rows_of(c, t, root, out)?
+        out.push(name_row(t.ns, t.name, t.oid))
+
+    for v in c.views
+        out.push(view_row(c, v)?)
+        out.push(name_row(v.ns, v.name, v.oid))
+
+    for x in c.indexes
+        val row = index_row(c, x)?
+        out.push(row)
+        if x.constraint == 0 then out.push(name_row(u64(as_i(row.values[2])), x.name, x.oid))
+
+    for k in c.constraints
+        val row = constraint_row(c, k)?
+        out.push(row)
+        out.push(name_row(u64(as_i(row.values[2])), k.name, k.oid))
+
+    for q in c.sequences
+        out.push(sequence_row(q))
+        out.push(name_row(q.ns, q.name, q.oid))
+
+    for t in c.types
+        out.push(type_row(c, t)?)
+        out.push(name_row(t.ns, t.name, t.oid))
+
+    val deps = buf[SysRow]()
+
+    for d in c.depends()
+        var seen = false
+
+        for x in deps
+            if as_u(x.values[0]) == d.dependent.oid && as_u(x.values[1]) == d.referenced.oid then seen = true
+
+        if !seen then deps.push(sys_row(SysDepends, [vu(d.dependent.oid), vu(d.referenced.oid), vi(kind_code(d.dependent.kind)), vi(kind_code(d.referenced.kind))]))
+
+    out.extend(deps.view())
+
+    for g in c.grants
+        out.push(sys_row(SysGrants, [vu(g.object.oid), vu(g.grantee), vu(privilege_code(g.privilege)), vi(kind_code(g.object.kind)), vbool(g.grantable), vi(i64(g.grantor))]))
+
+    Ok(out)
+
+/** A job's row of `sys.jobs`. */
+private job_row(j: JobRecord) -> SysRow
+    val (state, code, message) = j.end match
+        JobSucceeded -> (i64(0), "", "")
+        JobFailed(c, m) -> (i64(1), c, m)
+
+    sys_row(SysJobs, [vu(j.id), vi(i64(j.txid)), vt(j.kind), vi(i64(j.object)), vi(state), vt(code), vt(message)])
+
+private job_of(v: Buf[Value]) -> JobRecord
+    val end = if as_i(v[4]) == 0 then JobSucceeded else JobFailed(as_s(v[5]), as_s(v[6]))
+    JobRecord(as_u(v[0]), u64(as_i(v[1])), as_s(v[2]), u64(as_i(v[3])), end)
+
+private state_row(oid: u64, next: i64, cached_to: i64, exhausted: bool) -> SysRow =
+    sys_row(SysSequenceState, [vu(oid), vi(next), vi(cached_to), vu(if exhausted then 1 else 0)])
+
+// -- rows to a catalog --------------------------------------------------------------------------------
+
+/** A table's tree root as `sys.objects` records it. */
+struct TreeRoot
+    oid: u64
+    root: u64
+
+/** What the rows of the system trees rebuild: the catalog, every table's tree root, and the jobs. */
+struct RebuiltCatalog
+    catalog: MemCatalog
+    roots: Buf[TreeRoot]
+    jobs: Buf[JobRecord]
+
+/** The columns of table `oid` at schema version `schema` among the `sys.columns` rows `cols`, in
+ * ordinal order, and the ids of those that the version completes.
+ */
+private columns_of(cols: []const Buf[Value], oid: u64, schema: u64) -> Result[(Buf[CatColumn], Buf[u32]), CodecError]
+    val out = buf[CatColumn]()
+    val completes = buf[u32]()
+
+    for v in cols
+        if as_u(v[0]) == oid && as_u(v[1]) == schema
+            val ty_bytes = as_b(v[5])
+            var tr = Reader(ty_bytes.view(), 0)
+            val base = read_type_of(&tr)?
+            if tr.left() != 0 then return corrupt("octets follow a column's type")
+            val ty = if as_bool(v[6]) then nullable(base) else base
+            val coll = v[14] match
+                Text(s) -> Some(s)
+                _ -> None
+            val target_bytes = as_b(v[15])
+            var target: Option[Type] = None
+
+            if target_bytes.len() > 0
+                var r = Reader(target_bytes.view(), 0)
+                target = Some(read_type_of(&r)?)
+
+            val col = CatColumn(u32(as_u(v[3])), as_s(v[4]), ty, opt_expr_of(v[8])?, opt_expr_of(v[10])?, identity_of(as_i(v[11]))?, u64(as_i(v[13])),
+                column_state_of(as_i(v[12]))?, opt_expr_of(v[9])?, target, opt_expr_of(v[16])?, coll)
+            out.push(col)
+            if as_bool(v[17]) then completes.push(col.id)
+
+    Ok((out, completes))
+
+private opt_expr_of(v: Value) -> Result[Option[Expr], CodecError]
+    val b = as_b(v)
+    if b.len() == 0 then return Ok(None)
+    Ok(Some(decode_expr(b.view())?))
+
+/** The schema versions of table `oid` among `cols`, ascending, version 0 (the current columns) left out. */
+private versions_of(cols: []const Buf[Value], oid: u64) -> Buf[u64]
+    val out = buf[u64]()
+
+    for v in cols
+        if as_u(v[0]) == oid
+            val n = as_u(v[1])
+            if n != 0 && !contains(out.view(), n) then out.push(n)
+
+    out
+
+/** The catalog the rows of `sys.objects` (`objects`, ascending by oid), `sys.columns` (`cols`),
+ * `sys.grants` (`grants`, ascending by key) and `sys.jobs` (`jobs`) hold (Q374). Each is a row's
+ * values in ordinal order. The next oid and version are past every object's; the store raises them
+ * to its counters.
+ */
+catalog_from_rows(objects: []const Buf[Value], cols: []const Buf[Value], grants: []const Buf[Value], jobs: []const Buf[Value]) -> Result[RebuiltCatalog, CodecError]
+    var c = blank_catalog()
+    val roots = buf[TreeRoot]()
+    var top: u64 = 0
+
+    for v in objects
+        val oid = as_u(v[0])
+        if oid > top then top = oid
+        val ns = u64(as_i(v[2]))
+        val name = as_s(v[3])
+        val parent = u64(as_i(v[4]))
+        val owner = u64(as_i(v[10]))
+        val def_bytes = as_b(v[8])
+        var r = record_reader(def_bytes.view())?
+        val code = as_i(v[1])
+
+        if code == KindCodeCollation
+            val locale = r.str()?
+            val det = read_flag(&r)?
+            record_end(&r)?
+            c.collations.push(CatCollation(oid, name, owner, CollationDef(locale, det)))
+            continue
+
+        kind_of(code)? match
+            KindNamespace ->
+                record_end(&r)?
+                c.namespaces.push(CatNamespace(oid, name, owner))
+            KindRole ->
+                val login = read_flag(&r)?
+                val superuser = read_flag(&r)?
+                val n = r.uvar()?
+                val members = buf[u64]()
+
+                for _ in 0..<n
+                    members.push(r.uvar()?)
+
+                record_end(&r)?
+                c.roles.push(CatRole(oid, name, login, superuser, members))
+            KindTable ->
+                val pk = read_ids(&r)?
+                val next_column = u32(r.uvar()?)
+                record_end(&r)?
+                val (current, _) = columns_of(cols, oid, 0)?
+                val versions = buf[SchemaVersion]()
+
+                for n in versions_of(cols, oid)
+                    val (vc, done) = columns_of(cols, oid, n)?
+                    versions.push(SchemaVersion(n, vc, done))
+
+                if versions.len() == 0 then return corrupt(s"table $oid has no schema version")
+                c.tables.push(CatTable(oid, ns, name, owner, current, pk, next_column, versions))
+                roots.push(TreeRoot(oid, u64(as_i(v[5]))))
+            KindIndex ->
+                val unique = read_flag(&r)?
+                val n = r.uvar()?
+                val keys = buf[CatKey]()
+
+                for _ in 0..<n
+                    val tag = r.uvar()?
+                    if tag > 1 then return corrupt("an index key of unknown kind")
+                    val key = if tag == 0 then KeyOn(u32(r.uvar()?)) else KeyOver(read_expr_of(&r)?)
+                    val desc = read_flag(&r)?
+                    keys.push(CatKey(key, desc, read_opt_str(&r)?))
+
+                val pred = read_opt_expr(&r)?
+                val state = index_state_of(i64(r.uvar()?))?
+                val con = r.uvar()?
+                record_end(&r)?
+                c.indexes.push(CatIndex(oid, parent, name, unique, keys, pred, state, con))
+            KindConstraint ->
+                val kind = read_con_kind(&r)?
+                val validated = read_flag(&r)?
+                val job = read_flag(&r)?
+                val index = r.uvar()?
+                val not_null = if read_flag(&r)? then Some(u32(r.uvar()?)) else None
+                record_end(&r)?
+                c.constraints.push(CatConstraint(oid, parent, name, kind, validated, job, index, not_null))
+            KindSequence ->
+                val ty = read_type_of(&r)?
+                val start = r.svar()?
+                val increment = r.svar()?
+                val min = r.svar()?
+                val max = r.svar()?
+                val cycle = read_flag(&r)?
+                val cache = r.uvar()?
+                val owner_table = r.uvar()?
+                val owner_column = u32(r.uvar()?)
+                record_end(&r)?
+                c.sequences.push(CatSequence(oid, ns, name, owner, ty, start, increment, min, max, cycle, cache, start, owner_table, owner_column, false))
+            KindType ->
+                val stmt = decode_statement(read_bytes(&r)?)?
+                val fills = read_values(&r, 0)?
+                val by_state = read_flag(&r)?
+                val ns_count = r.uvar()?
+                val stamps = buf[u64]()
+
+                for _ in 0..<ns_count
+                    stamps.push(r.uvar()?)
+
+                val nd = r.uvar()?
+                val due = buf[string]()
+
+                for _ in 0..<nd
+                    due.push(r.str()?)
+
+                val nn_due = read_flag(&r)?
+                record_end(&r)?
+
+                stmt match
+                    CreateType(_, ty, _, def) -> c.types.push(CatType(oid, ns, name, owner, ty, fills, def, by_state, stamps, due, nn_due))
+                    _ -> return corrupt("a named type's definition is not a type")
+            KindView ->
+                val stmt = decode_statement(read_bytes(&r)?)?
+                val n = r.uvar()?
+                val fields = buf[Field]()
+
+                for _ in 0..<n
+                    val fname = r.str()?
+                    fields.push(Field(fname, read_type_of(&r)?))
+
+                record_end(&r)?
+
+                stmt match
+                    Query(rel) -> c.views.push(CatView(oid, ns, name, owner, rel, fields))
+                    _ -> return corrupt("a view's definition is not a query")
+
+    for v in grants
+        val kind = kind_of(as_i(v[3]))?
+        c.grants.push(CatGrant(Obj(kind, as_u(v[0])), as_u(v[1]), privilege_of(as_u(v[2]))?, as_bool(v[4]), u64(as_i(v[5]))))
+
+    val js = buf[JobRecord]()
+
+    for v in jobs
+        js.push(job_of(v))
+
+    c.next_oid = if top + 1 > FirstUserOid then top + 1 else FirstUserOid
+    Ok(RebuiltCatalog(c, roots, js))
+end catalog_from_rows
+
+/** `c` with every buffer in the order a catalog rebuilt from its rows has: objects by oid, grants by
+ * key. Two catalogs that hold the same objects are equal once both are canonical.
+ */
+canonical_catalog(c: MemCatalog) -> MemCatalog
+    var out = c
+    out.namespaces = c.namespaces.copy()
+    sort_by(out.namespaces.view_mut(), (a, b) -> a.oid < b.oid)
+    out.tables = c.tables.copy()
+    sort_by(out.tables.view_mut(), (a, b) -> a.oid < b.oid)
+    out.views = c.views.copy()
+    sort_by(out.views.view_mut(), (a, b) -> a.oid < b.oid)
+    out.indexes = c.indexes.copy()
+    sort_by(out.indexes.view_mut(), (a, b) -> a.oid < b.oid)
+    out.constraints = c.constraints.copy()
+    sort_by(out.constraints.view_mut(), (a, b) -> a.oid < b.oid)
+    out.sequences = c.sequences.copy()
+    sort_by(out.sequences.view_mut(), (a, b) -> a.oid < b.oid)
+    out.types = c.types.copy()
+    sort_by(out.types.view_mut(), (a, b) -> a.oid < b.oid)
+    out.roles = c.roles.copy()
+    sort_by(out.roles.view_mut(), (a, b) -> a.oid < b.oid)
+    out.collations = c.collations.copy()
+    sort_by(out.collations.view_mut(), (a, b) -> a.oid < b.oid)
+    out.grants = c.grants.copy()
+    sort_by(out.grants.view_mut(), (a, b) -> grant_before(a, b))
+    out
+
+private grant_before(a: CatGrant, b: CatGrant) -> bool
+    if a.object.oid != b.object.oid then return a.object.oid < b.object.oid
+    if a.grantee != b.grantee then return a.grantee < b.grantee
+    privilege_code(a.privilege) < privilege_code(b.privilege)
+
+/** Whether `a` and `b` hold the same objects, grants, next oid and version, in any order. */
+same_catalog(a: MemCatalog, b: MemCatalog) -> bool
+    val x = canonical_catalog(a)
+    val y = canonical_catalog(b)
+    x.next_oid == y.next_oid && x.version == y.version && x.namespaces == y.namespaces && x.tables == y.tables && x.views == y.views &&
+        x.indexes == y.indexes && x.constraints == y.constraints && x.sequences == y.sequences && x.types == y.types && x.roles == y.roles &&
+        x.grants == y.grants && x.collations == y.collations
+
+/** `rows` as a store opened over the same pages finds them: the trees, layouts and snapshots are
+ * forgotten, and the transactions' outcomes are kept, as recovery would give them back.
+ */
+reopened_rows(rows: &UndoRows) -> &UndoRows =
+    UndoRows(rows.space, rows.data, buf[LeafTree](), buf[RowLayout](), rows.txns.copy(), rows.last_commit, buf[u64](), rows.purge_horizon, rows.undone.copy())
+
+// -- the store's side ---------------------------------------------------------------------------------
+
+impl Store
+    /** `rows` as the leaf of system tree `tree` takes them: each with its key's encoding, sorted by it. */
+    private keyed(*self, rows: Buf[SysRow]) -> Result[Buf[SysRow], CodecError]
+        for i in 0..<rows.len()
+            val d = self.table_data(rows[i].tree)?
+            val key = buf[Value]()
+
+            for j in 0..<d.key_columns.len()
+                key.push(rows[i].values[j])
+
+            rows[i].kb = self.key_bytes(d, Value.Record(key))?
+
+        sort_by(rows.view_mut(), (a, b) -> a.tree < b.tree || a.tree == b.tree && a.kb.view() < b.kb.view())
+
+        for i in 0..<rows.len()
+            if i > 0 && rows[i].tree == rows[i - 1].tree && rows[i].kb == rows[i - 1].kb then
+                return fail("D1001", s"two catalog rows of tree ${rows[i].tree} share a key")
+
+        Ok(rows)
+
+    /** Writes `r` under transaction `txn` as an insert, or as an update of the row with its key. */
+    private put_sys_row(*self, txn: u64, r: SysRow, insert: bool) -> Result[unit, CodecError]
+        val d = self.table_data(r.tree)?
+        val (schema, cols) = self.images_of(d, StoredRow(1, Value.Record(r.values)))?
+        var w = if insert then self.rows.insert(txn, r.tree, r.kb.view(), schema, cols.view())? else self.rows.update(txn, r.tree, r.kb.view(), schema, cols.view())?
+
+        // A tree the writer finds otherwise than the catalog it diffs from said (a catalog installed
+        // without a DDL statement) takes the row anyway.
+        if w == UndoExists then w = self.rows.update(txn, r.tree, r.kb.view(), schema, cols.view())?
+        if w == UndoMissing then w = self.rows.insert(txn, r.tree, r.kb.view(), schema, cols.view())?
+        sys_write_done(w)
+
+    private delete_sys_row(*self, txn: u64, r: SysRow) -> Result[unit, CodecError]
+        val w = self.rows.delete(txn, r.tree, r.kb.view())?
+        if w == UndoMissing then return Ok(())
+        sys_write_done(w)
+
+    /** Writes the difference between the catalogs `before` and `after` as row writes of transaction
+     * `txn` (Q371): each row only `after` has is inserted, each only `before` has deleted, each whose
+     * values changed updated. Every table of `after` gets its tree first, so `root_pid` names it.
+     * A sequence `after` creates gets its `sys.sequence_state` row; one it drops loses it.
+     */
+    private[terndb] write_catalog_diff(*self, txn: u64, before: MemCatalog, after: MemCatalog) -> Result[unit, CodecError]
+        for t in after.tables
+            val _ = self.rows.tree_for(t.oid)
+
+        val old = self.keyed(catalog_rows(before, self.rows)?)?
+        val new = self.keyed(catalog_rows(after, self.rows)?)?
+        var i: usize = 0
+        var j: usize = 0
+
+        while i < old.len() || j < new.len()
+            val order = if i == old.len() then 1 elif j == new.len() then -1 else sys_order(old[i], new[j])
+
+            if order < 0
+                self.delete_sys_row(txn, old[i])?
+                i += 1
+            elif order > 0
+                self.put_sys_row(txn, new[j], true)?
+                j += 1
+            else
+                if old[i].values != new[j].values then self.put_sys_row(txn, new[j], false)?
+                i += 1
+                j += 1
+
+        for q in after.sequences
+            if match_sequence(before, q.oid).is_none()
+                val at = self.drawing(q)
+                val rows = buf[SysRow]()
+                rows.push(state_row(q.oid, at.next, at.next, at.exhausted))
+                val keyed = self.keyed(rows)?
+                self.put_sys_row(txn, keyed[0], true)?
+                self.mark_stored(q.oid, at.next, at.exhausted)
+
+        for q in before.sequences
+            if match_sequence(after, q.oid).is_none()
+                val rows = buf[SysRow]()
+                rows.push(state_row(q.oid, 0, 0, false))
+                val keyed = self.keyed(rows)?
+                self.delete_sys_row(txn, keyed[0])?
+
+        Ok(())
+    end write_catalog_diff
+
+    /** The catalog rows of `t`'s commit, after `commit_catalog` merged its DDL (Q371): the difference
+     * between the newest committed catalog and the merged one, under `t`'s id.
+     */
+    private[terndb] write_catalog(*self, t: &Txn) -> Result[unit, CodecError]
+        val tc = self.txn_catalog(t.id) match
+            Some(x) -> x
+            None -> return Ok(())
+
+        tc.merged match
+            Some(m) ->
+                self.write_catalog_diff(t.id, self.latest_catalog(), m)?
+                self.save_counters(m.version)
+            None -> ()
+
+        Ok(())
+
+    /** The catalog rows of a job's final transaction `txn` (Q371): the difference between `before`
+     * and `after`, and the `sys.jobs` row of each job it ended, those of `self.jobs` from `from` on.
+     * The writes fit, as the same catalog's rows fitted when its DDL committed, so a failure is a
+     * fault of the store's own.
+     */
+    private[terndb] write_job_catalog(*self, txn: u64, before: MemCatalog, after: MemCatalog, from: usize)
+        self.write_job_rows(txn, before, after, from).expect("a job's catalog rows")
+
+    private write_job_rows(*self, txn: u64, before: MemCatalog, after: MemCatalog, from: usize) -> Result[unit, CodecError]
+        self.write_catalog_diff(txn, before, after)?
+        val rows = buf[SysRow]()
+
+        for k in from..<self.jobs.len()
+            rows.push(job_row(self.jobs[k]))
+
+        for r in self.keyed(rows)?
+            self.put_sys_row(txn, r, true)?
+
+        self.save_counters(self.cat.version + 1)
+        Ok(())
+
+    /** Rewrites the `sys.sequence_state` row of `oid` in place, with no undo record (Q372, Q373): the
+     * row keeps its header, so it stays the version its creating transaction wrote. A row that is
+     * missing or a ghost is left alone.
+     */
+    private rewrite_state(*self, oid: u64, next: i64, cached_to: i64, exhausted: bool)
+        val rows = buf[SysRow]()
+        rows.push(state_row(oid, next, cached_to, exhausted))
+
+        val keyed = self.keyed(rows) match
+            Ok(k) -> k
+            Err(_) -> return
+
+        val r = keyed[0]
+
+        val cur = self.rows.current(SysSequenceState, r.kb.view()) match
+            Ok(Some(img)) -> img
+            _ -> return
+
+        if cur.header.flags & RowDeleted != 0 then return
+
+        val d = self.table_data(SysSequenceState) match
+            Ok(d) -> d
+            Err(_) -> return
+
+        self.images_of(d, StoredRow(1, Value.Record(r.values))) match
+            Ok((_, cols)) -> if cols != cur.cols then self.rows.put_row(SysSequenceState, r.kb.view(), RowImage(cur.header, cols))
+            Err(_) -> ()
+
+    /** Rewrites the catalog's counters (Q372): the next oid, and catalog version `version`. */
+    private[terndb] save_counters(*self, version: u64)
+        self.rewrite_state(SysNextOid, i64(self.cat.next_oid), i64(self.cat.next_oid), false)
+        self.rewrite_state(SysCatalogVersion, i64(version), i64(version), false)
+
+    /** Records that sequence `oid`'s state row now exists, holding `next` as its position and bound. */
+    private mark_stored(*self, oid: u64, next: i64, exhausted: bool)
+        for i in 0..<self.cat.draws.len()
+            if self.cat.draws[i].oid == oid
+                var d = self.cat.draws[i]
+                d.cached_to = next
+                d.stored = true
+                self.cat.draws[i] = d
+                return
+
+        self.cat.draws.push(SeqNext(oid, next, exhausted, next, true))
+
+    /** After a draw left `q` where it is, from `prev`: when the draw passed the stored bound, wrapped
+     * or changed whether `q` is exhausted, its state row is rewritten with the bound moved
+     * `cache` × `increment` past (`ddl.md` §2.7 rule 5, Q373). `force` rewrites it in any case, with
+     * the bound at the position: an `AlterSequence` that moved it.
+     */
+    private[terndb] save_position(*self, q: CatSequence, prev: SeqNext, force: bool)
+        if !prev.stored then return
+        val up = q.increment > 0
+        val passed = if up then q.next > prev.cached_to || q.next < prev.next else q.next < prev.cached_to || q.next > prev.next
+        if !force && !passed && q.exhausted == prev.exhausted then return
+        var bound = q.next
+
+        if !force && !q.exhausted
+            val far = i128(q.next) + i128(q.cache - 1) * i128(q.increment)
+            if far >= i128(q.min) && far <= i128(q.max) then bound = i64(far)
+
+        self.rewrite_state(q.oid, q.next, bound, q.exhausted)
+
+        for i in 0..<self.cat.draws.len()
+            if self.cat.draws[i].oid == q.oid
+                var d = self.cat.draws[i]
+                d.cached_to = bound
+                self.cat.draws[i] = d
+
+    /** The values of the rows of system tree `tree` visible at commit `s`, ascending by key; with
+     * `raw`, every live row of the leaf whatever its version (`sys.sequence_state`).
+     */
+    private[terndb] sys_rows(*self, tree: u64, s: u64, raw: bool = false) -> Result[Buf[Buf[Value]], CodecError]
+        val d = self.table_data(tree)?
+        val _ = self.codec_of(d, 1)?
+        val out = buf[Buf[Value]]()
+
+        for lr in self.rows.table_rows(tree, KeyAny, KeyAny)?
+            val img = if raw then Some(lr.row) else self.rows.version_of(lr.row, s, 0)?
+
+            img match
+                Some(im) ->
+                    val key = self.key_value(d, lr.key.view())?
+
+                    self.image_row(d, key, im)? match
+                        Some(r) -> r.value match
+                            Record(fs) -> out.push(fs)
+                            _ -> return corrupt("a catalog row is not a record")
+                        None -> ()
+                None -> ()
+
+        Ok(out)
+
+    /** Builds the eight system trees in this store's data space, which must be new, and writes the
+     * catalog it began with as the rows of one transaction (Q375): committed at 1 when `durable`, a
+     * new database's first commit; otherwise at 0, so that the store's own commits number from 1.
+     */
+    private[terndb] bootstrap(*self, durable: bool) -> Result[unit, CodecError]
+        for i in 0..<8
+            val oid = SysObjects + u64(i)
+            val t = self.rows.tree_for(oid)
+            if t.root != u64(i + 1) then return corrupt(s"system tree $oid at page ${t.root}, not ${i + 1}")
+
+        val id = self.rows.begin()
+        self.next_txid = id + 1
+        self.write_catalog_diff(id, blank_catalog(), self.catalog)?
+        val counters = buf[SysRow]()
+        counters.push(state_row(SysNextOid, i64(self.cat.next_oid), i64(self.cat.next_oid), false))
+        counters.push(state_row(SysCatalogVersion, i64(self.cat.version), i64(self.cat.version), false))
+
+        for r in self.keyed(counters)?
+            self.put_sys_row(id, r, true)?
+
+        if durable
+            val c = self.rows.commit(id).unwrap()
+            self.horizon = c
+            self.cat.versions[0] = CatalogAt(c, self.cat.versions[0].catalog)
+        else
+            val _ = self.rows.commit_at(id, 0)
+
+        Ok(())
+end Store
+
+private sys_order(a: SysRow, b: SysRow) -> i64
+    if a.tree != b.tree then return if a.tree < b.tree then -1 else 1
+    if a.kb == b.kb then return 0
+    if a.kb.view() < b.kb.view() then -1 else 1
+
+private sys_write_done(w: UndoWrite) -> Result[unit, CodecError] = w match
+    UndoDone(_) -> Ok(())
+    UndoLocked(h) -> fail("D1001", s"a catalog row is locked by live transaction $h")
+    UndoNotActive -> fail("D1001", "a catalog row written by a transaction that is not active")
+    UndoExists -> fail("D1001", "a catalog row inserted over a live row")
+    UndoMissing -> fail("D1001", "a catalog row updated where none is")
+
+/** A new database's store (Q375): the system trees, then one committed transaction writing every row
+ * of `sql_catalog()`.
+ */
+durable_store() -> Result[&Store, CodecError]
+    val c = sql_catalog()
+    val s = Store(c, Faults(false, false, false, false), 1, 0, buf(), undo_rows(), buf(), buf(), catalog_versions(c), 0, buf(), 0, no_reads(), 0, 0, 0)
+    s.bootstrap(true)?
+    Ok(s)
+
+/** The store over `rows`, whose system trees are at PIDs 1–8 (Q374): every row visible at the newest
+ * commit read back into a catalog, each table's tree attached at its root and each retained schema
+ * version's layout declared, the sequences drawing from their stored bounds, and the next oid and
+ * catalog version past both their counters and every object's.
+ */
+open_store(rows: &UndoRows) -> Result[&Store, CodecError]
+    for i in 0..<8
+        val _ = rows.attach(SysObjects + u64(i), u64(i + 1))?
+
+    val h = rows.last_commit
+    val s = Store(blank_catalog(), Faults(false, false, false, false), u64(rows.txns.len()) + 1, h, buf(), rows, buf(), buf(), catalog_versions(blank_catalog()), 0, buf(), 0, no_reads(), 0, 0, 0)
+    val objects = s.sys_rows(SysObjects, h)?
+    val cols = s.sys_rows(SysColumns, h)?
+    val grants = s.sys_rows(SysGrants, h)?
+    val jobs = s.sys_rows(SysJobs, h)?
+    val states = s.sys_rows(SysSequenceState, h, true)?
+    val built = catalog_from_rows(objects.view(), cols.view(), grants.view(), jobs.view())?
+    var c = built.catalog
+    var version: u64 = 0
+    val draws = buf[SeqNext]()
+
+    for v in states
+        val oid = as_u(v[0])
+        val bound = as_i(v[2])
+        val exhausted = as_u(v[3]) != 0
+
+        if oid == SysNextOid
+            if u64(bound) > c.next_oid then c.next_oid = u64(bound)
+        elif oid == SysCatalogVersion
+            version = u64(bound)
+        else
+            for i in 0..<c.sequences.len()
+                if c.sequences[i].oid == oid
+                    c.sequences[i].next = bound
+                    c.sequences[i].exhausted = exhausted
+                    draws.push(SeqNext(oid, bound, exhausted, bound, true))
+
+    c.version = version
+    s.catalog = c
+    s.cat = catalog_versions(c)
+    s.cat.versions[0] = CatalogAt(h, c)
+    s.cat.draws = draws
+    s.jobs = built.jobs
+
+    for r in built.roots
+        if r.root != 0
+            val _ = rows.attach(r.oid, r.root)?
+
+    for t in c.tables
+        val d = s.table_data(t.oid)?
+
+        for v in t.versions
+            val _ = s.codec_of(d, v.number)?
+
+    Ok(s)
+end open_store
