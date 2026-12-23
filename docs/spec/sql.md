@@ -532,6 +532,12 @@ A `SELECT` is the tree below, bottom to top; a part that is absent leaves its no
    else the alias, else `unnest` (the tree's column `value`); a record element's columns are its fields, renamed by
    `names` in order. The ordinality follows, named by the next name, else `ordinality`. More names than columns is
    `Q8012`. Without an alias the source is named `unnest`.
+   **`jsonb_path_query(…)` and `jsonb_path_query_tz(…)`** ([QT] §2.16 rule 5.6) are `FROM` items the same way:
+   `jsonb_path_query(args) [WITH ORDINALITY] [[AS] alias [(names)]]` is `Unnest(input, alias,
+   jsonb_path_query(args), false, ordinality)`, one `jsonb` column, and the source and column are named
+   `jsonb_path_query` (or `jsonb_path_query_tz`) without an alias or names, as in PostgreSQL;
+   `UNNEST(jsonb_path_query(…))` is the same item. Written anywhere else, either is `Q8005`: a set-returning
+   function in an expression is not supported (Q241).
 2. `WHERE` is `Filter(input, predicate)`.
 3. **Grouping** (§5.5): `Aggregate(input, group, keys, aggs)`, then `HAVING` as a `Filter`.
 4. `ORDER BY` (§5.6) is a `Sort` here, **below** the select list, so it may read columns the list does not output.
@@ -733,7 +739,7 @@ From lowest to highest; all binary operators are left-associative except the com
       is an `int32` (an `int64` count is `Q3002`, as PostgreSQL's `integer << bigint`).
    4. On ranges `<<` and `>>` are `strictly_left` and `strictly_right` ([QT] §2.19 rule 5), as in PostgreSQL;
       `&<`, `&>` and `-|-` are tokens of their own, which have only the range readings.
-   5. **`jsonb` operators** ([QT] §2.16 rule 5). `->`, `->>`, `#>`, `#>>`, `#-`, `?`, `?|` and `?&` are only
+   5. **`jsonb` operators** ([QT] §2.16 rule 5). `->`, `->>`, `#>`, `#>>`, `#-`, `?`, `?|`, `?&`, `@?` and `@@` are only
       `jsonb`'s, and `||`, `@>`, `<@` and `-` are `jsonb`'s when their left operand is known to be `jsonb`:
 
       | Token | Function | Right operand |
@@ -748,6 +754,7 @@ From lowest to highest; all binary operators are left-associative except the com
       | `a @> b`, `a <@ b` | `jsonb_contains`, `jsonb_contained` | `jsonb` |
       | `a \|\| b` | `jsonb_concat` | `jsonb` |
       | `a - k` | `jsonb_delete` | a key (`text`), an index (an integer) or keys (`text[]`) |
+      | `a @? p`, `a @@ p` | `jsonb_path_exists_opr`, `jsonb_path_match_opr` | an SQL/JSON path, `text` ([QT] §2.16 rule 5.6) |
 
       Each operand is typed by the operator, not by the other operand: a constant on the left is read as
       `jsonb`, and one on the right as the column says (a string beside `->`, `->>`, `?` or `-` is `text`, a
@@ -845,6 +852,12 @@ those names; each is `Q8005` until its plan item (`docs/design/sql-types-plan.md
 is `overlay(s, r, i[, n])`, and `TRIM([side] [c] FROM s)` and `TRIM(s)` are `trim(s, c, side)`, `c` a space
 and `side` `'both'` when left out; each is also callable with commas. `left(…)` and `right(…)` are the
 functions of those names although `LEFT` and `RIGHT` are join words.
+
+The SQL/JSON path functions over `jsonb` ([QT] §2.16 rule 5.6) are plain calls whose constants are typed
+`(jsonb, text, jsonb, bool)`. A `_tz` form takes two to four arguments (else `Q8001`); the front end adds
+`vars` `'{}'` and `silent` `false` where they are left out, and then the session zone, so
+`jsonb_path_exists_tz(j, p)` is `jsonb_path_exists_tz(j, p, '{}', false, zone)`. The printer writes a `_tz`
+call of the session zone with its four arguments, and one of another zone in its tree form.
 
 The ISO/IEC 9075-14 forms of the `xml` operators ([QT] §2.17 rule 4): `XMLPARSE(DOCUMENT | CONTENT x
 [PRESERVE | STRIP WHITESPACE])` is `xmlparse('document' | 'content', x)` (either whitespace option, since the

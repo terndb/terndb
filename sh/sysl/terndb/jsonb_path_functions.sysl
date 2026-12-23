@@ -1,0 +1,231 @@
+module sh.sysl.terndb
+
+import sysl.buf.{Buf, buf}
+import sysl.time.Zone
+import sh.sysl.json.{Json, Member}
+import sh.sysl.json.path.{FixedTimeZone, JsonPath, JsonPathArgs, JsonPathError, JsonPathTimeZone, json_path_args, json_path_exists, json_path_match, json_path_query, json_path_query_first, pg_datetime_at}
+
+// PostgreSQL 17's SQL/JSON path functions over `jsonb` (`query-tree.md` §2.16 rule 5.6): `@?` and `@@`
+// (`jsonb_path_exists_opr`, `jsonb_path_match_opr`), `jsonb_path_exists`, `jsonb_path_match`,
+// `jsonb_path_query`, `jsonb_path_query_array`, `jsonb_path_query_first` and their `_tz` forms. The
+// path is read and run by the `json` package (`sh.sysl.json.path`, adapted in `json_path.sysl`); this
+// file types the calls, turns a `jsonb` value into the package's `Json` and back, and runs a call over
+// column vectors.
+
+/** Whether `f` names one of the SQL/JSON path functions over `jsonb`. */
+private[terndb] is_jsonb_path_function(f: string) -> bool = f match
+    "jsonb_path_exists_opr" | "jsonb_path_match_opr" -> true
+    "jsonb_path_exists" | "jsonb_path_match" | "jsonb_path_query" | "jsonb_path_query_array" | "jsonb_path_query_first" -> true
+    "jsonb_path_exists_tz" | "jsonb_path_match_tz" | "jsonb_path_query_tz" | "jsonb_path_query_array_tz" | "jsonb_path_query_first_tz" -> true
+    else false
+
+/** Whether `f` is a `_tz` form, whose last argument is the session time zone. */
+private jp_is_tz(f: string) -> bool = f.ends_with("_tz")
+
+/** `f` without its `_tz` or `_opr` suffix: what the call computes. */
+private jp_base(f: string) -> string
+    if f.ends_with("_tz") then return f[0..<f.len - 3]
+    if f.ends_with("_opr") then return f[0..<f.len - 4]
+    f
+
+/** The type of a call of the path function `f` on arguments of types `args`, or `None` when `f` is
+ * not one. The arguments are `(target jsonb, path text[, vars jsonb[, silent bool]])`, the operators'
+ * just the first two and a `_tz` form's all four and then the zone, `text`. A refusal is `Q3002`.
+ */
+private[terndb] jsonb_path_call_type(f: string, args: []const Type) -> Option[Result[Type, CodecError]]
+    if !is_jsonb_path_function(f) then return None
+
+    val n = args.len
+    val bad: Result[Type, CodecError] = fail("Q3002", s"no overload of '$f' takes these arguments")
+    val opr = f.ends_with("_opr")
+    val tz = jp_is_tz(f)
+    val arity_ok = if opr then n == 2 elif tz then n == 5 else n >= 2 && n <= 4
+
+    if !arity_ok then return Some(bad)
+    if args[0].base() != Jsonb || !is_char_string(args[1].base()) then return Some(bad)
+    if n >= 3 && args[2].base() != Jsonb then return Some(bad)
+    if n >= 4 && args[3].base() != Bool then return Some(bad)
+    if n == 5 && !is_char_string(args[4].base()) then return Some(bad)
+
+    var nulls = false
+
+    for a in args
+        if a.is_nullable() then nulls = true
+
+    // `silent` makes a suppressed error SQL's unknown, so a call that has it may be null whatever its
+    // arguments; so may `jsonb_path_match`, whose path may yield JSON `null`, and the first item.
+    val silent = opr || n >= 4
+    val t = jp_base(f) match
+        "jsonb_path_exists" -> if nulls || silent then nullable(Bool) else Bool
+        "jsonb_path_match" -> nullable(Bool)
+        "jsonb_path_query" -> jp_null_when(nulls, ArrayOf(Jsonb, 0))
+        "jsonb_path_query_array" -> jp_null_when(nulls, Jsonb)
+        else nullable(Jsonb)
+
+    Some(Ok(t))
+
+private jp_null_when(nulls: bool, t: Type) -> Type = if nulls then nullable(t) else t
+
+/** What one call reuses from row to row: the last path read, and the zones looked up. */
+private struct JpCache
+    text: string
+    path: Option[JsonPath]
+    zones: Zones
+
+/** The call of `f` over `rows` rows of `args`, giving a vector of type `result`; `now` is the
+ * statement's timestamp, the transaction start a `_tz` form's time-of-day conversions date from.
+ */
+private[terndb] jsonb_path_vector(f: string, args: []const ColumnVector, result: Type, rows: usize, now: i64) -> Result[ColumnVector, CodecError]
+    val out = buf[Value]()
+    val vals = buf[Value]()
+    var cache = JpCache("", None, zone_cache())
+
+    for i in 0..<rows
+        vals.clear()
+
+        for a in args
+            vals.push(value_at(a, i))
+
+        out.push(jsonb_path_apply(f, vals.view(), &cache, now)?)
+
+    Ok(vector_of(result, out.view()))
+
+/** Microseconds from 1970-01-01 to 2000-01-01, the package's datetime epoch. */
+private const JpPgEpoch: i64 = 946684800000000
+
+/** A zone of the host's database as the package's session time zone. */
+private struct JpZone
+    zone: Zone
+
+impl JsonPathTimeZone for JpZone
+    utc_offset(self, utc: long) -> long = zone_offset_at(utc + JpPgEpoch, self.zone)
+
+    local_offset(self, local: long) -> long = zone_offset_at(instant_of_wall(local + JpPgEpoch, self.zone), self.zone)
+
+/** One row: every function is strict, so a null argument makes the result null. */
+private jsonb_path_apply(f: string, v: []const Value, cache: *JpCache, now: i64) -> Result[Value, CodecError]
+    for x in v
+        if x.is_null() then return Ok(Null)
+
+    val text = v[1] match
+        Text(s) -> s
+        _ -> panic("jsonb_path_apply: a text path was expected")
+
+    if cache.path.is_none() || cache.text != text
+        cache.path = Some(parse_json_path(text)?)
+        cache.text = text
+
+    val path = cache.path.unwrap()
+    val doc = json_of_jb(jb_of_value(v[0]))
+    var a = json_path_args().with_silent(f.ends_with("_opr"))
+
+    if v.len >= 3 then a = a.with_vars(json_of_jb(jb_of_value(v[2])))
+    if v.len >= 4 then a = a.with_silent(v[3] == Bool(true))
+
+    if jp_is_tz(f)
+        val name = v[4] match
+            Text(s) -> s
+            _ -> panic("jsonb_path_apply: a text zone was expected")
+
+        a = a.with_tz(true).with_datetime(pg_datetime_at(JpZone(cache.zones.get(name)?), now - JpPgEpoch))
+    else
+        a = a.with_datetime(pg_datetime_at(FixedTimeZone(0), now - JpPgEpoch))
+
+    jp_base(f) match
+        "jsonb_path_exists" -> jp_truth(json_path_exists(path, doc, a))
+        "jsonb_path_match" -> jp_truth(json_path_match(path, doc, a))
+        "jsonb_path_query" ->
+            val items = jp_items(path, doc, a, 0)?
+            val out = buf[Value]()
+
+            for it in items
+                out.push(jb_value_of(it))
+
+            Ok(Relation(out))
+        "jsonb_path_query_array" -> Ok(jb_value_of(JArr(jp_items(path, doc, a, 1)?)))
+        "jsonb_path_query_first" -> json_path_query_first(path, doc, a) match
+            Ok(Some(j)) -> Ok(jb_value_of(jb_of_json(j, 0)?))
+            Ok(None) -> Ok(Null)
+            Err(e) -> Err(json_path_eval_refusal(e))
+        else panic(s"jsonb_path_apply: '$f' is not a path function")
+
+/** An answer of `exists` or `match`: unknown is SQL null. */
+private jp_truth(r: Result[Option[bool], JsonPathError]) -> Result[Value, CodecError] = r match
+    Ok(Some(b)) -> Ok(Bool(b))
+    Ok(None) -> Ok(Null)
+    Err(e) -> Err(json_path_eval_refusal(e))
+
+/** Every item the path yields, as `jsonb` at nesting `depth`. */
+private jp_items(path: JsonPath, doc: Json, a: JsonPathArgs, depth: usize) -> Result[Buf[Jb], CodecError]
+    val items = json_path_query(path, doc, a) match
+        Ok(xs) -> xs
+        Err(e) -> return Err(json_path_eval_refusal(e))
+    val out = buf[Jb]()
+
+    for it in items
+        out.push(jb_of_json(it, depth)?)
+
+    Ok(out)
+
+/** A `jsonb` value as the package's `Json`. Its numbers are finite `numeric`s, so each has a decimal. */
+private[terndb] json_of_jb(j: Jb) -> Json = j match
+    JNull -> Json.Null
+    JBool(b) -> Json.Bool(b)
+    JNum(n) -> jp_json_number(n)
+    JStr(s) -> Json.Str(s)
+    JArr(items) ->
+        val out = buf[Json]()
+
+        for x in items
+            out.push(json_of_jb(x))
+
+        Json.Arr(out)
+    JObj(ms) ->
+        val out = buf[Member]()
+
+        for m in ms
+            out.push(Member(m.key, json_of_jb(m.value)))
+
+        Json.Obj(out)
+
+/** A `numeric` as the `Json` number the package's reader would make of its text. */
+private jp_json_number(n: Numeric) -> Json
+    val d = decimal_of_numeric(n).unwrap()
+
+    if d.scale != 0 then return Json.Dec(d)
+
+    d.to_long() match
+        Some(x) -> Json.Int(x)
+        None -> Json.Big(d.to_text())
+
+/** An item the path yielded as `jsonb`, at nesting `depth` in the result (an item of an array answer
+ * is 1 deep). A string holding U+0000, which `jsonb` cannot hold, a number past `numeric`'s range and
+ * nesting past `MaxJsonbDepth` are `R0006`.
+ */
+private[terndb] jb_of_json(j: Json, depth: usize) -> Result[Jb, CodecError] = j match
+    Null -> Ok(JNull)
+    Bool(b) -> Ok(JBool(b))
+    Str(s) ->
+        for c in s.bytes
+            if c == 0 then return fail("R0006", "unsupported Unicode escape sequence: \\u0000 cannot be converted to text")
+
+        Ok(JStr(s))
+    Arr(items) ->
+        if depth >= MaxJsonbDepth then return fail("R0006", s"jsonb nests deeper than $MaxJsonbDepth")
+
+        val out = buf[Jb]()
+
+        for x in items
+            out.push(jb_of_json(x, depth + 1)?)
+
+        Ok(JArr(out))
+    Obj(ms) ->
+        if depth >= MaxJsonbDepth then return fail("R0006", s"jsonb nests deeper than $MaxJsonbDepth")
+
+        val out = buf[JbMember]()
+
+        for m in ms
+            out.push(JbMember(m.key, jb_of_json(m.value, depth + 1)?))
+
+        Ok(jb_object(out.view()))
+    _ -> Ok(JNum(numeric_of_decimal(j.as_decimal().unwrap())?))
