@@ -649,7 +649,11 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
       create_missing bool])`, `jsonb_insert(j, p, v[, insert_after bool])`, `jsonb_typeof(j)`,
       `jsonb_array_length(j)` (`int32`), `jsonb_strip_nulls(j)`, `jsonb_pretty(j)` (`text`, four-space indents),
       `jsonb_build_object(k₁, v₁, …)` (an even count of arguments of any type with a JSON form),
-      `jsonb_build_array(v…)` and `to_jsonb(v)`. Any other argument types are `Q3002`.
+      `jsonb_build_array(v…)` and `to_jsonb(v)`. The set-returning functions give a `list` of their rows
+      (§2.5), which `Unnest` (§6.14) lays out: `jsonb_each(j)` a `list<{key: text, value: jsonb}>`,
+      `jsonb_each_text(j)` a `list<{key: text, value: text?}>`, `jsonb_object_keys(j)` a `list<text>`,
+      `jsonb_array_elements(j)` a `list<jsonb>` and `jsonb_array_elements_text(j)` a `list<text?>` (Q225).
+      Any other argument types are `Q3002`.
    2. **Results.** `->`, `->>`, `#>` and `#>>` are nullable whatever their arguments: a missing key or element, an
       index on an object, a key on an array or a path through a scalar is SQL null; every other function is
       null exactly when an argument is, except `jsonb_build_object` and `jsonb_build_array`, which write SQL null
@@ -659,10 +663,16 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    3. **Values.** `to_jsonb` gives a number for the integer, decimal, `numeric` and finite float types (display
       scale kept), a boolean for `bool`, a string in the type's own text form otherwise (Q152), an array for an
       array and an object for a record. A float's NaN and infinities are the strings `"NaN"`, `"Infinity"` and
-      `"-Infinity"`.
-   4. **Refusals** at run time are `R0006` with PostgreSQL 17's message (Q154).
-   5. Not yet in the tree: `jsonb_each`, `jsonb_object_keys`, `jsonb_array_elements`, `jsonb_agg`,
-      `jsonb_object_agg`, subscripts, `@?`, `@@` and the `jsonb_path_*` functions.
+      `"-Infinity"`. A set-returning function's rows are an object's members in stored key order (rule 2)
+      or an array's elements in order, only the top level; the `_text` forms write a string as its text,
+      JSON `null` as SQL null and anything else in its text form, as `->>` does (Q226).
+   4. **Refusals** at run time are `R0006` with PostgreSQL 17's message (Q154): `jsonb_each` and
+      `jsonb_each_text` of an array or a scalar ("cannot call jsonb_each on a non-object"),
+      `jsonb_object_keys` of an array or a scalar ("… on an array", "… on a scalar"), and
+      `jsonb_array_elements[_text]` of an object or a scalar ("cannot extract elements from an object",
+      "… from a scalar") (Q228).
+   5. Not yet in the tree: `jsonb_agg`, `jsonb_object_agg`, subscripts, `@?`, `@@` and the `jsonb_path_*`
+      functions.
 6. **Encoding.** `jsonb`: a binary form in rows (DISK §4.4: a kind tag, then a number's `numeric` encoding, a
    string's octets, or a container's count, little-endian `u32` end offsets counted from its first element, and
    the elements; an object's members in stored key order), its text form in parameters and results.
