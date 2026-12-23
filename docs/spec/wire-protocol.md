@@ -555,9 +555,10 @@ params := uvar tuple_count                    (≥ 1)
    cost a round trip before the first execution.*
 3. `ClosePrepared` releases a handle and always answers `Ok`, even for an unknown handle (it is idempotent).
 4. `ExecutePrepared` with `PlanRef.handle` runs the registered statement with new parameters. An unknown handle is
-   `W2005`. Before running, the server MUST re-validate the statement if the catalog version has changed since it
-   was registered, against the catalog the `ExecutePrepared`'s own transaction sees (an explicit transaction's
-   view, with its uncommitted DDL; the newest committed catalog for an implicit one): a validation failure is
+   `W2005`. Before running, the server MUST re-validate the statement against the catalog the `ExecutePrepared`'s
+   own transaction sees (an explicit transaction's view, with its uncommitted DDL; the newest committed catalog
+   for an implicit one) whenever that catalog's version is not the one the statement was last validated against,
+   so a transaction's own DDL counts as a change even though no committed version moves: a validation failure is
    reported with its [QT] code; a result type different from the one in `Prepared` is `W2007`, and the handle is
    released. The server MAY re-plan at any time.
 5. `ExecutePrepared` with `PlanRef.digest` runs the statement whose shape digest is given, **from the plan cache of
