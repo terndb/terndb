@@ -661,8 +661,77 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
       array and an object for a record. A float's NaN and infinities are the strings `"NaN"`, `"Infinity"` and
       `"-Infinity"`.
    4. **Refusals** at run time are `R0006` with PostgreSQL 17's message (Q154).
-   5. Not yet in the tree: `jsonb_each`, `jsonb_object_keys`, `jsonb_array_elements`, `jsonb_agg`,
-      `jsonb_object_agg` and subscripts.
+   5. **ISO's SQL/JSON functions** (ISO/IEC 9075-2:2023 §6.33–§6.35, §7.11; PostgreSQL 17 §9.16.3–§9.16.4).
+      A **context item** is a `json`, `jsonb` or character string value; a character string is read as
+      `jsonb` reads text, and text that does not read is `R0006` whatever `ON ERROR` says (Q280). A path is
+      a character string read as rule 5.6 reads one (`R0019`, `R0017`). **`passing`** is a record whose
+      fields are the path's variables, each of a type with a JSON form (rule 5.3), the empty record without
+      `PASSING`; a variable the path names and `passing` does not hold is `R0020` (`undefined_object`),
+      always raised (Q282). A **behaviour** is a lower-case word, its **default** a value of the call's
+      result type (a typed null when the word is not `default`). Running the path can fail with a **soft
+      error**: `R0020` (or `R0002`, `R0001`; Q242) for an error the path raises, `R0024`, `R0026`, or the
+      `R0006` of a conversion to the result type. `ON ERROR` handles a soft error: `null`, `unknown`,
+      `true`, `false`, `empty_array`, `empty_object` and `default` give their value, `error` raises it.
+      `ON EMPTY` handles a path that yields no item; its `error` raises `R0025`, which `ON ERROR` does not
+      catch (Q281). Every query function is null when its context item or path is null. Any other argument
+      types are `Q3002`.
+      1. `is_json(x, kind, unique)` → `bool`, null when `x` is: whether `x` is JSON whose top level is of
+         `kind` (`'value'`, `'array'`, `'object'`, `'scalar'`), and, when `unique`, every object at every depth
+         names each key once. A `json` or `jsonb` value always is JSON with unique keys; a character string
+         is JSON when it reads as `jsonb`, so text holding `\u0000` is not (Q287).
+      2. `json_value(ctx, path, passing, returning, on_empty, empty_default, on_error, error_default)` →
+         `returning`, nullable: the one scalar item the path yields as the type of the typed null
+         `returning`, any type with a JSON form that is not an array, record, union or collection. JSON
+         `null` is SQL null; a string is cast from its text, a number to a numeric, integer, float, decimal
+         or character string type, a boolean to `bool` or a character string; any other conversion is a
+         soft `R0006`. More than one item is a soft `R0024`, an array or object a soft `R0026`. Behaviours:
+         `error`, `null`, `default`.
+      3. `json_query(ctx, path, passing, returning, wrapper, quotes, on_empty, empty_default, on_error,
+         error_default)` → `returning`, nullable; `returning` a `json`, `jsonb` or character string typed
+         null (SQL without `RETURNING` writes `jsonb` for a `jsonb` context item and `json` for any other;
+         Q283). `wrapper` is `'without'`, `'conditional'` (wrap
+         unless the path yields one array or object) or `'unconditional'`; the items wrapped are one array,
+         and unwrapped more than one item is a soft `R0024`. `quotes` `'omit'` (only without a wrapper)
+         takes a string's quotes off: for a character string result the string's own text, for `json` or
+         `jsonb` the string read as JSON (a soft `R0006` when it does not read). A character string result
+         holds the `jsonb` text form (Q283). Behaviours: those of `json_value` and `empty_array`,
+         `empty_object`.
+      4. `json_exists(ctx, path, passing, on_error)` → `bool`, nullable: whether the path yields an item;
+         `on_error` is `'false'`, `'true'`, `'unknown'` or `'error'`. A predicate path whose result is
+         unknown gives null.
+      5. **Constructors.** `json_object(on_null, unique, returning, k₁, v₁, …)` → `returning`: an object of
+         the members in the order written, each key a character string (a null key is `R0006`) and each
+         value of a type with a JSON form, converted as `to_jsonb` converts it (rule 5.3), a `json` or
+         `jsonb` value embedded as itself. `on_null` is `'null'` (a null value is JSON `null`) or `'absent'`
+         (the member is left out). A key named twice is `R0027` when `unique`, and also when `returning` is
+         `json`, which holds a name once (rule 1, Q285); otherwise the last is kept, as `jsonb` keeps it.
+         `json_array(on_null, returning, v…)` → `returning`: an array of the values in order, `on_null` as
+         for `json_object`. `json_scalar(v)` → `json`, null when `v` is: a number, boolean, character string
+         or datetime value as a `json` scalar. `json_serialize(j, returning)` → `returning`, a character
+         string type, null when `j` is: a `json` value's canonical text, a `jsonb` value's text form, a
+         character string as given once it reads as JSON (`R0006` when it does not). None of these is null
+         when its other arguments are. `returning` is a typed null of `json`, `jsonb` or a character string
+         type (the text form, Q283). In SQL, `v FORMAT JSON` is `Cast(v, jsonb)` (Q284), and a default is an
+         argument, so it is evaluated whether or not its behaviour is taken (Q288).
+      6. `json_table(ctx, passing, plan)` → an array of records, one per row, which `Unnest` (§6.14) lays
+         out; SQL writes it as a `FROM` item (`sql.md` §5.10). `plan` is a record of `path`, `on_error`
+         (`'error'` or `'empty'`, the top plan only) and `columns`, a record with one field per column, named
+         by it: `kind` `'ordinality'` (an `int64` counting the plan's items from 1 per parent item); `kind`
+         `'value'`, `'query'` or `'exists'`, with `path`, `type` (a typed null), the behaviours and defaults
+         of the query function of that name and, for `'query'`, `wrapper` and `quotes`; or `kind`
+         `'nested'` with its own `path` and `columns`. Every column is nullable; the record's fields are the
+         columns in order, a nested plan's in its place, and a name twice is `Q2004`. A plan's path run over
+         its parent's item gives the plan's items; each gives one row of its own columns, **outer-joined** to
+         the rows of its nested plans, which are **unioned** with one another: a row of one nested plan has
+         the other nested plans' columns null, and an item no nested plan gives a row for gives one row with
+         every nested column null (PostgreSQL's default plan, `OUTER` and `UNION`; Q289). A path's soft error
+         gives no rows under `'empty'` and is raised under `'error'`; a null context item gives no rows.
+      7. **Aggregates** (§6.7). `json_arrayagg(v, on_null, returning)` → `returning`, nullable: an array of
+         the group's values in the aggregate's `order`, `on_null` `'absent'` by default in SQL;
+         `json_objectagg(k, v, on_null, unique, returning)` → `returning`, nullable: an object of the group's
+         members, keyed as `json_object` keys them (`R0027`, `R0006` likewise). Each is null over no rows,
+         but not when `absent` leaves out every value of a group that has rows: that is `[]` or `{}`, as in
+         PostgreSQL (Q286). Each honours `filter`.
    6. **SQL/JSON path functions** (PostgreSQL 17 §9.16.2). A path is a value of a character string type, read
       as an SQL/JSON path when the call runs (`R0019`, `R0017` for a bad `like_regex` pattern; Q240); `strict`
       or `lax` (the default) at its head picks the mode. `vars` is a `jsonb` object whose members are the
@@ -690,6 +759,8 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
       with the condition in the `reason` detail, a division by zero `R0002` and a number past `numeric`'s range
       `R0001` (Q242); a result string holding U+0000 or nesting past 256 is `R0006`. Any other argument types
       are `Q3002`.
+   7. Not yet in the tree: `jsonb_each`, `jsonb_object_keys`, `jsonb_array_elements`, `jsonb_agg`,
+      `jsonb_object_agg` and subscripts.
 6. **Encoding.** `jsonb`: a binary form in rows (DISK §4.4: a kind tag, then a number's `numeric` encoding, a
    string's octets, or a container's count, little-endian `u32` end offsets counted from its first element, and
    the elements; an object's members in stored key order), its text form in parameters and results.

@@ -845,7 +845,7 @@ constant `x` as a `timestamptz` and an `x` of unknown type as `at_zone`'s. `(s1,
 `extract`, `date_part`, `date_trunc` (the unit and zone) and `make_*` takes the parameter's type: `text`, `int32`,
 and `float64` for the seconds. The ISO forms
 `POSITION(s IN t)`, `SUBSTRING(s FROM i FOR n)`, `OVERLAY(s PLACING r FROM i FOR n)`, `TRIM([LEADING | TRAILING |
-BOTH] [c] FROM s)`, `x IS [NOT] JSON …`, `x MEMBER OF m`, `m SUBMULTISET OF n`, `m IS A SET`,
+BOTH] [c] FROM s)`, `x MEMBER OF m`, `m SUBMULTISET OF n`, `m IS A SET`,
 `TREAT(x AS t)`, `x IS OF (t)` and `NEW t(…)` are the [QT] §2.8–§2.20 functions of
 those names; each is `Q8005` until its plan item (`docs/design/sql-types-plan.md`) lands. `POSITION(s IN t)` is
 `position(s, t)`, `SUBSTRING(s FROM i [FOR n])` is `substring(s, i[, n])`, `OVERLAY(s PLACING r FROM i [FOR n])`
@@ -858,6 +858,47 @@ The SQL/JSON path functions over `jsonb` ([QT] §2.16 rule 5.6) are plain calls 
 `vars` `'{}'` and `silent` `false` where they are left out, and then the session zone, so
 `jsonb_path_exists_tz(j, p)` is `jsonb_path_exists_tz(j, p, '{}', false, zone)`. The printer writes a `_tz`
 call of the session zone with its four arguments, and one of another zone in its tree form.
+
+The ISO/IEC 9075-2 SQL/JSON forms ([QT] §2.16 rule 5.5) are calls of the functions of those names, each
+clause an argument in the function's order: a behaviour or option as its lower-case word, a `RETURNING t` as a
+null of type `t`, and `PASSING v AS n, …` as a record of fields `n` (folded) holding `v`, the empty record
+without it. `v FORMAT JSON` (also `FORMAT JSON ENCODING UTF8`) on a value is `Cast(v, jsonb)` (Q284); after a
+context item or a `RETURNING` type it is accepted and changes nothing.
+1. `x IS [NOT] JSON [VALUE | ARRAY | OBJECT | SCALAR] [WITH | WITHOUT UNIQUE [KEYS]]` is `is_json(x, kind,
+   unique)` (under `not`), `kind` `'value'` and `unique` false when left out. It binds as `IS NULL` does.
+2. `JSON_VALUE(ctx, path [PASSING …] [RETURNING t] [b ON EMPTY] [b ON ERROR])` is `json_value(ctx, path,
+   passing, t, on_empty, empty_default, on_error, error_default)`; `t` is `text` when left out, each `b` is
+   `ERROR`, `NULL` or `DEFAULT expr` (the default cast to `t`), and `NULL` when left out. In every form `ON
+   EMPTY` comes at most once and before `ON ERROR`, which comes at most once; another order, or a behaviour
+   the form does not take, is `Q8001`.
+3. `JSON_QUERY(ctx, path [PASSING …] [RETURNING t] [wrapper] [{KEEP | OMIT} QUOTES [ON SCALAR STRING]] [b ON
+   EMPTY] [b ON ERROR])`: `wrapper` is `WITHOUT [ARRAY] WRAPPER` (the default, `'without'`), `WITH
+   CONDITIONAL [ARRAY] WRAPPER` (`'conditional'`) or `WITH [UNCONDITIONAL] [ARRAY] WRAPPER`
+   (`'unconditional'`); `KEEP` is the default, and `OMIT QUOTES` with a wrapper is `Q8001`. `b` adds `EMPTY
+   [ARRAY]` and `EMPTY OBJECT` to `JSON_VALUE`'s. Without `RETURNING`, `t` is `jsonb` for a context item the
+   front end knows to be `jsonb`, else `json` (Q283).
+4. `JSON_EXISTS(ctx, path [PASSING …] [{TRUE | FALSE | UNKNOWN | ERROR} ON ERROR])` is `json_exists(ctx, path,
+   passing, on_error)`, `FALSE` when left out.
+5. `JSON_OBJECT([[KEY] k {VALUE | :} v, …] [{NULL | ABSENT} ON NULL] [{WITH | WITHOUT} UNIQUE [KEYS]]
+   [RETURNING t])` is `json_object(on_null, unique, t, k₁, v₁, …)` (`NULL ON NULL`, `WITHOUT` and `json` when
+   left out); `JSON_ARRAY([v, …] [{NULL | ABSENT} ON NULL] [RETURNING t])` is `json_array(on_null, t, v…)`
+   (`ABSENT ON NULL` and `json` when left out). `JSON_ARRAY(query)` is `Q8005`.
+6. `JSON_SCALAR(v)` is `json_scalar(v)`; `JSON_SERIALIZE(j [RETURNING t])` is `json_serialize(j, t)`, `t`
+   `text` when left out.
+7. `JSON_ARRAYAGG(v [ORDER BY …] [{NULL | ABSENT} ON NULL] [RETURNING t]) [FILTER (WHERE c)]` and
+   `JSON_OBJECTAGG(k {VALUE | :} v [{NULL | ABSENT} ON NULL] [{WITH | WITHOUT} UNIQUE [KEYS]] [RETURNING t])
+   [FILTER (WHERE c)]` are the aggregates `json_arrayagg(v, on_null, t)` (`ABSENT ON NULL` when left out, the
+   `ORDER BY` the call's order) and `json_objectagg(k, v, on_null, unique, t)` (`NULL ON NULL`); `OVER` is
+   `Q8005`.
+8. `JSON_TABLE(ctx, path [AS name] [PASSING …] COLUMNS (col, …) [{ERROR | EMPTY [ARRAY]} ON ERROR])` is a
+   `FROM` item like `UNNEST` (§5.1 rule 1): an `Unnest` of `json_table(ctx, passing, plan)`, lateral, with an
+   optional alias and column names, named `json_table` without an alias. A column is `name FOR ORDINALITY`;
+   `name t [FORMAT JSON] [PATH p] [wrapper] [quotes] [b ON EMPTY] [b ON ERROR]`, a `json_query` column when `t`
+   is `json` or `jsonb` or `FORMAT JSON` is written and a `json_value` column otherwise; `name t EXISTS [PATH
+   p] [b ON ERROR]`; or `NESTED [PATH] p [AS name] COLUMNS (col, …)`. A column's path is `$."name"` when left
+   out. A column's `ON ERROR` left out is the table's: `ERROR` when the table says `ERROR ON ERROR`, else
+   `NULL` (`FALSE` for `EXISTS`). The table's is `EMPTY` when left out. The `AS name` of a path is read and
+   unused; `PLAN (…)` is `Q8005`.
 
 The ISO/IEC 9075-14 forms of the `xml` operators ([QT] §2.17 rule 4): `XMLPARSE(DOCUMENT | CONTENT x
 [PRESERVE | STRIP WHITESPACE])` is `xmlparse('document' | 'content', x)` (either whitespace option, since the
@@ -933,7 +974,7 @@ Each of these is refused with `Q8005` (or `Q8006` for a type), so a script that 
 - window functions (`OVER`, `WINDOW`), `WITHIN GROUP`, grouping sets (`ROLLUP`, `CUBE`, `GROUPING SETS`);
 - nested-relation syntax: unions, relation-valued columns, `collect`, `Nest`;
 - `WITH RECURSIVE`, `MATERIALIZED`, `LATERAL`, `NATURAL JOIN`, aliases on a parenthesised join, column aliases on a
-  table, `ONLY`, table functions other than `UNNEST`, `TABLE t`;
+  table, `ONLY`, table functions other than `UNNEST`, `JSON_TABLE` and `jsonb_path_query`, `TABLE t`;
 - `SELECT DISTINCT ON`, `SELECT INTO`, `IS TRUE` and
   kin, `ILIKE`, `SIMILAR TO`, `BETWEEN SYMMETRIC`, `ORDER BY … USING`, `NULLIF`, the special syntax of
   `POSITION`, `SUBSTRING` and `TRIM`;
