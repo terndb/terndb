@@ -68,7 +68,10 @@ local tool for no gain, while SCRAM still keeps the password off the wire.*
    NUL, octets left over after the last field, an unknown type octet, or a type not allowed in the current state
    (for example `Query` before authentication) is **connection-fatal**: the server sends `ErrorResponse` with
    severity `FATAL` (code `W1001` or `W1004`, SQLSTATE `08P01`; `W1003`, `54000`, for a length past the limit)
-   and closes the connection. It does not try to resynchronise.
+   and closes the connection. It does not try to resynchronise. An unknown type octet is refused as soon as it
+   arrives, before its length, as PostgreSQL refuses it; so a `StartupMessage` or `SSLRequest` sent after the
+   startup (its first octet is 0) is refused at once rather than read as the length of a message that never
+   comes. A length out of range is refused as soon as its four octets arrive, before the body.
 4. A client that closes the connection mid-message, or during any phase, is treated as `Terminate`: the native
    session rolls back every open transaction (`wire-protocol.md` §5.1 rule 3).
 5. All integers are big-endian. A string is UTF-8 terminated by one NUL; a string that is not UTF-8 is malformed
@@ -87,7 +90,8 @@ local tool for no gain, while SCRAM still keeps the password off the wire.*
    replication; TernDB's replication is a native-protocol stream (`replication.md`).
 4. `client_encoding` MUST be `UTF8` (or `UTF-8`, `UNICODE`, any case) or `SQL_ASCII`, which is served as UTF-8;
    any other is `FATAL` `W2011` (`22023`). `application_name` is kept and reported (§4). `options` (command-line
-   style `-c name=value`) sets parameters of §4 as `SET` would; an unknown name there is ignored with no error.
+   style, words separated by spaces: `-c name=value`, `-cname=value` or `--name=value`) sets parameters of §4 as
+   `SET` would; an unknown name, a word of another form and a word with no `=` are ignored with no error.
    Every parameter of §4 given in the startup message is set as `SET` would set it; a value the parameter refuses is
    `FATAL` `W2011` (`22023`). Any other name is ignored, as PostgreSQL ignores unknown GUCs it does not know to
    refuse.
@@ -137,7 +141,10 @@ exist. Statements run as that role, with its privileges.
 
 Once authenticated, the listener creates its native session already serving (`front_end_session`), as the role
 and database it authenticated, with no session defaults; the native handshake is not run, since the PostgreSQL
-startup has done its work. The native session's limits are a native server's.
+startup has done its work. The native session's limits are a native server's, except that it has **no idle
+timeout**, in a transaction or out of one: a PostgreSQL client has no `Ping` to keep a quiet connection alive
+(`wire-protocol.md` §7.4), and PostgreSQL's own `idle_session_timeout` is off by default. The startup deadline
+(§3.3 rule 3) ends once `AuthenticationOk` is sent.
 
 ## 4. Session parameters and ParameterStatus
 
@@ -165,6 +172,7 @@ startup has done its work. The native session's limits are a native server's.
 | `statement_timeout` | `0` | milliseconds, 0 for none | no |
 | `lock_timeout` | `0` | milliseconds, 0 for the server's default | no |
 | `transaction_isolation` | the current transaction's, else `snapshot` | no (use `BEGIN ISOLATION LEVEL`) | no |
+| `lc_monetary` | `C` (the `money` text form of §8.3 follows it) | no | no |
 
 2. `server_version` begins with `16.0` so that libpq computes `server_version_num` 160000 and clients choose the
    PostgreSQL 16 variant of their catalog queries (§12).
@@ -368,9 +376,12 @@ TernDB's canonical text form (`query-tree.md` §3.5) the listener sends that; it
 | `timetz` | `03:04:05+00`, `03:04:05+05:30` (minutes and seconds of the offset only when not zero) | `03:04:05+00:00` |
 | `interval`, `interval_ym`, `interval_dt` | `postgres` style: `1 year 2 mons 3 days 04:05:06.5`, `-1 years`, `00:00:00` | ISO 8601 `P1Y2M3DT4H5M6.5S` |
 | `decfloat`, `numeric` specials | `NaN`, `Infinity`, `-Infinity` | as TernDB prints them |
+| `money` | under `lc_monetary` `C` (§4): `$1,234.50`, `-$0.05` — `$`, the whole part grouped by `,` in threes, always two fraction digits, a leading `-` before the `$` | as `query-tree.md` §3.5 gives it |
 
 `extra_float_digits` ≤ 0 is accepted and rounds `float64` to 15 + `extra_float_digits` significant digits and
-`float32` to 6 + `extra_float_digits`, as PostgreSQL does; above 0 the shortest form is sent.
+`float32` to 6 + `extra_float_digits` (at least one), as PostgreSQL's `%.*g` does; the exponent form then begins
+at that digit count rather than at 15 or 6 (`extra_float_digits` −10: `12345`, `1.2346e+05`). Above 0 the shortest
+form is sent.
 
 Infinite `date`, `timestamp` and `timestamptz` values are `infinity` and `-infinity` in both.
 
@@ -553,6 +564,12 @@ different meaning:
 9. Isolation names: `REPEATABLE READ` is snapshot isolation (`sql.md` §6), as in PostgreSQL; `SERIALIZABLE` is
    TernDB's serializable.
 10. Unqualified names resolve in `public` only; `search_path` cannot be changed (§4).
+
+One difference runs rather than fails, because it changes no value:
+
+11. A result column with no name of its own (an expression without `AS`) is named as TernDB names it, `column<n>`
+    for the *n*-th column (`SELECT 1 + 1` → `column1`), where PostgreSQL sends `?column?`. Its type is TernDB's
+    (`1 + 1` is `int32`, OID 23). A client that reads such a column by name needs an `AS`.
 
 ## 14. Implementation map
 
