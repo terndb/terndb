@@ -939,7 +939,8 @@ These are named in the catalog (`ddl.md` §2.8).
    - an optional trailing `collation: text` argument on `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `same`, `like`,
      `position`, `min`, `max`, an optional `collation` field on `SortKey`, and optional `collations` on
      `Aggregate` (one per key), `Distinct` and `SetOp` (one per column) and on a window call's partition
-     (`partition_collations`, one per value), all of tree 1.1 (§13.2), whose absence means binary; a
+     (`partition_collations`, one per value) and on a `distinct` aggregate call (`AggCall.collations`,
+     one per operand), all of tree 1.1 (§13.2), whose absence means binary; a
      `Join`'s keys are its `on` equalities, which carry their collation argument (rule 9);
    - a column's declared collation in the catalog (`ddl.md` §2.3), which the SQL front end applies by ISO's
      derivation rules (`sql.md` §4.2); the tree itself never applies a collation it is not given;
@@ -993,16 +994,21 @@ These are named in the catalog (`ddl.md` §2.8).
    (case or accent variants, composed and decomposed forms) are one value to it:
    - **Fields.** `Aggregate.collations` holds no entry or one per key, `Distinct.collations` and
      `SetOp.collations` none or one per column of the rows (§8.4; a `Distinct` with any reads one
-     binder), a window call's `partition_collations` none or one per partition value; an entry is a
-     collation name or null for binary. The wrong count, or a `Distinct` with collations over more than
-     one binder, is `Q5009`; a name that names no collation is `Q3021`; a name on a column that holds no
+     binder), a window call's `partition_collations` none or one per partition value, an aggregate
+     call's `collations` none or, with `distinct`, one per operand (its arguments but a trailing
+     collation argument of `min` or `max`); an entry is a collation name or null for binary. The wrong
+     count, a `Distinct` with collations over more than one binder, or an aggregate call with
+     collations and without `distinct`, is `Q5009`; a name that names no collation is `Q3021`; a name on a column that holds no
      character string is `Q3002`. Under a deterministic collation each groups as binary (rule 4).
    - **Grouping.** An `Aggregate`'s keys, a `Distinct`'s rows and a window's partitions group by each
      column's collation: nulls form one group of their own, and the empty string another. A group's
      value is its **first row in input order**; where the input's order is unspecified (a bag), it is
-     one of the group's values, which only an order the input has fixes. DISTINCT aggregates
-     (`count(distinct x)`) compare as binary unless the operand is grouped by a collated `Aggregate`
-     beneath.
+     one of the group's values, which only an order the input has fixes. A DISTINCT aggregate
+     (`count(distinct x)`) judges each operand by its entry of the call's `collations`, as binary
+     without one; of the values one collation makes equal, the call reads the first in its reading
+     order (§6.7 rule 6), so `string_agg(distinct v, ',')` and `array_agg(distinct v)` hold that
+     variant, and an `order` decides which. The call's collations are its own: the `Aggregate`'s key
+     collations do not reach its operands.
    - **Set operations.** `union`, `intersect` and `except`, with and without `all`, judge rows equal by
      each column's collation; a row kept is the **leftmost input's**: of `union`, the first of the run
      from the leftmost input holding it; of `intersect` and `except`, the first input's (`intersect
@@ -1488,7 +1494,8 @@ conceptually. Output columns follow §6.5 with `cross` as `inner` and `outer` as
 
 1. Groups the input by `keys` under `same` and emits one row per group: the keys, then the aggregates,
    under binder `as`. With no keys, it emits **exactly one row**, also for empty input.
-2. `AggCall = { function, args: [Expr], distinct: bool, filter: Expr?, order: [SortKey] }`. `filter`
+2. `AggCall = { function, args: [Expr], distinct: bool, filter: Expr?, order: [SortKey],
+   collations: [str?] }`, `collations` being of tree 1.1 and empty by default (§2.21 rule 9). `filter`
    restricts the rows the call sees. `order` is honoured by order-sensitive aggregates (`collect`,
    `string_agg`, `array_agg`) and refused on the others (`Q3002`).
 3. Aggregate calls MUST appear only in `Aggregate.aggs` and `Window.items` (`Q3013`). `HAVING` is a
@@ -1510,7 +1517,11 @@ conceptually. Output columns follow §6.5 with `cross` as `inner` and `outer` as
    keys are evaluated only on the rows it sees, so a runtime error in them does not occur on a dropped
    row. A call reads its rows in its `order` (stably), or in input order without one.
 6. `distinct` drops every row whose arguments are all `same` (§3.1) as those of a row read before it,
-   keeping the first; `count()` with `distinct` is therefore 1 over a non-empty set.
+   keeping the first; `count()` with `distinct` is therefore 1 over a non-empty set. Under
+   `collations` each operand is judged by its own entry's equality (§2.21 rule 9), so under a
+   nondeterministic collation the variants it makes equal are one value, and the one an aggregate
+   reads is the **first read**: in the call's `order` (stably) where it has one, else in input order
+   (`string_agg(distinct v)` and `array_agg(distinct v)` hold that variant).
 7. Every core aggregate but `count()`, `collect` and `array_agg` ignores a null argument; `collect` and
    `array_agg` keep nulls.
    `sum` of integers or decimals is exact and is `R0001` exactly when the sum lies outside the result
@@ -2216,7 +2227,8 @@ Rel kinds: 1 `Scan`, 2 `Values`, 3 `ParamScan`, 4 `Filter`, 5 `Project`, 6 `Join
 is of tree 1.1, and so is a call's trailing collation argument (§2.21), encoded as any argument is: an
 envelope of minor 0 that holds either is `Q1002`, and an encoder refuses to write one there. The
 grouping collations of §2.21 rule 9 are of tree 1.1 too, each a `list<opt<str>>` after the node's other
-fields (`Aggregate`, `Distinct`, `SetOp`) or after a window call's frame; under minor 0 they are absent,
+fields (`Aggregate`, `Distinct`, `SetOp`), after a window call's frame or after an aggregate call's
+`order` (`AggCall.collations`); under minor 0 they are absent,
 and an encoder refuses a non-empty one there (`Q1002`). A choice inside them
 (`OnConflict.target`, `action`) is an `enum` followed by the chosen alternative's fields (`target`: 0
 `columns`, then `list<str>`, 1 `constraint`, then `str`; `action`: 0 `nothing`, 1 `update`, then `set`
