@@ -1096,7 +1096,10 @@ a multiple of 8, or runs past the segment; the segment file is missing or too sh
 header fails its CRC, or its `magic`, `db_uuid`, `timeline`, `term` or `first_lsn` is wrong. These are a torn or
 unwritten tail, not corruption, except before a position the reader knows was durable (the end of the
 `CHECKPOINT_END` it starts from, or a restore's `min_recovery_lsn`): an end before that is `data_corrupted`. A
-record whose CRC and `lsn` hold but that does not parse as its kind is `data_corrupted` wherever it lies. A trailing
+segment file too short to hold the record ends the log only when it is the last: the records that fit in it are
+read, a final page it holds only in part reading as zeros past the file's end; but when the next segment is there
+and its header is valid as this log's, the short one is `data_corrupted`, since every segment is preallocated
+whole and synced before a record goes into it (§6.6) and no crash leaves one short with a successor. A record whose CRC and `lsn` hold but that does not parse as its kind is `data_corrupted` wherever it lies. A trailing
 mini-transaction whose last record lies past the end is discarded whole. Records beyond the end MUST NOT be
 applied, even if some of them would validate.
 
