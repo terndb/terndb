@@ -202,7 +202,8 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    `normalize(s, form)` and `is_normalized(s, form)` for NFC, NFD, NFKC and NFKD; and the PostgreSQL functions
    `replace`, `split_part`, `left`, `right`, `lpad`, `rpad`, `repeat`, `reverse`, `ltrim`, `rtrim`, `btrim`,
    `initcap`, `ascii`, `chr`, `strpos`, `starts_with`, `regexp_like`, `regexp_replace`, `regexp_substr`,
-   `regexp_count`, `regexp_split_to_array` (PostgreSQL 17 §9.4, §9.7). Results are `text` unless stated.
+   `regexp_count`, `regexp_instr`, `regexp_match`, `regexp_matches`, `regexp_split_to_array` (PostgreSQL 17
+   §9.4, §9.7). Results are `text` unless stated.
    Their rules (positions and lengths count code points, counts are `int64`):
    - `octet_length → int64` counts a `char(n)` value's padding; `strpos(t, s) → int64` is `position(s, t)`.
    - `substring(s, from[, for])` keeps positions `from` up to, not including, `from + for` (to the end without
@@ -225,7 +226,37 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    A `regexp_*` pattern is a PostgreSQL advanced regular expression without back references and
    lookaround constraints, matched by code point in time linear in the text; its flags are PostgreSQL's
    but `b` and `e`. A bound counts to at most 255, and a pattern whose expansion passes 100 000 NFA
-   instructions is refused. An invalid pattern is `R0017`; an unknown flag is `R0006`.
+   instructions is refused. An invalid pattern is `R0017`; an unknown flag is `R0006`. Their signatures
+   (`s`, `p`, `r` and `flags` texts, `start`, `N`, `endoption` and `subexpr` `int64`):
+   - `regexp_like(s, p[, flags]) → bool`; `regexp_count(s, p[, start[, flags]]) → int64`;
+     `regexp_instr(s, p[, start[, N[, endoption[, flags[, subexpr]]]]]) → int64`, 0 where nothing is found;
+     `regexp_substr(s, p[, start[, N[, flags[, subexpr]]]])`, null where nothing is found;
+     `regexp_replace(s, p, r[, flags])` and `regexp_replace(s, p, r, start[, N[, flags]])`;
+     `regexp_match(s, p[, flags]) → array<text?>?`, null where nothing matches;
+     `regexp_matches(s, p[, flags]) → array<array<text?>>`; `regexp_split_to_array(s, p[, flags]) → array<text>`.
+   - Matches are found left to right, leftmost-longest: after a match the next search starts where it
+     ended, one code point further after an empty match. `start` (1 by default) is where the search begins;
+     anchors still see the whole text, so `^` matches at `start` only where a line begins there. A start
+     past the end finds nothing.
+   - `N` names the `N`th match from `start` (1 by default). `regexp_replace` replaces the `N`th match, or
+     every one for `N` = 0; without `N` it replaces every match under the flag `g` and the first without
+     it, and with `N` the flag `g` is ignored. `r` writes `\1` … `\9` for a subexpression's text, `\&` for
+     the whole match and `\\` for a backslash.
+   - `subexpr` (0 by default, the whole match) names a parenthesised subexpression; one that took no part,
+     or past the pattern's last, finds nothing. `endoption` 1 makes `regexp_instr` give the position after
+     the match, 0 (the default) its first.
+   - `regexp_match` gives the first match's subexpressions, null for one that took no part, or the whole
+     match where the pattern has none; `regexp_matches` gives the same for every match under `g` and for the
+     first without it, the empty array where nothing matches. `regexp_split_to_array` cuts at every match;
+     an empty match at the text's start or end or right after the previous match does not cut, and the
+     empty text is one empty piece.
+   - The flag `g` is accepted only by `regexp_replace` and `regexp_matches`; elsewhere it is `R0006` with a
+     `flag` detail. A `start` or `N` below 1 (an `N` below 0 for `regexp_replace`), an `endoption` other
+     than 0 or 1, or a negative `subexpr` is `R0006` with a `parameter` detail naming it.
+   - `similar_to(s, p, escape) → bool` is whether all of `s` matches the ISO pattern `p`, `escape` empty
+     for none (§8.6); an escape of more than one character or a pattern ending with it is `R0006`.
+   - `normalize(s[, form])` and `is_normalized(s[, form]) → bool` take `form` as `NFC` (the default),
+     `NFD`, `NFKC` or `NFKD` in any case; any other is `R0006` with a `form` detail.
 7. **Nulls and edges.** The empty string is a value, never null. `char(n)` of the empty string is `n` spaces.
    `position('', t)` is 1. `substring` with a start below 1 counts the missing positions against `for`
    (`substring('abc', 0, 2)` is `'a'`); a negative `for` is `R0006`. Every function is strict.
