@@ -715,7 +715,8 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
       `jsonb_object_keys` of an array or a scalar ("… on an array", "… on a scalar"), and
       `jsonb_array_elements[_text]` of an object or a scalar ("cannot extract elements from an object",
       "… from a scalar") (Q228).
-   5. Not yet in the tree: `@?`, `@@` and the `jsonb_path_*` functions.
+   5. Not yet in the tree: ISO SQL/JSON's constructors and query functions (`JSON_OBJECT`, `JSON_VALUE`,
+      `JSON_QUERY`, `JSON_TABLE` and the rest).
    6. **Aggregates** (§6.7), each honouring `order`, `filter` and `distinct`, and each null over no rows:
       `jsonb_agg(v) → jsonb?`, an array of the values in the call's reading order, each as `to_jsonb` makes it,
       so SQL null is JSON `null` (Q230); `jsonb_object_agg(k, v) → jsonb?`, an object of the pairs, where the
@@ -744,6 +745,33 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
       a scalar, a scalar `j` included (*cannot replace existing key*), a step into an array that reads as no
       integer (*path element at position N is not an integer*), and a negative index before the start (*path
       element at position N is out of range*). A scalar at the last step is replaced.
+   8. **SQL/JSON path functions** (PostgreSQL 17 §9.16.2). A path is a value of a character string type, read
+      as an SQL/JSON path when the call runs (`R0019`, `R0017` for a bad `like_regex` pattern; Q240); `strict`
+      or `lax` (the default) at its head picks the mode. `vars` is a `jsonb` object whose members are the
+      path's `$name` variables, `{}` when left out; `silent`, `false` when left out, makes the errors it
+      suppresses SQL's unknown, as PostgreSQL's does.
+      - `jsonb_path_exists(j, path[, vars[, silent]])` → `bool`: whether the path yields an item.
+      - `jsonb_path_match(j, path[, vars[, silent]])` → `bool`: the one boolean a predicate path yields, JSON
+        `null` being SQL null; any other result is `R0020` (`singleton_sql_json_item_required`).
+      - `jsonb_path_query(j, path[, vars[, silent]])` → `jsonb[]`: every item, in order. In the tree it is an
+        array, which `Unnest` (§6.14) lays out as rows; SQL writes it as a `FROM` item (`sql.md` §5.1 rule 1,
+        Q241).
+      - `jsonb_path_query_array(j, path[, vars[, silent]])` → `jsonb`: every item, in order, as one array.
+      - `jsonb_path_query_first(j, path[, vars[, silent]])` → `jsonb`: the first item, SQL null when none.
+      - `jsonb_path_exists_opr(j, path)` and `jsonb_path_match_opr(j, path)` are `@?` and `@@`: the first two
+        with no variables and `silent` true.
+      - Each `_tz` form, `jsonb_path_exists_tz(j, path, vars, silent, zone)` and so on, takes all four and a
+        time zone, and allows the datetime conversions and comparisons that need one, reading `zone` as
+        `at_zone` does (§7.6; an unknown zone is `R0006`). Without `_tz` such a conversion is `R0020`
+        (`feature_not_supported`) whatever `silent` says, and a datetime keeps the offset it was read with
+        (Q243). A time converted to a time with a zone takes the offset `zone` has on the statement
+        timestamp's date there.
+      Every one is null when an argument is; `jsonb_path_match`, `jsonb_path_query_first`, the operators
+      and any call with `silent` are nullable whatever their arguments. A datetime item is the JSON string of
+      its PostgreSQL text (`"2017-03-10T12:00:00+00:00"`). An error raised while running a path is `R0020`
+      with the condition in the `reason` detail, a division by zero `R0002` and a number past `numeric`'s range
+      `R0001` (Q242); a result string holding U+0000 or nesting past 256 is `R0006`. Any other argument types
+      are `Q3002`.
 6. **Encoding.** `jsonb`: a binary form in rows (DISK §4.4: a kind tag, then a number's `numeric` encoding, a
    string's octets, or a container's count, little-endian `u32` end offsets counted from its first element, and
    the elements; an object's members in stored key order), its text form in parameters and results.
