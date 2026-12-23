@@ -670,9 +670,9 @@ From lowest to highest; all binary operators are left-associative except the com
 | 1 | `OR` | `or` |
 | 2 | `AND` | `and` |
 | 3 | `NOT` | `not` |
-| 4 | `IS [NOT] NULL`, `IS [NOT] DISTINCT FROM` | `is_null`, `is_not_null` (rule 12); `not(same)`, `same` |
+| 4 | `IS [NOT] NULL`, `IS [NOT] DISTINCT FROM`, `IS [NOT] [NFC\|NFD\|NFKC\|NFKD] NORMALIZED` | `is_null`, `is_not_null` (rule 12); `not(same)`, `same`; `is_normalized` (rule 3) |
 | 5 | `= <> < <= > >=` | `eq ne lt le gt ge` |
-| 6 | `[NOT] BETWEEN a AND b`, `[NOT] IN (…)`, `[NOT] LIKE p [ESCAPE e]`, `[NOT] SIMILAR TO p [ESCAPE e]` | see below |
+| 6 | `[NOT] BETWEEN a AND b`, `[NOT] IN (…)`, `[NOT] LIKE p [ESCAPE e]`, `[NOT] SIMILAR TO p [ESCAPE e]`, `~`, `~*`, `!~`, `!~*` | see below |
 | 7 | `\|\|`, `@>`, `<@`, `<<`, `<<=`, `>>`, `>>=`, `&&`, `&`, `\|`, `#`, `&<`, `&>`, `-\|-`, `->`, `->>`, `#>`, `#>>`, `#-`, `?`, `?\|`, `?&` | `concat`, `contained_by`; the others by operand type (rule 10) |
 | 8 | `+ -` | `add sub` |
 | 9 | `* / %` | `mul div mod` |
@@ -686,6 +686,16 @@ From lowest to highest; all binary operators are left-associative except the com
 3. `x LIKE p` is `like(x, p, '')`; with `ESCAPE e` it is `like(x, p, e)`. **There is no default escape
    character**, as in standard SQL (PostgreSQL's default is `\`). `x SIMILAR TO p [ESCAPE e]` is
    `similar_to(x, p, e)` the same way, `''` without `ESCAPE`; `NOT SIMILAR TO` is `not` of that.
+   `SUBSTRING(s SIMILAR p ESCAPE e)` is `substring_similar(s, p, e)`, also `''` without `ESCAPE`, which the
+   function refuses (`R0006`): its pattern needs exactly two separators, the escape followed by `"`.
+   `x ~ p` is `regexp_like(x, p)`, `x ~* p` is `regexp_like(x, p, 'i')`, and `x !~ p` and `x !~* p` are `not`
+   of those; they bind as `LIKE` does, so `x ~ a || b` is `x ~ (a || b)` and `x ~ p = y` is
+   `eq(regexp_like(x, p), y)`, and they do not chain (`a ~ b ~ c` is `Q8001`). A prefix `~` stays `bitnot`
+   (rule 10). `NORMALIZE(s, NFD)` is `normalize(s, 'NFD')`: the form is a keyword, upper-cased into the text
+   the function takes, and `NORMALIZE(s)` is `normalize(s)`, NFC; a string form, `normalize(s, 'nfd')`, is
+   the plain call. `x IS [NOT] NFD NORMALIZED` is `is_normalized(x, 'NFD')` (under `not` when negated), and
+   `x IS [NOT] NORMALIZED` is `is_normalized(x)`. An unquoted `nfc`, `nfd`, `nfkc` or `nfkd` in those places is
+   the form, so a column of that name is quoted there.
 4. `CAST(x AS T)` and `x::T` are `Cast(x, T?, strict)`: the target is nullable, because a nullable value casts
    only to a nullable type ([QT] §7.6) and the front end does not know whether `x` is one. A constant is the
    exception, read as a `T` where it can be (§5.9): `'2024-01-01'::date` is `Literal(date, …)`, `NULL::int64` is
@@ -962,8 +972,7 @@ Each of these is refused with `Q8005` (or `Q8006` for a type), so a script that 
 - `WITH RECURSIVE`, `MATERIALIZED`, `LATERAL`, `NATURAL JOIN`, aliases on a parenthesised join, column aliases on a
   table, `ONLY`, table functions other than `UNNEST`, `regexp_split_to_table` and `regexp_matches`, `TABLE t`;
 - `SELECT DISTINCT ON`, `SELECT INTO`, `IS TRUE` and
-  kin, `ILIKE`, the `~` family of regular-expression operators (`regexp_like` is the function), the special
-  syntax of `NORMALIZE` and `IS NORMALIZED`, `SUBSTRING(s SIMILAR p ESCAPE e)`, `BETWEEN SYMMETRIC`, `ORDER BY … USING`, `NULLIF`, the special syntax of
+  kin, `ILIKE`, `BETWEEN SYMMETRIC`, `ORDER BY … USING`, `NULLIF`, the special syntax of
   `POSITION`, `SUBSTRING` and `TRIM`;
 - `DEFAULT` as a `VALUES` or `SET` value, row assignments in `SET`, data-modifying CTEs, `RETURNING` with `old`;
 - `CREATE TABLE AS`, `LIKE`/`EXCLUDE` in `CREATE TABLE`, identity options, `CREATE INDEX CONCURRENTLY`, index
