@@ -831,7 +831,7 @@ Payloads:
   `old_schema_version`, so a primary-key column's copy is versioned like any column. An update
   that writes the row in a different schema version from the one it replaces MUST list every stored column of
   `old_schema_version`, so that applying the record backward rebuilds the old version whole (`ddl.md` §5.4).
-- **SECONDARY**: `index_oid` u64, then the index entry's key (1 to 1,024 bytes). It records one change to an
+- **SECONDARY**: `index_oid` u64, then the index entry's key (at most 1,024 bytes). It records one change to an
   entry (Q381): `flags` bit 4 = the entry was absent and is inserted; bit 3 = the change delete-marks the entry;
   bit 0 = the entry was delete-marked before (the change clears the mark). Exactly one of the three holds; bits
   1–2 and 5–7 are reserved. `prev_version` is the entry's value before the change (0 for an insert) and
