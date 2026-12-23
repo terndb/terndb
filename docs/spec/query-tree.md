@@ -839,10 +839,31 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    (intersection), `sub` (difference; a result in two pieces is `R0016`), `lower`, `upper`, `isempty`,
    `lower_inc`, `upper_inc`, `lower_inf`, `upper_inf`, `range_merge`, the aggregates `range_agg` (to a
    multirange) and `range_intersect_agg`, and `Unnest` of a multirange (PostgreSQL 17 §9.20).
+   **On multiranges** (PostgreSQL 17 §9.20 again): `multirange(r…)` takes its type from its first range and
+   PostgreSQL's named constructors (`int4multirange`, `int8multirange`, `nummultirange`, `tsmultirange`,
+   `tstzmultirange`, `datemultirange`) theirs, every argument a range of that type (`Q3002` otherwise; `multirange()`
+   with none is `Q3002`, `int4multirange()` the empty multirange); the ranges are made canonical (empty ones
+   dropped, the rest sorted, overlapping or touching ones merged). One argument gives null for a null range;
+   among two or more a null range is `R0006` (Q270). `contains` and `contained_by` take a multirange and an
+   element, a range or a multirange, or a range and a multirange: `a` contains `b` when every range of `b` lies
+   in one range of `a`, so every value contains an empty one; `overlaps` is true when a range of each overlaps;
+   `strictly_left`, `strictly_right`, `not_extends_right`, `not_extends_left` and `adjacent` take any two of
+   ranges and multiranges and read a multirange as the least range holding it, its *span* (empty for the empty
+   multirange); the operands' subtypes must be one (`Q3002`). `add`, `mul` and `sub` of two multiranges of one
+   type are their union, intersection and difference, which are never refused. `lower`, `upper`, `isempty`,
+   `lower_inc`, `upper_inc`, `lower_inf` and `upper_inf` of a multirange are those of its span, and
+   `range_merge(m)` is its span. `range_agg(x)`, `x` a range or a multirange, → `multirange<T>?`, the union of
+   the non-null values; `range_intersect_agg(x)` → `range<T>?` of ranges and `multirange<T>?` of multiranges,
+   their intersection; each is null over no non-null value (§6.7, Q271). `Unnest` of a multirange is the list
+   of its ranges in order (§6.14). **Casts:** `range<T> → multirange<T>` gives the multirange holding just the
+   range (the empty multirange for an empty range); `multirange<T> ↔ text` through the text form of rule 3,
+   read text made canonical; no other cast to or from a multirange exists (`Q3012`).
 6. **Encoding.** A flags octet (bit 0 empty, bit 1 lower inclusive, bit 2 upper inclusive, bit 3 lower infinite,
    bit 4 upper infinite), then each finite bound (§12.6); a multirange is a count and its ranges. A result column
    is a record node `{flags: uint8, lower: T?, upper: T?}`, a bound null when it is infinite or the range
-   empty (`wire-protocol.md` §6.2).
+   empty (`wire-protocol.md` §6.2); a multirange column is a relation node of such records. A multirange
+   parameter that is not canonical (a range of it not canonical or empty, or two ranges out of order,
+   overlapping or touching) is `Q4006`, as a range parameter is (Q140, Q272).
 7. *Required by:* PostgreSQL 17 §8.17 (range and multirange types). ISO has none; its `PERIOD` is a pair of
    columns, not a type.
 
@@ -1501,7 +1522,8 @@ conceptually. Output columns follow §6.5 with `cross` as `inner` and `outer` as
    `stddev_samp` and `stddev_pop` → `numeric` for integer, `decimal` and `numeric` inputs and `float64`
    for floats, any other argument being `Q3002`; `min`, `max` (any type
    with `cmp`); `bool_and`, `bool_or`; `collect(x)` where `x` is a record, union or scalar (§2.5) → `bag<X>`, or
-   `list<X>` when `order` is non-empty; `array_agg(x)` → `array<X>?` (§2.13 rule 6). Over an empty set every core aggregate except `count` and
+   `list<X>` when `order` is non-empty; `array_agg(x)` → `array<X>?` (§2.13 rule 6); `range_agg` and
+   `range_intersect_agg` of a range or a multirange (§2.19 rule 5). Over an empty set every core aggregate except `count` and
    `collect` (empty relation) yields null, so its result type is nullable.
 5. A group's key is the value of its first row in input order (it matters where `same` values differ:
    `−0.0` and `+0.0`, two NaN payloads). `filter` is evaluated on every row; the call sees a row on

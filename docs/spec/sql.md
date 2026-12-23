@@ -594,7 +594,8 @@ columns (§5.6).
    column `Col(group, aᵢ)`; any other column of the input, at any depth (also from a correlated subquery), is
    `Q8009`.
 4. The aggregates are `count(*)` → `count()`, `count(x)`, `sum`, `avg`, `min`, `max`, `bool_and`, `bool_or`,
-   `string_agg`, `array_agg`, `var_samp`, `var_pop`, `stddev_samp` and `stddev_pop`, and `variance` → `var_samp` and
+   `string_agg`, `array_agg`, `var_samp`, `var_pop`, `stddev_samp`, `stddev_pop`, `range_agg` and
+   `range_intersect_agg`, and `variance` → `var_samp` and
    `stddev` → `stddev_samp` (PostgreSQL's aliases), each `AggCall { function, args, distinct, filter, order }` ([QT]
    §6.7): `DISTINCT` sets `distinct`, `FILTER (WHERE e)` `filter`, and `ORDER BY` inside the call `order`. An aggregate inside an aggregate's
    arguments is `Q3013`; `f(*)` for another `f` and an aggregate without arguments are `Q8001`.
@@ -727,7 +728,13 @@ From lowest to highest; all binary operators are left-associative except the com
       and `+`, `-`, `*` and `range_merge` of ranges of one known type are known to be ranges, as rule 7.1 knows
       other types. Beside a range, a number constant on the other side of `@>` or `<@` is an element of the
       range's subtype (`r @> 3`, `3 <@ r`) and any other constant a range of the range's type (`r @> '[2,3)'`),
-      as PostgreSQL reads them.
+      as PostgreSQL reads them. A **multirange operand** (`multirange<T>`) is a range operand for this table:
+      a column or cast of a multirange type, a named multirange constructor (`int4multirange(…)`),
+      `multirange(r)` of a known range, `+`, `-` and `*` of multiranges of one known type, and `range_agg` and
+      `range_intersect_agg` of a known value are known; `range_merge(m)` of a known multirange is a known range;
+      a number beside `@>`/`<@` is an element of its subtype and any other constant a multirange of its type
+      (Q273, Q274). The constructors' arguments are ranges of their range type, so `int4multirange('[1,3)')`
+      reads the string as an `int4range`. `UNNEST(m)` of a multirange yields its ranges in order.
    3. Nothing is widened (rule 7): `bitand`, `bitor` and `bitxor` of two integers of different widths give their
       common type in the tree, as PostgreSQL's implicit casts do (`int16 & int64` is `int64`), and a shift count
       is an `int32` (an `int64` count is `Q3002`, as PostgreSQL's `integer << bigint`).
