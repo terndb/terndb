@@ -491,7 +491,8 @@ define them: a column reference is **implicit** with its column's collation; `x 
 constant or parameter is **default** (`ucs_basic`). An operator's or function's string result, and a comparison,
 takes the explicit collation of its operands (two different explicit ones are `Q8014`), else their common implicit
 one (two different implicit ones make the result **indeterminate**), else the default. A comparison, `LIKE`,
-`ORDER BY` key, `GROUP BY` key, `DISTINCT` or set operation whose collation is indeterminate is `Q8014`. The
+`ORDER BY` key, `GROUP BY` key, `DISTINCT` (of a query or of an aggregate's argument) or set operation whose
+collation is indeterminate is `Q8014`. The
 front end writes the collation it decided on each of these ([QT] §2.21 rule 2), and writes none for `ucs_basic`.
 An unknown name is `Q3021`. Without a resolver (§1 rule 4) a column's collation is unknown and taken as
 `ucs_basic`.
@@ -510,7 +511,9 @@ An unknown name is `Q3021`. Without a resolver (§1 rule 4) a column's collation
    `IN` list and a simple `CASE` are made of, `LIKE`, `ANY`/`ALL`, `position`, `min` and `max` write the
    collation as their trailing argument; an `ORDER BY` key (in a query and in an aggregate) as
    `SortKey.collation`; `GROUP BY`, `DISTINCT` and a set operation as the node's per-key or per-column
-   `collations` ([QT] §2.21 rule 9); `JOIN … USING` on each column's equality. **A row comparison** takes one
+   `collations` ([QT] §2.21 rule 9); a DISTINCT aggregate (`count(DISTINCT x)`, `string_agg(DISTINCT v, s)`)
+   decides each argument's own collation and writes them as the call's `collations`, one per argument, none at
+   all where every one is `ucs_basic`; `JOIN … USING` on each column's equality. **A row comparison** takes one
    collation, combined over every field on both sides.
 4. **`COLLATE`** binds at precedence 11 (§5.8), postfix and left to right: `a || b COLLATE c` collates `b`,
    and an outer `COLLATE` overrides an inner one. On a value whose type the front end knows holds no character
