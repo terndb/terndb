@@ -324,9 +324,19 @@ configure the PostgreSQL session, which TernDB's dialect has no business knowing
    or `NoData`.
 4. `Execute(portal, max_rows)` runs the portal by `ExecutePrepared` with the bound parameters, first opening a
    native implicit `Begin` if no transaction is open. The portal runs to completion on its first `Execute` and
-   keeps its rows in memory. Each `Execute` sends at most `max_rows` of them (`0`: all), then `PortalSuspended`
-   while rows are left, else `CommandComplete`, whose row count for a query is that of this `Execute`. `Execute`
-   sends no `RowDescription`. A large result costs memory in the listener.
+   keeps its rows in memory, as does a portal of `SHOW name` or `SHOW ALL`. Each `Execute` sends at most
+   `max_rows` of them (`0`: all). One that sent all `max_rows` it asked for (`max_rows` > 0) ends with
+   `PortalSuspended`, even when no row is left, so the end of the rows is reported by the next `Execute`; any
+   other ends with `CommandComplete`. For a statement that returns rows the tag's row count is the rows this
+   `Execute` sent: `SELECT 1` then `SELECT 0`, `INSERT 0 1` then `INSERT 0 0` for DML with `RETURNING`; `SHOW`
+   is tagged `SHOW`. `Execute` sends no `RowDescription`. A large result costs memory in the listener. The
+   checks run in PostgreSQL's order (`exec_execute_message`): the portal must exist (`W2020`, `34000`), then a
+   failed block refuses every portal but one that ends it (`W2003`, `25P02`), then the portal must be able to run:
+   - a portal that returns rows (a query, `EXPLAIN`, DML with `RETURNING`, `SHOW`) runs again by sending the
+     rows it has left, none once they are all sent, and ends with `CommandComplete`;
+   - any other portal that has run — transaction control, `SET`, `RESET`, DDL, DML without `RETURNING` — is
+     refused with `W2019` (`55000`, `portal "<name>" cannot be run`), which inside a block makes it failed;
+   - a portal whose `COMMIT` or `ROLLBACK` ended its transaction no longer exists (rule 9): `W2020`.
 5. `Close('S'|'P', name)` releases the statement or the portal. Closing one that does not exist is not an error.
    `CloseComplete`.
 6. `Sync` commits the run's implicit transaction, or rolls it back after an error, then answers `ReadyForQuery`.
@@ -348,7 +358,8 @@ configure the PostgreSQL session, which TernDB's dialect has no business knowing
 | a named statement that already exists | `W2006` | `42P05` |
 | a named portal that already exists | `W2006` | `42P03` |
 | a statement that does not exist | `W2005` | `26000` |
-| a portal that does not exist | `W2005` | `34000` |
+| a portal that does not exist, or ended with its transaction | `W2020` | `34000` |
+| a portal that has run and returns no rows, executed again | `W2019` | `55000` |
 | more than one statement | `Q8016` | `42601` |
 | more parameter types than the statement uses | `Q4002` | `08P01` |
 | a declared parameter type that does not fit | `Q4003` | `42804` |
@@ -537,8 +548,9 @@ row for row. The `C` codes are never sent on the wire and are listed for complet
 | `W2002` | `25001` | `W2003` | `25P02` | `W2004` | `26000` | `W2005` | `26000` |
 | `W2006` | `42P05` | `W2007` | `0A000` | `W2008` | `54000` | `W2010` | `55000` |
 | `W2011` | `22023` | `W2012` | `3B001` | `W2014` | `54000` | `W2016` | `54000` |
-| `W2018` | `0A000` | `W3001` | `28P01` | `W3002` | `28000` | `W3003` | `28000` |
-| `W3004` | `3D000` | `W4001` | `57P01` | `W4002` | `57P05` | `D1001` | `XX001` |
+| `W2018` | `0A000` | `W2019` | `55000` | `W2020` | `34000` | `W3001` | `28P01` |
+| `W3002` | `28000` | `W3003` | `28000` | `W3004` | `3D000` | `W4001` | `57P01` |
+| `W4002` | `57P05` | `D1001` | `XX001` | | | | |
 | `D2001` | `54000` | `D2002` | `54000` | `D2003` | `54000` | `D3001` | `0A000` |
 | `D3002` | `25006` | `D3003` | `0A000` | `D4001` | `55006` | `D4002` | `3D000` |
 | `D4003` | `42P04` | `D4004` | `58030` | `C1001` | `XX000` | `C1002` | `XX000` |
