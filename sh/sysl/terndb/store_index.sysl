@@ -1,11 +1,14 @@
 module sh.sysl.terndb
 
 import sysl.buf.{Buf, buf}
+import sysl.encoding.{get_u64_le, push_u64_le}
 import sysl.slices.sort_by
 
 // The store's secondary indexes and its constraint machinery beyond the primary key (`ddl.md`
-// §2.5–§2.6, `isolation.md` §4.2–§4.4): every secondary index of a table, unique or not, kept as a
-// sorted buffer of entries, its unique keys checked once a batch of a statement's writes is applied,
+// §2.5–§2.6, `isolation.md` §4.2–§4.4): every secondary index of a table, unique or not, kept as an
+// on-page B+tree of entries in the store's `UndoRows` (`on-disk-format.md` §4.9, Q380), every change
+// to an entry logged as a SECONDARY undo record, its unique keys checked once a batch of a statement's
+// writes is applied,
 // and read through by `scan_index` (`docs/design/executor.md` §4.6); the lookups a foreign key needs (the
 // referenced row of a referencing value, under a `LOCK_ONLY` lock, and the referencing rows of a
 // referenced value); the foreign-key checks deferred to commit; and the statement undo log that lets
@@ -13,23 +16,45 @@ import sysl.slices.sort_by
 
 // -- secondary indexes ------------------------------------------------------------------------------
 
-/** One entry of a secondary index: the value of its components that some version of the row keyed
- * `key` holds, null components included (`ddl.md` §2.5 rule 1; a value with one never conflicts in a
- * unique index, Q48). A version the index's predicate is not true of has no entry. Entries are
- * sorted by value, then by primary key, and never removed: a reader fetches the row and reads its
- * version to decide whether the value is still there, as `on-disk-format.md` §4.9 rule 2 has it do.
+/** One entry of a secondary index, decoded: the value of its components that some version of the
+ * row keyed `key` holds, null components included (`ddl.md` §2.5 rule 1; a value with one never
+ * conflicts in a unique index, Q48). A version the index's predicate is not true of has no entry.
+ * The tree orders entries by their encoded key, the components' encoding (each in its direction,
+ * §4.6 rule 2) then the primary key's. An entry the row's newest version no longer holds is
+ * delete-marked, not removed, until purge finds no snapshot that needs it (Q383): a reader fetches
+ * the row and reads its version to decide whether the value is still there, as
+ * `on-disk-format.md` §4.9 rule 2 has it do, so it reads marked entries as it reads any other.
  */
 struct IxEntry
     value: Value
     key: Value
+
+/** A write whose entries in an index that is not plain wait to be computed (`Store.settle`): the
+ * row keyed `key`, the version `before` it replaced (none for an insert or a ghost) and the version
+ * `after` it installed (none for a delete), written by transaction `txn`. An index build's versions
+ * have `txn` 0 and no `before`: their entries are entered unlogged.
+ */
+struct IxPending
+    txn: u64
+    key: Value
+    before: Option[StoredRow]
+    after: Option[StoredRow]
+
+/** The first id the store gives a secondary index's tree (`SecIndex.tree`): 2⁴⁷, the upper half of
+ * the 48-bit object ids a page header's `owner` holds (`on-disk-format.md` §3.1, §3.9), above every
+ * object id the catalog hands out, so that a tree's pages never name a table's owner.
+ */
+const IndexTreeBase: u64 = 0x0000800000000000
 
 /** A secondary index of a table as the store keeps it (`ddl.md` §2.5): a `unique` constraint's, or an
  * index `building` or `ready`, unique or not, partial or over expressions. `oid` is the index's (the
  * constraint's own when it has none); `keys` and `predicate` its definition; `columns` the column of
  * each component and `plain` whether every component is a column and there is no predicate, so that
  * a version's entry is read straight from its image. A version of any other index has its entry
- * computed by evaluating the definition over the row (`ix_values`); the versions installed since the
- * last check wait in `pending` to be computed together, and `unindexed` holds the keys of the rows
+ * computed by evaluating the definition over the row (`ix_values`); the writes since the last
+ * settle wait in `pending` to be computed together (`Store.settle`, which every write call runs
+ * before it returns, so that no SECONDARY record is logged after a mark taken later), and
+ * `unindexed` holds the keys of the rows
  * one of whose versions the definition could not be evaluated over, which a read through the index
  * fetches as well, so that the filter above it meets them as a full scan's would. `unique` is whether
  * it enforces uniqueness (rule 2), `ready` whether it may answer a read (rule 5): its catalog state
@@ -37,8 +62,11 @@ struct IxEntry
  * type of the components. `converted` is the newest schema version of the table that completed a
  * column's conversion when the entries were computed (`conversion_mark`): a later one changes the
  * values rows hold, so the index is computed again. `colls` is the collation each component orders
- * by (`key_colls`), none for binary order: entries are sorted, found and bounded by `ix_cmp`, which
- * compares each component under its own.
+ * by (`key_colls`), none for binary order: entries are found and bounded by `ix_cmp`, which
+ * compares each component under its own. `tree` is the id of its B+tree in the store's `UndoRows`,
+ * and the index its SECONDARY records name: a fresh one for every build, so that the records of an
+ * index computed again never meet the new tree, whose entries may be encoded differently. `spec`
+ * is its components' encoding (`ix_spec`).
  */
 struct SecIndex
     oid: u64
@@ -50,11 +78,29 @@ struct SecIndex
     unique: bool
     ready: bool
     ty: Type
-    entries: Buf[IxEntry]
-    pending: Buf[Hit]
+    tree: u64
+    spec: Buf[KeyColumn]
+    pending: Buf[IxPending]
     unindexed: Buf[Value]
     converted: u64
     colls: Buf[Option[string]]
+
+/** The §4.6 encoding of the components of an index of record type `ty` defined by `keys`: each
+ * nullable (a null component has an entry, `ddl.md` §2.5 rule 1), in its declared direction (a
+ * descending one inverted, rule 2, Q385), under its collation `colls`.
+ */
+private[terndb] ix_spec(ty: Type, keys: Buf[CatKey], colls: Buf[Option[string]]) -> Buf[KeyColumn]
+    val out = buf[KeyColumn]()
+
+    val fs = ty.base() match
+        Record(fs) -> fs
+        _ -> return out
+
+    for i in 0..<fs.len()
+        val desc = i < keys.len() && keys[i].descending
+        out.push(KeyColumn(nullable(fs[i].ty.base()), desc, if i < colls.len() then colls[i] else None))
+
+    out
 
 /** The newest schema version of table `oid` that completes a column's conversion (`ddl.md` §8.5
  * rule 2), 0 for none.
@@ -394,31 +440,20 @@ image_holds(versions: TableRows, ids: Buf[u32], ty: Type, u: Value, img: Option[
     Some(r) -> row_holds(versions, ids, ty, u, r)
     None -> false
 
-// The first entry of `ix` whose value is not below `u`.
-private ix_first(ix: &SecIndex, u: Value) -> usize
-    var lo: usize = 0
-    var hi = ix.entries.len()
+/** The key of entry value `u` of `ix` for the row keyed `key` (`on-disk-format.md` §4.9, Q380): its
+ * components under `ix.spec`, then the primary key's encoding under `pk`. One over 1,024 bytes is
+ * `key_too_long` (D2001).
+ */
+private[terndb] entry_bytes(ix: &SecIndex, pk: Buf[KeyColumn], u: Value, key: Value) -> Result[Buf[u8], CodecError]
+    val parts = u match
+        Record(xs) -> xs
+        _ -> return fail("D1001", "a secondary entry's value is not a record")
 
-    while lo < hi
-        val mid = lo + (hi - lo) / 2
-        if ix_cmp(ix, ix.entries[mid].value, u) < 0 then lo = mid + 1 else hi = mid
+    val kvals = key match
+        Record(xs) -> xs
+        _ -> return fail("D1001", "a primary key is not a record")
 
-    lo
-
-// Adds the entry `(u, key)` to `ix` unless it is there already.
-private ix_add(ix: &SecIndex, key_type: Type, u: Value, key: Value)
-    var lo: usize = 0
-    var hi = ix.entries.len()
-
-    while lo < hi
-        val mid = lo + (hi - lo) / 2
-        val e = ix.entries[mid]
-        var c = ix_cmp(ix, e.value, u)
-        if c == 0 then c = cmp(key_type, e.key, key)
-        if c == 0 then return
-        if c < 0 then lo = mid + 1 else hi = mid
-
-    ix.entries.insert(lo, IxEntry(u, key))
+    Ok(index_entry(ix.spec.view(), parts.view(), pk.view(), kvals.view(), false)?.key)
 
 /** One end of a read of a secondary index (`Store.scan_index`): no end (`IxAny`), or the entries
  * whose leading components, as many as `values` holds, compare with `values` (by `cmp`, in order)
@@ -469,16 +504,42 @@ private[terndb] in_ix_range(ix: &SecIndex, entry: Option[Value], lo: IxBound, hi
     Some(u) -> !before_lo(ix, u, lo) && !past_hi(ix, u, hi)
     None -> true
 
-/** The first entry of `ix` not before `lo`: the entries are sorted, so those before it form a prefix. */
-private ix_from(ix: &SecIndex, lo: IxBound) -> usize
-    var a: usize = 0
-    var b = ix.entries.len()
+/** How many leading components bound `b` names: none for `IxAny`. */
+private bound_len(b: IxBound) -> usize = b match
+    IxAny -> 0
+    IxAt(vs, _) -> vs.len()
 
-    while a < b
-        val mid = a + (b - a) / 2
-        if before_lo(ix, ix.entries[mid].value, lo) then a = mid + 1 else b = mid
+/** Whether the tree orders `ix`'s entries as `ix_cmp` does over the leading components `lo` and `hi`
+ * bound: none of them is descending (Q385), so that the entries between the bounds are one run of
+ * the tree, which a walk may begin at `lo` and leave at the first entry past `hi`.
+ */
+private ix_ordered(ix: &SecIndex, lo: IxBound, hi: IxBound) -> bool
+    val a = bound_len(lo)
+    val b = bound_len(hi)
+    val n = if a > b then a else b
 
-    a
+    for i in 0..<n
+        if i < ix.spec.len() && ix.spec[i].descending then return false
+
+    true
+
+/** Where a walk of `ix`'s tree for the entries not before `lo` begins: when the walk is `ordered`,
+ * at the encoding every entry whose leading components equal `lo`'s values begins with (their
+ * equality prefix, shorter under a nondeterministic collation, §4.6 rule 4), else at the first
+ * entry. A bound whose values do not encode as the components do begins at the first entry too;
+ * `before_lo` decides each entry either way.
+ */
+private ix_start(ix: &SecIndex, lo: IxBound, ordered: bool) -> KeyBound
+    if !ordered then return KeyAny
+
+    lo match
+        IxAny -> KeyAny
+        IxAt(vs, _) ->
+            if vs.len() == 0 || vs.len() > ix.spec.len() then return KeyAny
+
+            equality_prefix(ix.spec.view()[0..<vs.len()], vs.view()) match
+                Ok((p, _)) -> KeyIncl(p)
+                Err(_) -> KeyAny
 
 /** The index of `d` whose oid is `oid`, if the store keeps it. */
 private[terndb] index_of_oid(d: &TableData, oid: u64) -> Option[&SecIndex]
@@ -518,53 +579,310 @@ private struct KeyAt
     kb: Buf[u8]
     key: Value
 
-/** Enters the image `img` of the row keyed `key` in every secondary index of `d`: at once in a plain
- * index, and in any other once its entry is computed (`Store.settle`).
- */
-private[terndb] index_image(c: MemCatalog, d: &TableData, key: Value, img: Option[StoredRow])
-    if d.indexes.len() == 0 then return
+// The entry value of version `img` in plain index `ix` (`entry_values`); none for an absent or
+// deleted version.
+private plain_entry(versions: TableRows, ix: &SecIndex, img: Option[StoredRow]) -> Option[Value] = img match
+    Some(r) -> entry_values(versions, r, ix.columns)
+    None -> None
 
-    val r = img match
-        Some(r) -> r
-        None -> return
+// Whether one of `xs` is the index whose tree is `tree`.
+private holds_tree(xs: Buf[&SecIndex], tree: u64) -> bool
+    for x in xs
+        if x.tree == tree then return true
 
-    val versions = table_versions(c, d.oid)
-    val mark = conversion_mark(c, d.oid)
+    false
 
-    // An index computed before a conversion `c` has completed or undone is computed again, from
-    // every version, at its next `sync_indexes`; its values are not of the type the image's are.
-    for ix in d.indexes
-        if ix.converted != mark then continue
+// The fields of record `v`; none of another value.
+private fields_of(v: Value) -> Buf[Value] = v match
+    Record(xs) -> xs
+    _ -> buf[Value]()
 
-        if ix.plain
-            entry_values(versions, r, ix.columns) match
-                Some(u) -> ix_add(ix, d.key_type, u, key)
-                None -> ()
-        else
-            ix.pending.push(Hit(key, r))
+// An entry a D22 check expects (`Store.check_index`): its encoding `kb`, its value, its row's key,
+// and whether the row's newest version holds it.
+private struct IxWant
+    kb: Buf[u8]
+    value: Value
+    key: Value
+    newest: bool
 
-/** The keys of the rows whose versions may hold `value` in columns `ids` of `d`: that key itself
- * when `ids` is the primary key, else those of the entries of a plain index over exactly `ids`, which
- * a unique key always has.
- */
-private keys_holding(d: &TableData, ids: Buf[u32], value: Value) -> Result[Buf[Value], CodecError]
-    val out = buf[Value]()
+// An entry a D22 check finds in the tree: its encoding, its mark and the undo address it holds.
+private struct IxHave
+    kb: Buf[u8]
+    marked: bool
+    addr: u64
 
-    if same_ids(ids, d.key_columns)
-        out.push(value)
-        return Ok(out)
+// Value `v` as a D22 check's failure names it: a record's fields joined by ",", null as "null".
+private ix_show(v: Value) -> string = v match
+    Record(xs) ->
+        var out = ""
 
-    for ix in d.indexes
-        if ix.plain && same_ids(ix.columns, ids)
-            var i = ix_first(ix, value)
+        for i in 0..<xs.len()
+            if i > 0 then out = out + ","
+            out = out + ix_show(xs[i])
 
-            while i < ix.entries.len() && ix_cmp(ix, ix.entries[i].value, value) == 0
-                out.push(ix.entries[i].key)
+        s"($out)"
+    Int(n) -> s"$n"
+    UInt(n) -> s"$n"
+    Bool(b) -> if b then "true" else "false"
+    Value.Text(x) -> s"'$x'"
+    _ -> if v.is_null() then "null" else "<value>"
+
+impl Store
+    /** Enters the write by `t` of the row keyed `key`, from version `old` (none: absent or a ghost)
+     * to `after` (none: a delete), in every secondary index of `d` (`on-disk-format.md` §4.9): in a
+     * plain index at once, in any other once its entries are computed (`settle`). `after`'s entry is
+     * inserted, or its delete mark cleared, and `old`'s is delete-marked when it is another
+     * (`enter`), each change a SECONDARY record on `t`'s rollback chain. An entry over 1,024 bytes
+     * is `key_too_long` (D2001).
+     */
+    private[terndb] index_image(*self, t: &Txn, d: &TableData, key: Value, old: Option[StoredRow], after: Option[StoredRow]) -> Result[unit, CodecError]
+        if d.indexes.len() == 0 then return Ok(())
+        val versions = table_versions(self.catalog, d.oid)
+        val mark = conversion_mark(self.catalog, d.oid)
+
+        // An index computed before a conversion `c` has completed or undone is computed again, from
+        // every version, at its next `sync_indexes`; its values are not of the type the image's are.
+        for ix in d.indexes
+            if ix.converted != mark then continue
+
+            if ix.plain
+                self.enter(t.id, d, ix, key, plain_entry(versions, ix, old), plain_entry(versions, ix, after))?
+            else
+                ix.pending.push(IxPending(t.id, key, old, after))
+
+        Ok(())
+
+    /** Enters in `ix` the change of the row keyed `key` by transaction `txn` from entry value `was`
+     * to `now` (none: no entry): `now`'s entry inserted or unmarked (`UndoRows.sec_insert`), and
+     * `was`'s delete-marked when it is another entry (`sec_mark`, §4.9 rule 2). `txn` 0 is an index
+     * build, whose entries are entered unlogged and never marked: they are of versions written before
+     * the index was, which no rollback of the build's own takes back.
+     */
+    private enter(*self, txn: u64, d: &TableData, ix: &SecIndex, key: Value, was: Option[Value], now: Option[Value]) -> Result[unit, CodecError]
+        var nb = buf[u8]()
+        var has_new = false
+
+        now match
+            Some(u) ->
+                nb = entry_bytes(ix, d.key_spec, u, key)?
+                has_new = true
+
+                if txn == 0
+                    val zero = buf[u8]()
+                    push_u64_le(zero, 0)
+                    val _ = self.rows.index_tree_for(ix.tree).insert_stamped(nb.view(), zero.view(), self.next_txid)?
+                else
+                    val _ = self.rows.sec_insert(txn, d.oid, self.key_bytes(d, key)?.view(), ix.tree, nb.view())?
+            None -> ()
+
+        if txn == 0 then return Ok(())
+
+        was match
+            Some(u) ->
+                // An old value whose entry does not encode was never entered.
+                entry_bytes(ix, d.key_spec, u, key) match
+                    Ok(ob) ->
+                        if !has_new || ob.view() != nb.view()
+                            val _ = self.rows.sec_mark(txn, d.oid, self.key_bytes(d, key)?.view(), ix.tree, ob.view())?
+                    Err(_) -> ()
+            None -> ()
+
+        Ok(())
+    end enter
+
+    /** The entries of `ix` between `lo` and `hi`, decoded, in the tree's order, delete-marked ones
+     * included. The walk begins where `ix_start` says, and leaves at the first entry past `hi` when
+     * the tree orders the bounded components as `ix_cmp` does (`ix_ordered`); an equality range
+     * (`lo` and `hi` the same values, both inclusive) is the run of entries that begin with the
+     * values' equality prefix (§4.6 rule 4), in either direction. Each entry inside the bounds counts
+     * in `entries_read`.
+     */
+    private[terndb] ix_entries(*self, d: &TableData, ix: &SecIndex, lo: IxBound, hi: IxBound) -> Result[Buf[IxEntry], CodecError]
+        val out = buf[IxEntry]()
+
+        val tree = self.rows.index_tree(ix.tree) match
+            Some(t) -> t
+            None -> return Ok(out)
+
+        val ordered = ix_ordered(ix, lo, hi)
+        var start = ix_start(ix, lo, ordered)
+        var prefix = buf[u8]()
+        var run = false
+
+        (lo, hi) match
+            (IxAt(a, ai), IxAt(b, bi)) ->
+                if ai && bi && a.len() > 0 && a.len() <= ix.spec.len() && a == b
+                    equality_prefix(ix.spec.view()[0..<a.len()], a.view()) match
+                        Ok((p, _)) ->
+                            start = KeyIncl(p.copy())
+                            prefix = p
+                            run = true
+                        Err(_) -> ()
+            _ -> ()
+
+        var cur = tree.cursor(start, KeyAny, true)
+
+        loop
+            val next = cur.next()
+            if next.is_none() then break
+            val e = next.unwrap()
+            if run && (e.key.len() < prefix.len() || e.key.view()[0..<prefix.len()] != prefix.view()) then break
+            val (vals, n) = decode_key_prefix(ix.spec.view(), e.key.view())?
+            val u = Record(vals)
+            if before_lo(ix, u, lo) then continue
+
+            if past_hi(ix, u, hi)
+                if ordered then break
+                continue
+
+            self.entries_read += 1
+            out.push(IxEntry(u, self.key_value(d, e.key.view()[n..])?))
+
+        Ok(out)
+    end ix_entries
+
+    /** Checks D22 (`on-disk-format.md` §9) over every secondary index of every table
+     * (`check_index`): the first index that fails it is the failure.
+     */
+    private[terndb] check_indexes(*self) -> Result[unit, CodecError]
+        for d in self.tables
+            for ix in d.indexes
+                self.check_index(d, ix)?
+
+        Ok(())
+
+    /** Checks D22 over index `ix` of `d`: every version of every row still reachable (`all_versions`)
+     * whose definition gives it an entry (`ix_values`) has that entry in the tree, and the row's
+     * newest version, unless it is a ghost, has it unmarked, as a writer leaves it (§4.9 rule 2);
+     * every entry not delete-marked is the entry of some such version; and a marked entry no version
+     * holds still names a SECONDARY record at or above `undo_low`, the one purge removes it by
+     * (Q383), so that none outlives every snapshot. A failure is a `D1001` naming the index, the
+     * entry's value and row key, and which side lacks it. Writes still waiting for their entries
+     * (`pending`) fail the check: every write call settles before it returns. An index computed
+     * before a conversion its table has since completed is left alone: its next `sync_indexes`
+     * computes it again.
+     */
+    private[terndb] check_index(*self, d: &TableData, ix: &SecIndex) -> Result[unit, CodecError]
+        if ix.converted != conversion_mark(self.catalog, d.oid) then return Ok(())
+        if ix.pending.len() > 0 then return corrupt(s"index ${ix.name}: ${ix.pending.len()} writes still wait for their entries")
+        var want = buf[IxWant]()
+
+        for s in self.slots_of(d)?
+            val vs = self.all_versions(d, s)?
+            if vs.len() == 0 then continue
+            val ghost = self.image_row(d, s.key, s.img)?.is_none()
+            val es = self.ix_values(d, ix, vs, false)?
+
+            for i in 0..<vs.len()
+                es[i] match
+                    Some(u) ->
+                        // A value whose entry does not encode was refused at its write, and never
+                        // entered.
+                        entry_bytes(ix, d.key_spec, u, s.key) match
+                            Ok(kb) -> want.push(IxWant(kb, u, s.key, i == 0 && !ghost))
+                            Err(_) -> ()
+                    None -> ()
+
+        var have = buf[IxHave]()
+        val low = self.rows.space.low
+
+        self.rows.index_tree(ix.tree) match
+            Some(t) ->
+                for e in t.scan(KeyAny, KeyAny, true)
+                    val a = if e.value.len() == 8 then get_u64_le(e.value.view()).unwrap() else 0
+                    have.push(IxHave(e.key, e.flags & SlotDeleteMarked != 0, a))
+            None -> ()
+
+        sort_by(want.view_mut(), (a, b) -> a.kb.view() < b.kb.view())
+        sort_by(have.view_mut(), (a, b) -> a.kb.view() < b.kb.view())
+        var i: usize = 0
+        var j: usize = 0
+
+        while i < want.len() || j < have.len()
+            if j == have.len() || (i < want.len() && want[i].kb.view() < have[j].kb.view())
+                val w = want[i]
+                val which = if w.newest then "newest" else "older"
+                return corrupt(s"index ${ix.name}: no entry ${ix_show(w.value)} for row ${ix_show(w.key)}, which its $which version holds")
+
+            if i == want.len() || have[j].kb.view() < want[i].kb.view()
+                val h = have[j]
+                j += 1
+                if !h.marked then return corrupt(s"index ${ix.name}: entry ${self.entry_show(d, ix, h.kb)} is not delete-marked, but no version of its row holds it")
+                if h.addr < low then return corrupt(s"index ${ix.name}: entry ${self.entry_show(d, ix, h.kb)} is delete-marked and no version of its row holds it, but purge has passed its record at ${h.addr}")
+                continue
+
+            val h = have[j]
+            j += 1
+            var newest = false
+
+            while i < want.len() && want[i].kb.view() == h.kb.view()
+                if want[i].newest then newest = true
                 i += 1
 
+            if newest && h.marked then return corrupt(s"index ${ix.name}: entry ${self.entry_show(d, ix, h.kb)} is delete-marked, but its row's newest version holds it")
+
+        Ok(())
+    end check_index
+
+    // Encoded entry `kb` of `ix` as "value/key" for a check's failure; its length in bytes when it
+    // does not decode.
+    private entry_show(self, d: &TableData, ix: &SecIndex, kb: Buf[u8]) -> string
+        decode_key_prefix(ix.spec.view(), kb.view()) match
+            Ok((vals, n)) ->
+                self.key_value(d, kb.view()[n..]) match
+                    Ok(k) -> s"${ix_show(Record(vals))} for row ${ix_show(k)}"
+                    Err(_) -> s"${ix_show(Record(vals))} for an undecodable row key"
+            Err(_) -> s"of ${kb.len()} undecodable bytes"
+
+    /** The keys of the rows whose versions may hold `value` in columns `ids` of `d`: that key itself
+     * when `ids` is the primary key, else those of the entries of a plain index over exactly `ids`,
+     * which a unique key always has.
+     */
+    private keys_holding(*self, d: &TableData, ids: Buf[u32], value: Value) -> Result[Buf[Value], CodecError]
+        val out = buf[Value]()
+
+        if same_ids(ids, d.key_columns)
+            out.push(value)
             return Ok(out)
 
-    fail("D1001", "no unique key of the table is over these columns")
+        for ix in d.indexes
+            if ix.plain && same_ids(ix.columns, ids)
+                // A key lookup, not a read through the index: `entries_read` does not count it.
+                val read = self.entries_read
+                val at = IxAt(fields_of(value), true)
+
+                for e in self.ix_entries(d, ix, at, at)?
+                    out.push(e.key)
+
+                self.entries_read = read
+                return Ok(out)
+
+        fail("D1001", "no unique key of the table is over these columns")
+
+    /** `r`, once the entries a write call queued in `table`'s indexes are entered (`settle`): every
+     * write call settles before it returns, so that no SECONDARY record of its writes is logged after
+     * a mark a later statement or savepoint takes (`mark_of`), where rolling back to the mark would
+     * take back the entry and keep the row.
+     */
+    private[terndb] settled(*self, table: u64, r: Result[WriteOutcome, CodecError]) -> Result[WriteOutcome, CodecError]
+        val outcome = r?
+        val d = self.table_data(table)?
+        self.settle(d)?
+        Ok(outcome)
+
+    /** Forgets the writes of transaction `id` still waiting in any index's `pending`: they are being
+     * rolled back, so their entries are never entered.
+     */
+    private[terndb] forget_pending(*self, id: u64)
+        for d in self.tables
+            for ix in d.indexes
+                if ix.pending.len() > 0
+                    val kept = buf[IxPending]()
+
+                    for p in ix.pending
+                        if p.txn != id then kept.push(p)
+
+                    ix.pending = kept
 
 private unique_fail[T](name: string) -> Result[T, CodecError] =
     fail("T3001", s"a row with this value of unique key '$name' is visible to the transaction")
@@ -639,6 +957,7 @@ impl Store
      * go of every row and `LOCK_ONLY` lock taken since, and its write list is restored.
      */
     private[terndb] undo_to(*self, t: &Txn, m: Mark)
+        self.forget_pending(t.id)
         val _ = self.rows.rollback_to(t.id, m.addr)
         var i = t.undo.len()
 
@@ -747,78 +1066,179 @@ impl Store
             // A component whose collation changed, its column's included, orders the entries anew:
             // the index is computed again.
             val colls = key_colls(self.catalog, d.oid, k.keys)
+            val ty = keys_type(self.catalog, d.oid, k.keys)?
+            // A named type a key column is declared with may have gained an enum label (`ddl.md`
+            // §2.8 rule 7): the index keeps its entries unless their encoding changed with it.
+            val spec = ix_spec(ty, k.keys, colls)
 
             for ix in d.indexes
-                if !found && ix.oid == k.oid && ix.keys == k.keys && ix.predicate == k.predicate && ix.unique == k.unique && ix.converted == mark && ix.colls == colls
+                if !found && ix.oid == k.oid && ix.keys == k.keys && ix.predicate == k.predicate && ix.unique == k.unique && ix.converted == mark && ix.colls == colls && ix.spec == spec
                     ix.name = k.name
                     ix.ready = k.ready
-                    // A named type a key column is declared with may have gained an enum label
-                    // (`ddl.md` §2.8 rule 7); the entries stay, ordered as they were.
-                    ix.ty = keys_type(self.catalog, d.oid, k.keys)?
+                    ix.ty = ty
                     kept.push(ix)
                     found = true
 
             if !found
                 val (ids, columns_only) = key_columns(k.keys)
                 val plain = columns_only && k.predicate.is_none()
-                val ty = keys_type(self.catalog, d.oid, k.keys)?
-                val ix: &SecIndex = SecIndex(k.oid, k.name, k.keys, k.predicate, ids, plain, k.unique, k.ready, ty, buf(), buf(), buf(), mark, colls)
+                val ix: &SecIndex = SecIndex(k.oid, k.name, k.keys, k.predicate, ids, plain, k.unique, k.ready, ty, self.next_tree, spec, buf(), buf(), mark, colls)
+                self.next_tree += 1
+                val _ = self.rows.index_tree_for(ix.tree)
 
-                for s in self.slots_of(d)?
-                    for r in self.all_versions(d, s)?
-                        ix.pending.push(Hit(s.key, r))
+                self.build_index(d, ix) match
+                    Ok(_) -> kept.push(ix)
+                    Err(e) ->
+                        // The index is not kept, and nor is any built before it in this pass.
+                        self.rows.drop_index(ix.tree)
 
-                kept.push(ix)
+                        for x in kept
+                            if !holds_tree(d.indexes, x.tree) then self.rows.drop_index(x.tree)
+
+                        return Err(e)
+
+        // The trees of the indexes not kept go: their SECONDARY records name trees that are gone.
+        for ix in d.indexes
+            if !holds_tree(kept, ix.tree) then self.rows.drop_index(ix.tree)
 
         d.indexes = kept
         self.settle(d)
     end sync_indexes
 
-    /** Enters in each secondary index of `d` the versions waiting for their entries
-     * (`SecIndex.pending`), computed together. A version the index's definition cannot be evaluated
-     * over has no entry: it holds no value of the key, and its row's key joins `unindexed`.
+    // Enters in `ix`, being built, the entry of every version of every row of `d` still reachable.
+    private build_index(*self, d: &TableData, ix: &SecIndex) -> Result[unit, CodecError]
+        for s in self.slots_of(d)?
+            for r in self.all_versions(d, s)?
+                ix.pending.push(IxPending(0, s.key, None, Some(r)))
+
+        self.settle_index(d, ix)?
+        self.mark_built(d, ix)
+
+    /** Delete-marks each entry a build entered (`build_index`) that only a row's older versions hold,
+     * not its newest one (every version's, for a ghost), as a writer would have marked it (§4.9 rule
+     * 2, D22). The marks are SECONDARY records of a transaction of the store's own, ended as committed
+     * at the current commit point without publishing a new one (`commit_at`), so that purge removes
+     * each entry once no snapshot older than the build is live (Q383): every snapshot taken since sees
+     * a version at least as new as each row's newest one at the build.
      */
-    private settle(*self, d: &TableData) -> Result[unit, CodecError]
-        for ix in d.indexes
-            if ix.pending.len() > 0
-                val rows = buf[StoredRow]()
+    private mark_built(*self, d: &TableData, ix: &SecIndex) -> Result[unit, CodecError]
+        var txn: u64 = 0
+        val r = self.mark_built_in(d, ix, &txn)
 
-                for h in ix.pending
-                    rows.push(h.row)
+        if txn != 0
+            val _ = self.rows.commit_at(txn, self.rows.last_commit)
 
-                if ix.plain
-                    val vs = self.ix_values(d, ix, rows, false)?
+        r
 
-                    for i in 0..<vs.len()
-                        vs[i] match
-                            Some(u) -> ix_add(ix, d.key_type, u, ix.pending[i].key)
-                            None -> ()
+    // `mark_built`'s walk, beginning the store's transaction `txn` at its first mark.
+    private mark_built_in(*self, d: &TableData, ix: &SecIndex, txn: *u64) -> Result[unit, CodecError]
+        for s in self.slots_of(d)?
+            val vs = self.all_versions(d, s)?
+            val ghost = self.image_row(d, s.key, s.img)?.is_none()
+            if vs.len() < 2 && !ghost then continue
+            val es = self.ix_values(d, ix, vs, false)?
+            var nb = buf[u8]()
+            var has_new = false
 
-                    ix.pending.clear()
-                    continue
+            if !ghost && vs.len() > 0
+                es[0] match
+                    Some(u) ->
+                        entry_bytes(ix, d.key_spec, u, s.key) match
+                            Ok(b) ->
+                                nb = b
+                                has_new = true
+                            Err(_) -> ()
+                    None -> ()
 
-                // The definition over all of them at once; over each alone only when that fails.
-                self.evaluated(d, ix, rows) match
-                    Ok(vs) ->
-                        for i in 0..<vs.len()
-                            vs[i] match
-                                Some(u) -> ix_add(ix, d.key_type, u, ix.pending[i].key)
-                                None -> ()
-                    Err(_) ->
-                        for h in ix.pending
-                            val one = buf[StoredRow]()
-                            one.push(h.row)
+            for i in 0..<vs.len()
+                if i == 0 && !ghost then continue
 
-                            self.evaluated(d, ix, one) match
-                                Ok(vs) -> vs[0] match
-                                    Some(u) -> ix_add(ix, d.key_type, u, h.key)
-                                    None -> ()
-                                Err(_) -> if !holds_key(ix.unindexed, d.key_type, h.key) then ix.unindexed.push(h.key)
+                es[i] match
+                    Some(u) ->
+                        // A value whose entry does not encode was never entered.
+                        entry_bytes(ix, d.key_spec, u, s.key) match
+                            Ok(ob) ->
+                                if !has_new || ob.view() != nb.view()
+                                    if *txn == 0
+                                        *txn = self.rows.begin()
+                                        self.next_txid = *txn + 1
 
-                ix.pending.clear()
+                                    val _ = self.rows.sec_mark(*txn, d.oid, self.key_bytes(d, s.key)?.view(), ix.tree, ob.view())?
+                            Err(_) -> ()
+                    None -> ()
 
         Ok(())
-    end settle
+
+    /** Enters in each secondary index of `d` the writes waiting for their entries
+     * (`SecIndex.pending`, `settle_index`).
+     */
+    private[terndb] settle(*self, d: &TableData) -> Result[unit, CodecError]
+        for ix in d.indexes
+            self.settle_index(d, ix)?
+
+        Ok(())
+
+    /** Enters in `ix` the writes waiting in its `pending`, oldest first, their versions' entries
+     * computed together (`enter`). A version the index's definition cannot be evaluated over has no
+     * entry: it holds no value of the key, and a new version's row key joins `unindexed`. The list is
+     * emptied first, so that a failure leaves none of it to enter later.
+     */
+    private settle_index(*self, d: &TableData, ix: &SecIndex) -> Result[unit, CodecError]
+        if ix.pending.len() == 0 then return Ok(())
+        val work = ix.pending.copy()
+        ix.pending.clear()
+        val none = work.len() * 2 + 1
+        val rows = buf[StoredRow]()
+        val olds = buf[usize]()
+        val news = buf[usize]()
+
+        for p in work
+            p.before match
+                Some(r) ->
+                    olds.push(rows.len())
+                    rows.push(r)
+                None -> olds.push(none)
+
+            p.after match
+                Some(r) ->
+                    news.push(rows.len())
+                    rows.push(r)
+                None -> news.push(none)
+
+        val vals = buf[Option[Value]]()
+        val failed = buf[bool]()
+
+        if ix.plain
+            vals.extend(self.ix_values(d, ix, rows, false)?.view())
+        else
+            // The definition over all of them at once; over each alone only when that fails.
+            self.evaluated(d, ix, rows) match
+                Ok(vs) -> vals.extend(vs.view())
+                Err(_) ->
+                    for r in rows
+                        val one = buf[StoredRow]()
+                        one.push(r)
+
+                        self.evaluated(d, ix, one) match
+                            Ok(vs) ->
+                                vals.push(vs[0])
+                                failed.push(false)
+                            Err(_) ->
+                                vals.push(None)
+                                failed.push(true)
+
+        for i in 0..<work.len()
+            val p = work[i]
+            val ov = if olds[i] < rows.len() then vals[olds[i]] else None
+            val nv = if news[i] < rows.len() then vals[news[i]] else None
+
+            if news[i] < failed.len() && failed[news[i]] && !holds_key(ix.unindexed, d.key_type, p.key)
+                ix.unindexed.push(p.key)
+
+            self.enter(p.txn, d, ix, p.key, ov, nv)?
+
+        Ok(())
+    end settle_index
 
     /** The entry of each of `rows`, versions of rows of `d`, in `ix`: the key's components as a
      * record, null components included, or none where `ix`'s predicate is not true of the version
@@ -971,11 +1391,14 @@ impl Store
     // Whether a row other than `s` whose entry in `ix` is `u` conflicts with `t`'s version of `s`
     // (`unique_conflict`).
     private conflict_on(*self, t: &Txn, d: &TableData, ix: &SecIndex, s: Slot, u: Value) -> Result[Option[u64], CodecError]
-        var i = ix_first(ix, u)
+        // A uniqueness check, not a read through the index: `entries_read` does not count it.
+        val read = self.entries_read
+        val at = IxAt(fields_of(u), true)
+        val found = self.ix_entries(d, ix, at, at)?
+        self.entries_read = read
 
-        while i < ix.entries.len() && ix_cmp(ix, ix.entries[i].value, u) == 0
-            val ok = ix.entries[i].key
-            i += 1
+        for e in found
+            val ok = e.key
 
             // One row by its key's value, as the B+tree tells rows apart: `1.5` and `1.50` are one key.
             if cmp(d.key_type, ok, s.key) != 0
@@ -999,7 +1422,7 @@ impl Store
         val ty = columns_type(self.catalog, table, ids)
         self.log_read(t, table, pred_all(r -> row_holds(versions, ids, ty, value, r)), None)
 
-        for k in keys_holding(d, ids, value)?
+        for k in self.keys_holding(d, ids, value)?
             self.slot_at(d, k)? match
                 Some(o) -> self.visible(d, o, t.snapshot, t.id)? match
                     Some(r) -> if row_holds(versions, ids, ty, value, r) then return Ok(Some(Hit(o.key, self.translated(table, r)?)))
@@ -1020,7 +1443,7 @@ impl Store
         val key = if same_ids(ids, d.key_columns) then Some(value) else None
         self.log_read(t, fk.ref_table, pred(ids.view(), r -> row_holds(versions, ids, ty, value, r)), key)
 
-        for k in keys_holding(d, ids, value)?
+        for k in self.keys_holding(d, ids, value)?
             self.slot_at(d, k)? match
                 Some(o) -> self.reference_row(t, fk, d, o, versions, ty, value, at_commit)? match
                     Some(answer) -> return Ok(answer)
@@ -1095,12 +1518,8 @@ impl Store
                         Record(xs) -> IxAt(xs, true)
                         _ -> IxAny
 
-                    var i = ix_from(ix, at)
-
-                    while i < ix.entries.len() && !past_hi(ix, ix.entries[i].value, at)
-                        self.entries_read += 1
-                        keys.push(ix.entries[i].key)
-                        i += 1
+                    for e in self.ix_entries(d, ix, at, at)?
+                        keys.push(e.key)
 
                 keys.extend(ix.unindexed.view())
                 self.fetched(d, keys)?
@@ -1160,12 +1579,9 @@ impl Store
      */
     private[terndb] index_slots(*self, d: &TableData, ix: &SecIndex, lo: IxBound, hi: IxBound) -> Result[Buf[Slot], CodecError]
         val keys = buf[Value]()
-        var i = ix_from(ix, lo)
 
-        while i < ix.entries.len() && !past_hi(ix, ix.entries[i].value, hi)
-            self.entries_read += 1
-            keys.push(ix.entries[i].key)
-            i += 1
+        for e in self.ix_entries(d, ix, lo, hi)?
+            keys.push(e.key)
 
         keys.extend(ix.unindexed.view())
         self.fetched(d, keys)
@@ -1202,7 +1618,7 @@ impl Store
         val versions = table_versions(self.catalog, table)
         val ty = columns_type(self.catalog, table, ids)
 
-        for k in keys_holding(d, ids, value)?
+        for k in self.keys_holding(d, ids, value)?
             self.slot_at(d, k)? match
                 Some(o) -> if image_holds(versions, ids, ty, value, self.visible(d, o, t.snapshot, t.id)?) then return Ok(true)
                 None -> ()

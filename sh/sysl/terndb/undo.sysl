@@ -47,6 +47,14 @@ const UndoOldExternal: u8 = 2
  */
 const UndoOldLockOnly: u8 = 4
 
+/** SECONDARY record `flags` bit 3: the change delete-marks the entry; clear, it inserts the entry or
+ * clears its mark (§5.2).
+ */
+const UndoMarks: u8 = 8
+
+/** SECONDARY record `flags` bit 4: the index held no such entry before the change (§5.2). */
+const UndoEntryAbsent: u8 = 16
+
 /** One non-key column of a row: null, or the bytes the row stores for it (§4.4), which for a column
  * stored out of line are its 32-byte stub. This is the grain at which an UPDATE record keeps old
  * values (§5.2), so the undo log needs no column types.
@@ -222,6 +230,13 @@ decode_undo_record(bytes: []const u8) -> Result[UndoRecord, CodecError]
         if at + 8 > len then return corrupt("a SECONDARY undo record with no index")
         index_oid = undo_u64(bytes, at)
         index_key.extend(bytes[at + 8..<len])
+        if index_key.len() > MaxKeyLen then return corrupt("a SECONDARY undo record whose entry key is over 1,024 bytes")
+        if flags & ~(UndoOldDeleted | UndoMarks | UndoEntryAbsent) != 0 then return corrupt("a SECONDARY undo record with a reserved flag")
+        if prev_txn != 0 then return corrupt("a SECONDARY undo record with an old transaction")
+        if flags & UndoEntryAbsent != 0 && (flags & (UndoOldDeleted | UndoMarks) != 0 || prev_version != 0)
+            return corrupt("a SECONDARY undo record that inserts an entry and names its earlier state")
+        if flags & UndoEntryAbsent == 0 && (flags & UndoOldDeleted != 0) == (flags & UndoMarks != 0)
+            return corrupt("a SECONDARY undo record that leaves its entry's mark as it was")
     elif at != len
         return corrupt("an INSERT, DELETE or LOCK undo record with a payload")
 
@@ -390,11 +405,14 @@ enum UndoWrite derives Eq
     UndoExists
     UndoNotActive
 
-/** What one purge did: the records it finished, the ghosts it removed, and the pages it dropped. */
+/** What one purge did: the records it finished, the ghosts it removed, the undo pages it dropped,
+ * and the delete-marked secondary entries it removed.
+ */
 struct PurgeStats derives Eq
     records: u64
     ghosts: u64
     pages: u64
+    entries: u64 = 0
 
 /** One table's clustered B+tree (§3, §4): its oid and the tree, whose entries are the table's rows
  * keyed by encoded primary key, each value a §4.1 header and §4.2 body.
@@ -435,6 +453,8 @@ struct UndoRows
      * rollback chain and named by no row.
      */
     undone: Buf[u64]
+    /** The secondary index trees (§4.9), one per index oid, sorted by oid, in the data space. */
+    indexes: Buf[LeafTree]
 
     /** Starts a transaction and answers its id. */
     begin(*self) -> u64
@@ -533,11 +553,14 @@ struct UndoRows
         self.trees.insert(at, LeafTree(oid, t))
         Ok(t)
 
-    /** Every table's tree, in oid order. */
+    /** Every tree of the data space: each table's, in oid order, then each secondary index's. */
     all_trees(self) -> Buf[BTree]
         val out = buf[BTree]()
 
         for t in self.trees
+            out.push(t.tree)
+
+        for t in self.indexes
             out.push(t.tree)
 
         out
@@ -649,6 +672,118 @@ struct UndoRows
             if l.oid != oid then kept.push(l)
 
         self.layouts = kept
+
+    // -- secondary index entries ----------------------------------------------------------------
+
+    /** The tree of secondary index `index_oid`, if it was ever made. */
+    index_tree(self, index_oid: u64) -> Option[BTree]
+        for t in self.indexes
+            if t.oid == index_oid then return Some(t.tree)
+
+        None
+
+    /** The tree of secondary index `index_oid`, made empty if it is not there yet. */
+    index_tree_for(*self, index_oid: u64) -> BTree
+        var at: usize = 0
+
+        while at < self.indexes.len() && self.indexes[at].oid < index_oid
+            at += 1
+
+        if at < self.indexes.len() && self.indexes[at].oid == index_oid then return self.indexes[at].tree
+        val t = secondary_btree(self.data, index_oid)
+        self.indexes.insert(at, LeafTree(index_oid, t))
+        t
+
+    /** Every secondary index's tree, in oid order. */
+    index_trees(self) -> Buf[LeafTree] = self.indexes
+
+    /** Forgets secondary index `index_oid`: its tree's pages are freed. Its SECONDARY records stay
+     * until purge passes them, and rollback and purge skip them.
+     */
+    drop_index(*self, index_oid: u64)
+        for i in 0..<self.indexes.len()
+            if self.indexes[i].oid == index_oid
+                var m = mtr(self.data.sink, 0)
+                free_tree_pages(self.data, &m, self.indexes[i].tree.root_frame())
+                m.commit()
+                self.indexes.remove(i)
+                return
+
+    /** Enters `entry` in index `index_oid` for the row of table `oid` and `key` written by `txn`
+     * (§4.9): a new entry, or one delete-marked before, whose mark it clears. Each change is a
+     * SECONDARY record on `txn`'s rollback chain, and the entry's value becomes that record's
+     * address (Q381). True when the index changed; an entry already there unmarked is left alone. An
+     * entry key over 1,024 bytes is `key_too_long` (§3.6), with nothing changed or logged.
+     */
+    sec_insert(*self, txn: u64, oid: u64, key: []const u8, index_oid: u64, entry: []const u8) -> Result[bool, CodecError] =
+        self.sec_change(txn, oid, key, index_oid, entry, false)
+
+    /** Delete-marks `entry` of index `index_oid`, which a write by `txn` of the row of table `oid`
+     * and `key` has left no longer held by the row's newest version (§4.9 rule 2), logged as
+     * `sec_insert` logs. True when the index changed; an absent or already marked entry is left alone.
+     */
+    sec_mark(*self, txn: u64, oid: u64, key: []const u8, index_oid: u64, entry: []const u8) -> Result[bool, CodecError] =
+        self.sec_change(txn, oid, key, index_oid, entry, true)
+
+    private sec_change(*self, txn: u64, oid: u64, key: []const u8, index_oid: u64, entry: []const u8, mark: bool) -> Result[bool, CodecError]
+        if !self.is_active(txn) then return fail("W2001", "the transaction is not active")
+        val t = self.index_tree_for(index_oid)
+        val zero = buf[u8]()
+        push_u64_le(zero, 0)
+        var flags: u8 = 0
+        var prev: u64 = 0
+
+        t.entry(entry) match
+            None ->
+                if mark then return Ok(false)
+                // Inserted first, so that a key over the limit is refused before anything is logged.
+                if !t.insert_stamped(entry, zero.view(), txn)? then return corrupt("a secondary entry appeared during its own insert")
+                flags = UndoEntryAbsent
+            Some(e) ->
+                val marked = e.flags & SlotDeleteMarked != 0
+                if marked == mark then return Ok(false)
+                flags = if mark then UndoMarks else UndoOldDeleted
+                prev = get_u64_le(e.value.view()).unwrap()
+
+        val rec = UndoRecord(0, UndoSecondary, flags, 0, txn, prev, self.last_of(txn), 0, oid, undo_bytes(key), buf[UndoColumn](), index_oid, undo_bytes(entry))
+        val addr = self.log(txn, rec)?
+        val v = buf[u8]()
+        push_u64_le(v, addr)
+        val _ = t.restamp(entry, if mark then SlotDeleteMarked else 0, v.view(), txn)
+        Ok(true)
+
+    /** Applies SECONDARY record `rec` backward (Q382): an entry it inserted goes, and one whose mark
+     * it set or cleared gets its earlier mark and value back. An index since dropped is skipped.
+     */
+    private sec_back(*self, rec: UndoRecord) -> Result[unit, CodecError]
+        val t = self.index_tree(rec.index_oid) match
+            Some(t) -> t
+            None -> return Ok(())
+
+        if rec.flags & UndoEntryAbsent != 0
+            if !t.delete(rec.index_key.view()) then return corrupt("rollback finds no secondary entry its record inserted")
+            return Ok(())
+
+        val v = buf[u8]()
+        push_u64_le(v, rec.prev_version)
+        val flags = if rec.flags & UndoOldDeleted != 0 then SlotDeleteMarked else 0
+        if !t.restamp(rec.index_key.view(), flags, v.view(), 0) then return corrupt("rollback finds no secondary entry its record changed")
+        Ok(())
+
+    /** Removes the entry a purged SECONDARY record at `a` names when it is delete-marked and `a` is
+     * still the newest record that changed it (§5.6, Q383): 1 when removed, else 0.
+     */
+    private sec_purge(*self, rec: UndoRecord, a: u64) -> u64
+        val t = self.index_tree(rec.index_oid) match
+            Some(t) -> t
+            None -> return 0
+
+        t.entry(rec.index_key.view()) match
+            Some(e) ->
+                if e.flags & SlotDeleteMarked == 0 || get_u64_le(e.value.view()).unwrap() != a then return 0
+                val _ = t.delete(rec.index_key.view())
+                1
+            None -> 0
 
     /** Whether a reader with snapshot `s`, running in transaction `own` (0 for none), sees the
      * writes of transaction `txn`: its own, or a commit at or before `s` (§4.1).
@@ -876,6 +1011,13 @@ struct UndoRows
             val rec = self.space.read(a)?
             if rec.txn != txn then return corrupt("a rollback chain names another transaction's undo record")
 
+            if rec.kind == UndoSecondary
+                self.sec_back(rec)?
+                if partial then self.undone.push(a)
+                if rec.txn_prev >= a then return corrupt("a rollback chain that does not run backward")
+                a = rec.txn_prev
+                continue
+
             val row = self.current(rec.oid, rec.key.view())? match
                 Some(r) -> r
                 None -> return corrupt("an undo record on a rollback chain names no row")
@@ -943,6 +1085,7 @@ struct UndoRows
         val end = self.space.end()
         var records: u64 = 0
         var ghosts: u64 = 0
+        var entries: u64 = 0
 
         while a < end
             val rec = self.space.read(a)?
@@ -953,6 +1096,7 @@ struct UndoRows
                     None -> return corrupt("an undo record of a transaction that never began")
                 if t.state == UndoTxnActive || (t.state == UndoTxnCommitted && t.commit > hz) then break
                 if t.state == UndoTxnCommitted && rec.kind == UndoDelete then ghosts += self.remove_ghost(rec, a)?
+                if t.state == UndoTxnCommitted && rec.kind == UndoSecondary then entries += self.sec_purge(rec, a)
                 records += 1
 
             a = undo_next(a, rec.len)
@@ -965,7 +1109,7 @@ struct UndoRows
             if x >= self.space.low then kept.push(x)
 
         self.undone = kept
-        Ok(PurgeStats(records, ghosts, self.space.freed - before))
+        Ok(PurgeStats(records, ghosts, self.space.freed - before, entries))
 
     /** Removes the ghost a purged DELETE at `a` left, if the row still ends its chain there (§5.6):
      * 1 when it did, 0 when a later writer has reused the key.
@@ -1031,7 +1175,7 @@ undo_rows() -> &UndoRows = undo_rows_with(default_redo_sink())
 
 /** `undo_rows` with both spaces logging into `sink`, one log for the database. */
 undo_rows_with(sink: &RedoSink) -> &UndoRows =
-    UndoRows(undo_space_with(sink), page_space_with(sink), buf[LeafTree](), buf[RowLayout](), buf[UndoTxn](), 0, buf[u64](), 0, buf[u64]())
+    UndoRows(undo_space_with(sink), page_space_with(sink), buf[LeafTree](), buf[RowLayout](), buf[UndoTxn](), 0, buf[u64](), 0, buf[u64](), buf[LeafTree]())
 
 // -- the leaf row ------------------------------------------------------------------------------------
 

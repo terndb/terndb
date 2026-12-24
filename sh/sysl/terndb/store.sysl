@@ -241,6 +241,8 @@ struct Store
      * before each commit; 0 until then.
      */
     now: i64
+    /** The id the next secondary index built gets for its tree (`SecIndex.tree`). */
+    next_tree: u64 = IndexTreeBase
 
     /** A transaction at `level`, with its snapshot `s = h` (§4.1). */
     begin(*self, level: Isolation, read_only: bool = false) -> &Txn
@@ -302,7 +304,8 @@ struct Store
     /** `DELETE FROM table WHERE p`. */
     delete_where(*self, t: &Txn, table: u64, p: Pred) -> Result[WriteOutcome, CodecError]
         val r = self.modify_in(t, table, p, None, 0)
-        self.guard(t, r)
+        val s = self.settled(table, r)
+        self.guard(t, s)
 
     /** Every row of `table` visible to `t`, the read logged as `logged` under serializable (§4.4): what
      * the executor's `Scan` reads, its filter then applied to the rows by the executor. `logged` must
@@ -494,10 +497,22 @@ struct Store
 
     // -- writing ------------------------------------------------------------------------------------
 
-    private insert_in(*self, t: &Txn, table: u64, row: StoredRow) -> Result[WriteOutcome, CodecError]
+    // The table `t` is about to write, its secondary indexes brought in line with the catalog first
+    // (`sync_indexes`): an index built after the write would enter the write's entries unlogged, as
+    // a build's, and no rollback would take them back.
+    private writable(*self, t: &Txn, table: u64) -> Result[&TableData, CodecError]
         live(t)?
         if t.read_only then return fail("T4001", "a write in a read-only transaction")
         val d = self.table_data(table)?
+        self.sync_indexes(d)?
+        Ok(d)
+
+    private insert_in(*self, t: &Txn, table: u64, row: StoredRow) -> Result[WriteOutcome, CodecError]
+        val d = self.writable(t, table)?
+        self.insert_row(t, d, row)
+
+    // Inserts `row` into `d`, whose indexes are in line with the catalog (`writable`).
+    private insert_row(*self, t: &Txn, d: &TableData, row: StoredRow) -> Result[WriteOutcome, CodecError]
         val key = self.key_of(d, row)?
 
         // The key is taken by any row whose key is equal to it, which under a nondeterministic
@@ -519,12 +534,10 @@ struct Store
                 None -> ()
 
         self.install(t, d, key, Some(row))
-    end insert_in
+    end insert_row
 
     private modify_in(*self, t: &Txn, table: u64, p: Pred, change: Option[&Fn(StoredRow) -> Value], version: u64) -> Result[WriteOutcome, CodecError]
-        live(t)?
-        if t.read_only then return fail("T4001", "a write in a read-only transaction")
-        val d = self.table_data(table)?
+        val d = self.writable(t, table)?
         val f = p.matches
         val targets = buf[Slot]()
 
@@ -571,9 +584,7 @@ struct Store
     end modify_in
 
     private write_rows_in(*self, t: &Txn, table: u64, changes: Buf[RowChange]) -> Result[WriteOutcome, CodecError]
-        live(t)?
-        if t.read_only then return fail("T4001", "a write in a read-only transaction")
-        val d = self.table_data(table)?
+        val d = self.writable(t, table)?
 
         // As `modify_in`: nothing is written until no row the statement writes is locked.
         // A new row's key is checked against every row whose key is equal to it, as `insert_in` does.
@@ -593,7 +604,7 @@ struct Store
         for c in changes
             c match
                 Put(row) ->
-                    val _ = self.insert_in(t, table, row)?
+                    val _ = self.insert_row(t, d, row)?
                 Replace(k, row) -> self.replace_in(t, d, k, Some(row))?
                 Remove(k) -> self.replace_in(t, d, k, None)?
 
@@ -626,6 +637,15 @@ struct Store
             Some(s) -> owns(s, t.id)
             None -> false
 
+        // The version the write replaces, whose secondary entries it delete-marks where `after`'s
+        // differ (`index_image`): none for a ghost or no row.
+        var prior: Option[StoredRow] = None
+
+        if d.indexes.len() > 0
+            found match
+                Some(s) -> prior = self.image_row(d, s.key, s.img)?
+                None -> ()
+
         if own
             self.put_version(t, d, key, found, after)?
 
@@ -636,7 +656,7 @@ struct Store
                     t.undo.push(Undo(d.oid, key, false, i, w.after))
                     t.writes[i] = Write(w.table, w.key, w.before, after)
 
-            index_image(self.catalog, d, key, after)
+            self.index_image(t, d, key, prior, after)?
             return Ok(Done(1))
 
         var c: u64 = 0
@@ -662,7 +682,7 @@ struct Store
         self.put_version(t, d, key, found, after)?
         t.writes.push(Write(d.oid, key, before, after))
         t.undo.push(Undo(d.oid, key, true, 0, None))
-        index_image(self.catalog, d, key, after)
+        self.index_image(t, d, key, prior, after)?
         Ok(Done(1))
     end install
 
@@ -1211,6 +1231,7 @@ struct Store
     // visible. A chain the undo log finds damaged leaves the rows as far as it got, and the next
     // structural check names the damage.
     private[terndb] rollback(*self, t: &Txn, code: string)
+        self.forget_pending(t.id)
         val _ = self.rows.abort(t.id)
         t.locks.clear()
         t.saves.clear()
