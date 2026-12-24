@@ -130,7 +130,10 @@ PostgreSQL's: an unqualified interval is written `P1D`, not `1 day`. It is
    `ARRAY(query)` is `array_from(Relation(rel))` ([QT] §2.13 rule 2): the rows' one column, in the query's order;
    a query of more than one column is `Q5009`. A string where an array type is the context (§5.9 rule 1), or cast
    to one, is the array's text form ([QT] §2.13 rule 4), read as `Cast(text, T, strict)`, since the tree has no
-   array literal; a text that is not one is `Q8004`. `MULTISET[e, …]` is a `bag` built from `Values`. `ROW(e, …)` is a `Record` with fields `f1`, `f2`, ….
+   array literal; a text that is not one is `Q8004`. `MULTISET[e, …]` is a `bag` of its items (decision Q264): `Scalar` of a keyless `Aggregate` collecting the
+   column `value` of one single-row `Project` per item, under `union all` when there are several, so the items
+   take their common type; it is never null. `MULTISET[]` needs a cast to a multiset type (`Q3002` without
+   one), and is then a `bag` built from a `Values` of no rows of the cast's element type. `ROW(e, …)` is a `Record` with fields `f1`, `f2`, ….
    A string where a row type is the context, or cast to one, is likewise the record's text form ([QT] §2.15 rule 3)
    read as `Cast(text, T, strict)`, and a constant text that is not one is `Q8004` at translation; a cast of a
    text that is not a constant is checked when it runs, `R0006`.
@@ -462,7 +465,7 @@ statement>`) and PostgreSQL 17's `CREATE DOMAIN`, `ALTER DOMAIN` and `DROP DOMAI
 | `bit varying(n)`, `varbit(n)`; without `(n)` | `varbit(n)`; unbounded |
 | `T array[m]`; `T array` | `array<T?, m>`; `array<T?>` |
 | `T[]`, `T[m]`, `T[][]` | `array<T?>`, as PostgreSQL ignores the size; `T[][]` is `array<array<T?>?>`; the suffixes mix (`int[] ARRAY[2]`), each taking the type so far as its element; a bound outside 1 to 2³¹ − 1 is `Q8006` |
-| `T multiset` | `bag<T?>` |
+| `T multiset` | `bag<T?>`; the suffix mixes with the array suffixes (`int[] multiset`, `int multiset multiset`), and a `MULTISET` followed by `UNION`, `INTERSECT` or `EXCEPT` is the operator of §5.10, not a suffix |
 | `row(f T, …)` | `{f: T?, …}` |
 | `int4range`, `int8range`, `numrange`, `tsrange`, `tstzrange`, `daterange`, and each with `multirange` in place of `range` | `range<int32>` … `range<date>`, `multirange<…>` |
 | a name the resolver reports as a catalog type (§1 rule 4) | its reference ([QT] §12.3 kinds 32–34) |
@@ -710,9 +713,9 @@ From lowest to highest; all binary operators are left-associative except the com
 | 1 | `OR` | `or` |
 | 2 | `AND` | `and` |
 | 3 | `NOT` | `not` |
-| 4 | `IS [NOT] NULL`, `IS [NOT] DISTINCT FROM` | `is_null`, `is_not_null` (rule 12); `not(same)`, `same` |
+| 4 | `IS [NOT] NULL`, `IS [NOT] DISTINCT FROM`, `IS [NOT] [NFC\|NFD\|NFKC\|NFKD] NORMALIZED` | `is_null`, `is_not_null` (rule 12); `not(same)`, `same`; `is_normalized` (rule 3) |
 | 5 | `= <> < <= > >=` | `eq ne lt le gt ge` |
-| 6 | `[NOT] BETWEEN a AND b`, `[NOT] IN (…)`, `[NOT] LIKE p [ESCAPE e]`, `[NOT] SIMILAR TO p [ESCAPE e]` | see below |
+| 6 | `[NOT] BETWEEN a AND b`, `[NOT] IN (…)`, `[NOT] LIKE p [ESCAPE e]`, `[NOT] SIMILAR TO p [ESCAPE e]`, `~`, `~*`, `!~`, `!~*` | see below |
 | 7 | `\|\|`, `@>`, `<@`, `<<`, `<<=`, `>>`, `>>=`, `&&`, `&`, `\|`, `#`, `&<`, `&>`, `-\|-`, `->`, `->>`, `#>`, `#>>`, `#-`, `?`, `?\|`, `?&` | `concat`, `contained_by`; the others by operand type (rule 10) |
 | 8 | `+ -` | `add sub` |
 | 9 | `* / %` | `mul div mod` |
@@ -726,6 +729,16 @@ From lowest to highest; all binary operators are left-associative except the com
 3. `x LIKE p` is `like(x, p, '')`; with `ESCAPE e` it is `like(x, p, e)`. **There is no default escape
    character**, as in standard SQL (PostgreSQL's default is `\`). `x SIMILAR TO p [ESCAPE e]` is
    `similar_to(x, p, e)` the same way, `''` without `ESCAPE`; `NOT SIMILAR TO` is `not` of that.
+   `SUBSTRING(s SIMILAR p ESCAPE e)` is `substring_similar(s, p, e)`, also `''` without `ESCAPE`, which the
+   function refuses (`R0006`): its pattern needs exactly two separators, the escape followed by `"`.
+   `x ~ p` is `regexp_like(x, p)`, `x ~* p` is `regexp_like(x, p, 'i')`, and `x !~ p` and `x !~* p` are `not`
+   of those; they bind as `LIKE` does, so `x ~ a || b` is `x ~ (a || b)` and `x ~ p = y` is
+   `eq(regexp_like(x, p), y)`, and they do not chain (`a ~ b ~ c` is `Q8001`). A prefix `~` stays `bitnot`
+   (rule 10). `NORMALIZE(s, NFD)` is `normalize(s, 'NFD')`: the form is a keyword, upper-cased into the text
+   the function takes, and `NORMALIZE(s)` is `normalize(s)`, NFC; a string form, `normalize(s, 'nfd')`, is
+   the plain call. `x IS [NOT] NFD NORMALIZED` is `is_normalized(x, 'NFD')` (under `not` when negated), and
+   `x IS [NOT] NORMALIZED` is `is_normalized(x)`. An unquoted `nfc`, `nfd`, `nfkc` or `nfkd` in those places is
+   the form, so a column of that name is quoted there.
 4. `CAST(x AS T)` and `x::T` are `Cast(x, T?, strict)`: the target is nullable, because a nullable value casts
    only to a nullable type ([QT] §7.6) and the front end does not know whether `x` is one. A constant is the
    exception, read as a `T` where it can be (§5.9): `'2024-01-01'::date` is `Literal(date, …)`, `NULL::int64` is
@@ -931,9 +944,18 @@ constant `x` as a `timestamptz` and an `x` of unknown type as `at_zone`'s. `(s1,
 `extract`, `date_part`, `date_trunc` (the unit and zone) and `make_*` takes the parameter's type: `text`, `int32`,
 and `float64` for the seconds. The ISO forms
 `POSITION(s IN t)`, `SUBSTRING(s FROM i FOR n)`, `OVERLAY(s PLACING r FROM i FOR n)`, `TRIM([LEADING | TRAILING |
-BOTH] [c] FROM s)`, `x MEMBER OF m`, `m SUBMULTISET OF n`, `m IS A SET`,
+BOTH] [c] FROM s)`, `x IS [NOT] JSON …`,
 `TREAT(x AS t)`, `x IS OF (t)` and `NEW t(…)` are the [QT] §2.8–§2.20 functions of
-those names; each is `Q8005` until its plan item (`docs/design/sql-types-plan.md`) lands. `POSITION(s IN t)` is
+those names; each is `Q8005` until its plan item (`docs/design/sql-types-plan.md`) lands. The multiset forms of
+[QT] §2.14 rule 2 (decision Q264): `x [NOT] MEMBER [OF] m` is `member_of(x, m)`, `m [NOT] SUBMULTISET [OF] n`
+`submultiset_of(m, n)`, both binding as `LIKE` does, and `m IS [NOT] A SET` `is_a_set(m)` (as `IS NULL`
+binds), each under `not` when negated; `m MULTISET UNION [ALL | DISTINCT] n` and `m MULTISET EXCEPT [ALL |
+DISTINCT] n` are `multiset_union(m, n)` and `multiset_except(m, n)`, looser than `||` and left to right, and
+`m MULTISET INTERSECT [ALL | DISTINCT] n` is `multiset_intersect(m, n)`, binding tighter than `UNION` and
+`EXCEPT` (ISO's `<multiset term>`); `DISTINCT` adds the argument `false`, and `ALL` is the default.
+`cardinality`, `set`, `element` and `multiset_eq` are plain calls, and `collect`, `fusion` and `intersection`
+aggregates of §5.5. `=` and `<>` stay `eq` and `ne`, refused on two multisets (`Q3006`): multiset equality is
+written `multiset_eq(m, n)` (decision Q265). `POSITION(s IN t)` is
 `position(s, t)`, `SUBSTRING(s FROM i [FOR n])` is `substring(s, i[, n])`, `OVERLAY(s PLACING r FROM i [FOR n])`
 is `overlay(s, r, i[, n])`, and `TRIM([side] [c] FROM s)` and `TRIM(s)` are `trim(s, c, side)`, `c` a space
 and `side` `'both'` when left out; each is also callable with commas. `left(…)` and `right(…)` are the
@@ -1074,14 +1096,13 @@ where none may be), `Q5002` (a statement `EXPLAIN` may not describe, §3.7), `Q6
 Each of these is refused with `Q8005` (or `Q8006` for a type), so a script that uses one fails before it runs:
 
 - window functions (`OVER`, `WINDOW`), `WITHIN GROUP`, grouping sets (`ROLLUP`, `CUBE`, `GROUPING SETS`);
-- nested-relation syntax: unions, relation-valued columns, `collect`, `Nest`;
+- nested-relation syntax: unions, relation-valued columns other than multisets, `Nest`;
 - `WITH RECURSIVE`, `MATERIALIZED`, `LATERAL` before anything but a function of §5.1 rule 1, `NATURAL JOIN`,
   aliases on a parenthesised join, column aliases on a table, `ONLY`, table functions other than `UNNEST`,
   `JSON_TABLE`, `XMLTABLE`, `regexp_split_to_table`, `regexp_matches`, `jsonb_path_query` and the set-returning
   `jsonb` functions, set-returning functions outside `FROM`, `TABLE t`;
 - `SELECT DISTINCT ON`, `SELECT INTO`, `IS TRUE` and
-  kin, `ILIKE`, the `~` family of regular-expression operators (`regexp_like` is the function), the special
-  syntax of `NORMALIZE` and `IS NORMALIZED`, `SUBSTRING(s SIMILAR p ESCAPE e)`, `BETWEEN SYMMETRIC`, `ORDER BY … USING`, `NULLIF`, the special syntax of
+  kin, `ILIKE`, `BETWEEN SYMMETRIC`, `ORDER BY … USING`, `NULLIF`, the special syntax of
   `POSITION`, `SUBSTRING` and `TRIM`;
 - `DEFAULT` as a `VALUES` or `SET` value, row assignments in `SET`, data-modifying CTEs, `RETURNING` with `old`;
 - `CREATE TABLE AS`, `LIKE`/`EXCLUDE` in `CREATE TABLE`, identity options, `CREATE INDEX CONCURRENTLY`, index
