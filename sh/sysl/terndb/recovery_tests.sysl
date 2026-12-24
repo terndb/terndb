@@ -4,7 +4,7 @@ module sh.sysl.terndb
 import sysl.buf.{Buf, buf}
 import sysl.encoding.push_u64_le
 import sysl.rand.{Rng, rng}
-import sysl.slices.copy
+import sysl.slices.{contains, copy}
 
 // Recovery's analysis and redo (`recovery.sysl`, `on-disk-format.md` §6.9, §9 D9, D19): winners,
 // aborted transactions and losers with where their undo resumes, over logs of committed, aborted,
@@ -12,7 +12,11 @@ import sysl.slices.copy
 // commit comes last; a torn last record at every byte; a crash in the middle of a rollback; empty
 // logs, a log of only a checkpoint, and a checkpoint's table and counters; redo onto zero pages giving
 // every live page, twice or after a redo cut short; and random transactions crashed at random
-// mini-transaction boundaries, checked against a model of how each ended. Logs use
+// mini-transaction boundaries, checked against a model of how each ended. Undo of one loser, of
+// several interleaved ones touching index entries and overflow chains, of one that rolled back to a
+// savepoint and wrote again, and of one whose rollback was half done; a crash after each step of
+// undo recovering again to byte-identical pages (D9); winners untouched; and no losers, a loser with
+// no writes, one whose only write is an index entry, and an empty log. Logs use
 // `redo_property_tests.sysl`'s configuration (4 MiB segments, so every log here is one segment).
 
 /** A log in a simulated directory, and rows with undo logging into it. */
@@ -789,3 +793,364 @@ private rc_random(seed: u64)
 random_transactions_crashed_at_random_boundaries_match_a_model_of_how_each_ended()
     for seed in 1..<31
         rc_random(u64(seed))
+
+// -- undo ------------------------------------------------------------------------------------------
+
+/** Losers in flight over committed rows, with the expected state of the index after undo. */
+struct RuDb
+    db: RcDb
+    losers: Buf[u64]
+    winner: u64
+    /** Each committed base entry's mark once undo is done: set only where the winner marked it. */
+    marked: Buf[bool]
+    /** Entries only losers inserted, which undo must remove. */
+    gone: Buf[Buf[u8]]
+    /** Entries the winner inserted, which must stay. */
+    kept: Buf[Buf[u8]]
+
+private ru_entry(k: u64) -> Buf[u8] = undo_bytes(s"e$k".bytes)
+private ru_entry_of(k: u64, t: u64) -> Buf[u8] = undo_bytes(s"e$k-t$t".bytes)
+
+private ru_big() -> Buf[ColumnImage]
+    val big = buf[ColumnImage]()
+    big.push(ColumnImage(false, rc_cols(2500)[0].bytes, false))
+    big.push(ColumnImage(false, rc_cols(2500)[0].bytes, false))
+    big
+
+/** Sixty committed rows of table 100 with an entry each in index 50, and a committed row with a
+ * column out of line; then `nl` losers and one winner writing interleaved, each on keys of its own
+ * (k ≡ its lane mod nl + 1), inserting, updating and deleting rows, inserting and delete-marking
+ * entries; the first loser also deletes the big row and inserts one of its own. The winner commits;
+ * the losers stay in flight.
+ */
+private ru_build(seed: u64, nl: usize) -> RuDb
+    val db = rc_db(seed)
+    val u = db.u
+    var g = rng(seed, 0x52554e44)
+    val t0 = u.begin()
+
+    for k in 0..<60
+        assert(u.insert(t0, 100, rp_key(u64(k)).view(), 1, rp_cols(&g).view()).is_ok())
+        assert(u.sec_insert(t0, 100, rp_key(u64(k)).view(), 50, ru_entry(u64(k)).view()).is_ok())
+
+    assert(u.insert(t0, 100, rp_key(250).view(), 1, ru_big().view()).is_ok())
+    assert(u.commit(t0).is_some())
+
+    val ls = buf[u64]()
+
+    for _ in 0..<nl
+        ls.push(u.begin())
+
+    val w = u.begin()
+    val marked = buf[bool]()
+
+    for _ in 0..<60
+        marked.push(false)
+
+    val gone = buf[Buf[u8]]()
+    val kept = buf[Buf[u8]]()
+    val lanes = u64(nl + 1)
+
+    if nl > 0
+        assert(u.delete(ls[0], 100, rp_key(250).view()).is_ok())
+        assert(u.insert(ls[0], 100, rp_key(251).view(), 1, ru_big().view()).is_ok())
+
+    for _ in 0..<(25 * (nl + 1))
+        val lane = g.below(lanes)
+        val t = if lane == u64(nl) then w else ls[usize(lane)]
+        val k = lane + lanes * g.below(80 / lanes)
+        val key = rp_key(k)
+        val pick = g.below(100)
+
+        if pick < 35
+            assert(u.insert(t, 100, key.view(), 1, rp_cols(&g).view()).is_ok())
+        elif pick < 60
+            assert(u.update(t, 100, key.view(), 1, rp_cols(&g).view()).is_ok())
+        elif pick < 80
+            assert(u.delete(t, 100, key.view()).is_ok())
+
+            if k < 60 && u.sec_mark(t, 100, key.view(), 50, ru_entry(k).view()) == Ok(true) && t == w
+                marked[usize(k)] = true
+        else
+            val e = ru_entry_of(k, t)
+            if u.sec_insert(t, 100, key.view(), 50, e.view()) == Ok(true)
+                if t == w then kept.push(e) else gone.push(e)
+
+    assert(u.commit(w).is_some())
+    db.wal.flush().unwrap()
+    RuDb(db, ls, w, marked, gone, kept)
+
+/** What a snapshot taken now sees of every key the builders use. */
+private ru_view(u: &UndoRows) -> Buf[Option[RowImage]]
+    val s = u.take_snapshot()
+    val out = buf[Option[RowImage]]()
+
+    for k in 0..<300
+        out.push(u.read(100, rp_key(u64(k)).view(), s, 0).unwrap())
+
+    assert(u.release_snapshot(s))
+    out
+
+/** After undo: every page of `u` is what replaying the log onto zero pages gives, the log has no
+ * loser left and ends each of `losers` with `TXN_ABORT`, and no current row names a loser.
+ */
+private ru_done(db: RcDb, losers: []const u64, what: string) -> &RedoPages
+    db.wal.flush().unwrap()
+    val (pages, _) = rp_replay(db.dir)
+    rp_same(db.u, pages, what)
+    val a = rc_analyze(db)
+    assert_eq(a.losers.len(), usize(0), what)
+
+    for t in losers
+        assert(a.is_aborted(t), s"$what: txn $t ends with TXN_ABORT")
+        assert_eq(db.u.txn_of(t).unwrap().state, UndoTxnAborted, what)
+
+    for k in 0..<300
+        db.u.current(100, rp_key(u64(k)).view()).unwrap() match
+            Some(r) -> assert(!contains(losers, r.header.txn), s"$what: key $k names a loser")
+            None -> ()
+
+    pages
+
+/** The index state `r` expects: base entries marked as the winner left them, losers' entries gone,
+ * the winner's kept.
+ */
+private ru_index(r: RuDb, what: string)
+    val t = r.db.u.index_tree(50).unwrap()
+
+    for k in 0..<60
+        val e = t.entry(ru_entry(u64(k)).view()).unwrap()
+        assert_eq(e.flags & SlotDeleteMarked != 0, r.marked[usize(k)], s"$what: entry $k")
+
+    for e in r.gone
+        assert(t.entry(e.view()).is_none(), s"$what: a loser's entry is removed")
+
+    for e in r.kept
+        assert(t.entry(e.view()).is_some(), s"$what: the winner's entry stays")
+
+/** Every page of `p` and `q` byte for byte, and the same pages in both. */
+private ru_same_pages(p: &RedoPages, q: &RedoPages, what: string)
+    var c = p.map.iter()
+    var n: u64 = 0
+
+    loop
+        c.next() match
+            None -> break
+            Some((pid, f)) ->
+                q.frame(pid) match
+                    None -> assert(false, s"$what: page $pid only in one")
+                    Some(g) -> assert_eq(page_difference(&*f, &*g), None, s"$what: page $pid")
+
+                n += 1
+
+    assert_eq(n, q.map.len(), what)
+
+@test
+undo_of_one_loser_removes_its_rows_and_ends_it_with_txn_abort()
+    val db = rc_db(40)
+    val u = db.u
+    val t0 = u.begin()
+    rc_insert(u, t0, 1)
+    assert(u.commit(t0).is_some())
+    val before = ru_view(u)
+    val t = u.begin()
+
+    for i in 0..<5
+        rc_insert(u, t, u64(i))
+
+    assert(u.update(t, 100, rc_key(t0, 1).view(), 1, rc_cols(30).view()).is_ok())
+    val a = rc_analyze(db)
+    assert_eq(a.losers.len(), usize(1))
+    assert_eq(recovery_undo(a, u), Ok(UndoCount(6, 1)))
+    val _ = ru_done(db, rc_ids([t]).view(), "one loser")
+
+    for i in 0..<5
+        assert(u.current(100, rc_key(t, u64(i)).view()).unwrap().is_none())
+
+    assert_eq(ru_view(u), before)
+    assert_eq(u.read(100, rc_key(t0, 1).view(), u.take_snapshot(), 0).unwrap().unwrap().cols[0].bytes.len(), usize(20), "the committed version is back")
+
+@test
+undo_of_interleaved_losers_over_index_entries_and_overflow_chains()
+    for seed in 1..<5
+        val r = ru_build(u64(seed), 3)
+        val what = s"seed $seed"
+        val before = ru_view(r.db.u)
+        var overflow = false
+
+        for q in rc_records(r.db)
+            if wal_kind(q.body) == WkOverflowWrite then overflow = true
+
+        assert(overflow, "an overflow chain")
+        assert(r.gone.len() > 0, "losers inserted entries")
+        val a = rc_analyze(r.db)
+        assert_eq(a.losers.len(), usize(3), what)
+        val n = recovery_undo(a, r.db.u).unwrap()
+        assert_eq(n.aborted, u64(3), what)
+        assert(n.steps > 10, what)
+        val _ = ru_done(r.db, r.losers.view(), what)
+        assert_eq(ru_view(r.db.u), before, s"$what: every committed version is back")
+        ru_index(r, what)
+        assert_eq(recovery_undo(rc_analyze(r.db), r.db.u), Ok(UndoCount(0, 0)), s"$what: a second undo has nothing to do")
+
+@test
+winners_are_left_untouched_by_undo()
+    val r = ru_build(7, 2)
+    val u = r.db.u
+    val s = u.take_snapshot()
+    val mine = buf[Option[RowImage]]()
+
+    for k in 0..<300
+        mine.push(u.read(100, rp_key(u64(k)).view(), s, r.winner).unwrap())
+
+    val n = recovery_undo(rc_analyze(r.db), u).unwrap()
+    assert_eq(n.aborted, u64(2))
+    assert(rc_analyze(r.db).is_winner(r.winner))
+    assert_eq(u.txn_of(r.winner).unwrap().state, UndoTxnCommitted)
+
+    for k in 0..<300
+        // Keys of the winner's lane are its alone: what it saw of them is what everyone sees now.
+        if u64(k) % 3 == 2
+            assert_eq(u.read(100, rp_key(u64(k)).view(), u.take_snapshot(), 0).unwrap(), mine[usize(k)], s"key $k")
+
+    ru_index(r, "winner")
+
+@test
+undo_after_a_rollback_to_a_savepoint_skips_the_records_rolled_back()
+    val db = rc_db(41)
+    val u = db.u
+    val t = u.begin()
+
+    for i in 0..<3
+        rc_insert(u, t, u64(i))
+
+    val sp = u.last_record(t)
+
+    for i in 3..<6
+        rc_insert(u, t, u64(i))
+
+    assert_eq(u.rollback_to(t, sp), Ok(true))
+
+    for i in 6..<8
+        rc_insert(u, t, u64(i))
+
+    val a = rc_analyze(db)
+    assert_eq(a.loser(t).unwrap().resume(), u.last_record(t))
+    assert_eq(recovery_undo(a, u), Ok(UndoCount(5, 1)), "two writes after the savepoint, three before it")
+    val _ = ru_done(db, rc_ids([t]).view(), "savepoint")
+
+    for i in 0..<8
+        assert(u.current(100, rc_key(t, u64(i)).view()).unwrap().is_none())
+
+@test
+undo_of_a_half_done_rollback_resumes_at_its_last_compensation()
+    for done in 1..<6
+        val db = rc_db(42)
+        val u = db.u
+        val t = u.begin()
+
+        for i in 0..<6
+            rc_insert(u, t, u64(i))
+
+        // The live rollback's own steps, cut short after `done` of six.
+        var a0 = u.last_record(t)
+
+        for _ in 0..<done
+            a0 = u.recover_step(t, a0).unwrap()
+
+        val a = rc_analyze(db)
+        val l = a.loser(t).unwrap()
+        assert(l.compensated)
+        assert_eq(l.resume(), a0)
+        assert_eq(recovery_undo(a, u), Ok(UndoCount(u64(6 - done), 1)), s"$done done")
+        val _ = ru_done(db, rc_ids([t]).view(), s"$done done")
+
+/** A crash after every step of undo of `nl` losers, and recovery again: the same pages as the
+ * undo that was not interrupted, byte for byte, and the pages at the crash those that replaying
+ * the log gives (D9).
+ */
+private ru_crash_each_step(seed: u64, nl: usize)
+    val whole = ru_build(seed, nl)
+    val total = recovery_undo(rc_analyze(whole.db), whole.db.u).unwrap()
+    val want = ru_done(whole.db, whole.losers.view(), "uninterrupted")
+
+    for k in 0..<total.steps
+        val what = s"seed $seed, crash after step $k"
+        val r = ru_build(seed, nl)
+        val first = recovery_undo(rc_analyze(r.db), r.db.u, Some(k)).unwrap()
+        assert_eq(first.steps, k, what)
+        r.db.wal.flush().unwrap()
+        val (at_crash, _) = rp_replay(r.db.dir)
+        rp_same(r.db.u, at_crash, s"$what: the store at the crash is the redone pages")
+        val again = rc_analyze(r.db)
+        assert_eq(u64(again.losers.len()), u64(nl) - first.aborted, what)
+        val rest = recovery_undo(again, r.db.u).unwrap()
+        assert_eq(first.steps + rest.steps, total.steps, what)
+        assert_eq(first.aborted + rest.aborted, total.aborted, what)
+        val got = ru_done(r.db, r.losers.view(), what)
+        ru_same_pages(want, got, what)
+
+@test
+a_crash_after_each_step_of_undo_recovers_again_to_the_same_pages()
+    ru_crash_each_step(9, 3)
+    ru_crash_each_step(10, 1)
+
+// -- undo edge cases -------------------------------------------------------------------------------
+
+@test
+undo_with_no_losers_writes_nothing()
+    val db = rc_db(43)
+    val u = db.u
+    val t1 = u.begin()
+    rc_insert(u, t1, 0)
+    assert(u.commit(t1).is_some())
+    val t2 = u.begin()
+    rc_insert(u, t2, 0)
+    assert_eq(u.abort(t2), Ok(true))
+    val n = rc_records(db).len()
+    assert_eq(recovery_undo(rc_analyze(db), u), Ok(UndoCount(0, 0)))
+    assert_eq(rc_records(db).len(), n, "no record written")
+
+@test
+a_loser_with_no_writes_gets_only_txn_abort()
+    val db = rc_db(44)
+    val u = db.u
+    val t = u.begin()
+    val a0 = rc_analyze(db)
+    val n = rc_records(db).len()
+    val a = RecoveryAnalysis(a0.redo_lsn, a0.end_lsn, a0.winners, a0.aborted, rc_loser(t), a0.commits, a0.last_commit_seq, a0.catalog_commits, a0.next_txn_id, a0.next_oid, a0.undo_high, a0.records)
+    assert_eq(recovery_undo(a, u), Ok(UndoCount(0, 1)))
+    val recs = rc_records(db)
+    assert_eq(recs.len(), n + 1, "only TXN_ABORT")
+    assert(rc_find(recs, t, WkTxnAbort).is_some())
+    assert_eq(u.txn_of(t).unwrap().state, UndoTxnAborted)
+
+private rc_loser(t: u64) -> Buf[RecoveryLoser]
+    val b = buf[RecoveryLoser]()
+    b.push(RecoveryLoser(t, 0, false, 0))
+    b
+
+@test
+a_loser_whose_only_write_is_an_index_entry()
+    val db = rc_db(45)
+    val u = db.u
+    val t = u.begin()
+    assert_eq(u.sec_insert(t, 100, rc_key(t, 0).view(), 50, ru_entry(0).view()), Ok(true))
+    val a = rc_analyze(db)
+    assert_eq(a.loser(t).unwrap().resume(), u.last_record(t))
+    assert_eq(recovery_undo(a, u), Ok(UndoCount(1, 1)))
+    val _ = ru_done(db, rc_ids([t]).view(), "index entry")
+    assert(u.index_tree(50).unwrap().entry(ru_entry(0).view()).is_none())
+
+@test
+undo_over_an_empty_log_does_nothing()
+    val (d, w) = rc_bare(46)
+    w.flush().unwrap()
+    val a = recovery_analyze(d, rp_cfg(), WalFirstLsn, 0, None).unwrap()
+    assert_eq(a.losers.len(), usize(0))
+    val u = undo_rows_with(wal_sink(w))
+    assert_eq(recovery_undo(a, u), Ok(UndoCount(0, 0)))
+    w.flush().unwrap()
+    val after = recovery_analyze(d, rp_cfg(), WalFirstLsn, 0, None).unwrap()
+    assert_eq(after.losers.len(), usize(0))
+    assert_eq(after.aborted.len(), usize(0))

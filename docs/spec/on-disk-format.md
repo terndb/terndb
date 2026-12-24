@@ -1172,7 +1172,13 @@ the worker:
 
 **Undo.** Every transaction still in the table is a loser. For each, follow its rollback chain from its resume
 point (analysis above), apply each record's inverse as in §5.4, and log that as ordinary page records
-flagged COMPENSATION carrying the next `undo_next`. Then write `TXN_ABORT`. Losers' rows stay write-locked by
+flagged COMPENSATION carrying the next `undo_next`. Then write `TXN_ABORT`. The steps of all losers run in one
+order: the next step is always the one at the highest position among the losers' current positions, so the
+losers' records are undone in the reverse of the order they were appended (undo addresses only grow, D19), as
+ARIES undoes in reverse LSN order; a loser whose position is 0 is ended with `TXN_ABORT` at once, those at 0
+when undo starts first, in the order analysis met them. The order depends on the positions alone, so a
+recovery after a crash during undo takes the remaining steps in the order the interrupted one would have (Q534).
+Each step is the run-time rollback's own step (§6.10, Q207). Losers' rows stay write-locked by
 their `txn` throughout, so the database MAY open for new transactions as soon as redo finishes, with undo running
 in the background (as InnoDB does). A crash during undo leaves COMPENSATION records whose `undo_next` keeps undo
 from being repeated (ARIES's CLRs).
