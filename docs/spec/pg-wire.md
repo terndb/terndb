@@ -258,13 +258,10 @@ For each statement, in order:
 
 `Terminate` closes the connection; open transactions are rolled back.
 
-### 5.4 Extended-protocol messages before stage 2
+### 5.4 Function calls and stray COPY messages
 
-Until the extended protocol is served (§15), `Parse`, `Bind`, `Describe`, `Execute`, `Close` and `Flush` are
-answered with one `ErrorResponse` `W2018` (`0A000`, `the extended query protocol is not served yet`) for the first
-of a run, and the rest up to `Sync` are discarded; `Sync` answers `ReadyForQuery`. `FunctionCall` is `W2018`
-(`0A000`) followed by `ReadyForQuery`. `CopyData`, `CopyDone` and `CopyFail` outside a COPY are ignored, as
-PostgreSQL ignores them.
+`FunctionCall` is `W2018` (`0A000`) followed by `ReadyForQuery`. `CopyData`, `CopyDone` and `CopyFail` outside a
+COPY are ignored, as PostgreSQL ignores them.
 
 ### 5.5 Errors inside a Query
 
@@ -311,24 +308,55 @@ configure the PostgreSQL session, which TernDB's dialect has no business knowing
 ## 7. The extended query protocol (stage 2)
 
 1. `Parse(name, text, types)` translates one statement: it is sent to the native session as `PrepareSql` with a
-   new native handle, and the statement is kept under `name` (the unnamed statement `""` is replaced by the next
-   `Parse`). Transaction-control text is kept by the listener and run as §6 maps it when executed. Parameter types
-   given as OIDs MUST match the types the front end infers (`sql.md` §2.7) after mapping (§8); `0` means
-   unspecified. `ParseComplete`.
-2. `Bind(portal, statement, formats, values, result formats)` decodes each value by its format and the parameter's
-   type (text through the type's PostgreSQL input form, binary through §8.3) and keeps the portal. `BindComplete`.
-3. `Describe('S', name)` answers `ParameterDescription` (OIDs of the native `Prepared.params`) then
+   new native handle, and the statement is kept under `name`. Transaction control, `SET`, `SHOW`, `RESET` and
+   empty text are kept by the listener only, and run when executed (§5.6, §6). The unnamed statement `""` is
+   dropped at each `Parse`; a named statement that already exists is refused. A parse error, or more than one
+   statement, is refused by the listener. A declared parameter type is accepted if its OID is `0`, `unknown`
+   (705), the OID of the type the front end infers (`sql.md` §2.7, mapped by §8), or in the same category as that
+   OID: numeric (`int2`, `int4`, `int8`, `float4`, `float8`, `numeric`) or string (`"char"`, `name`, `text`,
+   `bpchar`, `varchar`). Declaring more types than the statement uses is refused. `ParseComplete`.
+2. `Bind(portal, statement, formats, values, result formats)` decodes each text value by the parameter's inferred
+   type (§8.5), packs the values as the native parameter block and keeps the portal. The unnamed portal `""` is
+   replaced by the next `Bind`; a named portal that already exists is refused. A wrong number of values, a `NULL`
+   for a type that is not nullable, and any format other than text (`0`) are refused. `BindComplete`.
+3. `Describe('S', name)` answers `ParameterDescription` (`pg_type` OIDs of the native `Prepared.params`) then
    `RowDescription` or `NoData`; `Describe('P', name)` answers `RowDescription` (with the portal's result formats)
    or `NoData`.
-4. `Execute(portal, max_rows)` runs the portal by `ExecutePrepared` with the bound parameters. With `max_rows` > 0
-   the portal is suspended after that many rows (`PortalSuspended`) and resumed by the next `Execute`, using
-   native credit to hold the statement; otherwise it runs to `CommandComplete`.
-5. `Close('S'|'P', name)` releases the statement (native `ClosePrepared`) or the portal. `CloseComplete`.
-6. `Sync` ends the implicit transaction of the run if one is open, then `ReadyForQuery`. After an error, messages
-   up to `Sync` are discarded ([PG] §55.2.3).
+4. `Execute(portal, max_rows)` runs the portal by `ExecutePrepared` with the bound parameters, first opening a
+   native implicit `Begin` if no transaction is open. The portal runs to completion on its first `Execute` and
+   keeps its rows in memory. Each `Execute` sends at most `max_rows` of them (`0`: all), then `PortalSuspended`
+   while rows are left, else `CommandComplete`, whose row count for a query is that of this `Execute`. `Execute`
+   sends no `RowDescription`. A large result costs memory in the listener.
+5. `Close('S'|'P', name)` releases the statement or the portal. Closing one that does not exist is not an error.
+   `CloseComplete`.
+6. `Sync` commits the run's implicit transaction, or rolls it back after an error, then answers `ReadyForQuery`.
+   Inside an explicit block `Sync` ends nothing, and an error makes the block failed (`E`). After an error,
+   messages up to `Sync` are discarded ([PG] §55.2.3). Within the implicit transaction:
+   - `BEGIN` converts it into the block, which holds what has already run in it;
+   - `BEGIN` with options is refused with `25001`, since the transaction has already begun;
+   - `COMMIT` and `ROLLBACK` give a `WARNING` `25P01` and then commit it or roll it back.
 7. `Flush` sends what is buffered.
 8. A native `W2007` (a prepared statement's result type changed) is reported as `0A000` `cached plan must not
    change result type`, as PostgreSQL reports it; the client re-prepares.
+9. A portal lasts until it is closed, replaced, or its transaction ends; one bound outside every transaction
+   lasts until `Sync` at the latest. A portal outlives the statement it was bound from. A native handle is
+   released with `ClosePrepared` once no statement and no portal holds it.
+10. The listener's own refusals in these messages:
+
+| Refusal | Code | SQLSTATE |
+|---|---|---|
+| a named statement that already exists | `W2006` | `42P05` |
+| a named portal that already exists | `W2006` | `42P03` |
+| a statement that does not exist | `W2005` | `26000` |
+| a portal that does not exist | `W2005` | `34000` |
+| more than one statement | `Q8016` | `42601` |
+| more parameter types than the statement uses | `Q4002` | `08P01` |
+| a declared parameter type that does not fit | `Q4003` | `42804` |
+| a wrong number of parameter values | `Q4004` | `08P01` |
+| `NULL` for a type that is not nullable | `Q4005` | `22004` |
+| binary format (`1`) | `W2018` | `0A000` |
+| any other format code, or an unknown `Describe`/`Close` subtype | `W1001` | `08P01` |
+| `BEGIN` with options in the implicit transaction | `W2011` | `25001` |
 
 ## 8. Types
 
@@ -426,8 +454,16 @@ Infinite `date`, `timestamp` and `timestamptz` values are `infinity` and `-infin
 ### 8.5 Parameters (stage 2)
 
 A parameter's type is the one TernDB's front end infers; a client-declared OID is checked against it (§7 rule 1).
-A text parameter value is read by PostgreSQL's input form for the type (the forms of §8.3, plus TernDB's canonical
-forms, which are also accepted).
+A text parameter value is read in TernDB's canonical form for the type, and in these PostgreSQL input forms:
+
+- `bool`: `t`, `tr`, `tru`, `true`, `y`, `ye`, `yes`, `on`, `1` and `f`, `fa`, `fal`, `fals`, `false`, `n`, `no`,
+  `of`, `off`, `0`, in any case, with blanks around;
+- floating point: `NaN`, `Infinity`, `inf`, each infinity with a sign, in any case, and `e+` in an exponent;
+- `timestamp` and `timestamptz`: a space between the date and the time;
+- `timestamptz`: an offset of hours only (`+00`, `-05`).
+
+PostgreSQL's input forms for `interval`, money and BC dates are not accepted yet; a client sends TernDB's
+canonical forms.
 
 ## 9. Errors and notices
 
@@ -622,7 +658,7 @@ One difference runs rather than fails, because it changes no value:
 | `pg_codec.sysl` | The message codec: the client-message framer and decoder (§2), the server-message encoder |
 | `pg_types.sysl` | §8: OIDs, `typlen`, `typmod`, the text forms |
 | `pg_errors.sysl` | §9: SQLSTATEs and the `ErrorResponse` fields |
-| `pg_session.sysl` | The session machine: startup, `SSLRequest` and its TLS session, authentication, simple query, transaction status, `SET`/`SHOW`; pure, no sockets |
+| `pg_session.sysl` | The session machine: startup, `SSLRequest` and its TLS session, authentication, simple and extended query, transaction status, `SET`/`SHOW`; pure, no sockets |
 | `tls.sysl` | The TLS contexts of both listeners (ALPN `terndb`, `postgresql`), `TlsLink`, the `tls-server-end-point` binding |
 | `server.sysl` | The listeners and connections, beside the native ones; cancel routing |
 
@@ -632,7 +668,7 @@ One difference runs rather than fails, because it changes no value:
    `SSLRequest`/`GSSENCRequest` answered `N`, trust and SCRAM-SHA-256, `ParameterStatus`, the simple query
    protocol with implicit blocks and transaction status, text results for every type of §8.1–§8.2, `ErrorResponse`
    with SQLSTATE, `SET`/`SHOW`/`RESET`, cancel requests.
-2. **Stage 2.** The extended protocol (§7): `Parse`, `Bind`, `Describe`, `Execute` with `max_rows`, `Close`,
+2. **Stage 2 (built).** The extended protocol (§7): `Parse`, `Bind`, `Describe`, `Execute` with `max_rows`, `Close`,
    `Sync`, `Flush`; text-format parameters (§8.5).
 3. **Stage 3.** Binary formats for results and parameters (§8.4).
 4. **Stage 4.** `COPY FROM STDIN` and `COPY TO STDOUT`, `text` and `csv` (§11).

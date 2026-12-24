@@ -776,7 +776,13 @@ An overflow page:
 4. **Large values go to the WAL in full.** v1 logs every overflow page of a new chain with `OVERFLOW_WRITE`
    (§6.4), so a large value is written twice, as in Postgres and InnoDB. A chain is never synced directly in
    place of its log records.
-5. A large nested relation is one such value: v1 has no per-element storage for it (form 1 of §4.5 is not
+5. **A chain is written in its row's mini-transaction**: the `PAGE_INIT`s and `OVERFLOW_WRITE`s of every new chain
+   of a row write, and the leaf change that stores their stubs, are one mini-transaction, so recovery never sees a
+   stub without its chain nor a chain without its stub. A mini-transaction is at most 2²⁶ bytes (§6.3), so the new
+   chains of one row write MUST together hold at most **60 MiB** (62,914,560 bytes) of stored value; a larger write
+   fails with `entry_too_large` (D2002) and changes nothing. A schema-changing update that keeps an out-of-line
+   value writes it to a new chain, so every chain is named from exactly one place.
+6. A large nested relation is one such value: v1 has no per-element storage for it (form 1 of §4.5 is not
    written), so updating one element writes a new chain for the whole value (`isolation.md` §4.5).
 
 ### 4.9 Secondary indexes
@@ -852,8 +858,9 @@ Payloads:
 
 - **INSERT**: none. The previous version is "absent".
 - **DELETE**, **LOCK**: none. The old row's contents are unchanged in the leaf; only its header changed.
-- **UPDATE**: `n` u16, then n × (`ordinal` u16, `is_null` u8, `len` u32, the old encoded bytes). An out-of-line
-  old value is recorded as its 32-byte stub, never copied. Ordinals are the stored-column numbers of §4.2 in
+- **UPDATE**: `n` u16, then n × (`ordinal` u16, `is_null` u8, `len` u32, the old encoded bytes). `is_null` is 0
+  for a value, 1 for NULL (`len` 0), and 2 for an out-of-line old value, whose bytes are its 32-byte stub (`len`
+  32); other values are corrupt. An out-of-line old value is recorded as its stub, never copied. Ordinals are the stored-column numbers of §4.2 in
   `old_schema_version`, so a primary-key column's copy is versioned like any column. An update
   that writes the row in a different schema version from the one it replaces MUST list every stored column of
   `old_schema_version`, so that applying the record backward rebuilds the old version whole (`ddl.md` §5.4).
@@ -1026,7 +1033,7 @@ Other records (no page):
 | kind | name | payload |
 |-----:|------|---------|
 | 0  | `PAD` | zeros |
-| 32 | `TXN_COMMIT` | `commit_time` i64 (µs since epoch, wall clock), `last_undo` u64, `commit_seq` u64 (the commit sequence number `c`, `isolation.md` §4.1), `commit_flags` u64 (bit 0 `CATALOG`: the transaction wrote a catalog tree; others zero) |
+| 32 | `TXN_COMMIT` | `commit_time` i64 (µs since epoch, wall clock), `last_undo` u64, `commit_seq` u64 (the commit sequence number `c`, `isolation.md` §4.1; a transaction with an empty write set that wrote undo records, locks only, carries its snapshot, `isolation.md` §5.5), `commit_flags` u64 (bit 0 `CATALOG`: the transaction wrote a catalog tree; others zero) |
 | 33 | `TXN_ABORT` | none; written after a rollback completes |
 | 34 | `CHECKPOINT_BEGIN` | none |
 | 35 | `CHECKPOINT_END` | `begin_lsn` u64, `redo_lsn` u64, `next_txn_id` u64, `next_oid` u64, `undo_low` u64, `undo_high` u64, `last_commit_seq` u64, `n_txn` u32, n_txn × (`txn` u64, `last_undo` u64, `undo_next` u64) |

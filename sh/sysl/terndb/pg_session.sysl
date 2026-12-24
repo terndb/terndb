@@ -57,7 +57,7 @@ enum PgPhase
     PgIdle
     /** A `Query` is running. */
     PgBusy
-    /** After an extended-protocol message refused, everything up to `Sync` is discarded (§5.4). */
+    /** After an error in a run of extended-protocol messages, everything up to `Sync` is discarded (§7 rule 6). */
     PgDiscarding
     PgClosed
 
@@ -90,6 +90,38 @@ private enum PgWait
     WaitImplicitBegin
     WaitImplicitCommit
     WaitImplicitRollback
+    /** A `Parse`'s native `PrepareSql` (§7 rule 1). */
+    WaitPrepare
+    /** An `Execute`'s native `ExecutePrepared` (§7 rule 4). */
+    WaitExecute
+    /** The implicit transaction an `Execute` opens when no transaction is open (§7 rule 6). */
+    WaitExtBegin
+    /** `Sync` ending the run's implicit transaction. */
+    WaitExtCommit
+    WaitExtRollback
+
+/** A prepared statement of the extended protocol (§7 rule 1). */
+private struct PgPrepared
+    name: string
+    text: string
+    /** What the text holds; `None` for text with no statement. */
+    kind: Option[PgKind]
+    /** The native handle of a statement of TernDB's dialect; 0 for one the listener runs itself. */
+    handle: u64
+    /** The parameter types the front end gave (`Prepared.params`). */
+    params: Buf[Type]
+    result: Option[Type]
+
+/** A portal (§7 rules 2 and 4): a statement and its bound parameter block. */
+private struct PgPortal
+    name: string
+    stmt: PgPrepared
+    params: Buf[u8]
+    /** It has run: `rows` hold every row it returned, of which those from `next` on are still to send. */
+    ran: bool
+    rows: Buf[Buf[Option[Buf[u8]]]]
+    next: usize
+    counts: Buf[u64]
 
 struct PgSession
     config: PgConfig
@@ -146,6 +178,22 @@ struct PgSession
     private plus_offered: bool
     /** The client chose `SCRAM-SHA-256-PLUS`: its final message binds `tls-server-end-point`. */
     private plus: bool
+    /** The prepared statements of §7 by name, `""` the unnamed one, and the portals. */
+    private statements: Buf[PgPrepared]
+    private portals: Buf[PgPortal]
+    /** An extended-protocol message is being answered: rows go to its portal, and its end resumes the
+     * run of messages instead of sending `ReadyForQuery`.
+     */
+    private extended: bool
+    /** An error since the last `Sync`, which then rolls the run's implicit transaction back. */
+    private ext_failed: bool
+    /** The statement a `Parse` is preparing natively, and the parameter types it declared. */
+    private pending: Option[PgPrepared]
+    private declared: Buf[u32]
+    /** The portal an `Execute` is running, and its row limit (0: none). */
+    private portal_at: string
+    private max_rows: u32
+    private ext_rows: Buf[Buf[Option[Buf[u8]]]]
 
     /** The `BackendKeyData` process id (§10 rule 1). */
     pid(self) -> u32 = u32(self.config.connection_id & 0x7fff_ffff)
@@ -317,7 +365,7 @@ struct PgSession
             PgAwaitSaslInitial | PgAwaitSaslFinal -> self.auth_phase(m, now)
             PgIdle -> self.idle_phase(m, now)
             PgDiscarding -> m match
-                PgSync -> self.ready()
+                PgSync -> self.sync(now)
                 PgTerminate -> self.close()
                 _ -> ()
             _ -> ()
@@ -542,10 +590,14 @@ struct PgSession
         m match
             PgQuery(sql) -> self.query(sql, now)
             PgTerminate -> self.close()
-            PgSync -> self.ready()
-            PgParse(_, _, _) | PgBind(_, _, _, _, _) | PgDescribe(_, _) | PgExecute(_, _) | PgClose(_, _) | PgFlush ->
-                self.send(PgErrorResponse(pg_error("ERROR", "W2018", "the extended query protocol is not served yet")))
-                self.phase = PgDiscarding
+            PgSync -> self.sync(now)
+            PgParse(name, sql, types) -> self.parse(name, sql, types, now)
+            PgBind(portal, name, formats, values, results) -> self.bind(portal, name, formats, values, results, now)
+            PgDescribe(kind, name) -> self.describe(kind, name)
+            PgExecute(portal, max_rows) -> self.execute(portal, max_rows, now)
+            PgClose(kind, name) -> self.close_message(kind, name, now)
+            // Every step's answer is written when the step ends, so there is nothing buffered to flush.
+            PgFlush -> ()
             PgFunctionCall(_) ->
                 self.send(PgErrorResponse(pg_error("ERROR", "W2018", "the function call protocol is not served")))
                 self.ready()
@@ -559,6 +611,363 @@ struct PgSession
         self.send(PgReadyForQuery(self.block))
 
     private goodbye(*self) = self.fatal_sqlstate("W4001", "57P01", "terminating connection due to administrator command")
+
+    // -- the extended query protocol (§7) ------------------------------------------------------------
+
+    /** `Parse` (§7 rule 1): the unnamed statement is replaced at once; a statement of TernDB's dialect
+     * is prepared natively, one the listener runs itself (transaction control, `SET`, `SHOW`, `RESET`,
+     * no statement at all) is only kept.
+     */
+    private parse(*self, name: string, sql: string, types: Buf[u32], now: u64)
+        if name == "" then self.drop_statement("", now)
+        elif self.find_statement(name).is_some() then
+            return self.ext_error(pg_fields("ERROR", "42P05", s"prepared statement \"$name\" already exists", "terndb code W2006", None))
+
+        self.text = sql
+        self.current = None
+        val kind = self.kind_of(sql) match
+            Ok(k) -> k
+            Err(fields) -> return self.ext_error(fields)
+        if self.block == u8('E') && !ends_block(kind) then return self.ext_error(aborted_fields())
+
+        kind match
+            Some(PgRun(_)) ->
+                self.next_handle += 1
+                self.pending = Some(PgPrepared(name, sql, kind, self.next_handle, buf(), None))
+                self.declared = types
+                self.phase = PgBusy
+                self.extended = true
+                // In a transaction the text is translated against the catalog it sees, its own DDL included.
+                self.request(WaitPrepare, PrepareSql(self.txn, self.next_handle, sql), now)
+            _ ->
+                if types.len() > 0 then
+                    return self.ext_error(pg_error("ERROR", "Q4002", s"Parse declares ${types.len()} parameter types, but the statement uses none"))
+                self.statements.push(PgPrepared(name, sql, kind, 0, buf(), None))
+                self.send(PgParseComplete)
+
+    /** What the text of a `Parse` holds: `None` for no statement; a parse error, or more than one
+     * statement, is refused here as `Query` refuses it (§5.1 rule 1, `wire-protocol.md` §4.7 rule 2).
+     */
+    private kind_of(self, sql: string) -> Result[Option[PgKind], Buf[PgErrorField]]
+        if !has_sql(sql) then return Ok(None)
+        session_statement(sql) match
+            Some(k) -> return Ok(Some(k))
+            None -> ()
+        val parsed = sql_parse(sql, SqlDefaultSchema) match
+            Ok(p) -> p
+            Err(e) -> return Err(pg_error_of("ERROR", sql_failure(sql_located(sql, e)).entries, sql, 0))
+        if parsed.len() != 1 then
+            return Err(pg_error("ERROR", "Q8016", "cannot insert multiple commands into a prepared statement"))
+        val kind = parsed[0].stmt match
+            StTxn(c, _) -> PgControl(c)
+            s -> PgRun(s)
+        Ok(Some(kind))
+
+    /** The native `Prepared` for the pending `Parse`: the declared types are checked against the
+     * front end's (§7 rule 1, Q470), and the statement is kept.
+     */
+    private prepared(*self, m: Message, now: u64)
+        val p = self.pending.unwrap()
+        self.pending = None
+        val (params, result) = m match
+            Prepared(_, _, r, ps) -> (ps, r)
+            _ -> (buf[Type](), None)
+
+        var fault: Option[Buf[PgErrorField]] = None
+        if self.declared.len() > params.len()
+            fault = Some(pg_error("ERROR", "Q4002",
+                s"Parse declares ${self.declared.len()} parameter types, but the statement uses ${params.len()}"))
+        else
+            for i in 0..<self.declared.len()
+                if fault.is_none() && !declared_fits(self.declared[i], params[i]) then
+                    fault = Some(pg_error("ERROR", "Q4003",
+                        s"parameter ${i + 1} is declared as type OID ${self.declared[i]}, but the statement gives it ${type_text(params[i])}"))
+        fault match
+            Some(fields) ->
+                self.forget(p.handle, now)
+                self.send(PgErrorResponse(fields))
+                return self.ext_fail()
+            None -> ()
+
+        self.statements.push(PgPrepared(p.name, p.text, p.kind, p.handle, params, result))
+        self.send(PgParseComplete)
+        self.ext_finish()
+
+    /** `Bind` (§7 rule 2, §8.5): each text value is read by its parameter's type into the native
+     * parameter block the portal's `ExecutePrepared` sends.
+     */
+    private bind(*self, portal: string, name: string, formats: Buf[u16], values: Buf[Option[Buf[u8]]], results: Buf[u16], now: u64)
+        val st = self.find_statement(name) match
+            Some(i) -> self.statements[i]
+            None -> return self.ext_error(no_statement(name))
+        if self.block == u8('E') && !ends_block(st.kind) then return self.ext_error(aborted_fields())
+        if portal != "" && self.find_portal(portal).is_some() then
+            return self.ext_error(pg_fields("ERROR", "42P03", s"portal \"$portal\" already exists", "terndb code W2006", None))
+        if formats.len() > 1 && formats.len() != values.len() then
+            return self.ext_error(pg_fields("ERROR", "08P01",
+                s"bind message has ${formats.len()} parameter formats but ${values.len()} parameters", "terndb code W1001", None))
+        for f in formats
+            if f != 0 then return self.ext_error(format_refusal(f, "parameters"))
+        for f in results
+            if f != 0 then return self.ext_error(format_refusal(f, "results"))
+        if values.len() != st.params.len() then
+            return self.ext_error(pg_error("ERROR", "Q4004",
+                s"bind message supplies ${values.len()} parameters, but prepared statement \"$name\" requires ${st.params.len()}"))
+
+        val tuple = buf[Value]()
+        for i in 0..<values.len()
+            val t = st.params[i]
+            values[i] match
+                None ->
+                    if !t.is_nullable() then
+                        return self.ext_error(pg_error("ERROR", "Q4005", s"parameter ${i + 1} is null, but its type ${type_text(t)} is not nullable"))
+                    tuple.push(Value.Null)
+                Some(b) ->
+                    val text = from_utf8(b.view()) match
+                        Ok(s) -> s
+                        Err(_) -> return self.ext_error(pg_error("ERROR", "Q1004", s"parameter ${i + 1} is not valid UTF-8"))
+                    pg_param_value(t, text) match
+                        Ok(v) -> tuple.push(v)
+                        Err(e) -> return self.ext_error(pg_error("ERROR", e.code,
+                            s"invalid input for parameter ${i + 1} of type ${type_text(t)}: \"$text\" (${e.message})"))
+        val tuples = buf[Buf[Value]]()
+        tuples.push(tuple)
+        val block = encode_params(st.params.view(), Params(buf(), tuples)) match
+            Ok(b) -> b
+            Err(e) -> return self.ext_error(pg_error("ERROR", e.code, e.message))
+
+        if portal == "" then self.drop_portal("", now)
+        self.portals.push(PgPortal(portal, st, block, false, buf(), 0, buf()))
+        self.send(PgBindComplete)
+
+    /** `Describe` (§7 rule 3). */
+    private describe(*self, kind: u8, name: string)
+        if kind == u8('S')
+            val st = self.find_statement(name) match
+                Some(i) -> self.statements[i]
+                None -> return self.ext_error(no_statement(name))
+            if self.block == u8('E') && !ends_block(st.kind) then return self.ext_error(aborted_fields())
+            val oids = buf[u32]()
+            for t in st.params
+                oids.push(pg_type(t).oid)
+            self.send(PgParameterDescription(oids))
+            self.describe_rows(st)
+        elif kind == u8('P')
+            val p = self.find_portal(name) match
+                Some(i) -> self.portals[i]
+                None -> return self.ext_error(no_portal(name))
+            if self.block == u8('E') && !ends_block(p.stmt.kind) then return self.ext_error(aborted_fields())
+            self.describe_rows(p.stmt)
+        else self.ext_error(pg_fields("ERROR", "08P01", s"invalid DESCRIBE message subtype $kind", "terndb code W1001", None))
+
+    /** The `RowDescription` of what a statement returns, or `NoData`. */
+    private describe_rows(*self, st: PgPrepared)
+        st.kind match
+            Some(PgRun(s)) ->
+                if returns_rows(s) && st.result.is_some() then self.send(PgRowDescription(pg_row_fields(st.result.unwrap(), s)))
+                else self.send(PgNoData)
+            Some(PgShow(n)) -> self.send(PgRowDescription(show_fields(n)))
+            Some(PgShowAll) -> self.send(PgRowDescription(show_all_fields()))
+            _ -> self.send(PgNoData)
+
+    /** `Execute` (§7 rule 4). A statement of TernDB's dialect runs once, by `ExecutePrepared` in the
+     * open transaction, an implicit one opened first when there is none; its rows are kept in the
+     * portal and sent `max_rows` at a time (Q471).
+     */
+    private execute(*self, name: string, max_rows: u32, now: u64)
+        val p = self.find_portal(name) match
+            Some(i) -> self.portals[i]
+            None -> return self.ext_error(no_portal(name))
+        if self.block == u8('E') && !ends_block(p.stmt.kind) then return self.ext_error(aborted_fields())
+
+        self.text = p.stmt.text
+        self.portal_at = name
+        self.max_rows = max_rows
+        self.extended = true
+        self.phase = PgBusy
+        p.stmt.kind match
+            None -> self.send(PgEmptyQuery)
+            Some(PgRun(s)) ->
+                self.current = Some(PgStmt(0, p.stmt.text.len, PgRun(s)))
+                if p.ran then return self.serve()
+                if self.txn == 0 then return self.begin_native(WaitExtBegin, no_txn_options(), now)
+                return self.ext_run(now)
+            Some(PgControl(c)) -> return self.ext_control(c, now)
+            Some(k) -> self.session_kind(k)
+        self.ext_settle(now)
+
+    /** The portal's `ExecutePrepared`, in the open transaction. */
+    private ext_run(*self, now: u64)
+        val p = self.portals[self.find_portal(self.portal_at).unwrap()]
+        self.ext_rows = buf()
+        self.result = None
+        self.rows = 0
+        val timeout = if self.statement_timeout_ms > 0 then Some(self.statement_timeout_ms) else None
+        self.request(WaitExecute, ExecutePreparedMsg(ExecutePrepared(self.txn, None, ExecOptions(None, None, None, timeout),
+            ByHandle(p.stmt.handle), p.params)), now)
+
+    /** The portal's statement has completed: its rows are kept, and the first of them sent. */
+    private executed(*self, m: Message)
+        val counts = m match
+            Complete(cs, _) -> cs
+            _ -> buf[u64]()
+        val i = self.find_portal(self.portal_at).unwrap()
+        val p = self.portals[i]
+        self.portals[i] = PgPortal(p.name, p.stmt, p.params, true, self.ext_rows, 0, counts)
+        self.ext_rows = buf()
+        self.serve()
+
+    /** Sends a portal's rows from where it stopped, at most `max_rows` (0: all), then `PortalSuspended`
+     * while rows are left, else `CommandComplete`, whose row count is this `Execute`'s, as PostgreSQL's is.
+     */
+    private serve(*self)
+        val i = self.find_portal(self.portal_at).unwrap()
+        val p = self.portals[i]
+        val left = p.rows.len() - p.next
+        val n = if self.max_rows == 0 || usize(self.max_rows) >= left then left else usize(self.max_rows)
+        for k in 0..<n
+            self.send(PgDataRow(p.rows[p.next + k]))
+        self.portals[i] = PgPortal(p.name, p.stmt, p.params, true, p.rows, p.next + n, p.counts)
+        if p.next + n < p.rows.len() then self.send(PgPortalSuspended)
+        else
+            self.rows = u64(n)
+            self.send(PgCommandComplete(self.tag(p.counts)))
+        self.ext_finish()
+
+    /** A transaction-control statement in a portal: in the run's implicit transaction as PostgreSQL
+     * treats it (§7 rule 6, Q472), otherwise by the table of §6 rule 3.
+     */
+    private ext_control(*self, c: SqlTxn, now: u64)
+        if self.txn != 0 && self.implicit
+            c match
+                SqlBegin(options) ->
+                    if options != no_txn_options()
+                        self.send(PgErrorResponse(pg_fields("ERROR", "25001",
+                            "SET TRANSACTION ISOLATION LEVEL must be called before any query", "terndb code W2011", None)))
+                        self.failed = true
+                    else
+                        // The implicit transaction becomes the block, holding what already ran in it.
+                        self.implicit = false
+                        self.block = u8('T')
+                        self.send(PgCommandComplete("BEGIN"))
+                    return self.ext_settle(now)
+                SqlCommit ->
+                    self.notice("25P01", "there is no transaction in progress")
+                    return self.request(WaitCommit, Commit(self.txn), now)
+                SqlRollback ->
+                    self.notice("25P01", "there is no transaction in progress")
+                    return self.request(WaitRollback, Rollback(self.txn), now)
+                _ -> ()
+        self.control(c, now)
+        self.ext_settle(now)
+
+    /** `Close` (§7 rule 5): closing what does not exist is not an error. */
+    private close_message(*self, kind: u8, name: string, now: u64)
+        if kind == u8('S') then self.drop_statement(name, now)
+        elif kind == u8('P') then self.drop_portal(name, now)
+        else return self.ext_error(pg_fields("ERROR", "08P01", s"invalid CLOSE message subtype $kind", "terndb code W1001", None))
+        self.send(PgCloseComplete)
+
+    /** `Sync` (§7 rule 6): the run's implicit transaction ends, committed, or rolled back after an
+     * error; then `ReadyForQuery`.
+     */
+    private sync(*self, now: u64)
+        if self.txn != 0 && self.implicit
+            self.phase = PgBusy
+            if self.ext_failed then return self.request(WaitExtRollback, Rollback(self.txn), now)
+            return self.request(WaitExtCommit, Commit(self.txn), now)
+        self.synced(now)
+
+    private synced(*self, now: u64)
+        self.ext_failed = false
+        self.wait = WaitNothing
+        self.stream = 0
+        self.current = None
+        // Portals bound outside every transaction lived in the run's implicit one.
+        if self.txn == 0 then self.drop_portals(now)
+        if self.closing then return
+        self.ready()
+
+    /** After an extended message that may have been answered at once: it is finished unless it still
+     * waits on the native session or has finished already.
+     */
+    private ext_settle(*self, now: u64)
+        if !self.extended || self.wait != WaitNothing then return
+        if self.failed then self.ext_fail() else self.ext_finish()
+
+    /** The extended message has been answered; the run's next message may be taken. */
+    private ext_finish(*self)
+        self.extended = false
+        self.current = None
+        self.wait = WaitNothing
+        self.stream = 0
+        if self.closing then return
+        if self.stopping then return self.goodbye()
+        self.phase = PgIdle
+
+    /** An error, already sent: an open block fails, and messages up to `Sync` are discarded (§7 rule 6). */
+    private ext_fail(*self)
+        self.failed = false
+        if self.txn != 0 && !self.implicit then self.block = u8('E')
+        self.extended = false
+        self.ext_failed = true
+        self.current = None
+        self.wait = WaitNothing
+        self.stream = 0
+        if self.closing then return
+        if self.stopping then return self.goodbye()
+        self.phase = PgDiscarding
+
+    private ext_error(*self, fields: Buf[PgErrorField])
+        self.send(PgErrorResponse(fields))
+        self.ext_fail()
+
+    private find_statement(self, name: string) -> Option[usize]
+        for i in 0..<self.statements.len()
+            if self.statements[i].name == name then return Some(i)
+        None
+
+    private find_portal(self, name: string) -> Option[usize]
+        for i in 0..<self.portals.len()
+            if self.portals[i].name == name then return Some(i)
+        None
+
+    private drop_statement(*self, name: string, now: u64)
+        self.find_statement(name) match
+            Some(i) ->
+                val st = self.statements.remove(i)
+                self.release(st.handle, now)
+            None -> ()
+
+    private drop_portal(*self, name: string, now: u64)
+        self.find_portal(name) match
+            Some(i) ->
+                val p = self.portals.remove(i)
+                self.release(p.stmt.handle, now)
+            None -> ()
+
+    private drop_portals(*self, now: u64)
+        while self.portals.len() > 0
+            val p = self.portals.remove(self.portals.len() - 1)
+            self.release(p.stmt.handle, now)
+
+    /** A native handle is released once no statement and no portal holds it: a portal outlives the
+     * statement it was bound from (§7 rule 9).
+     */
+    private release(*self, handle: u64, now: u64)
+        if handle == 0 then return
+        for st in self.statements
+            if st.handle == handle then return
+        for p in self.portals
+            if p.stmt.handle == handle then return
+        self.forget(handle, now)
+
+    /** Native `ClosePrepared`, which always answers `Ok` and is independent of every transaction
+     * (`wire-protocol.md` §4.4 rule 3, §4.6 rule 5): it goes on a stream of its own, unawaited.
+     */
+    private forget(*self, handle: u64, now: u64)
+        self.next_stream += 1
+        self.take(self.inner.submit(self.next_stream, ClosePrepared(handle), now), now)
 
     // -- the simple query protocol (§5) --------------------------------------------------------------
 
@@ -632,6 +1041,7 @@ struct PgSession
      * loop already running takes the next statement, so statements never run nested.
      */
     private run_next(*self, now: u64)
+        if self.extended then return self.ext_settle(now)
         if self.running then return
         self.running = true
         self.run_loop(now)
@@ -660,15 +1070,21 @@ struct PgSession
             st.kind match
                 PgRun(_) -> self.run_sql(self.text[st.start..<st.end], now)
                 PgControl(c) -> self.control(c, now)
-                PgSet(name, value) -> self.do_set(name, value)
-                PgShow(name) -> self.do_show(name)
-                PgResetAll ->
-                    for name in settable_parameters()
-                        val _ = self.set_parameter(name, None)
-                    self.send(PgCommandComplete("RESET"))
-                PgShowAll -> self.do_show_all()
+                k -> self.session_kind(k)
             if self.failed then return self.fail_query(now)
     end run_loop
+
+    /** `SET`, `SHOW` or `RESET` (§5.6), which the listener answers itself. */
+    private session_kind(*self, k: PgKind)
+        k match
+            PgSet(name, value) -> self.do_set(name, value)
+            PgShow(name) -> self.do_show(name)
+            PgResetAll ->
+                for name in settable_parameters()
+                    val _ = self.set_parameter(name, None)
+                self.send(PgCommandComplete("RESET"))
+            PgShowAll -> self.do_show_all()
+            _ -> ()
 
     private run_sql(*self, sql: string, now: u64)
         val implicit = if self.txn == 0 && self.lock_timeout_ms > 0 then Some(self.txn_options(no_txn_options())) else None
@@ -770,10 +1186,10 @@ struct PgSession
                 self.send(PgCommandComplete("BEGIN"))
             WaitImplicitBegin -> self.begun(m, true)
             WaitCommit ->
-                self.end_txn()
+                self.end_txn(now)
                 self.send(PgCommandComplete("COMMIT"))
             WaitRollback ->
-                self.end_txn()
+                self.end_txn(now)
                 self.send(PgCommandComplete("ROLLBACK"))
             WaitSavepoint -> self.send(PgCommandComplete("SAVEPOINT"))
             WaitRelease -> self.send(PgCommandComplete("RELEASE"))
@@ -781,8 +1197,16 @@ struct PgSession
                 self.block = u8('T')
                 self.send(PgCommandComplete("ROLLBACK"))
             WaitImplicitCommit | WaitImplicitRollback ->
-                self.end_txn()
+                self.end_txn(now)
                 return self.finish_query(now)
+            WaitPrepare -> return self.prepared(m, now)
+            WaitExecute -> return self.executed(m)
+            WaitExtBegin ->
+                self.begun(m, true)
+                return self.ext_run(now)
+            WaitExtCommit | WaitExtRollback ->
+                self.end_txn(now)
+                return self.synced(now)
             WaitNothing -> ()
         self.run_next(now)
 
@@ -793,35 +1217,43 @@ struct PgSession
             TxnBegun(_, _, iso) -> self.isolation = iso
             _ -> ()
 
-    private end_txn(*self)
+    /** The open transaction has ended; its portals end with it (§7 rule 9). */
+    private end_txn(*self, now: u64)
         self.txn = 0
         self.implicit = false
         self.block = u8('I')
+        self.drop_portals(now)
 
-    /** A native `Error` for the request of kind `w` (§5.1 rule 5, §6). */
+    /** A native `Error` for the request of kind `w` (§5.1 rule 5, §6, §7). */
     private native_error(*self, w: PgWait, e: WireError, now: u64)
         val code = e.entries[0].code
-        if (w == WaitCommit || w == WaitImplicitCommit) && code == "T2002"
+        if (w == WaitCommit || w == WaitImplicitCommit || w == WaitExtCommit) && code == "T2002"
             // Committed, its quorum not confirmed: a warning, since the transaction did commit (§6 rule 4).
             self.send(PgNoticeResponse(pg_error_of("WARNING", e.entries, self.text, 0)))
             return self.done(w, TxnCommitted(0, None), now)
 
         val base = self.current.map(s -> s.start).unwrap_or(0)
-        self.send(PgErrorResponse(pg_error_of("ERROR", e.entries, self.text, base)))
+        if code == "W2007"
+            // As PostgreSQL reports a plan whose result type changed; the client prepares again (§7 rule 8).
+            self.send(PgErrorResponse(pg_fields("ERROR", "0A000", "cached plan must not change result type", "terndb code W2007", None)))
+        else self.send(PgErrorResponse(pg_error_of("ERROR", e.entries, self.text, base)))
+        if w == WaitPrepare then self.pending = None
 
         w match
-            WaitCommit | WaitImplicitCommit | WaitRollback | WaitImplicitRollback -> self.end_txn()
-            WaitBegin | WaitImplicitBegin -> ()
+            WaitCommit | WaitImplicitCommit | WaitRollback | WaitImplicitRollback | WaitExtCommit | WaitExtRollback -> self.end_txn(now)
+            WaitBegin | WaitImplicitBegin | WaitExtBegin -> ()
             _ ->
                 e.txn_state match
-                    Closed -> self.end_txn()
+                    Closed -> self.end_txn(now)
                     Aborted -> if !self.implicit then self.block = u8('E')
                     Unaffected -> ()
         if w == WaitImplicitCommit || w == WaitImplicitRollback then return self.finish_query(now)
+        if w == WaitExtCommit || w == WaitExtRollback then return self.synced(now)
         self.fail_query(now)
 
     /** The `Query` stops at its first error (§5.1 rule 5): an implicit block is rolled back first. */
     private fail_query(*self, now: u64)
+        if self.extended then return self.ext_fail()
         self.failed = false
         self.next_stmt = self.stmts.len()
         if self.implicit && self.txn != 0 then return self.request(WaitImplicitRollback, Rollback(self.txn), now)
@@ -851,7 +1283,8 @@ struct PgSession
     private header(*self, h: ResultHeader)
         self.result = h.result_type
         val s = self.run_stmt()
-        if s.is_none() || !returns_rows(s.unwrap()) then return
+        // An `Execute` sends no `RowDescription`: `Describe` does (§7 rule 3).
+        if self.extended || s.is_none() || !returns_rows(s.unwrap()) then return
         h.result_type match
             Some(t) -> self.send(PgRowDescription(pg_row_fields(t, s.unwrap())))
             None -> ()
@@ -876,12 +1309,15 @@ struct PgSession
                     for line in explain_text(r, verbose).trim_end().split("\n")
                         val values = buf[Option[Buf[u8]]]()
                         values.push(Some(text_octets(line)))
-                        self.send(PgDataRow(values))
-                        self.rows += 1
+                        self.emit_row(values)
             _ ->
                 for r in b.rows()
-                    self.send(PgDataRow(row_values(elem, r, self.extra_float_digits)))
-                    self.rows += 1
+                    self.emit_row(row_values(elem, r, self.extra_float_digits))
+
+    /** One result row: sent, or kept in the portal an `Execute` runs (§7 rule 4). */
+    private emit_row(*self, values: Buf[Option[Buf[u8]]])
+        if self.extended then self.ext_rows.push(values) else self.send(PgDataRow(values))
+        self.rows += 1
 
     private tag(self, counts: Buf[u64]) -> string = self.run_stmt() match
         Some(s) -> pg_tag(s, counts, self.rows)
@@ -909,19 +1345,14 @@ struct PgSession
     private do_show(*self, name: string)
         if !is_pg_parameter(name) then
             return self.set_error("42704", s"unrecognized configuration parameter \"$name\"")
-        val fields = buf[PgField]()
-        fields.push(PgField(name, 0, 0, PgTextOid, -1, -1, 0))
-        self.send(PgRowDescription(fields))
+        if !self.extended then self.send(PgRowDescription(show_fields(name)))
         val values = buf[Option[Buf[u8]]]()
         values.push(Some(text_octets(self.parameter(name))))
         self.send(PgDataRow(values))
         self.send(PgCommandComplete("SHOW"))
 
     private do_show_all(*self)
-        val fields = buf[PgField]()
-        for col in ["name", "setting", "description"]
-            fields.push(PgField(col, 0, 0, PgTextOid, -1, -1, 0))
-        self.send(PgRowDescription(fields))
+        if !self.extended then self.send(PgRowDescription(show_all_fields()))
         for name in all_parameters()
             val values = buf[Option[Buf[u8]]]()
             values.push(Some(text_octets(display_name(name))))
@@ -1010,7 +1441,8 @@ pg_session(config: PgConfig, exec: &Executor, authority: &Authority, now: u64) -
     val no_params = encode_params(buf[Type]().view(), no_params()).expect("the empty parameter block")
     PgSession(config, PgAwaitStartup, pg_framer(), exec, authority, server_session(config.native, exec, authority, now), now, "", "",
         "", "MDY", 1, 0, 0, None, "", None, u8('I'), 0, false, Serializable, "", buf(), 0, None, WaitNothing, 0, 0, 0, None, 0,
-        false, false, buf(), false, no_params, buf(), false, None, None, buf(), false, false, false, false)
+        false, false, buf(), false, no_params, buf(), false, None, None, buf(), false, false, false, false,
+        buf(), buf(), false, false, None, buf(), "", 0, buf())
 
 // -- parameters (§4) ---------------------------------------------------------------------------------
 
@@ -1161,6 +1593,55 @@ private set_tokens(piece: string) -> Buf[string]
     out
 
 // -- results ---------------------------------------------------------------------------------------
+
+// -- the extended protocol's refusals and descriptions (§7) ---------------------------------------
+
+/** Whether a statement may run in a failed block: `COMMIT`, `ROLLBACK`, `ROLLBACK TO` (§6 rule 2). */
+private ends_block(kind: Option[PgKind]) -> bool = kind match
+    Some(PgControl(c)) -> c match
+        SqlCommit | SqlRollback | SqlRollbackTo(_) -> true
+        _ -> false
+    _ -> false
+
+private aborted_fields() -> Buf[PgErrorField] =
+    pg_error("ERROR", "W2003", "current transaction is aborted, commands ignored until end of transaction block")
+
+private no_statement(name: string) -> Buf[PgErrorField] =
+    pg_fields("ERROR", "26000", s"prepared statement \"$name\" does not exist", "terndb code W2005", None)
+
+private no_portal(name: string) -> Buf[PgErrorField] =
+    pg_fields("ERROR", "34000", s"portal \"$name\" does not exist", "terndb code W2005", None)
+
+/** A format code other than text (0): binary (1) waits for stage 3 (§8.4); any other is no format. */
+private format_refusal(f: u16, what: string) -> Buf[PgErrorField] =
+    if f == 1 then pg_error("ERROR", "W2018", s"binary-format $what are not served yet")
+    else pg_fields("ERROR", "08P01", s"unsupported format code: $f", "terndb code W1001", None)
+
+/** Whether an OID a `Parse` declares fits the type the front end gave the parameter (Q470): 0 and
+ * `unknown` (705) leave it unspecified; otherwise the type's own OID, or one of its PostgreSQL
+ * category, numbers for numbers and strings for strings, which a text value is read the same way by.
+ */
+private declared_fits(oid: u32, t: Type) -> bool
+    val own = pg_type(t).oid
+    if oid == 0 || oid == 705 || oid == own then return true
+    (numeric_oid(oid) && numeric_oid(own)) || (string_oid(oid) && string_oid(own))
+
+private numeric_oid(o: u32) -> bool = o == 20 || o == 21 || o == 23 || o == 700 || o == 701 || o == 1700
+
+private string_oid(o: u32) -> bool = o == 18 || o == 19 || o == 25 || o == 1042 || o == 1043
+
+/** The column of `SHOW name` (§5.6 rule 2). */
+private show_fields(name: string) -> Buf[PgField]
+    val fields = buf[PgField]()
+    fields.push(PgField(name, 0, 0, PgTextOid, -1, -1, 0))
+    fields
+
+/** The columns of `SHOW ALL`. */
+private show_all_fields() -> Buf[PgField]
+    val fields = buf[PgField]()
+    for col in ["name", "setting", "description"]
+        fields.push(PgField(col, 0, 0, PgTextOid, -1, -1, 0))
+    fields
 
 /** Whether a statement returns rows (§5.2 rule 1). */
 private returns_rows(s: SqlStmt) -> bool = s match
