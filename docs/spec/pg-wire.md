@@ -375,6 +375,10 @@ Every TernDB type that has a PostgreSQL counterpart is sent under that type's OI
 | `multirange<…>` of the same subtypes | `int4multirange` 4451, `int8multirange` 4536, `nummultirange` 4532, `tsmultirange` 4533, `tstzmultirange` 4534, `datemultirange` 4535 | | −1 | −1 |
 | a record of types with a text form | `record` | 2249 | −1 | −1 |
 
+The array types of the multiranges are PostgreSQL's too: `_int4multirange` 6150, `_nummultirange` 6151,
+`_tsmultirange` 6152, `_tstzmultirange` 6153, `_datemultirange` 6155, `_int8multirange` 6157; that of `record` is
+2287. An array of a type sent as `text` is a `text[]`, 1009.
+
 ### 8.2 TernDB-only types
 
 1. A TernDB integer type without a PostgreSQL counterpart is sent as the narrowest PostgreSQL integer type that
@@ -384,7 +388,8 @@ Every TernDB type that has a PostgreSQL counterpart is sent under that type's OI
 2. A nested relation (`bag`, `list`), a union that is not an enum, a record holding either, and a distinct or
    structured type whose representation is one of them are sent as **`text` (OID 25)** in TernDB's compact text
    form (`{field: value, …}`, `[…]`, `variant {…}`), the form the shell prints. They have no binary format.
-3. An enum is sent as `text` (OID 25), its value its label, until the catalog views (§12) give enum types OIDs.
+3. An enum is sent as `text` (OID 25), its value its label. `pg_type` gives an enum type an OID of its own
+   (§12.4), which `RowDescription` does not yet send (§12.4.6).
 4. A range or multirange whose subtype has no PostgreSQL range type is sent as `text` (OID 25) in its text form.
 
 *Rationale (2): flattening is the listener's job (`wire-protocol.md` §0 rule 2), but a nested value has no faithful
@@ -581,8 +586,8 @@ parameter encoding of stage 2 to load efficiently; doing it first would mean doi
    functions of `query-tree.md`), `pg_settings` (§4). Columns are PostgreSQL 16's, in its order; a column TernDB
    has no fact for holds PostgreSQL's neutral value (`false`, `0`, empty array, `NULL`).
 2. **OIDs.** A built-in type has its PostgreSQL OID (§8.1). A TernDB catalog object has OID `16384 +` its catalog
-   id, stable for the object's life; an enum type therefore has one too, and from then on is sent under it (§8.2
-   rule 3 is withdrawn when this lands). Namespaces `pg_catalog` 11 and `public` 2200 keep PostgreSQL's.
+   id, stable for the object's life; an enum type therefore has one too, and is to be sent under it (stage 5;
+   §8.2 rule 3 is then withdrawn). Namespaces `pg_catalog` 11 and `public` 2200 keep PostgreSQL's.
 3. **`information_schema`**, read-only, holds the standard views `schemata`, `tables`, `columns`, `views`,
    `table_constraints`, `key_column_usage`, `referential_constraints`, over the same relations.
 4. The functions psql and JDBC call (rule 12.1) are added to `pg_catalog` as listener-visible functions; the types
@@ -593,7 +598,142 @@ parameter encoding of stage 2 to load efficiently; doing it first would mean doi
 ### 12.3 Built now
 
 Stage 1 builds the parts drivers use on connect: `SET`, `SHOW`, `RESET` of the parameters of §4 (§5.6), which
-answer `SHOW server_version`, `SHOW transaction_isolation` and JDBC's connect-time `SET`s. The views are stage 5.
+answer `SHOW server_version`, `SHOW transaction_isolation` and JDBC's connect-time `SET`s. Of stage 5, the four
+relations of §12.4 are built.
+
+### 12.4 The `pg_catalog` relations
+
+#### 12.4.1 Rules common to all four
+
+1. `pg_catalog.pg_namespace`, `pg_class`, `pg_attribute` and `pg_type` are relations of the engine, so every
+   front end serves them, not only this listener. Each has all of PostgreSQL 16's columns, in PostgreSQL's order.
+2. A name resolves only when qualified with `pg_catalog` (§13 rule 10). Unquoted names fold to lower case, as
+   everywhere in the dialect.
+3. They are read-only views with no unique key: a write is `Q5003`. The namespace is reserved (`ddl.md` §1
+   rule 2). Another relation name in it does not exist (`Q2001`).
+4. A statement's rows are built from the catalog that statement sees, its own transaction's DDL included, when the
+   scan is made; `EXPLAIN` shows it as `CatalogScan pg_catalog.<name>`. They are not filtered by privilege. Rows
+   have no order without `ORDER BY`.
+5. Column types: an `oid` (or `regproc`) column is `uint32`, sent as `int8`, until the `oid` type exists;
+   `int2`, `int4`, `bool` and `float4` columns are `int16`, `int32`, `bool` and `float32`; a `name`, `"char"` or
+   `text` column is `text`. The `aclitem[]` and `text[]` columns, `pg_node_tree` columns and `attmissingval` are
+   nullable.
+6. **OIDs.** A built-in type has the PostgreSQL OID that `RowDescription` sends (§8.1). A namespace, table,
+   primary key, index, view, sequence, named type or role of the catalog has `16384 +` its catalog id, which is
+   unique across those kinds and stable for the object's life; an object dropped and created again has a new one.
+   `pg_catalog` is 11 and `public` 2200, as in PostgreSQL.
+7. "The bootstrap role" below is the role the engine is created with.
+
+#### 12.4.2 `pg_namespace`
+
+One row for `pg_catalog` (owned by the bootstrap role) and one for each namespace of the catalog, `sys` and
+`catalog` among them.
+
+| Column | Value |
+|---|---|
+| `oid` | rule 6 |
+| `nspname` | the name |
+| `nspowner` | the owner's OID |
+| `nspacl` | null |
+
+#### 12.4.3 `pg_class`
+
+One row per table, per primary key (as its index), per index (a `UNIQUE` constraint's included, one still being
+built included), per view and per sequence (an identity column's included).
+
+| Column | Value |
+|---|---|
+| `oid` | rule 6; a primary key's is its constraint's |
+| `relname`, `relnamespace`, `relowner` | the object's; an index takes its table's namespace and owner |
+| `relkind` | `r` table, `i` primary key or index, `v` view, `S` sequence |
+| `relnatts` | a table's or view's columns; an index's key parts; 0 for a sequence |
+| `relhasindex` | true for a table (every table has a primary key), false otherwise |
+| `relam` | 403 (`btree`) for `i`, else 0 |
+| `relreplident` | `d` for a table, else `n` |
+| `relhasrules` | true for a view |
+| `relpersistence`, `relispopulated` | `p`, true |
+| `reltuples` | −1 (PostgreSQL's "never analysed") |
+| `reltype`, `reloftype`, `relfilenode`, `reltablespace`, `reltoastrelid`, `relrewrite`, `relfrozenxid`, `relminmxid` | 0 |
+| `relpages`, `relallvisible`, `relchecks` | 0 |
+| `relisshared`, `relhastriggers`, `relhassubclass`, `relrowsecurity`, `relforcerowsecurity`, `relispartition` | false |
+| `relacl`, `reloptions`, `relpartbound` | null |
+
+#### 12.4.4 `pg_attribute`
+
+One row per column of each table and view. Indexes and sequences have none. A table's dropped columns, and columns
+not yet ready, have no row, and `attnum` numbers the rest from 1 in ordinal order with no gaps.
+
+| Column | Value |
+|---|---|
+| `attrelid`, `attname`, `attnum` | the relation's OID, the column's name and number |
+| `atttypid` | the OID of the column's named type (enum, composite, range, domain, distinct or other alias); otherwise the OID `RowDescription` sends (§8.1, §8.2) |
+| `attlen`, `attbyval`, `attalign`, `attstorage` | that type's `typlen`, `typbyval`, `typalign`, `typstorage` (§12.4.5) |
+| `atttypmod` | §8.1's `typmod`; −1 for a column of a named type |
+| `attndims` | 1 for an array (or a named type standing for one), else 0 |
+| `attnotnull` | a table column that is in the primary key or whose type is not nullable; false for a view's columns |
+| `atthasdef` | the table column has a default or is generated |
+| `attidentity` | `a` (`ALWAYS`), `d` (`BY DEFAULT`) or empty |
+| `attgenerated` | `s` for a generated column, else empty |
+| `attislocal` | true |
+| `attcacheoff`, `attstattarget` | −1 |
+| `attinhcount`, `attcollation` | 0 |
+| `attcompression` | empty |
+| `atthasmissing`, `attisdropped` | false |
+| `attacl`, `attoptions`, `attfdwoptions`, `attmissingval` | null |
+
+#### 12.4.5 `pg_type`
+
+**Built-in rows.** One for each of `bool`, `bytea`, `int2`, `int4`, `int8`, `text`, `json`, `xml`, `cidr`,
+`float4`, `float8`, `macaddr8`, `money`, `macaddr`, `inet`, `bpchar`, `varchar`, `date`, `time`, `timestamp`,
+`timestamptz`, `interval`, `timetz`, `bit`, `varbit`, `numeric`, `uuid`, `jsonb`, the six range types and six
+multirange types of §8.1 and `record`; and one for the array type of each, named `_` and the element's name. Their
+namespace is `pg_catalog` and their owner the bootstrap role.
+
+**Catalog rows.** One per named type of the catalog, with its name, namespace and owner.
+
+| Named type | `typtype` | `typcategory` | `typlen` | `typinput` | `typbasetype` |
+|---|---|---|---|---|---|
+| enum | `e` | `E` | 4 | `enum_in` | 0 |
+| composite (record) | `c` | `C` | −1 | `record_in` | 0 |
+| range | `r` | `R` | −1 | `range_in` | 0 |
+| domain, distinct type or other alias | `d` | the underlying type's | the underlying type's | `domain_in` | the OID the underlying type is sent under |
+
+The underlying type is the structural type the name finally stands for, so a domain over a domain names the
+built-in type, not the inner domain, and a domain over an enum names `text`.
+
+| Column | Value |
+|---|---|
+| `oid`, `typname`, `typnamespace`, `typowner` | rule 6 and the above |
+| `typlen` | built-in: §8.1 (−1 for an array) |
+| `typbyval` | `typlen` is 1, 2, 4 or 8 |
+| `typtype` | built-in: `r` a range, `m` a multirange, `p` `record`, else `b` |
+| `typcategory` | built-in: PostgreSQL's (`A` an array, `R` a range or multirange, `P` `record`) |
+| `typispreferred` | built-in: PostgreSQL's; false for a catalog type |
+| `typisdefined`, `typdelim` | true, `,` |
+| `typelem` | an array's element type, else 0 |
+| `typarray` | a built-in non-array type's array type, else 0 |
+| `typsubscript` | `array_subscript_handler` for category `A`, else `-` |
+| `typinput` | built-in: PostgreSQL's function name (`array_in`, `range_in`, `multirange_in` for those kinds) |
+| `typoutput`, `typreceive`, `typsend` | `typinput` with its `in` replaced by `out`, `recv`, `send` |
+| `typmodin`, `typmodout`, `typanalyze` | `-` |
+| `typalign` | `c` for `uuid` and `typlen` 1; `s` for `typlen` 2; `i` for `typlen` 4, 6 or −1; else `d` |
+| `typstorage` | `p` where `typlen` > 0, else `x` |
+| `typnotnull` | a domain's `NOT NULL`, else false |
+| `typtypmod` | a `d` type's underlying `typmod` (§8.1), else −1 |
+| `typrelid`, `typndims`, `typcollation` | 0 |
+| `typdefault` | a domain's default as TernDB SQL text (`'x'`, where PostgreSQL prints `'x'::text`); null without one |
+| `typdefaultbin`, `typacl` | null |
+
+#### 12.4.6 Not served
+
+1. The other relations of §12.2 rule 1, `information_schema`, the catalog functions, and the `oid`, `name` and
+   `reg*` types. So psql's `\d` family and JDBC's `DatabaseMetaData` do not work yet.
+2. Rows for the system relations themselves (`catalog`, `pg_catalog`): neither `pg_class` nor `pg_attribute`
+   lists them.
+3. The row types of tables, the `pg_class` rows of composite types, and the array types of catalog types; an array
+   of an enum or composite column has the `atttypid` of the array type `RowDescription` sends.
+4. Enum OIDs in `RowDescription`, `ParameterDescription` and `Parse`: an enum column is sent as `text` (§8.2
+   rule 3) while its `atttypid` is the enum's OID.
 
 ## 13. Dialect divergences a PostgreSQL client will hit
 
@@ -604,8 +744,9 @@ different meaning:
    `DISTINCT ON`, `ILIKE`, `SIMILAR TO`, `NULLIF`, dollar-quoted strings, sequences as objects, roles and `GRANT`,
    `CREATE TABLE AS`, `COPY`, `PREPARE`/`EXECUTE` statements (`Q8005`, `0A000`).
 2. `SET`/`SHOW`/`RESET` of any parameter not in §4 (`W2011`, `42704`).
-3. The `pg_catalog` and `information_schema` views, the `oid`/`regclass` family and the catalog functions, until
-   stage 5 (`Q2001` `42P01` for a view, `Q2007` `42883` for a function); so psql's `\d` family does not work yet.
+3. The `pg_catalog` relations other than those of §12.4, the `information_schema` views, the `oid`/`regclass`
+   family and the catalog functions, until stage 5 is complete (`Q2001` `42P01` for a view, `Q2007` `42883` for a
+   function); so psql's `\d` family does not work yet.
 4. `OPERATOR(schema.op)` syntax and `COLLATE pg_catalog.default` (`Q8001`, `42601`).
 5. PostgreSQL-only types: `oid`, `name`, `regclass`, `point`, `polygon`, `tsvector`, `hstore`, … (`Q8006`,
    `42704`); TernDB-only types are sent as §8.2 says.
@@ -633,6 +774,7 @@ One difference runs rather than fails, because it changes no value:
 | `pg_errors.sysl` | §9: SQLSTATEs and the `ErrorResponse` fields |
 | `pg_session.sysl` | The session machine: startup, authentication, simple and extended query, transaction status, `SET`/`SHOW`; pure, no sockets |
 | `server.sysl` | The listeners and connections, beside the native ones; cancel routing |
+| `pg_catalog.sysl` | §12.4: the `pg_catalog` relations and their rows |
 
 ## 15. Stages
 
@@ -645,7 +787,7 @@ One difference runs rather than fails, because it changes no value:
 3. **Stage 3.** Binary formats for results and parameters (§8.4).
 4. **Stage 4.** `COPY FROM STDIN` and `COPY TO STDOUT`, `text` and `csv` (§11).
 5. **Stage 5.** `pg_catalog` and `information_schema` (§12.2), so psql's `\d` family and JDBC's `DatabaseMetaData`
-   work; enum OIDs.
+   work; enum OIDs. Built: the relations of §12.4.
 6. **Stage 6.** TLS once the server has it: `SSLRequest` answered `S`, direct TLS with ALPN, `SCRAM-SHA-256-PLUS`
    with `tls-server-end-point` (§1 rules 2–3, §3.2 rule 1).
 7. **Stage 7.** Protocol 3.2 (PostgreSQL 18: variable-length cancel keys), and the remaining session parameters
