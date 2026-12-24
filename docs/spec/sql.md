@@ -424,7 +424,7 @@ statement>`) and PostgreSQL 17's `CREATE DOMAIN`, `ALTER DOMAIN` and `DROP DOMAI
 5. A domain a script creates, renames or drops is known to the statements after it as a type is (§3.8 rule 4).
 6. *Required by:* ISO/IEC 9075-2:2023 `<domain definition>` (feature F251); PostgreSQL 17 `CREATE DOMAIN`.
 
-### 3.10 Roles and privileges
+### 3.11 Roles and privileges
 
 ```
 create_role = CREATE ROLE [IF NOT EXISTS] role [[WITH] role_option {role_option}]
@@ -1070,7 +1070,7 @@ where none may be), `Q5002` (a statement `EXPLAIN` may not describe, §3.7), `Q6
 | `Q8007` | The type of a `NULL`, parameter or `VALUES` column cannot be determined. |
 | `Q8008` | An unqualified column belongs to more than one source. |
 | `Q8009` | A column of a grouped query's input is read outside an aggregate and is not grouped by. |
-| `Q8010` | A construct needs a table's columns (§1 rule 4), an enum's labels (§3.8 rule 2) or a role's definition (§3.10), and they are not known. |
+| `Q8010` | A construct needs a table's columns (§1 rule 4), an enum's labels (§3.8 rule 2) or a role's definition (§3.11), and they are not known. |
 | `Q8011` | An `ORDER BY` or `GROUP BY` position out of range, or an `ORDER BY` that must name an output column and does not. |
 | `Q8012` | A column list or `VALUES` row of the wrong length. |
 | `Q8013` | An invalid table definition: two primary keys, a column twice, `NULL` and `NOT NULL`, two defaults. |
@@ -1097,7 +1097,7 @@ Each of these is refused with `Q8005` (or `Q8006` for a type), so a script that 
   strings, typed parameters other than by a cast or context, and source spans in envelopes (§1 rule 7).
 
 These are features the tree or engine has (or will have) that the dialect does not spell yet; none needs a change
-to the tree to add. The forms of roles and privileges that §3.10 rule 9 refuses are not in this list: most of them
+to the tree to add. The forms of roles and privileges that §3.11 rule 9 refuses are not in this list: most of them
 would need the tree to grow (credentials, `PUBLIC`, column privileges, revoking a grant option or the grants made
 from a privilege).
 
