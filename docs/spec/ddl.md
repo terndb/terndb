@@ -234,11 +234,12 @@ Every constraint has a name unique in the table's namespace, and is one of:
    sequence's catalog lock (§6.1) even when it only restarts it, and a rollback takes it back. **It moves no draw
    before it commits**: until then every draw from the sequence, its own transaction's included, takes the next
    value under the sequence's committed options from the shared state. At its commit the alter is applied to the
-   shared state as draws have left it — a `restart` sets the next value, and otherwise a range that no longer holds
-   it starts again at `start` (§2.13 rule 8) — and the following draws, by every transaction, use its options. A
-   rolled-back alter leaves the shared state exactly as the draws left it. A sequence the transaction itself
-   created has no committed state, so the transaction's alters of it and draws from it act at once, and a rollback
-   drops it with them.
+   shared state as draws have left it — the next value is computed from the current value those draws reached,
+   as PostgreSQL computes it from `last_value` (§2.13 rule 8), and a current value the altered range no longer
+   holds refuses the commit with `T1004`, as any replayed DDL statement the newer state no longer admits — and the
+   following draws, by every transaction, use its options. A rolled-back or refused alter leaves the shared state
+   exactly as the draws left it. A sequence the transaction itself created has no committed state, so the
+   transaction's alters of it and draws from it act at once, and a rollback drops it with them.
    *Rationale: a draw is seen by every transaction the moment it is made. A draw under an uncommitted alter would
    either make the alter visible to others or come from a private position whose values a rollback would leave
    for the shared state to hand out again; holding the alter's effect on draws until its commit keeps rule 5's
@@ -473,8 +474,21 @@ These settle what §2 leaves to the catalog; each is checked when the statement 
    and adds none. The catalog keeps the fill of each appended field with the type, converted to the field's type
    ([QT] §7.6), and a value of the type stored before the append reads that fill for the field, or null where it
    has none (§5.3 rule 3), wherever in a column the value lies.
-8. **`AlterSequence`** may change a sequence's `type` unless an identity owns it (`Q6017`). A `restart` outside the
-   resulting range is `Q6017`; a next value the new range excludes restarts from `start`.
+8. **`AlterSequence`** follows PostgreSQL 17's `ALTER SEQUENCE` (Q490, Q491):
+   - It may change a sequence's `type` unless an identity owns it (`Q6017`). A new type resets a `min` equal to
+     the old type's minimum to the new type's minimum, and a `max` equal to the old type's maximum to the new
+     type's maximum, whether or not those bounds were defaulted; any other bound is kept, and is `Q6017` when the
+     new type cannot hold it. A `min` or `max` the statement gives replaces either.
+   - The sequence's **current value** is PostgreSQL's `last_value`: once the sequence has been drawn from, the
+     value it last handed out (`is_called`); before that — after its creation, a `restart`, or the store's
+     reopening, which resumes at the stored bound (§2.7 rule 5) — the value its next draw takes. A `restart`
+     makes its value the current value, not yet handed out.
+   - A current value outside the resulting `min` to `max` is `Q6017` (PostgreSQL's "RESTART value … cannot be
+     greater than MAXVALUE"), whether a `restart` or the draws put it there; nothing moves it into the range.
+   - A current value not yet handed out is the next draw's value. Otherwise the next draw takes the current value
+     plus the resulting `increment`, wrapping when `cycle` is set (§2.7 rule 6) and, when it does not, leaving
+     the sequence exhausted at the current value. So after draws 5 and 6, `INCREMENT 10` makes the next draw 16,
+     while the same alter before any draw leaves it at the start.
 9. **`retype_column`** of a column a view reads through a scan of its table is `Q6007`, whether or not the view
    outputs it (§2.9 rule 2). A conversion that is lossless (§5.3 rule 3), has no `using` and leaves the encoding of
    every key the column is in unchanged gives the column its new type at once; any other makes it `converting`
@@ -592,7 +606,9 @@ These settle what §2 leaves to the catalog; each is checked when the statement 
 2. `CreateView` with `replace` replaces an existing view of that name only if the new result type's columns begin
    with the old view's columns, by name and identical type (`Q6007` otherwise); a dependent view stays valid.
 3. `AlterSequence` changes the options given in `def` that differ from the defaults of `SequenceDef`; `restart`,
-   when present, sets the next value.
+   when present, sets the next value. A `def.type` other than the sequence's resets a `min` or `max` that is the
+   old type's bound to the new type's, and the next value follows from the last one drawn, as in PostgreSQL
+   (§2.13 rule 8).
 4. `AwaitJobs` waits until every job started by the committed transaction `txid` (§7) has finished, then returns
    `bag<{job: uint64, kind: text, object: uint64, state: union<succeeded: {}, failed: {code: text, message: text},
    cancelled: {}>}>`, one row per job; an unknown `txid` or one with no jobs returns the empty relation. It MUST NOT
