@@ -1,0 +1,185 @@
+module sh.sysl.terndb
+
+import sysl.buf.{Buf, buf}
+import sysl.checksum.crc32c
+import sysl.slices.{copy, fill}
+
+// Overflow chains (`on-disk-format.md` §4.7, §4.8): which columns of a row too large for its leaf
+// go out of line, the chain of overflow pages each such value is written to, read back from and
+// freed from, and the pages a chain is made of, which the reachability check (D21) walks.
+
+const PageTypeOverflow: u8 = 0x04
+
+/** Where an overflow page's payload begins: past the common header, `next_pid`, `used` and the
+ * reserved word (§4.8).
+ */
+const OverflowHeaderSize: usize = 48
+
+/** The payload bytes of one overflow page (§4.8). */
+const OverflowPayload: usize = 16336
+
+/** The most bytes the new chains of one row write may hold together: 60 MiB. A row's chains are
+ * written in the mini-transaction that writes the row (§6.3 rule 2), which is at most 2²⁶ − 4,096
+ * bytes of log; each page of a chain logs a `PAGE_ALLOC`, a `PAGE_INIT` and an `OVERFLOW_WRITE`,
+ * 16,504 bytes for 16,336 of payload, so 60 MiB of payload (3,852 pages) leaves over 3 MiB for the
+ * row's own change and a segment opened on the way (Q461).
+ */
+const MaxChainBytes: usize = 62914560
+
+/** How many overflow pages a value of `n` stored bytes takes. */
+chain_pages_for(n: usize) -> usize = (n + OverflowPayload - 1) / OverflowPayload
+
+// -- placement -----------------------------------------------------------------------------------
+
+/** The §4.7 decision for the row image `cols` of a table whose layout is `widths`, keyed by
+ * `key_len` bytes: for each column, whether it goes out of line. When key plus row is at most 4,000
+ * bytes nothing moves; otherwise the variable-width columns of at least 256 bytes move, largest
+ * first and the lower ordinal first among equals, each counted as its 32-byte stub with the external
+ * bitmap added once, until the entry fits. `entry_too_large` (`D2002`) when even every candidate
+ * moved does not fit, or when the values moved hold more than `MaxChainBytes` together. A column
+ * count other than the layout's is answered as nothing moved, for the row encoder to refuse.
+ */
+place_columns(key_len: usize, widths: []const usize, cols: []const ColumnImage) -> Result[Buf[bool], CodecError]
+    val n = cols.len
+    val out = buf[bool]()
+
+    for _ in 0..<n
+        out.push(false)
+
+    if widths.len != n then return Ok(out)
+    val bitmap = (n + 7) / 8
+    var size = RowHeaderSize + bitmap
+    val order = buf[usize]()
+
+    for i in 0..<n
+        val len = if cols[i].is_null then 0 else cols[i].bytes.len()
+        size += if widths[i] > 0 then widths[i] else RowOffsetSize + len
+
+        if widths[i] == 0 && !cols[i].is_null && len >= OutOfLineMinimum
+            var j = order.len()
+
+            while j > 0 && cols[order[j - 1]].bytes.len() < len
+                j -= 1
+
+            order.insert(j, i)
+
+    if key_len + size <= InlineEntryLimit then return Ok(out)
+    size += bitmap
+    var moved: usize = 0
+
+    for i in order
+        size = size - cols[i].bytes.len() + OverflowStubSize
+        moved += cols[i].bytes.len()
+        out[i] = true
+
+        if key_len + size <= InlineEntryLimit
+            if moved > MaxChainBytes then return fail("D2002", "a row whose values out of line hold more than the 60 MiB one write may log")
+            return Ok(out)
+
+    fail("D2002", "the entry cannot be brought within 4,000 bytes by moving columns out of line")
+
+// -- chains --------------------------------------------------------------------------------------
+
+/** Writes `value` (at least one byte) as a new overflow chain of object `owner` in `space` through
+ * `m`, and answers its stub (§4.7 rule 3, §4.8). Every page is allocated first, so each is written
+ * once, whole, with the next one's PID: `PAGE_ALLOC`, `PAGE_INIT` and `OVERFLOW_WRITE` per page
+ * (rule 4). The value is stored uncompressed (codec 0, Q462).
+ */
+write_chain(space: *PageSpace, m: *Mtr, owner: u64, value: []const u8) -> OverflowStub
+    val count = chain_pages_for(value.len)
+    val pids = buf[u64]()
+
+    for _ in 0..<count
+        pids.push(m.allocate(space))
+
+    for i in 0..<count
+        val from = i * OverflowPayload
+        val to = if from + OverflowPayload < value.len then from + OverflowPayload else value.len
+        val next = if i + 1 < count then pids[i + 1] else 0
+        val f = space.new_frame(pids[i])
+        m.overflow_page(&*f, owner, next, value[from..<to])
+
+    OverflowStub(pids[0], u64(value.len), u64(value.len), crc32c(value), 0)
+
+/** The pages of the chain `stub` heads, in order, checked as a reader checks them: each allocated,
+ * with a frame, an overflow page of `owner` naming itself, `used` within 1–16,336, every page but the
+ * last full and the last ending the chain, the payloads adding up to `stored_len`. Anything else is
+ * `data_corrupted` (`D1001`) naming the page.
+ */
+chain_pages(space: &PageSpace, owner: u64, stub: OverflowStub) -> Result[Buf[u64], CodecError]
+    val out = buf[u64]()
+    val want = stub.stored_len
+    if want == 0 then return corrupt("an out-of-line value of no bytes")
+    var pid = stub.first_pid
+    var got: u64 = 0
+
+    while got < want
+        if pid == 0 then return corrupt(s"an overflow chain ends after $got of its $want bytes")
+        if !space.is_allocated(pid) then return corrupt(s"page $pid: an overflow page that is free")
+
+        val f = space.frame(pid) match
+            Some(f) -> f
+            None -> return corrupt(s"page $pid: an overflow page with no frame")
+
+        val p = &*f
+        if p.page[6] != PageTypeOverflow then return corrupt(s"page $pid: not an overflow page")
+        if rd64(p, 16) != pid then return corrupt(s"page $pid: the header names another page")
+        if page_owner(p) != owner then return corrupt(s"page $pid: an overflow page of another object")
+        val used = u64(rd32(p, 40))
+        if used == 0 || used > u64(OverflowPayload) then return corrupt(s"page $pid: an overflow page using $used bytes")
+        if got + used > want then return corrupt(s"page $pid: an overflow chain longer than its $want bytes")
+        got += used
+        val next = rd64(p, 32)
+        if got < want && used != u64(OverflowPayload) then return corrupt(s"page $pid: an overflow page short of full before the chain's end")
+        if got == want && next != 0 then return corrupt(s"page $pid: an overflow chain that runs past its $want bytes")
+        out.push(pid)
+        pid = next
+
+    Ok(out)
+
+/** The value the chain `stub` heads holds, the chain checked as `chain_pages` checks it and the
+ * value against `raw_len` and `raw_crc` (§4.8 rule 3): a mismatch is `data_corrupted`. A value
+ * stored compressed (codec 1 or 2), which this release never writes, is `format_unsupported`
+ * (`D3001`).
+ */
+read_chain(space: &PageSpace, owner: u64, stub: OverflowStub) -> Result[Buf[u8], CodecError]
+    if stub.codec != 0 then return fail("D3001", s"an out-of-line value compressed with codec ${stub.codec}, which this release does not read")
+    if stub.raw_len != stub.stored_len then return corrupt("an uncompressed out-of-line value whose raw and stored lengths differ")
+    val pages = chain_pages(space, owner, stub)?
+    val out = buf[u8]()
+
+    for pid in pages
+        val p = &*space.frame(pid).unwrap()
+        val used = usize(rd32(p, 40))
+        out.extend(p.page[OverflowHeaderSize..<OverflowHeaderSize + used])
+
+    if crc32c(out.view()) != stub.raw_crc then return corrupt(s"the out-of-line value at page ${stub.first_pid} fails its CRC")
+    Ok(out)
+
+/** Whether the chain `stub` heads holds exactly `value`: compared by length and CRC first, and
+ * byte for byte only when both agree.
+ */
+chain_holds(space: &PageSpace, owner: u64, stub: OverflowStub, value: []const u8) -> Result[bool, CodecError]
+    if stub.raw_len != u64(value.len) || stub.raw_crc != crc32c(value) then return Ok(false)
+    Ok(read_chain(space, owner, stub)?.view() == value)
+
+/** Frees every page of the chain `stub` heads through `m` (`PAGE_FREE` each), after checking it as
+ * `chain_pages` does, so a damaged chain frees nothing.
+ */
+free_chain(space: *PageSpace, m: *Mtr, owner: u64, stub: OverflowStub) -> Result[unit, CodecError]
+    val pages = chain_pages(&*space, owner, stub)?
+
+    for pid in pages
+        m.free(space, pid)
+
+    Ok(())
+
+/** Writes overflow page `p`'s chain fields and payload (§4.8): `next_pid`, `used`, the payload, and
+ * zeros past it. What `OVERFLOW_WRITE` does to the page.
+ */
+private[terndb] overflow_fill(p: *PageFrame, next: u64, payload: []const u8)
+    wr64(p, 32, next)
+    wr32(p, 40, u32(payload.len))
+    wr32(p, 44, 0)
+    copy(p.page[OverflowHeaderSize..<OverflowHeaderSize + payload.len], payload)
+    fill(p.page[OverflowHeaderSize + payload.len..], 0)

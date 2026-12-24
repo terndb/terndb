@@ -42,18 +42,27 @@ const UndoOldDeleted: u8 = 1
 /** Record `flags` bit 1: an old value is out of line. */
 const UndoOldExternal: u8 = 2
 
+/** An UPDATE old value's `is_null` byte: 1 for null, 2 for a value out of line, recorded as its
+ * 32-byte stub (Q460); 0 for a value in line.
+ */
+const UndoColNull: u8 = 1
+const UndoColExternal: u8 = 2
+
 /** Record `flags` bit 2: the old version had `LOCK_ONLY` set, so its writer is not its `txn` but is
  * found through the record at its `undo` (§5.2, §5.4).
  */
 const UndoOldLockOnly: u8 = 4
 
-/** One non-key column of a row: null, or the bytes the row stores for it (§4.4), which for a column
- * stored out of line are its 32-byte stub. This is the grain at which an UPDATE record keeps old
- * values (§5.2), so the undo log needs no column types.
+/** One non-key column of a row: null, or the bytes the row stores for it (§4.4); `external` when
+ * the column is stored out of line, and `bytes` are then its 32-byte stub (§4.7 rule 3). This is
+ * the grain at which an UPDATE record keeps old values (§5.2), so the undo log needs no column
+ * types. A writer hands columns in with their values, never as stubs; a reader gets stubs back
+ * from the leaf and the undo log, and `UndoRows.resolve` turns them into values.
  */
 struct ColumnImage derives Eq
     is_null: bool
     bytes: Buf[u8]
+    external: bool
 
 /** One old value of an UPDATE record: the column's ordinal in `old_schema_version`, and its value. */
 struct UndoColumn derives Eq
@@ -89,7 +98,16 @@ private[terndb] undo_bytes(b: []const u8) -> Buf[u8]
     out.extend(b)
     out
 
-private[terndb] copy_column(c: ColumnImage) -> ColumnImage = ColumnImage(c.is_null, undo_bytes(c.bytes.view()))
+private[terndb] copy_column(c: ColumnImage) -> ColumnImage = ColumnImage(c.is_null, undo_bytes(c.bytes.view()), c.external)
+
+/** A column holding `bytes`, in line. */
+column_of(bytes: []const u8) -> ColumnImage = ColumnImage(false, undo_bytes(bytes), false)
+
+/** A null column. */
+null_column() -> ColumnImage = ColumnImage(true, buf[u8](), false)
+
+/** The stub of out-of-line column `c` (§4.7 rule 3). */
+private[terndb] stub_of(c: ColumnImage) -> Result[OverflowStub, CodecError] = decode_stub(c.bytes.view())
 
 private[terndb] copy_columns(cs: []const ColumnImage) -> Buf[ColumnImage]
     val out = buf[ColumnImage]()
@@ -109,7 +127,13 @@ encode_undo_record(r: UndoRecord) -> Buf[u8]
     val out = buf[u8]()
     push_u16_le(out, 0)
     out.push(r.kind)
-    out.push(r.flags)
+    var flags = r.flags & ~UndoOldExternal
+
+    if r.kind == UndoUpdate
+        for c in r.cols
+            if c.col.external then flags = flags | UndoOldExternal
+
+    out.push(flags)
     push_u16_le(out, r.old_schema_version)
     push_u16_le(out, u16(r.key.len()))
     push_u64_le(out, r.txn)
@@ -124,7 +148,7 @@ encode_undo_record(r: UndoRecord) -> Buf[u8]
 
         for c in r.cols
             push_u16_le(out, u16(c.ordinal))
-            out.push(if c.col.is_null then 1 else 0)
+            out.push(if c.col.is_null then UndoColNull elif c.col.external then UndoColExternal else 0)
             push_u32_le(out, u32(c.col.bytes.len()))
             out.extend(c.col.bytes.view())
     elif r.kind == UndoSecondary
@@ -210,14 +234,25 @@ decode_undo_record(bytes: []const u8) -> Result[UndoRecord, CodecError]
             val is_null = bytes[at + 2]
             val vlen = usize(get_u32_le(bytes[at + 3..<at + 7]).unwrap())
             at += 7
-            if is_null > 1 then return corrupt("an UPDATE undo record with an is_null that is neither 0 nor 1")
-            if is_null == 1 && vlen != 0 then return corrupt("an UPDATE undo record with a null old value that has bytes")
+            if is_null > UndoColExternal then return corrupt("an UPDATE undo record with an is_null that is not 0, 1 or 2")
+            if is_null == UndoColNull && vlen != 0 then return corrupt("an UPDATE undo record with a null old value that has bytes")
+            if is_null == UndoColExternal && vlen != OverflowStubSize then return corrupt("an UPDATE undo record with an out-of-line old value that is not a 32-byte stub")
             if vlen > len - at then return corrupt("an UPDATE undo record whose old values run past it")
             if cols.len() > 0 && ordinal <= cols[cols.len() - 1].ordinal then return corrupt("an UPDATE undo record whose ordinals do not ascend")
-            cols.push(UndoColumn(ordinal, ColumnImage(is_null == 1, undo_bytes(bytes[at..<at + vlen]))))
+            val one = ColumnImage(is_null == UndoColNull, undo_bytes(bytes[at..<at + vlen]), is_null == UndoColExternal)
+            if one.external then val _ = stub_of(one)?
+            cols.push(UndoColumn(ordinal, one))
             at += vlen
 
         if at != len then return corrupt("an UPDATE undo record with bytes past its old values")
+        var external = false
+
+        for c in cols
+            if c.col.external then external = true
+
+        if external != (flags & UndoOldExternal != 0) then return corrupt("an UPDATE undo record whose flag bit 1 does not say whether an old value is out of line")
+    elif flags & UndoOldExternal != 0
+        return corrupt("an undo record other than an UPDATE with an out-of-line old value")
     elif kind == UndoSecondary
         if at + 8 > len then return corrupt("a SECONDARY undo record with no index")
         index_oid = undo_u64(bytes, at)
@@ -563,28 +598,96 @@ struct UndoRows
         decode_leaf_row(bytes, widths.view())
 
     /** Writes `img` as the row of `oid` and `key`, replacing any row there. */
-    private store_row(*self, oid: u64, key: []const u8, img: RowImage) -> Result[unit, CodecError]
-        val widths = self.widths_of(oid, img.header.schema_version) match
-            Some(w) -> w
-            None ->
-                val w = buf[usize]()
+    private store_row(*self, oid: u64, key: []const u8, img: RowImage) -> Result[unit, CodecError] =
+        self.change_row(oid, key, Some(img), buf[bool]().view(), buf[ColumnImage]().view())
 
-                for _ in 0..<img.cols.len()
-                    w.push(0)
+    /** Removes the row of `oid` and `key` from the leaf, and frees the chains of the out-of-line
+     * columns `gone`, which only it named, in the same mini-transaction.
+     */
+    private drop_row(*self, oid: u64, key: []const u8, gone: []const ColumnImage) -> Result[unit, CodecError] =
+        self.change_row(oid, key, None, buf[bool]().view(), gone)
 
-                self.layout(oid, img.header.schema_version, w.view())
-                w
+    /** One change to the row of `oid` and `key`, in one mini-transaction (§6.3 rule 2): the chain of
+     * each column `plan` moves out of line and `img` holds as its value is written, `img` then
+     * replaces whatever row is there (none removes it), and the chains of the out-of-line columns
+     * `gone` are freed.
+     */
+    private change_row(*self, oid: u64, key: []const u8, img: Option[RowImage], plan: []const bool, gone: []const ColumnImage) -> Result[unit, CodecError]
+        val stored = img match
+            None -> None
+            Some(im) ->
+                val widths = self.widths_of(oid, im.header.schema_version) match
+                    Some(w) -> w
+                    None ->
+                        val w = buf[usize]()
 
-        val bytes = encode_leaf_row(img, widths.view())?
+                        for _ in 0..<im.cols.len()
+                            w.push(0)
+
+                        self.layout(oid, im.header.schema_version, w.view())
+                        w
+
+                Some((im, widths))
+
         val t = self.tree_for(oid)
-        if !t.update(key, bytes.view())? then val _ = t.insert(key, bytes.view())?
+        var m = mtr(self.data.sink, 0)
+
+        for c in gone
+            free_chain(&*self.data, &m, oid, stub_of(c)?)?
+
+        stored match
+            None ->
+                val _ = t.delete_in(&m, key)
+            Some((im, widths)) ->
+                val cols = buf[ColumnImage]()
+
+                for i in 0..<im.cols.len()
+                    val c = im.cols[i]
+
+                    if i < plan.len && plan[i] && !c.external
+                        val stub = write_chain(&*self.data, &m, oid, c.bytes.view())
+                        cols.push(ColumnImage(false, encode_stub(stub), true))
+                    else
+                        cols.push(c)
+
+                val bytes = encode_leaf_row(RowImage(im.header, cols), widths.view())?
+                if !t.update_in(&m, key, bytes.view())? then val _ = t.insert_in(&m, key, bytes.view())?
+
+        m.commit()
         Ok(())
 
-    private drop_row(*self, oid: u64, key: []const u8)
-        self.tree_of(oid) match
-            Some(t) ->
-                val _ = t.delete(key)
-            None -> ()
+    /** Whether out-of-line column `c` of a row of `oid` holds exactly `value`. */
+    private holds_value(self, oid: u64, c: ColumnImage, value: []const u8) -> Result[bool, CodecError] =
+        chain_holds(self.data, oid, stub_of(c)?, value)
+
+    /** Frees, in one mini-transaction, the chains of the out-of-line columns among `cols` of a row
+     * of `oid`.
+     */
+    private free_columns(*self, oid: u64, cols: []const ColumnImage) -> Result[unit, CodecError]
+        var m = mtr(self.data.sink, 0)
+
+        for c in cols
+            if c.external then free_chain(&*self.data, &m, oid, stub_of(c)?)?
+
+        m.commit()
+        Ok(())
+
+    /** `img` with every out-of-line column read back from its chain (§4.8): the image a reader
+     * decodes, for a row of table `oid`. An image with no such column is answered as it is.
+     */
+    resolve(self, oid: u64, img: RowImage) -> Result[RowImage, CodecError]
+        var any = false
+
+        for c in img.cols
+            if c.external then any = true
+
+        if !any then return Ok(img)
+        val out = buf[ColumnImage]()
+
+        for c in img.cols
+            if c.external then out.push(ColumnImage(false, read_chain(self.data, oid, stub_of(c)?)?, false)) else out.push(c)
+
+        Ok(RowImage(img.header, out))
 
     /** Puts `img` in the leaf as the row of `oid` and `key`, replacing any row there, with no undo
      * record: what a test uses to damage the leaf.
@@ -638,6 +741,20 @@ struct UndoRows
             if self.trees[i].oid == oid
                 val t = self.trees[i].tree
                 var m = mtr(self.data.sink, 0)
+
+                // The chains its rows name, ghosts' included, go with the tree. A row that does not
+                // decode keeps its chains, which the reachability check then reports as leaked.
+                for e in t.scan(KeyAny, KeyAny, true)
+                    self.decode_leaf(oid, e.value.view()) match
+                        Ok(row) ->
+                            for c in row.cols
+                                if c.external
+                                    stub_of(c) match
+                                        Ok(s) ->
+                                            val _ = free_chain(&*self.data, &m, oid, s)
+                                        Err(_) -> ()
+                        Err(_) -> ()
+
                 free_tree_pages(self.data, &m, t.root_frame())
                 m.commit()
                 self.trees.remove(i)
@@ -685,47 +802,70 @@ struct UndoRows
         val row = self.current(oid, key)? match
             Some(r) -> r
             None ->
-                self.admit(oid, key, fresh)?
+                val plan = self.admit(oid, key, fresh)?
                 val rec = UndoRecord(0, UndoInsert, 0, 0, txn, 0, self.last_of(txn), 0, oid, undo_bytes(key), buf[UndoColumn](), 0, buf[u8]())
                 val addr = self.log(txn, rec)?
-                self.store_row(oid, key, RowImage(RowHeader(txn, addr, 0, schema), fresh.cols))?
+                self.change_row(oid, key, Some(RowImage(RowHeader(txn, addr, 0, schema), fresh.cols)), plan.view(), buf[ColumnImage]().view())?
                 return Ok(UndoDone(addr))
 
         val h = self.holder(row, txn)
         if h != 0 then return Ok(UndoLocked(h))
         if row.header.flags & RowDeleted == 0 then return Ok(UndoExists)
-        self.admit(oid, key, fresh)?
+        val plan = self.admit(oid, key, fresh)?
         val old = buf[UndoColumn]()
 
+        // The ghost's chains pass to the record, which purge frees them through (§5.6); the new
+        // row's values get chains of their own.
         for i in 0..<row.cols.len()
             old.push(UndoColumn(i, copy_column(row.cols[i])))
 
         val rec = UndoRecord(0, UndoUpdate, UndoOldDeleted, row.header.schema_version, txn, row.header.undo, self.last_of(txn),
             row.header.txn, oid, undo_bytes(key), old, 0, buf[u8]())
         val addr = self.log(txn, rec)?
-        self.store_row(oid, key, RowImage(RowHeader(txn, addr, 0, schema), fresh.cols))?
+        self.change_row(oid, key, Some(RowImage(RowHeader(txn, addr, 0, schema), fresh.cols)), plan.view(), buf[ColumnImage]().view())?
         Ok(UndoDone(addr))
 
     /** Refuses, before anything is written, a row `img` of `oid` and `key` that the leaf could not
-     * hold: a column count or fixed width its schema version's layout does not have (`type_mismatch`),
-     * a key over 1,024 bytes (`key_too_long`), or a key and row over 4,000 bytes together
-     * (`entry_too_large`, §3.6, §4.7: no column is moved out of line).
+     * hold, and otherwise answers which of its columns go out of line (§4.7, `place_columns`). The
+     * refusals: a column handed in as a stub, or a column count or fixed width its schema version's
+     * layout does not have (`type_mismatch`); a key over 1,024 bytes (`key_too_long`); a key and row
+     * over 4,000 bytes however its columns are moved, or values out of line over `MaxChainBytes`
+     * together (`entry_too_large`, §3.6, §4.7).
      */
-    admit(self, oid: u64, key: []const u8, img: RowImage) -> Result[unit, CodecError]
+    admit(self, oid: u64, key: []const u8, img: RowImage) -> Result[Buf[bool], CodecError]
         if key.len > MaxKeyLen then return fail("D2001", "an encoded key longer than 1,024 bytes")
 
-        val bytes = self.widths_of(oid, img.header.schema_version) match
-            Some(w) -> encode_leaf_row(img, w.view())?
+        for c in img.cols
+            if c.external then return fail("Q3001", "a column handed to a write as a stub rather than its value")
+
+        val widths = self.widths_of(oid, img.header.schema_version) match
+            Some(w) -> w
             None ->
                 val w = buf[usize]()
 
                 for _ in 0..<img.cols.len()
                     w.push(0)
 
-                encode_leaf_row(img, w.view())?
+                w
 
-        if key.len + bytes.len() > MaxLeafEntry then return fail("D2002", "a row and its key longer than 4,000 bytes, which would need an overflow chain")
-        Ok(())
+        val plan = place_columns(key.len, widths.view(), img.cols.view())?
+        val placed = buf[ColumnImage]()
+
+        // The row as it will be stored, each moved column a stub's worth of bytes.
+        for i in 0..<img.cols.len()
+            if plan[i]
+                val stub = buf[u8]()
+
+                for _ in 0..<OverflowStubSize
+                    stub.push(0)
+
+                placed.push(ColumnImage(false, stub, true))
+            else
+                placed.push(img.cols[i])
+
+        val bytes = encode_leaf_row(RowImage(img.header, placed), widths.view())?
+        if key.len + bytes.len() > MaxLeafEntry then return fail("D2002", "a row and its key longer than 4,000 bytes")
+        Ok(plan)
 
     /** Replaces the live row of `oid` and `key` with columns `cols` in schema version `schema`. The
      * UPDATE record lists the columns whose value changes; when the schema version changes it lists
@@ -745,16 +885,26 @@ struct UndoRows
         val whole = schema != row.header.schema_version
         if !whole && cols.len != row.cols.len() then return fail("Q3001", "an update within one schema version that changes the column count")
         val fresh = RowImage(RowHeader(txn, 0, 0, schema), copy_columns(cols))
-        self.admit(oid, key, fresh)?
+        val plan = self.admit(oid, key, fresh)?
+        val next = fresh.cols
+
+        // A column that stays out of line with the value its chain already holds keeps the chain
+        // (§4.8 rule 2: the chain is not modified, only named again). Across schema versions every
+        // old column passes to the record, so each value gets a chain of its own.
+        if !whole
+            for i in 0..<next.len()
+                if plan[i] && row.cols[i].external && self.holds_value(oid, row.cols[i], next[i].bytes.view())?
+                    next[i] = copy_column(row.cols[i])
+
         val old = buf[UndoColumn]()
 
         for i in 0..<row.cols.len()
-            if whole || row.cols[i] != cols[i] then old.push(UndoColumn(i, copy_column(row.cols[i])))
+            if whole || row.cols[i] != next[i] || (plan[i] && !next[i].external) then old.push(UndoColumn(i, copy_column(row.cols[i])))
 
         val rec = UndoRecord(0, UndoUpdate, old_lock_flag(row), row.header.schema_version, txn, row.header.undo, self.last_of(txn), row.header.txn,
             oid, undo_bytes(key), old, 0, buf[u8]())
         val addr = self.log(txn, rec)?
-        self.store_row(oid, key, RowImage(RowHeader(txn, addr, 0, schema), fresh.cols))?
+        self.change_row(oid, key, Some(RowImage(RowHeader(txn, addr, 0, schema), next)), plan.view(), buf[ColumnImage]().view())?
         Ok(UndoDone(addr))
 
     /** Deletes the live row of `oid` and `key`: it becomes a ghost, its columns left as they were,
@@ -882,15 +1032,21 @@ struct UndoRows
 
             if row.header.txn != txn || row.header.undo != a then return corrupt("rollback finds a row its undo record did not write last")
 
+            // The chains the rolled-back version wrote are named by nothing once it is gone (D2):
+            // each out-of-line column of the row that the version restored does not hold again.
             undo_back(row, rec)? match
-                None -> self.drop_row(rec.oid, rec.key.view())
+                None -> self.drop_row(rec.oid, rec.key.view(), external_columns(row.cols.view(), buf[ColumnImage]().view()).view())?
                 Some(prev) ->
                     // A ghost whose DELETE purge has already passed is invisible to every snapshot,
-                    // and no later purge reaches it: it goes now, as purge would have removed it.
+                    // and no later purge reaches it: it goes now, as purge would have removed it,
+                    // and its chains with it.
                     if prev.header.flags & RowDeleted != 0 && prev.header.undo < self.space.low
-                        self.drop_row(rec.oid, rec.key.view())
+                        val gone = external_columns(row.cols.view(), prev.cols.view())
+                        gone.extend(external_columns(prev.cols.view(), buf[ColumnImage]().view()).view())
+                        self.drop_row(rec.oid, rec.key.view(), gone.view())?
                     else
-                        self.store_row(rec.oid, rec.key.view(), prev)?
+                        val gone = external_columns(row.cols.view(), prev.cols.view())
+                        self.change_row(rec.oid, rec.key.view(), Some(prev), buf[bool]().view(), gone.view())?
 
             if partial then self.undone.push(a)
             if rec.txn_prev >= a then return corrupt("a rollback chain that does not run backward")
@@ -953,6 +1109,16 @@ struct UndoRows
                     None -> return corrupt("an undo record of a transaction that never began")
                 if t.state == UndoTxnActive || (t.state == UndoTxnCommitted && t.commit > hz) then break
                 if t.state == UndoTxnCommitted && rec.kind == UndoDelete then ghosts += self.remove_ghost(rec, a)?
+                // An UPDATE's out-of-line old values are named by the record alone, so their chains
+                // go with it (§5.6); one rolled back gave them back to the row, which names them.
+                if t.state == UndoTxnCommitted && rec.kind == UndoUpdate && rec.flags & UndoOldExternal != 0 && !self.is_undone(a)
+                    val olds = buf[ColumnImage]()
+
+                    for c in rec.cols
+                        olds.push(c.col)
+
+                    self.free_columns(rec.oid, olds.view())?
+
                 records += 1
 
             a = undo_next(a, rec.len)
@@ -976,8 +1142,30 @@ struct UndoRows
             None -> return Ok(0)
 
         if row.header.undo != a || row.header.flags & RowDeleted == 0 then return Ok(0)
-        self.drop_row(rec.oid, rec.key.view())
+        self.drop_row(rec.oid, rec.key.view(), external_columns(row.cols.view(), buf[ColumnImage]().view()).view())?
         Ok(1)
+
+    /** Whether the record at `a` was rolled back to a savepoint. */
+    private is_undone(self, a: u64) -> bool
+        for x in self.undone
+            if x == a then return true
+
+        false
+
+/** The out-of-line columns of `cols` whose stub is not among `kept`'s. */
+private[terndb] external_columns(cols: []const ColumnImage, kept: []const ColumnImage) -> Buf[ColumnImage]
+    val out = buf[ColumnImage]()
+
+    for c in cols
+        if c.external
+            var held = false
+
+            for k in kept
+                if k.external && k.bytes.view() == c.bytes.view() then held = true
+
+            if !held then out.push(c)
+
+    out
 
 /** Flag bit 2 of a record written over `row`: set when `row` is lock-only (Q49). */
 private old_lock_flag(row: RowImage) -> u8 = if row.header.flags & RowLockOnly != 0 then UndoOldLockOnly else 0
@@ -1038,16 +1226,27 @@ undo_rows_with(sink: &RedoSink) -> &UndoRows =
 /** The clustered-leaf value of `img` (§4.1, §4.2): its header, then the body over its columns as
  * `widths` lay them out. A fixed column holds exactly its width (zeros when null), a variable one its
  * bytes. A column count or fixed width other than the layout's is `type_mismatch`; a variable area
- * past what a `u16` offset holds is `entry_too_large`. `HAS_EXTERNAL` is never set: no column is
- * written out of line.
+ * past what a `u16` offset holds is `entry_too_large`. A column out of line holds its 32-byte stub
+ * in the variable area; `HAS_EXTERNAL` is set exactly when one is, and the external bitmap then
+ * follows the null bitmap (§4.1, §4.2). An out-of-line column that is null, fixed-width or not a
+ * stub is `type_mismatch`.
  */
 encode_leaf_row(img: RowImage, widths: []const usize) -> Result[Buf[u8], CodecError]
     val n = widths.len
     if img.cols.len() != n then return fail("Q3001", s"a row of ${img.cols.len()} columns where its schema version has $n")
+    var external = false
+
+    for i in 0..<n
+        val c = img.cols[i]
+
+        if c.external
+            if c.is_null || widths[i] > 0 || c.bytes.len() != OverflowStubSize then return fail("Q3001", s"column $i is out of line but is not a variable-width stub")
+            external = true
+
     val out = buf[u8]()
     push_u64_le(out, img.header.txn)
     push_u64_le(out, img.header.undo)
-    push_u16_le(out, img.header.flags & (RowDeleted | RowLockOnly))
+    push_u16_le(out, (img.header.flags & (RowDeleted | RowLockOnly)) | (if external then RowHasExternal else 0))
     push_u16_le(out, img.header.schema_version)
     val bitmap = (n + 7) / 8
     val nulls = out.len()
@@ -1057,6 +1256,15 @@ encode_leaf_row(img: RowImage, widths: []const usize) -> Result[Buf[u8], CodecEr
 
     for i in 0..<n
         if img.cols[i].is_null then out[nulls + i / 8] = out[nulls + i / 8] | u8(1) << u8(i % 8)
+
+    if external
+        val exts = out.len()
+
+        for _ in 0..<bitmap
+            out.push(0)
+
+        for i in 0..<n
+            if img.cols[i].external then out[exts + i / 8] = out[exts + i / 8] | u8(1) << u8(i % 8)
 
     for i in 0..<n
         val w = widths[i]
@@ -1087,8 +1295,9 @@ encode_leaf_row(img: RowImage, widths: []const usize) -> Result[Buf[u8], CodecEr
 /** The image of the clustered-leaf value `bytes` laid out as `widths` say: the inverse of
  * `encode_leaf_row`. Anything that breaks §4.2 is `data_corrupted`: a short body, a bit set past the
  * last column, a null fixed column that is not zero-filled, a null variable column with bytes,
- * offsets out of order, bytes after the last column, and a column out of line (`HAS_EXTERNAL`),
- * which needs an overflow chain this store never writes.
+ * offsets out of order, bytes after the last column, and with `HAS_EXTERNAL` an external bitmap
+ * that marks no column, a bit past the last column, a null or fixed-width column, or a column that
+ * is not a well-formed stub.
  */
 decode_leaf_row(bytes: []const u8, widths: []const usize) -> Result[RowImage, CodecError]
     val spans = buf[ColumnSpan]()
@@ -1096,15 +1305,18 @@ decode_leaf_row(bytes: []const u8, widths: []const usize) -> Result[RowImage, Co
     val cols = buf[ColumnImage]()
 
     for s in spans
-        cols.push(if s.is_null then ColumnImage(true, buf[u8]()) else ColumnImage(false, undo_bytes(s.of(bytes))))
+        cols.push(if s.is_null then null_column() else ColumnImage(false, undo_bytes(s.of(bytes)), s.external))
 
-    Ok(RowImage(hd, cols))
+    Ok(RowImage(RowHeader(hd.txn, hd.undo, hd.flags & ~RowHasExternal, hd.schema_version), cols))
 
-/** Where one non-key column of a clustered-leaf value lies: null, or the `len` octets at `at`. */
+/** Where one non-key column of a clustered-leaf value lies: null, or the `len` octets at `at`,
+ * which are its stub when `external`.
+ */
 struct ColumnSpan derives Eq
     is_null: bool
     at: usize
     len: usize
+    external: bool
 
     /** The column's octets within the value `bytes` it was found in. */
     of(self, bytes: []const u8) -> []const u8 = bytes[self.at..<self.at + self.len]
@@ -1116,7 +1328,7 @@ struct ColumnSpan derives Eq
 leaf_spans(bytes: []const u8, widths: []const usize, spans: Buf[ColumnSpan]) -> Result[RowHeader, CodecError]
     spans.clear()
     val hd = decode_row_header(bytes)?
-    if hd.flags & RowHasExternal != 0 then return corrupt("a row with a column out of line, which needs an overflow chain")
+    val external = hd.flags & RowHasExternal != 0
     val n = widths.len
     val bitmap = (n + 7) / 8
     var at = RowHeaderSize
@@ -1127,6 +1339,23 @@ leaf_spans(bytes: []const u8, widths: []const usize, spans: Buf[ColumnSpan]) -> 
     for i in n..<bitmap * 8
         if nulls[i / 8] >> u8(i % 8) & 1 == 1 then return corrupt("a bit past the last column is set in the null bitmap")
 
+    var exts = bytes[0..<0]
+
+    if external
+        if at + bitmap > bytes.len then return corrupt("a row shorter than its external bitmap")
+        exts = bytes[at..<at + bitmap]
+        at += bitmap
+        var any = false
+
+        for i in 0..<bitmap * 8
+            if exts[i / 8] >> u8(i % 8) & 1 == 1
+                if i >= n then return corrupt("a bit past the last column is set in the external bitmap")
+                if widths[i] > 0 then return corrupt(s"fixed-width column $i is marked out of line")
+                if nulls[i / 8] >> u8(i % 8) & 1 == 1 then return corrupt(s"null column $i is marked out of line")
+                any = true
+
+        if !any then return corrupt("HAS_EXTERNAL is set and no column is out of line")
+
     var vars: usize = 0
 
     for i in 0..<n
@@ -1135,7 +1364,7 @@ leaf_spans(bytes: []const u8, widths: []const usize, spans: Buf[ColumnSpan]) -> 
 
         if w == 0
             vars += 1
-            spans.push(ColumnSpan(absent, 0, 0))
+            spans.push(ColumnSpan(absent, 0, 0, false))
         else
             if at + w > bytes.len then return corrupt("a row shorter than its fixed area")
             val one = bytes[at..<at + w]
@@ -1144,9 +1373,9 @@ leaf_spans(bytes: []const u8, widths: []const usize, spans: Buf[ColumnSpan]) -> 
                 for b in one
                     if b != 0 then return corrupt(s"null column $i is not zero-filled")
 
-                spans.push(ColumnSpan(true, 0, 0))
+                spans.push(ColumnSpan(true, 0, 0, false))
             else
-                spans.push(ColumnSpan(false, at, w))
+                spans.push(ColumnSpan(false, at, w, false))
 
             at += w
 
@@ -1165,7 +1394,12 @@ leaf_spans(bytes: []const u8, widths: []const usize, spans: Buf[ColumnSpan]) -> 
             if spans[i].is_null
                 if end != start then return corrupt(s"null column $i has bytes")
             else
-                spans[i] = ColumnSpan(false, area + start, end - start)
+                val out = external && exts[i / 8] >> u8(i % 8) & 1 == 1
+                spans[i] = ColumnSpan(false, area + start, end - start, out)
+
+                if out
+                    if end - start != OverflowStubSize then return corrupt(s"out-of-line column $i is not a 32-byte stub")
+                    val _ = decode_stub(bytes[area + start..<area + end])?
 
             start = end
 
