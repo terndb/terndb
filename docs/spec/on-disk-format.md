@@ -1026,7 +1026,7 @@ Other records (no page):
 | kind | name | payload |
 |-----:|------|---------|
 | 0  | `PAD` | zeros |
-| 32 | `TXN_COMMIT` | `commit_time` i64 (µs since epoch, wall clock), `last_undo` u64, `commit_seq` u64 (the commit sequence number `c`, `isolation.md` §4.1), `commit_flags` u64 (bit 0 `CATALOG`: the transaction wrote a catalog tree; others zero) |
+| 32 | `TXN_COMMIT` | `commit_time` i64 (µs since epoch, wall clock), `last_undo` u64, `commit_seq` u64 (the commit sequence number `c`, `isolation.md` §4.1; a transaction with an empty write set that wrote undo records, locks only, carries its snapshot, `isolation.md` §5.5), `commit_flags` u64 (bit 0 `CATALOG`: the transaction wrote a catalog tree; others zero) |
 | 33 | `TXN_ABORT` | none; written after a rollback completes |
 | 34 | `CHECKPOINT_BEGIN` | none |
 | 35 | `CHECKPOINT_END` | `begin_lsn` u64, `redo_lsn` u64, `next_txn_id` u64, `next_oid` u64, `undo_low` u64, `undo_high` u64, `last_commit_seq` u64, `n_txn` u32, n_txn × (`txn` u64, `last_undo` u64, `undo_next` u64) |
