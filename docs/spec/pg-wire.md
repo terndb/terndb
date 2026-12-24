@@ -457,6 +457,7 @@ row for row. The `C` codes are never sent on the wire and are listed for complet
 | `R0008` | `2200H` | `R0009` | `22001` | `R0010` | `22026` | `R0011` | `2202E` |
 | `R0012` | `2202F` | `R0013` | `2200M` | `R0014` | `2200N` | `R0015` | `22000` |
 | `R0016` | `22000` | `R0017` | `2201B` | `R0018` | `2200L` | `R0019` | `42601` |
+| `R0020` | `22000` | `R0029` | `10000` | `R0030` | `21000` | | |
 | `T1001` | `40001` | `T1002` | `40P01` | `T1003` | `55P03` | `T1004` | `40001` |
 | `T1005` | `57014` | `T1006` | `40001` | `T1007` | `57014` | `T1008` | `53000` |
 | `T2001` | `08007` | `T2002` | `01000` | `T2003` | `72000` | `T3001` | `23505` |
@@ -479,6 +480,19 @@ row for row. The `C` codes are never sent on the wire and are listed for complet
 | `S3001` | `55000` | `S3002` | `55000` | `S3003` | `55000` | `S3004` | `55000` |
 
 A code added to `errors.md` adds its row here in the same commit; a code this table lacks is sent as `XX000`.
+
+Three rows of the table, each following `errors.md` and PostgreSQL:
+
+1. `R0020` (`sql_json_path_error`) is sent with the SQLSTATE its `reason` detail names, PostgreSQL's
+   condition of that name as `errors.md` lists it (`sql_json_member_not_found` `2203A`,
+   `singleton_sql_json_item_required` `22038`, `undefined_object` `42704`, and the rest of that list).
+   An `R0020` without a reason, or with one the list lacks, is sent as `22000`, the general state of
+   class 22 (data exception), where all but two of PostgreSQL's SQL/JSON conditions sit.
+2. `R0029` (`invalid_xpath`) is `10000`, the XQuery error class `errors.md` names. PostgreSQL reports
+   a bad XPath as `10608` (`invalid_argument_for_xquery`) of the same class; `errors.md` names the
+   class because `R0029` also covers an XPath that fails as it runs.
+3. `R0030` (`more_than_one_xml_item`) is `21000` (`cardinality_violation`), as PostgreSQL reports an
+   `xmltable` column path giving more than one value.
 
 ## 10. Cancel requests
 
