@@ -338,6 +338,11 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    `trim_scale`, `gcd`, `lcm`, `factorial`; for `decfloat` also `quantize(x, y)`, `normalize_decfloat(x)` and
    `totalorder(x, y)` (IEEE 754 §5.3.2, §5.10). `money` has `add`, `sub`, `neg`, `mul` and `div` by an integer,
    `numeric` or `float64` (rounded half away from zero to a hundredth), and `div(money, money) → float64`.
+   A factor is any integer or decimal type, `numeric` or a float, on either side of `mul` and as `div`'s
+   divisor; the product or quotient is exact, a float factor first read as its cast to `numeric` reads it, and
+   rounded once. A NaN factor, an infinite multiplier and a result past the range are `R0001`, dividing by an
+   infinity gives `0.00`. Money has no other operator (`abs`, `mod` and the rest are `Q3002`), and nothing
+   coerces to it implicitly.
    `decfloat` `mod(x, y)` is the **exact truncating remainder** `x − y·trunc(x ÷ y)`: it has `x`'s sign (a zero
    result too) and the smaller of the operands' exponents, and it is always exact and representable (it raises no
    flag but subnormal, for a non-zero subnormal result), so it is
@@ -713,7 +718,7 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    5. **ISO's SQL/JSON functions** (ISO/IEC 9075-2:2023 §6.33–§6.35, §7.11; PostgreSQL 17 §9.16.3–§9.16.4).
       A **context item** is a `json`, `jsonb` or character string value; a character string is read as
       `jsonb` reads text, and text that does not read is `R0006` whatever `ON ERROR` says (Q280). A path is
-      a character string read as rule 5.6 reads one (`R0019`, `R0017`). **`passing`** is a record whose
+      a character string read as rule 5.8 reads one (`R0019`, `R0017`). **`passing`** is a record whose
       fields are the path's variables, each of a type with a JSON form (rule 5.3), the empty record without
       `PASSING`; a variable the path names and `passing` does not hold is `R0020` (`undefined_object`),
       always raised (Q282). A **behaviour** is a lower-case word, its **default** a value of the call's
@@ -784,7 +789,35 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
          members, keyed as `json_object` keys them (`R0027`, `R0006` likewise). Each is null over no rows,
          but not when `absent` leaves out every value of a group that has rows: that is `[]` or `{}`, as in
          PostgreSQL (Q286). Each honours `filter`.
-   6. **SQL/JSON path functions** (PostgreSQL 17 §9.16.2). A path is a value of a character string type, read
+   6. **Aggregates** (§6.7), each honouring `order`, `filter` and `distinct`, and each null over no rows:
+      `jsonb_agg(v) → jsonb?`, an array of the values in the call's reading order, each as `to_jsonb` makes it,
+      so SQL null is JSON `null` (Q230); `jsonb_object_agg(k, v) → jsonb?`, an object of the pairs, where the
+      last of a key read twice wins, as in any `jsonb` object (Q232), and a null key is `R0006` (`field name
+      must not be null`; Q231). `v` is of any type with a JSON form; `k` is a scalar one, written as its text
+      as `jsonb_build_object` writes a key, so an array, a record, `json` or `jsonb` key is `Q3002` (Q233).
+      `json_agg(v) → json?` and `json_object_agg(k, v) → json?` are the same values in `json`'s RFC 8785 form
+      (rule 4), and `json_object_agg` refuses a key read twice with `R0006` (`duplicate JSON object key value`),
+      since `json` holds no such object (rule 1; Q234). A result nesting deeper than 256 is `R0006`.
+   7. **Subscripts** are PostgreSQL 14's, as `element` and `element_assign` on a `jsonb` first argument
+      (Q235–Q238). A subscript is a key of a character string type or an index of an integer type (any
+      width; PostgreSQL takes only those that convert to `integer` implicitly), else `Q3002`, and it is
+      passed on as its text: an integer as its decimal digits, so `j[0]` of an object reads the key `"0"`
+      and `j['1']` of an array its element 1. `element(j, k) → jsonb?` (SQL `j[k]`) is one step of `#>`
+      (rule 5.2): an object's member, an array's element by an index read as `strtoint` reads one (negative
+      from the end), and SQL null for a missing one, for a step into a scalar (JSON `null` included) and for
+      a null `j` or `k`; a chain `j[a][b]` is `element(element(j, a), b)`. `slice` of a `jsonb` value is
+      `Q3002`, *jsonb subscript does not support slices*. `element_assign(j, x, k₁, …, kₙ) → jsonb` (SQL
+      `SET j[k₁]…[kₙ] = x`, `sql.md` §3.3 rule 4), `x` a `jsonb`, `n ≥ 1`, is PostgreSQL's
+      `jsonb_set_element`, never null and not strict: a null `j` starts as `[]` when `k₁` is of an integer
+      type and as `{}` otherwise; a null `x` is JSON `null`. Along the path an object's missing key is
+      added, an array index past the end pads with JSON `null`s, and a missing rest of the path is created,
+      each remaining step an array when it reads as an integer (holding that many `null`s before the next
+      step, none for a negative one) and an object of that key otherwise. Refused, `R0006` with
+      PostgreSQL's message: a null subscript (*jsonb subscript in assignment must not be null*), a step into
+      a scalar, a scalar `j` included (*cannot replace existing key*), a step into an array that reads as no
+      integer (*path element at position N is not an integer*), and a negative index before the start (*path
+      element at position N is out of range*). A scalar at the last step is replaced.
+   8. **SQL/JSON path functions** (PostgreSQL 17 §9.16.2). A path is a value of a character string type, read
       as an SQL/JSON path when the call runs (`R0019`, `R0017` for a bad `like_regex` pattern; Q240); `strict`
       or `lax` (the default) at its head picks the mode. `vars` is a `jsonb` object whose members are the
       path's `$name` variables, `{}` when left out; `silent`, `false` when left out, makes the errors it
@@ -811,34 +844,6 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
       with the condition in the `reason` detail, a division by zero `R0002` and a number past `numeric`'s range
       `R0001` (Q242); a result string holding U+0000 or nesting past 256 is `R0006`. Any other argument types
       are `Q3002`.
-   7. **Aggregates** (§6.7), each honouring `order`, `filter` and `distinct`, and each null over no rows:
-      `jsonb_agg(v) → jsonb?`, an array of the values in the call's reading order, each as `to_jsonb` makes it,
-      so SQL null is JSON `null` (Q230); `jsonb_object_agg(k, v) → jsonb?`, an object of the pairs, where the
-      last of a key read twice wins, as in any `jsonb` object (Q232), and a null key is `R0006` (`field name
-      must not be null`; Q231). `v` is of any type with a JSON form; `k` is a scalar one, written as its text
-      as `jsonb_build_object` writes a key, so an array, a record, `json` or `jsonb` key is `Q3002` (Q233).
-      `json_agg(v) → json?` and `json_object_agg(k, v) → json?` are the same values in `json`'s RFC 8785 form
-      (rule 4), and `json_object_agg` refuses a key read twice with `R0006` (`duplicate JSON object key value`),
-      since `json` holds no such object (rule 1; Q234). A result nesting deeper than 256 is `R0006`.
-   8. **Subscripts** are PostgreSQL 14's, as `element` and `element_assign` on a `jsonb` first argument
-      (Q235–Q238). A subscript is a key of a character string type or an index of an integer type (any
-      width; PostgreSQL takes only those that convert to `integer` implicitly), else `Q3002`, and it is
-      passed on as its text: an integer as its decimal digits, so `j[0]` of an object reads the key `"0"`
-      and `j['1']` of an array its element 1. `element(j, k) → jsonb?` (SQL `j[k]`) is one step of `#>`
-      (rule 5.2): an object's member, an array's element by an index read as `strtoint` reads one (negative
-      from the end), and SQL null for a missing one, for a step into a scalar (JSON `null` included) and for
-      a null `j` or `k`; a chain `j[a][b]` is `element(element(j, a), b)`. `slice` of a `jsonb` value is
-      `Q3002`, *jsonb subscript does not support slices*. `element_assign(j, x, k₁, …, kₙ) → jsonb` (SQL
-      `SET j[k₁]…[kₙ] = x`, `sql.md` §3.3 rule 4), `x` a `jsonb`, `n ≥ 1`, is PostgreSQL's
-      `jsonb_set_element`, never null and not strict: a null `j` starts as `[]` when `k₁` is of an integer
-      type and as `{}` otherwise; a null `x` is JSON `null`. Along the path an object's missing key is
-      added, an array index past the end pads with JSON `null`s, and a missing rest of the path is created,
-      each remaining step an array when it reads as an integer (holding that many `null`s before the next
-      step, none for a negative one) and an object of that key otherwise. Refused, `R0006` with
-      PostgreSQL's message: a null subscript (*jsonb subscript in assignment must not be null*), a step into
-      a scalar, a scalar `j` included (*cannot replace existing key*), a step into an array that reads as no
-      integer (*path element at position N is not an integer*), and a negative index before the start (*path
-      element at position N is out of range*). A scalar at the last step is replaced.
 6. **Encoding.** `jsonb`: a binary form in rows (DISK §4.4: a kind tag, then a number's `numeric` encoding, a
    string's octets, or a container's count, little-endian `u32` end offsets counted from its first element, and
    the elements; an object's members in stored key order), its text form in parameters and results.
@@ -901,6 +906,37 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    - A constructor's content of type `xml` contributes its nodes, its XML declaration and DOCTYPE left out
      and entities expanded; any other value its text form (§3.5), a binary string in base64. Every
      constructor's result is the serializer's text, so it parses and serialises back to itself.
+   - **Queries** (decisions Q290–Q299). Every path is XPath 1.0, run over the `xml` value parsed as content,
+     so a value that is not a document is queried too, its root the context node (Q290). A path that does
+     not compile, or fails as it runs, is `R0029` (*invalid XPath*), with details `offset` and `reason`. A
+     result that is not a node-set (a number, string or boolean) is one item, and a node-set is as many
+     items as it has nodes (Q291). An item is written as XML: an element or other tree node serialised, an
+     attribute or namespace node, a number, string or boolean as its string value, escaped as text.
+     `PASSING` variables are a `Record` named by the variables, each a scalar other than `xml` (an `xml`
+     variable is `Q3002`, Q293), bound by its text form: a number as an XPath number, a boolean as a
+     boolean, anything else as a string. A null path, context item, namespace array or variable makes the
+     result null (`xmltable`: no rows).
+   - `xpath(path: text, x: xml[, namespaces: text[][]]) → xml[]`: the items, in document order.
+     `namespaces` is an array of `[prefix, uri]` arrays; a pair that is null, not of two, or holding a
+     null is `R0006`. `xpath_exists(…) → bool`, the same arguments: whether there is an item, so
+     `xpath_exists('1=0', x)` is true, as in PostgreSQL (Q291).
+   - `xmlexists(path: text, x: xml, variables: record) → bool`: whether there is an item.
+   - `xmlquery(path: text, x: xml, variables: record[, null_on_empty: bool]) → xml`: the items written one
+     after another; no item gives the empty `xml` unless `null_on_empty` is true, when it gives null (the
+     result is then `xml?`). SQL's default is `EMPTY ON EMPTY` (Q292). `null_on_empty` is never nullable.
+   - `xmltable(row: text, x: xml, variables: record, namespaces: record, columns: record) → list of
+     record`: one record per node `row` selects from the root, in document order. `namespaces` names
+     each URI by its prefix. Each field of `columns` is a column of that name: `Record()` is the
+     ordinality, an `int64` counting the row's nodes from 1 (one at most); `Record(path: text, default:
+     T[, not_null: bool])` a column of type `T`, `xml` or a scalar, nullable unless `not_null` is there.
+     The column path runs with the row node as context. An `xml` column takes the items written one
+     after another, null when there are none; any other column the string value of the one node, or the
+     string of a number, string or boolean, cast from text to `T` (a type text does not cast to is
+     `Q3012`), null when the node-set is empty and `R0030` (*more than one XML item*) when it has more
+     than one node. An empty cell takes `default`, which is evaluated only for empty cells, once each
+     (Q294); one still null in a `not_null` column is `R0004` (Q296). A null row path, column path or
+     namespace URI is `R0006` (Q297); every column path is compiled before the row nodes are read
+     (Q298). SQL's `XMLTABLE` is an `Unnest` of this call (§6.14, Q295).
 5. **Encoding.** Its text everywhere.
 6. *Required by:* ISO/IEC 9075-14:2023 (SQL/XML) `<XML type>` (features X010 onward); PostgreSQL 17 §8.13.
 
@@ -1709,7 +1745,7 @@ conceptually. Output columns follow §6.5 with `cross` as `inner` and `outer` as
    with `cmp`); `bool_and`, `bool_or`; `collect(x)` where `x` is a record, union or scalar (§2.5) → `bag<X>`, or
    `list<X>` when `order` is non-empty; `array_agg(x)` → `array<X>?` (§2.13 rule 6); `xmlagg(x)` → `xml?`
    (§2.17 rule 4); `jsonb_agg(v)`, `jsonb_object_agg(k, v)` → `jsonb?` and `json_agg(v)`,
-   `json_object_agg(k, v)` → `json?` (§2.16 rule 5.7); `range_agg` and `range_intersect_agg` of a range or a
+   `json_object_agg(k, v)` → `json?` (§2.16 rule 5.6); `range_agg` and `range_intersect_agg` of a range or a
    multirange (§2.19 rule 5). Over an empty set every core aggregate except `count` and
    `collect` (empty relation) yields null, so its result type is nullable.
 5. A group's key is the value of its first row in input order (it matters where `same` values differ:

@@ -238,7 +238,7 @@ set    = name {"[" expr "]"} "=" expr
    and assigning a parenthesised row of columns are `Q8005`.
 3. The `FROM`/`USING` items and the target are one scope; a `FROM` item named as the target is `Q2004`.
 4. **Subscripted assignment** (Q237). `SET c[k₁]…[kₙ] = v` assigns `element_assign(c, v, k₁, …, kₙ)` to `c`
-   ([QT] §2.16 rule 5.8 for a `jsonb` column, §2.13 rule 6 for an array), `c` read from the target row, so
+   ([QT] §2.16 rule 5.7 for a `jsonb` column, §2.13 rule 6 for an array), `c` read from the target row, so
    `UPDATE t SET j['a']['b'] = '1'` creates the path in `j` and `SET a[3] = 0` sets one element of an array.
    Beside a `jsonb` column `v` is read as `jsonb` and a `NULL` or parameter subscript as `text`; beside an
    array `v` takes the element type at depth `n` and a `NULL` subscript is `int64`. Several subscripted
@@ -315,7 +315,7 @@ alter_table = ALTER TABLE qname action {"," action}
 action      = ADD [COLUMN] column | ADD table_constraint [NOT VALID]
             | DROP [COLUMN] name [CASCADE | RESTRICT] | DROP CONSTRAINT [IF EXISTS] name [RESTRICT]
             | RENAME [COLUMN] name TO name | RENAME CONSTRAINT name TO name | RENAME TO name
-            | ALTER [COLUMN] name ( [SET DATA] TYPE type [USING expr] | SET DEFAULT bexpr | DROP DEFAULT
+            | ALTER [COLUMN] name ( [SET DATA] TYPE type [COLLATE name] [USING expr] | SET DEFAULT bexpr | DROP DEFAULT
                                   | SET NOT NULL | DROP NOT NULL )
             | VALIDATE CONSTRAINT name
 ```
@@ -330,7 +330,7 @@ It is `AlterTable { table, actions }` with one `AlterAction` per action, in orde
 | `DROP COLUMN c [CASCADE]` | `drop_column { c, cascade }` |
 | `DROP CONSTRAINT [IF EXISTS] n` | `drop_constraint { n, if_exists }` |
 | `RENAME COLUMN a TO b`, `RENAME CONSTRAINT a TO b`, `RENAME TO t` | `rename_column`, `rename_constraint`, `rename_table` |
-| `ALTER c TYPE T [USING e]` | `retype_column { c, T or T?, e }`, keeping the column's nullability (`Q8010` when its type is not known); `e` a definition expression typed as the new type |
+| `ALTER c TYPE T [COLLATE x] [USING e]` | `retype_column { c, T or T?, e, x }`, keeping the column's nullability (`Q8010` when its type is not known); `e` a definition expression typed as the new type; `x` the column's collation from then on (`ucs_basic` written for binary order, absent keeping the column's; `Q3021` for an unknown name), which the statements after it in the script see as the column's (DDL §3.3 rule 6) |
 | `ALTER c SET DEFAULT e`, `DROP DEFAULT` | `set_default { c, e }`, `set_default { c, absent }` |
 | `ALTER c SET NOT NULL`, `DROP NOT NULL` | `set_nullable { c, false }`, `set_nullable { c, true }` |
 | `VALIDATE CONSTRAINT n` | `validate_constraint` |
@@ -582,12 +582,10 @@ A `SELECT` is the tree below, bottom to top; a part that is absent leaves its no
    else the alias, else `unnest` (the tree's column `value`); a record element's columns are its fields, renamed by
    `names` in order. The ordinality follows, named by the next name, else `ordinality`. More names than columns is
    `Q8012`. Without an alias the source is named `unnest`.
-   **`jsonb_path_query(…)` and `jsonb_path_query_tz(…)`** ([QT] §2.16 rule 5.6) are `FROM` items the same way:
-   `jsonb_path_query(args) [WITH ORDINALITY] [[AS] alias [(names)]]` is `Unnest(input, alias,
-   jsonb_path_query(args), false, ordinality)`, one `jsonb` column, and the source and column are named
-   `jsonb_path_query` (or `jsonb_path_query_tz`) without an alias or names, as in PostgreSQL;
-   `UNNEST(jsonb_path_query(…))` is the same item. Written anywhere else, either is `Q8005`: a set-returning
-   function in an expression is not supported (Q241).
+   **`XMLTABLE(…) [[AS] alias [(names)]]`** (§5.10) is the same `Unnest`, of the `xmltable` call, which returns a
+   list of records (decision Q295): it is laid over, and joined to, the items before it as `UNNEST` is, its columns
+   are the `COLUMNS` in order, renamed by `names` (more names than columns is `Q8012`), and without an alias the
+   source is named `xmltable`. It takes no `WITH ORDINALITY`: its ordinality is a `FOR ORDINALITY` column.
    **`regexp_split_to_table(s, p[, flags])`** and **`regexp_matches(s, p[, flags])`** are the `FROM` items
    `UNNEST(regexp_split_to_array(s, p[, flags]))` and `UNNEST(regexp_matches(s, p[, flags]))` ([QT] §2.8
    rule 6), taking `WITH ORDINALITY`, an alias and names alike; without an alias the source is named after the
@@ -604,6 +602,12 @@ A `SELECT` is the tree below, bottom to top; a part that is absent leaves its no
    `UNNEST`, and changes nothing: they always read the items before them (Q229). `LATERAL` before anything
    else is `Q8005`. Called anywhere but as a `FROM` item — the select list, `WHERE`, any expression — a
    set-returning function is `Q8005` (Q227).
+   **`jsonb_path_query(…)` and `jsonb_path_query_tz(…)`** ([QT] §2.16 rule 5.8) are `FROM` items the same way:
+   `jsonb_path_query(args) [WITH ORDINALITY] [[AS] alias [(names)]]` is `Unnest(input, alias,
+   jsonb_path_query(args), false, ordinality)`, one `jsonb` column, and the source and column are named
+   `jsonb_path_query` (or `jsonb_path_query_tz`) without an alias or names, as in PostgreSQL;
+   `UNNEST(jsonb_path_query(…))` is the same item. Written anywhere else, either is `Q8005`: a set-returning
+   function in an expression is not supported (Q241).
 2. `WHERE` is `Filter(input, predicate)`.
 3. **Grouping** (§5.5): `Aggregate(input, group, keys, aggs)`, then `HAVING` as a `Filter`.
 4. `ORDER BY` (§5.6) is a `Sort` here, **below** the select list, so it may read columns the list does not output.
@@ -668,7 +672,7 @@ columns (§5.6).
    `Q8009`.
 4. The aggregates are `count(*)` → `count()`, `count(x)`, `sum`, `avg`, `min`, `max`, `bool_and`, `bool_or`,
    `string_agg`, `array_agg`, `xmlagg`, `jsonb_agg`, `jsonb_object_agg`, `json_agg`, `json_object_agg` ([QT] §2.16
-   rule 5.7), `var_samp`, `var_pop`, `stddev_samp`, `stddev_pop`, `range_agg` and `range_intersect_agg` ([QT] §2.19
+   rule 5.6), `var_samp`, `var_pop`, `stddev_samp`, `stddev_pop`, `range_agg` and `range_intersect_agg` ([QT] §2.19
    rule 5), and `variance` → `var_samp` and
    `stddev` → `stddev_samp` (PostgreSQL's aliases), each `AggCall { function, args, distinct, filter, order }` ([QT]
    §6.7): `DISTINCT` sets `distinct`, `FILTER (WHERE e)` `filter`, and `ORDER BY` inside the call `order`. An aggregate inside an aggregate's
@@ -770,7 +774,7 @@ From lowest to highest; all binary operators are left-associative except the com
    PostgreSQL's null, which `try_element(a, i)` gives); `a[i:j]` is `slice(a, i, j)`, clamped, `i` left out being
    `1::int64` and `j` left out `2147483647::int64`. Subscripts follow a primary, any number of them, as `::` does.
    Of a `jsonb` value `j[k]` is the same `element(j, k)`, which the tree reads as PostgreSQL's `jsonb`
-   subscript ([QT] §2.16 rule 5.8: a missing key or index is null); a `NULL` or parameter subscript beside a
+   subscript ([QT] §2.16 rule 5.7: a missing key or index is null); a `NULL` or parameter subscript beside a
    value known to be `jsonb` is `text`, a subscript of one is known to be `jsonb` (rules 7 and 10), and its
    slices are refused (`Q3002`).
 10. **An operator token can name several functions; its operands' types pick one**, as PostgreSQL picks an
@@ -834,7 +838,7 @@ From lowest to highest; all binary operators are left-associative except the com
       | `a @> b`, `a <@ b` | `jsonb_contains`, `jsonb_contained` | `jsonb` |
       | `a \|\| b` | `jsonb_concat` | `jsonb` |
       | `a - k` | `jsonb_delete` | a key (`text`), an index (an integer) or keys (`text[]`) |
-      | `a @? p`, `a @@ p` | `jsonb_path_exists_opr`, `jsonb_path_match_opr` | an SQL/JSON path, `text` ([QT] §2.16 rule 5.6) |
+      | `a @? p`, `a @@ p` | `jsonb_path_exists_opr`, `jsonb_path_match_opr` | an SQL/JSON path, `text` ([QT] §2.16 rule 5.8) |
 
       Each operand is typed by the operator, not by the other operand: a constant on the left is read as
       `jsonb`, and one on the right as the column says (a string beside `->`, `->>`, `?` or `-` is `text`, a
@@ -935,7 +939,7 @@ is `overlay(s, r, i[, n])`, and `TRIM([side] [c] FROM s)` and `TRIM(s)` are `tri
 and `side` `'both'` when left out; each is also callable with commas. `left(…)` and `right(…)` are the
 functions of those names although `LEFT` and `RIGHT` are join words.
 
-The SQL/JSON path functions over `jsonb` ([QT] §2.16 rule 5.6) are plain calls whose constants are typed
+The SQL/JSON path functions over `jsonb` ([QT] §2.16 rule 5.8) are plain calls whose constants are typed
 `(jsonb, text, jsonb, bool)`. A `_tz` form takes two to four arguments (else `Q8001`); the front end adds
 `vars` `'{}'` and `silent` `false` where they are left out, and then the session zone, so
 `jsonb_path_exists_tz(j, p)` is `jsonb_path_exists_tz(j, p, '{}', false, zone)`. The printer writes a `_tz`
@@ -995,6 +999,21 @@ named by its column, and any other `v` without one is `Q8001`, as is `XMLATTRIBU
 taking `ORDER BY`. Names are identifiers, folded unless quoted, and reach the tree as written; the operator
 maps them to XML names ([QT] §2.17 rule 4, decision Q123), so `NAME "a b"` writes `<a_x0020_b/>`. A
 `[NO] INDENT` before `AS t` is `Q8001`.
+
+The query forms ([QT] §2.17 rule 4). `PASSING [BY REF | BY VALUE] v [BY REF | BY VALUE] [AS n], …` names the
+context item, the one value without `AS` (none, or two, is `Q8001`), and the variables, which are a record
+`Record(n: v, …)`; `BY REF` and `BY VALUE` change nothing, since an `xml` value is its text. The path is typed
+`text` and the context item `xml`, so an untyped string constant there is `xml` (decision Q299).
+`XMLEXISTS(path PASSING …)` is `xmlexists(path, x, Record(…))`. `XMLQUERY(path PASSING … [RETURNING
+CONTENT] [NULL | EMPTY ON EMPTY])` is `xmlquery(path, x, Record(…))`, with a fourth argument `TRUE` for `NULL
+ON EMPTY`; `EMPTY ON EMPTY` is the default (decision Q292), and `RETURNING SEQUENCE` is `Q8005` (there is no
+`XML(SEQUENCE)`). `xpath(path, x[, namespaces])` and `xpath_exists(…)` are plain calls. `XMLTABLE(
+[XMLNAMESPACES(uri AS p, …),] row PASSING … COLUMNS c …, …)` is a `FROM` item (§5.1 rule 1) whose value is
+`xmltable(row, x, Record(…), Record(p: uri, …), Record(c: col, …))`: a column `c FOR ORDINALITY` is
+`Record()`, and `c t [PATH p] [DEFAULT d] [NOT NULL | NULL]` (the clauses in any order, each once, else
+`Q8001`) is `Record(path: p, default: Cast(d, t)[, not_null: TRUE])`, `p` being the column's name as a string
+and `d` `NULL` where left out. Two columns of one name are `Q2005`; `XMLNAMESPACES(DEFAULT uri)` is `Q8005`,
+since an XPath 1.0 name without a prefix is in no namespace.
 
 ### 5.11 Set operations and WITH
 
@@ -1058,8 +1077,8 @@ Each of these is refused with `Q8005` (or `Q8006` for a type), so a script that 
 - nested-relation syntax: unions, relation-valued columns, `collect`, `Nest`;
 - `WITH RECURSIVE`, `MATERIALIZED`, `LATERAL` before anything but a function of §5.1 rule 1, `NATURAL JOIN`,
   aliases on a parenthesised join, column aliases on a table, `ONLY`, table functions other than `UNNEST`,
-  `JSON_TABLE`, `jsonb_path_query`, `regexp_split_to_table`, `regexp_matches` and the set-returning `jsonb`
-  functions, set-returning functions outside `FROM`, `TABLE t`;
+  `JSON_TABLE`, `XMLTABLE`, `regexp_split_to_table`, `regexp_matches`, `jsonb_path_query` and the set-returning
+  `jsonb` functions, set-returning functions outside `FROM`, `TABLE t`;
 - `SELECT DISTINCT ON`, `SELECT INTO`, `IS TRUE` and
   kin, `ILIKE`, the `~` family of regular-expression operators (`regexp_like` is the function), the special
   syntax of `NORMALIZE` and `IS NORMALIZED`, `SUBSTRING(s SIMILAR p ESCAPE e)`, `BETWEEN SYMMETRIC`, `ORDER BY … USING`, `NULLIF`, the special syntax of

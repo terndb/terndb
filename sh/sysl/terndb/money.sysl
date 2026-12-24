@@ -1,0 +1,171 @@
+module sh.sysl.terndb
+
+import sysl.buf.buf
+
+// `money` (`query-tree.md` §2.10 rules 4, 6, 7 and 9): a signed count of hundredths in an `int64`,
+// held as `Value.Int`, so it orders, hashes, encodes and keys as an `int64` does: the row and §12.6
+// forms are the integer little-endian, the result column a fixed-width-8 lane, the key the integer
+// big-endian with its sign bit inverted. Its text form has exactly two fraction digits and no currency
+// symbol or grouping; the tree has no session locale, so there is no `lc_monetary`.
+//
+// Multiplication and division by a number compute exactly in `numeric` and round once, half away from
+// zero, to a hundredth; a float factor is first read as a `Cast` to `numeric` reads it.
+
+private const MoneyMin: i128 = -9223372036854775808
+private const MoneyMax: i128 = 9223372036854775807
+
+/** The hundredths a money value holds. */
+private[terndb] money_cents(v: Value) -> i128 = v match
+    Int(n) -> n
+    _ -> panic("money_cents: a money value was expected")
+
+/** A money value as a `numeric`: its hundredths at display scale 2. */
+private[terndb] money_numeric(v: Value) -> Numeric = numeric_of_unscaled(money_cents(v), 2)
+
+/** `x` as money, rounded half away from zero to a hundredth; a special value, or a result outside
+ * `-92233720368547758.08` … `92233720368547758.07`, is `code`.
+ */
+private[terndb] money_of_numeric(x: Numeric, code: string) -> Result[Value, CodecError]
+    if !x.is_finite() then return fail(code, s"${x.to_text()} is not a value of money")
+
+    val hundredths = x.mul(numeric_of_unscaled(100, 0)) match
+        Ok(y) -> numeric_to_integer(y)
+        Err(_) -> None
+
+    hundredths match
+        Some(n) ->
+            if n < MoneyMin || n > MoneyMax then return fail(code, "the value is out of the range of money")
+            Ok(Int(n))
+        None -> fail(code, "the value is out of the range of money")
+
+// -- the text form, §3.5 ------------------------------------------------------------------------
+
+/** The §3.5 text form of `n` hundredths: `-` for a negative value, the units, `.`, two digits. */
+private[terndb] money_text(n: i128) -> string
+    val m = if n < 0 then -n else n
+    val cents = m % 100
+    val frac = if cents < 10 then s"0$cents" else cents.to_string()
+
+    (if n < 0 then "-" else "") + (m / 100).to_string() + "." + frac
+
+/** The money value `text` spells (§3.5): an optional `-`, one or more digits, then, optionally, `.`
+ * and one or two digits. `None` for any other text and for a value outside money's range.
+ */
+private[terndb] parse_money(text: string) -> Option[Value]
+    val b = text.bytes
+    var i: usize = 0
+    val negative = b.len > 0 && b[0] == u8('-')
+
+    if negative then i = 1
+
+    val start = i
+    var units: i128 = 0
+
+    while i < b.len && is_digit(b[i])
+        units = units * 10 + i128(b[i] - u8('0'))
+
+        // Past every money value's units: stop before the integer can grow without bound.
+        if units > 92233720368547758 then return None
+
+        i += 1
+
+    if i == start then return None
+
+    var cents: i128 = 0
+
+    if i < b.len
+        if b[i] != u8('.') then return None
+
+        val digits = b.len - i - 1
+
+        if digits < 1 || digits > 2 then return None
+
+        for c in b[i + 1..<b.len]
+            if !is_digit(c) then return None
+            cents = cents * 10 + i128(c - u8('0'))
+
+        if digits == 1 then cents *= 10
+
+    val n = units * 100 + cents
+    val v = if negative then -n else n
+
+    if v < MoneyMin || v > MoneyMax then return None
+
+    Some(Int(v))
+
+// -- arithmetic, §2.10 rule 9 and §4.4 rule 7 ---------------------------------------------------
+
+/** Whether `t` may multiply or divide money: an integer, a decimal of any precision, `numeric` or a
+ * float.
+ */
+private is_money_factor(t: Type) -> bool =
+    exact_shape(t).is_some() || is_numeric_family(t) || t == Float32 || t == Float64
+
+/** The result type of `f` over the non-null operand types `x` and `y`, one of them `money`, or `Err`
+ * with what is wrong (`Q3002`): `add` and `sub` of two money values and `neg` give money, `div` of two
+ * gives `float64`; `mul` by a factor either way round and `div` by one give money.
+ */
+private[terndb] money_arith_type(f: string, x: Type, y: Type) -> Result[Type, string]
+    if x == Money && y == Money
+        return f match
+            "add" | "sub" -> Ok(Money)
+            "div" -> Ok(Float64)
+            else Err(s"'$f' does not take two money values")
+
+    val other = if x == Money then y else x
+
+    if !is_money_factor(other) then return Err(s"no overload of '$f' takes money and ${type_text(other)}")
+    if f == "mul" then return Ok(Money)
+    if f == "div" && x == Money then return Ok(Money)
+
+    Err(s"no overload of '$f' takes ${type_text(x)} and ${type_text(y)}")
+
+/** `f` over two vectors, one of them of `money`, as `result` (`money_arith_type`): a result outside
+ * money's range is `R0001`, division by zero `R0002`.
+ */
+private[terndb] money_arith(f: string, a: ColumnVector, b: ColumnVector, result: Type) -> Result[ColumnVector, CodecError]
+    val xt = a.ty.base()
+    val yt = b.ty.base()
+    val rt = result.base()
+    val out = buf[Value]()
+
+    for i in 0..<a.len
+        if !a.is_valid(i) || !b.is_valid(i)
+            out.push(Null)
+            continue
+
+        out.push(money_op(f, xt, value_at(a, i), yt, value_at(b, i))?)
+
+    val v = vector_of(nullable(rt), out.view())
+
+    Ok(ColumnVector(result, a.len, v.validity, v.lanes))
+
+private money_op(f: string, xt: Type, x: Value, yt: Type, y: Value) -> Result[Value, CodecError]
+    if xt == Money && yt == Money
+        val p = money_cents(x)
+        val q = money_cents(y)
+
+        if f == "div"
+            if q == 0 then return fail("R0002", "division of money by zero")
+            return Ok(Float(real(p) / real(q)))
+
+        val n = if f == "add" then p + q else p - q
+
+        if n < MoneyMin || n > MoneyMax then return fail("R0001", "money out of range")
+
+        return Ok(Int(n))
+
+    val (m, ft, fv) = if xt == Money then (x, yt, y) else (y, xt, x)
+    val k = fv match
+        Float(r) -> numeric_of_real(r, ft == Float32)
+        _ -> numeric_of_exact(ft, fv)
+    val n = money_numeric(m)
+
+    if f == "mul"
+        if !k.is_finite() then return fail("R0001", s"money times ${k.to_text()} is out of range")
+        return money_of_numeric(n.mul(k)?, "R0001")
+
+    if k.is_nan() then return fail("R0001", "money divided by NaN is out of range")
+    if k.is_zero() then return fail("R0002", "division of money by zero")
+
+    money_of_numeric(n.div_scaled(k, 2)?, "R0001")
