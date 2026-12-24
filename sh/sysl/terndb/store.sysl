@@ -352,8 +352,18 @@ struct Store
      * set, its snapshot, at which it is serialized (§5.5). A serializable writer is validated first
      * (§4.3) and aborted with `serialization_failure` if a write committed during its lifetime
      * matches a read it logged. A transaction already aborted answers the code that aborted it.
+     *
+     * With a log (`on-disk-format.md` §6.7, `isolation.md` §6): a writer's `TXN_COMMIT` is appended
+     * before its commit is published, carrying the store's `now` as its time and `CommitCatalog`
+     * when it ran DDL. At `synchronous = on` (and, until replication, `remote` and `remote_apply`)
+     * the answer waits until the log is durable through that record, and a transaction that writes
+     * no commit record waits through the newest one, which its snapshot's commit precedes; at
+     * `off` it answers once published. A log that has failed before the commit begins takes none:
+     * the transaction is rolled back and answers the log's error (`D4004`). One that fails after
+     * the record is appended leaves the outcome unknown (`commit_unknown`, `T2001`); the commit
+     * stays published in memory, and recovery decides it.
      */
-    commit(*self, t: &Txn) -> Result[u64, CodecError]
+    commit(*self, t: &Txn, sync: Synchronous = On) -> Result[u64, CodecError]
         t.state match
             Live -> ()
             CommittedAt(_) -> return fail("W2001", "the transaction has already committed")
@@ -361,6 +371,13 @@ struct Store
                 if self.holds(t) then self.rollback(t, code)
                 if code.len == 0 then return fail("W2003", "the transaction was rolled back")
                 return fail(code, "the transaction was aborted")
+
+        // Nothing of a commit begun on a failed log can be made durable (D14).
+        self.rows.log_failure() match
+            Some(e) ->
+                self.rollback(t, e.code)
+                return Err(e)
+            None -> ()
 
         // The catalog read is validated and the transaction's DDL merged first, so that what follows
         // runs against the newest definitions (`ddl.md` §6.3, §6.4). The deferred foreign-key checks
@@ -389,9 +406,11 @@ struct Store
         // A transaction with an empty write set is serialized at its snapshot; its `LOCK_ONLY`
         // locks, which are no versions, end with it.
         if t.writes.len() == 0 && !self.has_ddl(t)
-            val _ = self.rows.commit_at(t.id, t.snapshot)
+            val logged = self.rows.wrote_any(t.id)
+            val _ = self.rows.commit_at(t.id, t.snapshot, self.now)
             t.state = CommittedAt(t.snapshot)
             self.retire(t)
+            self.acknowledge(sync, self.rows.commit_end, logged)?
             return Ok(t.snapshot)
 
         if t.level == Serializable && !self.faults.skip_validation && !self.valid(t)
@@ -401,17 +420,38 @@ struct Store
         // Commit changes no row: whether a snapshot sees `t`'s versions is read from its commit
         // number, and its row locks, which are its id in the rows' `txn`, lapse with it (§4.1).
         val ddl = self.has_ddl(t)
-        val c = self.rows.commit(t.id).unwrap()
+        val c = self.rows.commit(t.id, if ddl then CommitCatalog else 0, self.now).unwrap()
+        val end = self.rows.commit_end
         self.publish_catalog(t, c)
         self.horizon = c
         t.state = CommittedAt(c)
         self.history.push(CommittedWrites(c, t.writes))
         self.retire(t)
+        self.acknowledge(sync, end, true)?
 
         // The jobs its DDL started run now, after its commit (`ddl.md` §7 rule 1).
         if ddl then self.run_jobs(t.id)
         Ok(c)
     end commit
+
+    // Whether a commit may be answered (`commit`): `logged` when it appended a commit record, which
+    // a failed log may have lost at any level; at `synchronous = on` once the log is durable through
+    // `end`.
+    private acknowledge(*self, sync: Synchronous, end: u64, logged: bool) -> Result[unit, CodecError]
+        if logged
+            self.rows.log_failure() match
+                Some(e) -> return fail("T2001", s"the log failed during the commit, which may or may not survive a restart (${e.code}: ${e.message})")
+                None -> ()
+
+        val wait = sync match
+            Off -> false
+            _ -> true
+
+        if !wait then return Ok(())
+
+        self.rows.wait_durable(end) match
+            Ok(_) -> Ok(())
+            Err(e) -> fail("T2001", s"the log failed during the commit, which may or may not survive a restart (${e.code}: ${e.message})")
 
     /** Rolls `t` back at the client's request. Its writes are undone; none was ever visible. An
      * aborted transaction still holding its writes for a savepoint (`fail_txn`) lets them go now.
@@ -1255,8 +1295,13 @@ private as_read[T](r: Result[T, CodecError]) -> Result[T, CodecError] = r match
 /** A store over `catalog`'s tables, empty: the system trees under it hold `catalog`'s rows, written by
  * a transaction committed at 0, so the store's own commits number from 1 (`catalog_pages.sysl`).
  */
-mem_store(catalog: MemCatalog) -> &Store
-    var s = Store(catalog, Faults(false, false, false, false), 1, 0, buf(), undo_rows(), buf(), buf(), catalog_versions(catalog), 0, buf(), 0, no_reads(), 0, 0, 0)
+mem_store(catalog: MemCatalog) -> &Store = mem_store_with(catalog, default_redo_sink())
+
+/** `mem_store` with its pages, undo and transactions' ends logged into `sink`, one log for the
+ * database (§8.1 `log` durability when `sink` is a WAL's).
+ */
+mem_store_with(catalog: MemCatalog, sink: &RedoSink) -> &Store
+    var s = Store(catalog, Faults(false, false, false, false), 1, 0, buf(), undo_rows_with(sink), buf(), buf(), catalog_versions(catalog), 0, buf(), 0, no_reads(), 0, 0, 0)
     s.bootstrap(false).expect("the catalog a store begins with fits its system trees")
     s
 

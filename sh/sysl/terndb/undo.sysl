@@ -435,10 +435,19 @@ struct UndoRows
      * rollback chain and named by no row.
      */
     undone: Buf[u64]
+    /** Whether each transaction (by id, as `txns`) has appended an undo record, and so has records
+     * of its own in the log that its end must close with `TXN_COMMIT` or `TXN_ABORT` (§6.9).
+     */
+    wrote: Buf[bool]
+    /** The end of the newest `TXN_COMMIT` appended (0 before the first): what a transaction that
+     * writes no commit record waits for at `synchronous = on` (`isolation.md` §6).
+     */
+    commit_end: u64
 
     /** Starts a transaction and answers its id. */
     begin(*self) -> u64
         self.txns.push(UndoTxn(UndoTxnActive, 0, 0))
+        self.wrote.push(false)
         u64(self.txns.len())
 
     /** Transaction `id`, if it was ever begun. */
@@ -669,6 +678,7 @@ struct UndoRows
         val addr = self.space.append_for(txn, encode_undo_record(rec).view())?
         val t = self.txns[usize(txn - 1)]
         self.txns[usize(txn - 1)] = UndoTxn(t.state, t.commit, addr)
+        self.wrote[usize(txn - 1)] = true
         Ok(addr)
 
     private last_of(self, txn: u64) -> u64 = self.txns[usize(txn - 1)].last
@@ -818,15 +828,45 @@ struct UndoRows
             if rec.flags & UndoOldLockOnly == 0 then return Ok(rec.prev_txn)
             a = rec.prev_version
 
-    /** Commits `txn`: it takes commit sequence number `h + 1`, which is published at once (§4.1).
-     * None when `txn` is not active.
+    /** Commits `txn`: it takes commit sequence number `h + 1`, which is published at once (§4.1),
+     * after its `TXN_COMMIT` (`on-disk-format.md` §6.4: `time`, the head of its rollback chain, `c`
+     * and `flags`, `CommitCatalog` when it wrote the catalog) is appended to the log. An append that
+     * fails is kept in the sink (`log_failure`) and the commit is published all the same: nothing
+     * acknowledges it, and recovery finds no commit record (D14). None when `txn` is not active.
      */
-    commit(*self, txn: u64) -> Option[u64]
+    commit(*self, txn: u64, flags: u64 = 0, time: i64 = 0) -> Option[u64]
         if !self.is_active(txn) then return None
         val c = self.last_commit + 1
+        self.log_commit(txn, time, c, flags)
         self.txns[usize(txn - 1)] = UndoTxn(UndoTxnCommitted, c, self.last_of(txn))
         self.last_commit = c
         Some(c)
+
+    // Appends `txn`'s `TXN_COMMIT` and remembers where it ends.
+    private log_commit(*self, txn: u64, time: i64, c: u64, flags: u64)
+        val sink = self.space.sink
+        if !sink.logging() then return
+
+        sink.append([WalRecord(0, txn, 0, 0, WbTxnCommit(time, self.last_of(txn), c, flags))]) match
+            Ok(a) -> self.commit_end = a.end
+            Err(_) -> ()
+
+    // Appends `txn`'s `TXN_ABORT`: its rollback is complete.
+    private log_abort(*self, txn: u64)
+        val sink = self.space.sink
+        if !sink.logging() then return
+        val _ = sink.append([WalRecord(0, txn, 0, 0, WbTxnAbort)])
+
+    /** The first failure of the log, kept (`RedoSink.failure`): once it is set nothing more may be
+     * acknowledged (D14).
+     */
+    log_failure(*self) -> Option[CodecError] = self.space.sink.failure()
+
+    /** Returns once the log is durable through `lsn` (`RedoSink.wait_durable`). */
+    wait_durable(*self, lsn: u64) -> Result[unit, CodecError] = self.space.sink.wait_durable(lsn)
+
+    /** Whether `txn` has appended an undo record. */
+    wrote_any(self, txn: u64) -> bool = txn >= 1 && txn <= u64(self.wrote.len()) && self.wrote[usize(txn - 1)]
 
     /** Rolls `txn` back by walking its rollback chain from the newest record (§5.3), applying each
      * record backward to the row it names, which must still carry `txn` and that record's address.
@@ -837,6 +877,7 @@ struct UndoRows
         if !self.is_active(txn) then return Ok(false)
         self.roll_back(txn, 0, false)?
         self.txns[usize(txn - 1)] = UndoTxn(UndoTxnAborted, 0, self.last_of(txn))
+        if self.wrote_any(txn) then self.log_abort(txn)
         Ok(true)
 
     /** The head of `txn`'s rollback chain: where a savepoint or a statement taken now would roll
@@ -847,10 +888,12 @@ struct UndoRows
     /** Ends `txn`, which wrote no version, as committed at `c`, an existing commit point (its
      * snapshot), without publishing a new one: `isolation.md` §5.5's transaction with an empty write
      * set. Its LOCK records, which no reader needs, are then finished for purge once `c` is below the
-     * horizon. False when `txn` is not active.
+     * horizon. When it appended any record (a LOCK), its `TXN_COMMIT` carries `c` and closes those
+     * records for recovery; one that appended none writes nothing. False when `txn` is not active.
      */
-    commit_at(*self, txn: u64, c: u64) -> bool
+    commit_at(*self, txn: u64, c: u64, time: i64 = 0, flags: u64 = 0) -> bool
         if !self.is_active(txn) then return false
+        if self.wrote_any(txn) then self.log_commit(txn, time, c, flags)
         self.txns[usize(txn - 1)] = UndoTxn(UndoTxnCommitted, c, self.last_of(txn))
         true
 
@@ -867,8 +910,15 @@ struct UndoRows
         Ok(true)
 
     // Applies backward each record of `txn`'s rollback chain above `stop`; `partial` when `txn`
-    // stays active, so that the records rolled back are remembered as off its chain.
+    // stays active, so that the records rolled back are remembered as off its chain. The page changes
+    // that undo each record are logged as its compensation, carrying the chain position after it
+    // (§6.9, §6.10).
     private roll_back(*self, txn: u64, stop: u64, partial: bool) -> Result[unit, CodecError]
+        val r = self.roll_back_steps(txn, stop, partial)
+        self.space.sink.compensate(None)
+        r
+
+    private roll_back_steps(*self, txn: u64, stop: u64, partial: bool) -> Result[unit, CodecError]
         var a = self.last_of(txn)
 
         while a != stop
@@ -881,6 +931,7 @@ struct UndoRows
                 None -> return corrupt("an undo record on a rollback chain names no row")
 
             if row.header.txn != txn || row.header.undo != a then return corrupt("rollback finds a row its undo record did not write last")
+            self.space.sink.compensate(Some(Compensation(txn, rec.txn_prev)))
 
             undo_back(row, rec)? match
                 None -> self.drop_row(rec.oid, rec.key.view())
@@ -1031,7 +1082,7 @@ undo_rows() -> &UndoRows = undo_rows_with(default_redo_sink())
 
 /** `undo_rows` with both spaces logging into `sink`, one log for the database. */
 undo_rows_with(sink: &RedoSink) -> &UndoRows =
-    UndoRows(undo_space_with(sink), page_space_with(sink), buf[LeafTree](), buf[RowLayout](), buf[UndoTxn](), 0, buf[u64](), 0, buf[u64]())
+    UndoRows(undo_space_with(sink), page_space_with(sink), buf[LeafTree](), buf[RowLayout](), buf[UndoTxn](), 0, buf[u64](), 0, buf[u64](), buf[bool](), 0)
 
 // -- the leaf row ------------------------------------------------------------------------------------
 

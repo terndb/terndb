@@ -1,0 +1,858 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.encoding.{get_u16_le, get_u32_le, get_u64_le}
+import sysl.rand.{Rng, rng}
+
+// Durable commit and rollback in memory mode (`store.sysl` `commit`, `undo.sysl` `commit`, `abort`,
+// `rollback_to`; `on-disk-format.md` §6.4, §6.7, §6.10, `isolation.md` §5.5, §6): a writer's
+// `TXN_COMMIT` and its fields as the media holds them, the `CATALOG` flag, the commit sequence in log
+// order, `synchronous = on` held until its record is durable and `off` answering at publication, a
+// transaction that writes no record, COMPENSATION records newest first with `TXN_ABORT` after a whole
+// rollback and none after a rollback to a savepoint, transactions crossing segments, every way the
+// log can fail around a commit, and random transactions checked against a model of what each wrote.
+// The store fixtures are `store_tests.sysl`'s; the log is `wal_tests.sysl`'s (64 KiB segments).
+
+/** A store over `st_catalog()` logging into a log of its own in a simulated directory. */
+struct DcDb
+    dir: &SimWalDir
+    wal: &Wal
+    store: &Store
+
+private dc_db(seed: u64) -> DcDb
+    val (d, w) = wt_new(seed)
+    DcDb(d, w, mem_store_with(st_catalog(), wal_sink(w)))
+
+/** Every record the media holds, pads left out: what a restart would read. */
+private dc_media(d: &SimWalDir) -> Buf[WalRecord]
+    val out = buf[WalRecord]()
+
+    for r in wt_read(d)
+        if wal_kind(r.body) != WkPad then out.push(r)
+
+    out
+
+/** Every record of the log, flushed first. */
+private dc_records(db: DcDb) -> Buf[WalRecord]
+    db.wal.flush().unwrap()
+    dc_media(db.dir)
+
+/** The records of transaction `txn`, in log order. */
+private dc_of(recs: Buf[WalRecord], txn: u64) -> Buf[WalRecord]
+    val out = buf[WalRecord]()
+
+    for r in recs
+        if r.txn == txn then out.push(r)
+
+    out
+
+/** The records of `recs` that are not page records: a transaction's ends. */
+private dc_ends(recs: Buf[WalRecord]) -> Buf[WalRecord]
+    val out = buf[WalRecord]()
+
+    for r in recs
+        if !wal_is_page_kind(wal_kind(r.body)) then out.push(r)
+
+    out
+
+/** The `undo_next` of each rollback step `recs` hold, in order: one per run of compensation records
+ * carrying the same position.
+ */
+private dc_steps(recs: Buf[WalRecord]) -> Buf[u64]
+    val out = buf[u64]()
+
+    for r in recs
+        if r.flags & WalCompensation != 0
+            if out.len() == 0 || out[out.len() - 1] != r.undo_next then out.push(r.undo_next)
+
+    out
+
+/** `xs` with each run of equal values kept once. */
+private dc_runs(xs: Buf[u64]) -> Buf[u64]
+    val out = buf[u64]()
+
+    for x in xs
+        if out.len() == 0 || out[out.len() - 1] != x then out.push(x)
+
+    out
+
+/** `t`'s rollback chain from its head down to `stop`, as the `undo_next` each step of a rollback to
+ * `stop` will carry, newest first.
+ */
+private dc_chain(s: &Store, t: &Txn, stop: u64) -> Buf[u64]
+    val out = buf[u64]()
+    var a = s.rows.last_record(t.id)
+
+    while a != stop
+        val rec = s.rows.space.read(a).unwrap()
+        out.push(rec.txn_prev)
+        a = rec.txn_prev
+
+    out
+
+/** The commit sequence numbers of the `TXN_COMMIT` records of `recs`, in log order. */
+private dc_seqs(recs: Buf[WalRecord]) -> Buf[u64]
+    val out = buf[u64]()
+
+    for r in recs
+        r.body match
+            WbTxnCommit(_, _, c, _) -> out.push(c)
+            _ -> ()
+
+    out
+
+private dc_is_commit(r: WalRecord) -> bool = wal_kind(r.body) == WkTxnCommit
+private dc_is_abort(r: WalRecord) -> bool = wal_kind(r.body) == WkTxnAbort
+
+/** `n` bytes of the log at `lsn` as the media holds them. */
+private dc_raw(d: &SimWalDir, lsn: u64, n: usize) -> Buf[u8]
+    val k = lsn / WtSeg
+    val off = lsn % WtSeg
+    val page = off / u64(DbPageSize)
+    val at = usize(off % u64(DbPageSize))
+    val disk = wt_seg(d, k)
+    val both = disk.durable_page(page)
+    both.extend(disk.durable_page(page + 1).view())
+    val out = buf[u8]()
+    out.extend(both.view()[at..<at + n])
+    out
+
+/** Runs `name` as a new table `(id)` in `t`, which must take it. */
+private dc_ddl(s: &Store, t: &Txn, name: string)
+    s.enter(t).unwrap()
+    st_done(s.ddl(t, envelope([], cat_table(name, [cat_col("id", Int64)], ["id"])), BootstrapRole))
+
+private dc_delete(s: &Store, t: &Txn, k: i128) -> usize = st_done(s.delete_where(t, st_oid(s, "acct"), st_key_is(k, [st_col(s, "acct", "id")])))
+
+/** A sink over a log that holds every wait for durability: at the hold it notes the position waited
+ * for, how far the log was durable, and whether the media already held a commit record ending
+ * there; then it lets the flush go.
+ */
+struct DcHold
+    inner: &RedoSink
+    dir: &SimWalDir
+    waits: Buf[u64]
+    durable_then: Buf[u64]
+    on_media_then: Buf[bool]
+end DcHold
+
+impl RedoSink for DcHold
+    logging(self) -> bool = true
+    append(*self, recs: []const WalRecord) -> Result[WalAppended, CodecError] = self.inner.append(recs)
+    committed(*self, pages: []const *PageFrame) = self.inner.committed(pages)
+    durable_lsn(*self) -> u64 = self.inner.durable_lsn()
+    failure(*self) -> Option[CodecError] = self.inner.failure()
+
+    wait_durable(*self, lsn: u64) -> Result[unit, CodecError]
+        self.waits.push(lsn)
+        self.durable_then.push(self.inner.durable_lsn())
+        var there = false
+
+        for r in dc_media(self.dir)
+            if dc_is_commit(r) && r.lsn + 64 == lsn then there = true
+
+        self.on_media_then.push(there)
+        self.inner.wait_durable(lsn)
+
+    compensating(self) -> Option[Compensation] = self.inner.compensating()
+
+    compensate(*self, c: Option[Compensation])
+        self.inner.compensate(c)
+
+/** Makes every sync of segment `k` fail from now on. */
+private dc_fail_syncs(d: &SimWalDir, k: u64)
+    val disk = wt_seg(d, k)
+    disk.rates = FaultRates(0, 0, 0, 1000000, 0, 0)
+
+// -- the commit record ----------------------------------------------------------------------------
+
+@test
+a_commit_appends_one_txn_commit_whose_fields_decode_back_from_the_media()
+    val db = dc_db(1)
+    val s = db.store
+    s.now = 1735000000123456
+    val t = s.begin(Snapshot)
+    st_insert(s, t, st_oid(s, "acct"), [Int(1), Int(100)])
+    val head = s.rows.last_record(t.id)
+    assert(head != 0, "the insert wrote an undo record")
+    val c = st_commit(s, t)
+
+    // On media without a flush of the test's own: the commit waited for it.
+    val mine = dc_of(dc_media(db.dir), t.id)
+    val ends = dc_ends(mine)
+    assert_eq(ends.len(), usize(1))
+    val rec = mine[mine.len() - 1]
+    assert(dc_is_commit(rec), "the commit record is the transaction's last")
+    assert_eq(rec.body, WbTxnCommit(1735000000123456, head, c, 0))
+    assert_eq(rec.flags, u8(0))
+    assert_eq(rec.undo_next, u64(0))
+
+    for i in 0..<mine.len() - 1
+        assert_eq(wal_kind(mine[i].body), WkUndoAppend)
+
+    // Field by field as §6.2 and §6.4 lay it out.
+    val b = dc_raw(db.dir, rec.lsn, 64)
+    assert_eq(get_u32_le(b.view()[4..<8]).unwrap(), u32(64))
+    assert_eq(get_u64_le(b.view()[8..<16]).unwrap(), rec.lsn)
+    assert_eq(get_u64_le(b.view()[16..<24]).unwrap(), t.id)
+    assert_eq(b[24], WkTxnCommit)
+    assert_eq(b[25], u8(0))
+    assert_eq(get_u16_le(b.view()[26..<28]).unwrap(), WalRecFormat)
+    assert_eq(get_u32_le(b.view()[28..<32]).unwrap(), u32(0))
+    assert_eq(get_u64_le(b.view()[32..<40]).unwrap(), u64(1735000000123456))
+    assert_eq(get_u64_le(b.view()[40..<48]).unwrap(), head)
+    assert_eq(get_u64_le(b.view()[48..<56]).unwrap(), c)
+    assert_eq(get_u64_le(b.view()[56..<64]).unwrap(), u64(0))
+    assert(db.wal.durable_lsn() >= rec.lsn + 64, "the log is durable through the record")
+
+@test
+a_commit_time_before_the_epoch_and_the_largest_time_round_trip()
+    for now in [i64(-1), i64(0x7FFFFFFFFFFFFFFF)]
+        val db = dc_db(2)
+        val s = db.store
+        s.now = now
+        val t = s.begin(Snapshot)
+        st_insert(s, t, st_oid(s, "acct"), [Int(1), Int(1)])
+        val c = st_commit(s, t)
+        val rec = dc_ends(dc_of(dc_records(db), t.id))[0]
+        assert_eq(rec.body, WbTxnCommit(now, s.rows.last_record(t.id), c, 0))
+
+@test
+the_catalog_flag_is_set_exactly_when_the_transaction_ran_ddl()
+    val db = dc_db(3)
+    val s = db.store
+    val dml = s.begin(Snapshot)
+    st_insert(s, dml, st_oid(s, "acct"), [Int(1), Int(1)])
+    st_commit(s, dml)
+    val ddl = s.begin(Snapshot)
+    dc_ddl(s, ddl, "x")
+    st_commit(s, ddl)
+    val both = s.begin(Snapshot)
+    dc_ddl(s, both, "y")
+    st_insert(s, both, st_oid(s, "acct"), [Int(2), Int(1)])
+    st_commit(s, both)
+    val read = s.begin(Snapshot)
+    val _ = s.scan(read, st_oid(s, "acct"), all_rows()).unwrap()
+    st_commit(s, read)
+
+    val recs = dc_records(db)
+    val want = [(dml.id, u64(0)), (ddl.id, CommitCatalog), (both.id, CommitCatalog)]
+
+    for (id, flags) in want
+        val ends = dc_ends(dc_of(recs, id))
+        assert_eq(ends.len(), usize(1))
+
+        ends[0].body match
+            WbTxnCommit(_, _, _, f) -> assert_eq(f, flags)
+            _ -> assert(false, s"transaction $id ends with no commit record")
+
+    assert_eq(dc_of(recs, read.id).len(), usize(0))
+
+@test
+a_rolled_back_ddl_writes_txn_abort_and_no_commit()
+    val db = dc_db(4)
+    val s = db.store
+    val t = s.begin(Snapshot)
+    dc_ddl(s, t, "x")
+    assert_eq(st_code(s.abort(t)), "ok")
+    val ends = dc_ends(dc_of(dc_records(db), t.id))
+    // A DDL statement writes the catalog's rows at commit, so a rolled-back one may have no record.
+    for e in ends
+        assert(dc_is_abort(e), "a rolled-back DDL writes no commit record")
+
+@test
+commit_sequences_increase_by_one_in_log_order_from_the_bootstrap_commit()
+    val db = dc_db(5)
+    val s = db.store
+    val got = buf[u64]()
+
+    for i in 1..<7
+        val t = s.begin(Snapshot)
+        st_insert(s, t, st_oid(s, "acct"), [Int(i), Int(i)])
+        got.push(st_commit(s, t))
+
+    // The catalog a store begins with is written by a transaction committed at 0.
+    val seqs = dc_seqs(dc_records(db))
+    assert_eq(seqs, wr_buf64([0, 1, 2, 3, 4, 5, 6]))
+    assert_eq(got, wr_buf64([1, 2, 3, 4, 5, 6]))
+
+private wr_buf64(xs: []const u64) -> Buf[u64]
+    val out = buf[u64]()
+
+    for x in xs
+        out.push(x)
+
+    out
+
+@test
+the_bootstrap_commit_carries_the_catalog_flag()
+    val db = dc_db(6)
+    val ends = dc_ends(dc_records(db))
+    assert_eq(ends.len(), usize(1))
+
+    ends[0].body match
+        WbTxnCommit(_, _, c, f) ->
+            assert_eq(c, u64(0))
+            assert_eq(f, CommitCatalog)
+        _ -> assert(false, "the bootstrap ends with no commit record")
+
+// -- synchronous = on and off ----------------------------------------------------------------------
+
+@test
+at_synchronous_on_the_commit_is_held_until_its_record_is_durable()
+    val (d, w) = wt_new(7)
+    val hold: &DcHold = DcHold(wal_sink(w), d, buf(), buf(), buf())
+    val sink: &RedoSink = hold
+    val s = mem_store_with(st_catalog(), sink)
+    val t = s.begin(Snapshot)
+    st_insert(s, t, st_oid(s, "acct"), [Int(1), Int(100)])
+    val c = st_commit(s, t)
+
+    val rec = dc_ends(dc_of(dc_media(d), t.id))[0]
+    assert_eq(rec.body, WbTxnCommit(0, s.rows.last_record(t.id), c, 0))
+    val end = rec.lsn + 64
+    assert_eq(hold.waits.len(), usize(1))
+    assert_eq(hold.waits[0], end)
+    assert(hold.durable_then[0] < end, "the log was not durable through the record when the commit was held")
+    assert(!hold.on_media_then[0], "the record was not on the media while the commit was held")
+    assert(w.durable_lsn() >= end, "the commit answered once the record was durable")
+
+@test
+remote_levels_wait_for_the_local_flush_until_replication_exists()
+    for sync in [Remote, RemoteApply, On]
+        val db = dc_db(8)
+        val s = db.store
+        val t = s.begin(Snapshot)
+        st_insert(s, t, st_oid(s, "acct"), [Int(1), Int(100)])
+        assert_eq(st_code(s.commit(t, sync)), "ok")
+        assert_eq(db.wal.durable_lsn(), db.wal.end_lsn())
+        assert_eq(dc_ends(dc_of(dc_media(db.dir), t.id)).len(), usize(1))
+
+@test
+at_synchronous_off_the_commit_answers_once_published_before_any_flush()
+    val db = dc_db(9)
+    val s = db.store
+    val a = st_oid(s, "acct")
+    val flushes = db.wal.flushes()
+    val t = s.begin(Snapshot)
+    st_insert(s, t, a, [Int(1), Int(100)])
+    val c = s.commit(t, Off).unwrap()
+
+    // Published: a new snapshot sees it, though the media holds none of it.
+    assert_eq(t.state, CommittedAt(c))
+    assert_eq(st_read(s, s.begin(Snapshot), a, 1, 1), 100)
+    assert_eq(db.wal.flushes(), flushes)
+    assert(db.wal.durable_lsn() < db.wal.end_lsn(), "nothing was flushed")
+    assert_eq(dc_of(dc_media(db.dir), t.id).len(), usize(0))
+
+    // The next flush makes it durable, as it is.
+    val rec = dc_ends(dc_of(dc_records(db), t.id))[0]
+    assert_eq(rec.body, WbTxnCommit(0, s.rows.last_record(t.id), c, 0))
+
+@test
+an_on_commit_after_off_commits_makes_them_durable_with_it_in_commit_order()
+    val db = dc_db(10)
+    val s = db.store
+    val ids = buf[u64]()
+
+    for i in 1..<4
+        val t = s.begin(Snapshot)
+        st_insert(s, t, st_oid(s, "acct"), [Int(i), Int(i)])
+        val _ = s.commit(t, Off).unwrap()
+        ids.push(t.id)
+
+    val t = s.begin(Snapshot)
+    st_insert(s, t, st_oid(s, "acct"), [Int(9), Int(9)])
+    st_commit(s, t)
+    assert_eq(dc_seqs(dc_media(db.dir)), wr_buf64([0, 1, 2, 3, 4]))
+
+// -- transactions that write no commit record ----------------------------------------------------------
+
+@test
+a_read_only_transaction_writes_no_record_at_either_level()
+    for sync in [On, Off]
+        val db = dc_db(11)
+        val s = db.store
+        val w = s.begin(Snapshot)
+        st_insert(s, w, st_oid(s, "acct"), [Int(1), Int(1)])
+        st_commit(s, w)
+        val end = db.wal.end_lsn()
+        val t = s.begin(Snapshot, true)
+        val _ = s.scan(t, st_oid(s, "acct"), all_rows()).unwrap()
+        assert_eq(st_code(s.commit(t, sync)), "ok")
+        assert_eq(db.wal.end_lsn(), end)
+        assert_eq(dc_of(dc_records(db), t.id).len(), usize(0))
+
+@test
+a_read_only_commit_at_on_waits_for_the_commit_its_snapshot_saw()
+    val db = dc_db(12)
+    val s = db.store
+    val w = s.begin(Snapshot)
+    st_insert(s, w, st_oid(s, "acct"), [Int(1), Int(1)])
+    val _ = s.commit(w, Off).unwrap()
+    assert(db.wal.durable_lsn() < db.wal.end_lsn(), "the writer's commit is not durable yet")
+
+    // At off the reader answers at once; at on it waits until the writer's commit is durable.
+    val r1 = s.begin(Snapshot)
+    assert_eq(st_read(s, r1, st_oid(s, "acct"), 1, 1), 1)
+    assert_eq(st_code(s.commit(r1, Off)), "ok")
+    assert(db.wal.durable_lsn() < db.wal.end_lsn(), "an off reader flushes nothing")
+    val r2 = s.begin(Snapshot)
+    assert_eq(st_read(s, r2, st_oid(s, "acct"), 1, 1), 1)
+    assert_eq(st_code(s.commit(r2)), "ok")
+    assert_eq(db.wal.durable_lsn(), db.wal.end_lsn())
+
+@test
+an_empty_transaction_writes_nothing_whether_committed_or_rolled_back()
+    val db = dc_db(13)
+    val s = db.store
+    val end = db.wal.end_lsn()
+    val c = s.begin(Snapshot)
+    st_commit(s, c)
+    val a = s.begin(Snapshot)
+    assert_eq(st_code(s.abort(a)), "ok")
+    val sp = s.begin(Snapshot)
+    assert_eq(st_code(s.savepoint(sp, "s")), "ok")
+    assert_eq(st_code(s.rollback_to(sp, "s")), "ok")
+    st_commit(s, sp)
+    assert_eq(db.wal.end_lsn(), end)
+    val recs = dc_records(db)
+
+    for id in [c.id, a.id, sp.id]
+        assert_eq(dc_of(recs, id).len(), usize(0))
+
+@test
+a_lock_only_transaction_commits_at_its_snapshot_with_a_record_closing_its_lock()
+    val db = dc_db(14)
+    val s = db.store
+    val a = st_oid(s, "acct")
+    val w = s.begin(Snapshot)
+    st_insert(s, w, a, [Int(1), Int(1)])
+    val c = st_commit(s, w)
+    val l = s.begin(Snapshot)
+    val d = s.table_data(a).unwrap()
+    val kb = s.key_bytes(d, st_key(1)).unwrap()
+    assert(s.rows.lock(l.id, a, kb.view()).is_ok())
+    l.locks.push(st_key(1))
+    assert_eq(st_commit(s, l), c)
+
+    val ends = dc_ends(dc_of(dc_records(db), l.id))
+    assert_eq(ends.len(), usize(1))
+    assert_eq(ends[0].body, WbTxnCommit(0, s.rows.last_record(l.id), c, 0))
+    // Commit records stay in commit order: the lock's carries the commit it is serialized after.
+    assert_eq(dc_seqs(dc_media(db.dir)), wr_buf64([0, 1, 1]))
+
+// -- rollback --------------------------------------------------------------------------------------
+
+@test
+a_rollback_compensates_each_change_newest_first_then_writes_txn_abort()
+    val db = dc_db(15)
+    val s = db.store
+    val a = st_oid(s, "acct")
+    val seed = s.begin(Snapshot)
+    st_insert(s, seed, a, [Int(1), Int(100)])
+    st_insert(s, seed, a, [Int(2), Int(100)])
+    st_commit(s, seed)
+
+    val t = s.begin(Snapshot)
+    st_done(st_bump(s, t, 1, 5))
+    assert_eq(dc_delete(s, t, 2), usize(1))
+    st_insert(s, t, a, [Int(3), Int(7)])
+    val chain = dc_chain(s, t, 0)
+    assert_eq(chain.len(), usize(3))
+    val before = db.wal.end_lsn()
+    assert_eq(st_code(s.abort(t)), "ok")
+
+    val mine = dc_of(dc_records(db), t.id)
+    val after = buf[WalRecord]()
+
+    for r in mine
+        if r.lsn >= before then after.push(r)
+
+    // Only compensation records and then TXN_ABORT, each a page record of `t`.
+    assert(dc_is_abort(after[after.len() - 1]), "TXN_ABORT closes the rollback")
+
+    for i in 0..<after.len() - 1
+        assert(after[i].flags & WalCompensation != 0, "a rollback's page records are compensation records")
+        assert(wal_is_page_kind(wal_kind(after[i].body)), "a compensation record is a page record")
+
+    assert_eq(dc_steps(after), chain)
+    assert_eq(chain[chain.len() - 1], u64(0))
+    assert_eq(dc_ends(mine).len(), usize(1))
+
+    // The rows are as they were.
+    val r = s.begin(Snapshot)
+    assert_eq(st_read(s, r, a, 1, 1), 100)
+    assert_eq(st_read(s, r, a, 2, 1), 100)
+    assert_eq(st_read(s, r, a, 3, 1), -1)
+
+@test
+a_rollback_of_one_change_writes_one_step_ending_the_chain()
+    val db = dc_db(16)
+    val s = db.store
+    val t = s.begin(Snapshot)
+    st_insert(s, t, st_oid(s, "acct"), [Int(1), Int(1)])
+    assert_eq(st_code(s.abort(t)), "ok")
+    val mine = dc_of(dc_records(db), t.id)
+    assert_eq(dc_steps(mine), wr_buf64([0]))
+    assert(dc_is_abort(mine[mine.len() - 1]), "TXN_ABORT is last")
+
+@test
+a_rollback_to_a_savepoint_compensates_what_followed_it_and_writes_no_abort()
+    val db = dc_db(17)
+    val s = db.store
+    val a = st_oid(s, "acct")
+    val t = s.begin(Snapshot)
+    st_insert(s, t, a, [Int(1), Int(1)])
+    assert_eq(st_code(s.savepoint(t, "s")), "ok")
+    val stop = s.rows.last_record(t.id)
+    st_insert(s, t, a, [Int(2), Int(2)])
+    st_done(st_bump(s, t, 1, 5))
+    val chain = dc_chain(s, t, stop)
+    assert_eq(chain.len(), usize(2))
+    assert_eq(chain[1], stop)
+    assert_eq(st_code(s.rollback_to(t, "s")), "ok")
+
+    val mine = dc_of(dc_records(db), t.id)
+    assert_eq(dc_steps(mine), chain)
+    assert_eq(dc_ends(mine).len(), usize(0))
+    assert_eq(t.state, Live)
+
+    // The transaction goes on, and its commit names the head its chain was rolled back to.
+    val c = st_commit(s, t)
+    val ends = dc_ends(dc_of(dc_records(db), t.id))
+    assert_eq(ends.len(), usize(1))
+    assert_eq(ends[0].body, WbTxnCommit(0, stop, c, 0))
+
+@test
+nested_savepoints_rolled_back_in_turn_then_a_whole_rollback_compensate_each_record_once()
+    val db = dc_db(18)
+    val s = db.store
+    val a = st_oid(s, "acct")
+    val t = s.begin(Snapshot)
+    st_insert(s, t, a, [Int(1), Int(1)])
+    assert_eq(st_code(s.savepoint(t, "outer")), "ok")
+    val outer = s.rows.last_record(t.id)
+    st_insert(s, t, a, [Int(2), Int(2)])
+    assert_eq(st_code(s.savepoint(t, "inner")), "ok")
+    val inner = s.rows.last_record(t.id)
+    st_insert(s, t, a, [Int(3), Int(3)])
+
+    val want = dc_chain(s, t, inner)
+    assert_eq(st_code(s.rollback_to(t, "inner")), "ok")
+    want.extend(dc_chain(s, t, outer).view())
+    assert_eq(st_code(s.rollback_to(t, "outer")), "ok")
+    want.extend(dc_chain(s, t, 0).view())
+    assert_eq(st_code(s.abort(t)), "ok")
+
+    val mine = dc_of(dc_records(db), t.id)
+    assert_eq(dc_steps(mine), dc_runs(want))
+    assert_eq(want.len(), usize(3))
+    val ends = dc_ends(mine)
+    assert_eq(ends.len(), usize(1))
+    assert(dc_is_abort(ends[0]), "the whole rollback ends with TXN_ABORT")
+
+@test
+a_transaction_rolled_back_to_its_first_savepoint_and_then_aborted_still_writes_txn_abort()
+    val db = dc_db(19)
+    val s = db.store
+    val t = s.begin(Snapshot)
+    assert_eq(st_code(s.savepoint(t, "s")), "ok")
+    st_insert(s, t, st_oid(s, "acct"), [Int(1), Int(1)])
+    assert_eq(st_code(s.rollback_to(t, "s")), "ok")
+    assert_eq(s.rows.last_record(t.id), u64(0))
+    assert_eq(st_code(s.abort(t)), "ok")
+
+    // Its UNDO_APPEND is in the log, so recovery must find it closed.
+    val mine = dc_of(dc_records(db), t.id)
+    assert_eq(dc_steps(mine), wr_buf64([0]))
+    val ends = dc_ends(mine)
+    assert_eq(ends.len(), usize(1))
+    assert(dc_is_abort(ends[0]), "TXN_ABORT closes it")
+
+@test
+a_transaction_aborted_by_an_error_compensates_and_aborts_like_a_client_rollback()
+    val db = dc_db(20)
+    val s = db.store
+    val a = st_oid(s, "acct")
+    val t = s.begin(Snapshot)
+    st_insert(s, t, a, [Int(1), Int(1)])
+    val chain = dc_chain(s, t, 0)
+    // A duplicate key is an error inside the transaction, which aborts it (§5.1).
+    assert(s.insert(t, a, store_row(s, a, rec([Int(1), Int(2)]))).is_err(), "the duplicate is refused")
+    assert(t.state != Live, "the error aborted the transaction")
+    assert_eq(st_code(s.abort(t)), "ok")
+
+    val mine = dc_of(dc_records(db), t.id)
+    assert_eq(dc_steps(mine), chain)
+    assert(dc_is_abort(mine[mine.len() - 1]), "TXN_ABORT is last")
+
+// -- transactions larger than a segment ------------------------------------------------------------
+
+@test
+a_transaction_larger_than_a_segment_commits_and_one_rolls_back_across_segments()
+    val db = dc_db(21)
+    val s = db.store
+    val a = st_oid(s, "acct")
+    val big = s.begin(Snapshot)
+
+    for i in 1..<1201
+        st_insert(s, big, a, [Int(i), Int(i)])
+
+    val c = st_commit(s, big)
+    val gone = s.begin(Snapshot)
+
+    for i in 1201..<2401
+        st_insert(s, gone, a, [Int(i), Int(i)])
+
+    val chain = dc_chain(s, gone, 0)
+    assert_eq(chain.len(), usize(1200))
+    assert_eq(st_code(s.abort(gone)), "ok")
+
+    val recs = dc_records(db)
+    val mine = dc_of(recs, big.id)
+    assert(mine[0].lsn / WtSeg < mine[mine.len() - 1].lsn / WtSeg, "the committed transaction crosses a segment")
+    val ends = dc_ends(mine)
+    assert_eq(ends.len(), usize(1))
+    assert_eq(ends[0].body, WbTxnCommit(0, s.rows.last_record(big.id), c, 0))
+    assert(dc_is_commit(mine[mine.len() - 1]), "the commit record is last")
+
+    val theirs = dc_of(recs, gone.id)
+    assert(theirs[0].lsn / WtSeg < theirs[theirs.len() - 1].lsn / WtSeg, "the rolled-back transaction crosses a segment")
+    assert_eq(dc_steps(theirs), chain)
+    assert(dc_is_abort(theirs[theirs.len() - 1]), "TXN_ABORT is last")
+
+    val r = s.begin(Snapshot)
+    assert_eq(st_read(s, r, a, 1200, 1), 1200)
+    assert_eq(st_read(s, r, a, 1201, 1), -1)
+
+// -- the log failing -------------------------------------------------------------------------------
+
+@test
+a_sync_that_fails_at_an_on_commit_answers_commit_unknown_and_stops_the_log()
+    val db = dc_db(22)
+    val s = db.store
+    val a = st_oid(s, "acct")
+    val t = s.begin(Snapshot)
+    st_insert(s, t, a, [Int(1), Int(1)])
+    dc_fail_syncs(db.dir, db.wal.end_lsn() / WtSeg)
+    val e = s.commit(t).unwrap_err()
+    assert_eq(e.code, "T2001")
+
+    // Published in memory, as recovery may find it; the log refuses everything after.
+    assert(t.state != Live, "the transaction is no longer live")
+    assert(db.wal.failed(), "the log has stopped")
+    assert_eq(st_read(s, s.begin(Snapshot), a, 1, 1), 1)
+    assert_eq(st_code(s.commit(t)), "W2001")
+
+    // A commit begun now takes nothing: it is rolled back and answers the log's error.
+    val u = s.begin(Snapshot)
+    st_insert(s, u, a, [Int(2), Int(2)])
+    assert_eq(st_code(s.commit(u)), "D4004")
+    assert_eq(u.state, AbortedWith("D4004"))
+    assert_eq(st_read(s, s.begin(Snapshot), a, 2, 1), -1)
+
+@test
+a_write_that_fails_at_an_on_commit_answers_commit_unknown()
+    val db = dc_db(23)
+    val s = db.store
+    val t = s.begin(Snapshot)
+    st_insert(s, t, st_oid(s, "acct"), [Int(1), Int(1)])
+    val disk = wt_seg(db.dir, db.wal.end_lsn() / WtSeg)
+    disk.schedule(disk.next_op(), DkCrash(KeepNone))
+    assert_eq(st_code(s.commit(t)), "T2001")
+    assert(db.wal.failed(), "the log has stopped")
+
+@test
+an_off_commit_does_not_see_a_failing_sync_and_the_next_on_commit_does()
+    val db = dc_db(24)
+    val s = db.store
+    val a = st_oid(s, "acct")
+    dc_fail_syncs(db.dir, db.wal.end_lsn() / WtSeg)
+    val t = s.begin(Snapshot)
+    st_insert(s, t, a, [Int(1), Int(1)])
+    assert_eq(st_code(s.commit(t, Off)), "ok")
+    val u = s.begin(Snapshot)
+    st_insert(s, u, a, [Int(2), Int(2)])
+    assert_eq(st_code(s.commit(u)), "T2001")
+    val v = s.begin(Snapshot)
+    st_insert(s, v, a, [Int(3), Int(3)])
+    assert_eq(st_code(s.commit(v, Off)), "D4004")
+
+@test
+a_commit_begun_on_a_failed_log_is_rolled_back_with_the_logs_error()
+    val db = dc_db(25)
+    val s = db.store
+    val a = st_oid(s, "acct")
+    val t = s.begin(Snapshot)
+    st_insert(s, t, a, [Int(1), Int(1)])
+    dc_fail_syncs(db.dir, db.wal.end_lsn() / WtSeg)
+    assert_eq(st_code(db.wal.flush()), "D4004")
+    // The page records are refused too, so the sink holds the failure before the commit begins.
+    st_insert(s, t, a, [Int(2), Int(2)])
+    val end = db.wal.end_lsn()
+    assert_eq(st_code(s.commit(t, Off)), "D4004")
+    assert_eq(t.state, AbortedWith("D4004"))
+    assert_eq(db.wal.end_lsn(), end)
+    val r = s.begin(Snapshot)
+    assert_eq(st_read(s, r, a, 1, 1), -1)
+    assert_eq(st_read(s, r, a, 2, 1), -1)
+
+@test
+a_rollback_on_a_failed_log_restores_the_rows_and_appends_nothing()
+    val db = dc_db(26)
+    val s = db.store
+    val a = st_oid(s, "acct")
+    val t = s.begin(Snapshot)
+    st_insert(s, t, a, [Int(1), Int(1)])
+    dc_fail_syncs(db.dir, db.wal.end_lsn() / WtSeg)
+    assert_eq(st_code(db.wal.flush()), "D4004")
+    st_insert(s, t, a, [Int(2), Int(2)])
+    val end = db.wal.end_lsn()
+    assert_eq(st_code(s.abort(t)), "ok")
+    assert_eq(db.wal.end_lsn(), end)
+    assert_eq(st_read(s, s.begin(Snapshot), a, 1, 1), -1)
+
+@test
+a_read_only_commit_on_a_failed_log_is_refused_at_on_and_answered_at_off()
+    val db = dc_db(27)
+    val s = db.store
+    val w = s.begin(Snapshot)
+    st_insert(s, w, st_oid(s, "acct"), [Int(1), Int(1)])
+    val _ = s.commit(w, Off).unwrap()
+    dc_fail_syncs(db.dir, db.wal.end_lsn() / WtSeg)
+    val r = s.begin(Snapshot)
+    assert_eq(st_code(s.commit(r)), "T2001")
+    val q = s.begin(Snapshot)
+    assert_eq(st_code(s.commit(q, Off)), "D4004")
+
+// -- random transactions against a model ----------------------------------------------------------
+
+/** What one transaction should have left in the log: the `undo_next` of each rollback step, in
+ * order, and how it ended: 1 committed at `c` with chain head `head`, 2 aborted, 0 nothing.
+ */
+struct DcWant
+    id: u64
+    steps: Buf[u64]
+    end: u8
+    c: u64
+    head: u64
+
+private dc_has(rows: Buf[(i128, i128)], k: i128) -> bool
+    for (x, _) in rows
+        if x == k then return true
+
+    false
+
+private dc_set(rows: Buf[(i128, i128)], k: i128, v: i128) -> Buf[(i128, i128)]
+    val out = buf[(i128, i128)]()
+
+    for (x, y) in rows
+        if x != k then out.push((x, y))
+
+    if v >= 0 then out.push((k, v))
+    out
+
+private dc_value(rows: Buf[(i128, i128)], k: i128) -> i128
+    for (x, y) in rows
+        if x == k then return y
+
+    -1
+
+/** One random change of `t` to a key in 1..12, applied to the model `rows` too. */
+private dc_change(s: &Store, t: &Txn, g: *Rng, rows: Buf[(i128, i128)]) -> Buf[(i128, i128)]
+    val a = st_oid(s, "acct")
+    val k = i128(1 + g.below(12))
+
+    if !dc_has(rows, k)
+        val v = i128(g.below(1000))
+        st_insert(s, t, a, [Int(k), Int(v)])
+        return dc_set(rows, k, v)
+
+    if g.below(2) == 0
+        assert_eq(dc_delete(s, t, k), usize(1))
+        return dc_set(rows, k, -1)
+
+    val d = i128(1 + g.below(9))
+    st_done(st_bump(s, t, k, d))
+    dc_set(rows, k, dc_value(rows, k) + d)
+
+private dc_random(seed: u64)
+    val db = dc_db(seed)
+    val s = db.store
+    var g = rng(seed, 0x5a)
+    var committed = buf[(i128, i128)]()
+    val wants = buf[DcWant]()
+
+    for _ in 0..<30
+        val t = s.begin(Snapshot)
+        var rows = committed.copy()
+        val steps = buf[u64]()
+        var wrote = false
+        var saved = false
+        var stop: u64 = 0
+        var back = buf[(i128, i128)]()
+
+        for _ in 0..<g.below(6)
+            if !saved && g.below(4) == 0
+                assert_eq(st_code(s.savepoint(t, "s")), "ok")
+                saved = true
+                stop = s.rows.last_record(t.id)
+                back = rows.copy()
+
+            rows = dc_change(s, t, &g, rows)
+            wrote = true
+
+            if saved && g.below(5) == 0
+                steps.extend(dc_chain(s, t, stop).view())
+                assert_eq(st_code(s.rollback_to(t, "s")), "ok")
+                rows = back.copy()
+
+        if g.below(3) == 0
+            steps.extend(dc_chain(s, t, 0).view())
+            assert_eq(st_code(s.abort(t)), "ok")
+            wants.push(DcWant(t.id, steps, if wrote then 2 else 0, 0, 0))
+        else
+            val head = s.rows.last_record(t.id)
+            val sync = if g.below(2) == 0 then On else Off
+            val c = s.commit(t, sync).unwrap()
+            committed = rows
+            wants.push(DcWant(t.id, steps, if wrote then 1 else 0, c, head))
+
+    val recs = dc_records(db)
+    var last_c: u64 = 0
+
+    for w in wants
+        val mine = dc_of(recs, w.id)
+        assert_eq(dc_steps(mine), dc_runs(w.steps))
+        val ends = dc_ends(mine)
+
+        if w.end == 0
+            assert_eq(mine.len(), usize(0))
+        else if w.end == 2
+            assert_eq(ends.len(), usize(1))
+            assert(dc_is_abort(ends[0]), s"seed $seed: transaction ${w.id} ends with TXN_ABORT")
+            assert(dc_is_abort(mine[mine.len() - 1]), s"seed $seed: TXN_ABORT is the transaction's last record")
+        else
+            assert_eq(ends.len(), usize(1))
+            assert_eq(ends[0].body, WbTxnCommit(0, w.head, w.c, 0))
+            assert(dc_is_commit(mine[mine.len() - 1]), s"seed $seed: the commit record is the transaction's last")
+
+    // Every commit that published a sequence number did so once, in log order; one whose writes were
+    // all rolled back to a savepoint commits at its snapshot, the newest sequence before it.
+    val seqs = dc_seqs(recs)
+
+    for i in 1..<seqs.len()
+        assert(seqs[i] == seqs[i - 1] + 1 || seqs[i] == seqs[i - 1], s"seed $seed: commit sequence ${seqs[i]} follows ${seqs[i - 1]}")
+
+    // And the rows are the model's.
+    val r = s.begin(Snapshot)
+
+    for k in 1..<13
+        assert_eq(st_read(s, r, st_oid(s, "acct"), i128(k), 1), dc_value(committed, i128(k)))
+
+@test
+random_transactions_write_what_a_model_of_each_says()
+    for seed in 1..<25
+        dc_random(u64(seed))
