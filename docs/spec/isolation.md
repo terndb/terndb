@@ -515,7 +515,10 @@ a non-idempotent transaction. The harness uses the same query to resolve `info` 
 ## 6. Commit and replication
 
 - Commit appends the transaction's commit record to the WAL; group commit MAY flush many commit records with one
-  fsync. Commit records are in `c` order (§4.1).
+  fsync. The commit records of transactions that wrote are in `c` order (§4.1).
+  The record of a transaction with an empty write set that locked rows carries its snapshot (§5.5) rather than a new
+  `c`, so it repeats an earlier one, which is below that of a record preceding it when a commit followed the
+  snapshot; the newest `c` of a log is the greatest one its commit records carry.
 - **`synchronous = on`** (the default): the commit MUST NOT be acknowledged until the WAL is durable through its
   commit record. A read-only transaction at `on` MUST NOT be acknowledged until the WAL is durable through its
   snapshot `s`. Hence an acknowledged `on` transaction never depends on data a crash can lose.
