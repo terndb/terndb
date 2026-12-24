@@ -198,7 +198,7 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    is `char(n + m)` (each `text` when the sum exceeds 2³¹ − 1), any other string operand makes it `text`;
    `length`/`char_length` (code points; a `char(n)` value's is `n`), `octet_length`, `position(s, t) → int64`
    (1-based, 0 when absent), `substring(s, from, for)`, `overlay(s, r, from, for)`, `trim(s, chars, side)` with
-   side `both`, `leading` or `trailing`, `lower`, `upper`, `like`, `similar_to` (ISO/IEC 9075-2 §8.6),
+   side `both`, `leading` or `trailing`, `lower`, `upper`, `like`, `similar_to` (ISO/IEC 9075-2 §8.6), `substring_similar` (§6.32),
    `normalize(s, form)` and `is_normalized(s, form)` for NFC, NFD, NFKC and NFKD; and the PostgreSQL functions
    `replace`, `split_part`, `left`, `right`, `lpad`, `rpad`, `repeat`, `reverse`, `ltrim`, `rtrim`, `btrim`,
    `initcap`, `ascii`, `chr`, `strpos`, `starts_with`, `regexp_like`, `regexp_replace`, `regexp_substr`,
@@ -255,6 +255,15 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
      than 0 or 1, or a negative `subexpr` is `R0006` with a `parameter` detail naming it.
    - `similar_to(s, p, escape) → bool` is whether all of `s` matches the ISO pattern `p`, `escape` empty
      for none (§8.6); an escape of more than one character or a pattern ending with it is `R0006`.
+     Unbalanced parentheses, an unclosed bracket expression and `(?`, which ISO's syntax lacks, are `R0017`;
+     a quantifier after `%` (`%*`, `%+`, `%{2}`) is accepted.
+   - `substring_similar(s, p, escape) → text?` is ISO's `SUBSTRING(s SIMILAR p ESCAPE escape)` (§6.32):
+     `p` holds exactly two separators, the escape followed by `"`, which divide it into three `similar_to`
+     patterns, each standing alone; it is null where `p` does not match all of `s`, and otherwise what the
+     middle part matches, the first part taking the shortest beginning of `s` that lets the rest match and
+     the third the shortest end. Any other number of separators, an escape that is not exactly one code
+     point (the empty one included), and a pattern ending with its escape are `R0006` ("invalid use of
+     escape character"); PostgreSQL's acceptance of one separator or none is not taken.
    - `normalize(s[, form])` and `is_normalized(s[, form]) → bool` take `form` as `NFC` (the default),
      `NFD`, `NFKC` or `NFKD` in any case; any other is `R0006` with a `form` detail.
 7. **Nulls and edges.** The empty string is a value, never null. `char(n)` of the empty string is `n` spaces.
@@ -630,6 +639,26 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    neither holds an element containing a null; otherwise, after pairing off `same` non-null elements, null when
    every remaining element of each side could pair with a null-containing element of the other, else `false`.
    `eq` and the orderings stay refused on relation types (§3.2 rule 4, `Q3006`).
+   **Typing and the rest of the semantics** (decisions Q260–Q263). Every multiset argument is a `bag` (a `list`
+   or an array is `Q3002`), and two multisets' elements take their common type (`Q3001` where none exists).
+   `cardinality(m) → int64` and `is_a_set(m) → bool`, nullable when `m` is; `set(m)` has `m`'s type;
+   `element(m)` the element type, nullable. `member_of`, `submultiset_of` and `multiset_eq` give `bool`,
+   nullable when an argument is or a value compared may hold a null. `multiset_union`, `multiset_intersect`
+   and `multiset_except` take `(m₁, m₂)`, which is `all`, or `(m₁, m₂, all)` with `all` a `bool`, and give
+   `bag<E>` of the common element `E`; `all` keeps counts (the sum, the lesser, the difference), and distinct
+   is `set` of the union and of the intersection and, for except, one of each element of `m₁` absent from
+   `m₂`; a kept element is its first occurrence in `m₁`, then `m₂`. Every operator gives null where an
+   argument is null, except the value `x` of `member_of(x, m)`, which is compared like any other (so
+   `member_of(null, m)` is false for an empty `m` and null otherwise; decision Q266). The predicates compare elements under `eq` where it is defined and, through a relation
+   inside the element, a record's fields and a list's or array's elements pairwise and a bag's `multiset_eq`;
+   "could pair" means one of the two holds a null and that comparison is not false. `member_of(x, m)` is
+   false for an empty `m`, true where an element equals `x`, else null where a comparison is, else false.
+   `submultiset_of(m₁, m₂)`, after pairing off `same` elements that hold no null, is true when none of
+   `m₁` is left, false when more of `m₁` than of `m₂` are left, null when every element of `m₁` left could
+   pair with one of `m₂` left, else false. `set` and `is_a_set` tell duplicates by `same` (two nulls are
+   duplicates); `set` keeps first occurrences in order. The aggregates `fusion(m)` and `intersection(m)`
+   take a `bag` and give it nullable: `multiset_union` and `multiset_intersect` (`all`) of the non-null
+   multisets in reading order, null where there are none.
 3. **Encoding, text.** A bag's (DISK §4.5, WIRE §6.2). A multiset has no text form and is not a key component.
 4. *Required by:* ISO/IEC 9075-2:2023 §6.1 `<multiset type>` (features S271, S272, S274, S275); PostgreSQL has
    none.
@@ -1670,11 +1699,12 @@ conceptually. Output columns follow §6.5 with `cross` as `inner` and `outer` as
    (`decfloat`, `money` among them) is `Q3002`; the statistical aggregates `var_samp`, `var_pop`,
    `stddev_samp` and `stddev_pop` → `numeric` for integer, `decimal` and `numeric` inputs and `float64`
    for floats, any other argument being `Q3002`; `min`, `max` (any type
-   with `cmp`); `bool_and`, `bool_or`; `collect(x)` where `x` is a record, union or scalar (§2.5) → `bag<X>`, or
-   `list<X>` when `order` is non-empty; `array_agg(x)` → `array<X>?` (§2.13 rule 6); `xmlagg(x)` → `xml?`
-   (§2.17 rule 4); `jsonb_agg(v)`, `jsonb_object_agg(k, v)` → `jsonb?` and `json_agg(v)`,
-   `json_object_agg(k, v)` → `json?` (§2.16 rule 5.6); `range_agg` and `range_intersect_agg` of a range or a
-   multirange (§2.19 rule 5). Over an empty set every core aggregate except `count` and
+   with `cmp`); `bool_and`, `bool_or`; `collect(x)` where `x` is a record, union, scalar, array or relation
+   (§2.5 rule 2) → `bag<X>`, or `list<X>` when `order` is non-empty; `fusion` and `intersection` (§2.14 rule 2);
+   `array_agg(x)` → `array<X>?` (§2.13 rule 6); `xmlagg(x)` → `xml?` (§2.17 rule 4); `jsonb_agg(v)`,
+   `jsonb_object_agg(k, v)` → `jsonb?` and `json_agg(v)`, `json_object_agg(k, v)` → `json?` (§2.16 rule 5.6);
+   `range_agg` and `range_intersect_agg` of a range or a multirange (§2.19 rule 5). Over an empty set every
+   core aggregate except `count` and
    `collect` (empty relation) yields null, so its result type is nullable.
 5. A group's key is the value of its first row in input order (it matters where `same` values differ:
    `−0.0` and `+0.0`, two NaN payloads). `filter` is evaluated on every row; the call sees a row on
