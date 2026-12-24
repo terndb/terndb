@@ -1,0 +1,937 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.rand.{Rng, rng}
+
+// Overflow chains (`overflow.sysl`; `on-disk-format.md` §4.7, §4.8): a value goes out of line exactly
+// past the 4,000-byte entry limit; chains of one page, two pages and an exact multiple of the page
+// payload read back; an update's old chain is freed by purge and a rolled-back insert's at once; a
+// chain's log records replay to the same pages; and the D21 check is clean after each. The edge
+// cases: empty values, several columns out of line and the largest-first choice, the 60 MiB maximum
+// and one byte over, updates that keep a chain, snapshots reading a replaced value, deletes, rollbacks
+// and savepoints, schema-changing updates (Q463), dropped tables, the log, the store's text and bytes
+// values, and damaged chains; then random workloads checked against a model.
+
+/** A sink keeping every mini-transaction's records in memory, at LSNs 4096, 4160, … */
+struct OfCapture
+    recs: Buf[WalRecord]
+    next: u64
+end OfCapture
+
+impl RedoSink for OfCapture
+    logging(self) -> bool = true
+
+    append(*self, recs: []const WalRecord) -> Result[WalAppended, CodecError]
+        val lsns = buf[u64]()
+
+        for r in recs
+            lsns.push(self.next)
+            self.recs.push(WalRecord(self.next, r.txn, r.flags, r.undo_next, r.body))
+            self.next += 64
+
+        Ok(WalAppended(lsns, self.next))
+
+    committed(*self, pages: []const *PageFrame) = ()
+    durable_lsn(*self) -> u64 = 0
+    failure(*self) -> Option[CodecError] = None
+
+/** `n` bytes counting up from `seed`, so a chain's pages differ from one another. */
+private of_value(seed: u8, n: usize) -> Buf[u8]
+    val b = buf[u8]()
+
+    for i in 0..<n
+        b.push(u8((usize(seed) + i * 7) & 0xff))
+
+    b
+
+/** A row of an 8-byte fixed column and one variable column holding `value`. */
+private of_cols(value: []const u8) -> Buf[ColumnImage]
+    val out = buf[ColumnImage]()
+    out.push(column_of("abcdefgh".bytes))
+    out.push(column_of(value))
+    out
+
+private of_ok(r: Result[UndoWrite, CodecError])
+    r match
+        Ok(UndoDone(_)) -> ()
+        Ok(_) -> panic("a write was refused")
+        Err(e) -> panic(s"a write failed: ${e.message}")
+
+private of_check(u: &UndoRows)
+    check_undo(u) match
+        Ok(_) -> ()
+        Err(e) -> panic(s"the undo check failed: ${e.message}")
+
+/** A store with table 1 laid out as `of_cols` and its tree made by one small committed row. */
+private of_store() -> &UndoRows
+    val u = undo_rows()
+    val w = buf[usize]()
+    w.extend([8, 0])
+    u.layout(1, 1, w.view())
+    val t = u.begin()
+    of_ok(u.insert(t, 1, "0".bytes, 1, of_cols("x".bytes).view()))
+    u.commit(t).unwrap()
+    u
+
+/** The variable column of row `key` of table 1, as stored. */
+private of_stored(u: &UndoRows, key: string) -> ColumnImage = u.current(1, key.bytes).unwrap().unwrap().cols[1]
+
+/** The longest value a one-byte key's row keeps inline (§4.7 rule 1). */
+private of_threshold() -> usize = InlineEntryLimit - 1 - (RowHeaderSize + 1 + 8 + 2)
+
+@test
+a_value_goes_out_of_line_exactly_past_the_entry_limit()
+    val u = of_store()
+    val t = u.begin()
+    val n = of_threshold()
+    of_ok(u.insert(t, 1, "a".bytes, 1, of_cols(of_value(1, n - 1).view()).view()))
+    of_ok(u.insert(t, 1, "b".bytes, 1, of_cols(of_value(2, n).view()).view()))
+    of_ok(u.insert(t, 1, "c".bytes, 1, of_cols(of_value(3, n + 1).view()).view()))
+    u.commit(t).unwrap()
+    assert_eq(of_stored(u, "a").external, false)
+    assert_eq(of_stored(u, "b").external, false)
+    assert_eq(of_stored(u, "c").external, true)
+    assert_eq(of_stored(u, "c").bytes.len(), OverflowStubSize)
+    assert_eq(u.resolve(1, u.current(1, "c".bytes).unwrap().unwrap()).unwrap().cols[1].bytes, of_value(3, n + 1))
+    of_check(u)
+
+@test
+chains_of_one_page_two_pages_and_an_exact_multiple_read_back()
+    val u = of_store()
+    val sizes = buf[usize]()
+    sizes.extend([OverflowPayload, OverflowPayload + 1, 3 * OverflowPayload])
+    val pages = buf[usize]()
+    pages.extend([1, 2, 3])
+
+    for i in 0..<sizes.len()
+        val key = s"k$i"
+        val value = of_value(u8(i), sizes[i])
+        val before = u.data.allocated()
+        val t = u.begin()
+        of_ok(u.insert(t, 1, key.bytes, 1, of_cols(value.view()).view()))
+        u.commit(t).unwrap()
+        val c = of_stored(u, key)
+        assert(c.external, s"a value of ${sizes[i]} bytes is out of line")
+        val stub = stub_of(c).unwrap()
+        assert_eq(stub.codec, 0)
+        assert_eq(chain_pages(u.data, 1, stub).unwrap().len(), pages[i])
+        assert_eq(u.data.allocated() - before, u64(pages[i]))
+        assert_eq(read_chain(u.data, 1, stub).unwrap(), value)
+        of_check(u)
+
+@test
+an_update_frees_the_old_chain_once_purge_passes_its_record()
+    val u = of_store()
+    val n = 2 * OverflowPayload
+    val t = u.begin()
+    of_ok(u.insert(t, 1, "a".bytes, 1, of_cols(of_value(1, n).view()).view()))
+    u.commit(t).unwrap()
+    val old = stub_of(of_stored(u, "a")).unwrap()
+    val held = u.data.allocated()
+    val t2 = u.begin()
+    of_ok(u.update(t2, 1, "a".bytes, 1, of_cols(of_value(9, n).view()).view()))
+    u.commit(t2).unwrap()
+    // The old chain stays while its undo record may still rebuild the old version.
+    assert_eq(u.data.allocated(), held + 2)
+    assert_eq(read_chain(u.data, 1, old).unwrap(), of_value(1, n))
+    of_check(u)
+    u.purge(0xffffffffffffffff).unwrap()
+    assert_eq(u.data.allocated(), held)
+    assert_eq(u.data.is_allocated(old.first_pid), false)
+    assert_eq(u.resolve(1, u.current(1, "a".bytes).unwrap().unwrap()).unwrap().cols[1].bytes, of_value(9, n))
+    of_check(u)
+
+@test
+a_rolled_back_insert_frees_its_chain()
+    val u = of_store()
+    val before = u.data.allocated()
+    val t = u.begin()
+    of_ok(u.insert(t, 1, "a".bytes, 1, of_cols(of_value(4, 2 * OverflowPayload + 5).view()).view()))
+    assert_eq(u.data.allocated(), before + 3)
+    of_check(u)
+    assert_eq(u.rollback_to(t, 0), Ok(true))
+    assert_eq(u.data.allocated(), before)
+    of_check(u)
+
+@test
+a_chain_written_in_one_mini_transaction_replays_to_the_same_pages()
+    val cap: &OfCapture = OfCapture(buf(), 4096)
+    val sink: &RedoSink = cap
+    val space = page_space_with(sink)
+    val value = of_value(5, 2 * OverflowPayload + 100)
+    var m = mtr(sink, 0)
+    val stub = write_chain(&*space, &m, 7, value.view())
+    m.commit()
+    val pids = chain_pages(space, 7, stub).unwrap()
+    assert_eq(pids.len(), 3)
+    val replayed = redo_pages()
+
+    for r in cap.recs
+        replayed.apply(r).unwrap()
+
+    for pid in pids
+        val got = replayed.frame(pid).unwrap()
+        assert_eq(page_difference(&*space.frame(pid).unwrap(), &*got), None)
+
+    assert_eq(read_chain(space, 7, stub).unwrap(), value)
+
+// -- helpers of the edge cases -------------------------------------------------------------------
+
+private of_max() -> u64 = 0xffffffffffffffff
+
+/** The code of a refusal, or "ok". */
+private of_code[T](r: Result[T, CodecError]) -> string = r match
+    Ok(_) -> "ok"
+    Err(e) -> e.code
+
+/** A store writing through `sink` with table 1 laid out as `widths` and its tree made by one small
+ * committed row `first`.
+ */
+private of_store_of(sink: &RedoSink, widths: []const usize, first: []const ColumnImage) -> &UndoRows
+    val u = undo_rows_with(sink)
+    u.layout(1, 1, widths)
+    val t = u.begin()
+    of_ok(u.insert(t, 1, "0".bytes, 1, first))
+    u.commit(t).unwrap()
+    u
+
+/** An 8-byte fixed column, then one variable column per entry of `values`. */
+private of_row(values: []const Buf[u8]) -> Buf[ColumnImage]
+    val out = buf[ColumnImage]()
+    out.push(column_of("abcdefgh".bytes))
+
+    for v in values
+        out.push(column_of(v.view()))
+
+    out
+
+/** `of_row` of values `sizes` long, the i-th counting up from seed i + 1. */
+private of_sized(sizes: []const usize) -> Buf[ColumnImage]
+    val vs = buf[Buf[u8]]()
+
+    for i in 0..<sizes.len
+        vs.push(of_value(u8(i + 1), sizes[i]))
+
+    of_row(vs.view())
+
+/** `place_columns`' answer for a one-byte key and the row `of_sized(sizes)`. */
+private of_plan(sizes: []const usize) -> Result[Buf[bool], CodecError]
+    val w = buf[usize]()
+    w.push(8)
+
+    for _ in sizes
+        w.push(0)
+
+    place_columns(1, w.view(), of_sized(sizes).view())
+
+private of_flags(xs: []const bool) -> Buf[bool]
+    val b = buf[bool]()
+    b.extend(xs)
+    b
+
+/** Column `i` of row `key` of table 1, stored. */
+private of_stored_at(u: &UndoRows, key: string, i: usize) -> ColumnImage = u.current(1, key.bytes).unwrap().unwrap().cols[i]
+
+/** Column `i` of row `key` of table 1, read back from its chain where out of line. */
+private of_read(u: &UndoRows, key: string, i: usize) -> Buf[u8] =
+    u.resolve(1, u.current(1, key.bytes).unwrap().unwrap()).unwrap().cols[i].bytes
+
+/** Column `i` of row `key` of table 1 as snapshot `s` sees it, read back from its chain. */
+private of_seen(u: &UndoRows, key: string, s: u64, i: usize) -> Buf[u8] =
+    u.resolve(1, u.read(1, key.bytes, s, 0).unwrap().unwrap()).unwrap().cols[i].bytes
+
+private of_absent(u: &UndoRows, key: string) -> bool = u.current(1, key.bytes).unwrap() match
+    None -> true
+    Some(_) -> false
+
+private of_stub(u: &UndoRows, key: string) -> OverflowStub = stub_of(of_stored(u, key)).unwrap()
+
+// -- empty values, several columns, the maximum ---------------------------------------------------
+
+@test
+an_empty_value_stays_inline_and_reads_back_empty_beside_values_out_of_line()
+    val p = of_plan([0, 2 * OverflowPayload]).unwrap()
+    assert_eq(p, of_flags([false, false, true]))
+    val u = of_store_of(default_redo_sink(), [8, 0, 0], of_sized([0, 0]).view())
+    val big = of_value(6, OverflowPayload + 9)
+    val vs = buf[Buf[u8]]()
+    vs.push(buf[u8]())
+    vs.push(big)
+    val t = u.begin()
+    of_ok(u.insert(t, 1, "e".bytes, 1, of_row(vs.view()).view()))
+    u.commit(t).unwrap()
+    val c = of_stored_at(u, "e", 1)
+    assert_eq(c.external, false)
+    assert_eq(c.is_null, false)
+    assert_eq(c.bytes.len(), 0)
+    assert_eq(of_stored_at(u, "e", 2).external, true)
+    assert_eq(of_read(u, "e", 1).len(), 0)
+    assert_eq(of_read(u, "e", 2), big)
+    of_check(u)
+    // The large value replaced by an empty one: the empty value is inline, the chain goes with purge.
+    val before = u.data.allocated()
+    val t2 = u.begin()
+    of_ok(u.update(t2, 1, "e".bytes, 1, of_sized([0, 0]).view()))
+    u.commit(t2).unwrap()
+    assert_eq(of_stored_at(u, "e", 2).external, false)
+    assert_eq(of_read(u, "e", 2).len(), 0)
+    of_check(u)
+    u.purge(of_max()).unwrap()
+    assert_eq(u.data.allocated(), before - 2)
+    of_check(u)
+
+@test
+equal_columns_move_out_of_line_lower_ordinal_first_until_the_entry_fits()
+    // 9,036 bytes with a one-byte key: two 3,000-byte columns moved bring it to 3,101.
+    assert_eq(of_plan([3000, 3000, 3000]).unwrap(), of_flags([false, true, true, false]))
+    // 3,900 bytes each: after two moved the entry is 4,001 bytes, so the third moves too.
+    assert_eq(of_plan([3900, 3900, 3900]).unwrap(), of_flags([false, true, true, true]))
+
+@test
+the_largest_column_moves_first_whatever_its_ordinal()
+    assert_eq(of_plan([500, 3700, 0]).unwrap(), of_flags([false, false, true, false]))
+    // With the two largest moved the entry is exactly 4,000 bytes: the smallest stays inline.
+    assert_eq(of_plan([3899, 3900, 3901]).unwrap(), of_flags([false, false, true, true]))
+    assert_eq(of_plan([3901, 3900, 3899]).unwrap(), of_flags([false, true, true, false]))
+
+@test
+columns_under_256_bytes_never_move_and_a_row_of_them_too_large_is_refused()
+    val sizes = buf[usize]()
+
+    for _ in 0..<16
+        sizes.push(255)
+
+    assert_eq(of_code(of_plan(sizes.view())), "D2002")
+    sizes[3] = 256
+    // One column of 256 bytes is a candidate, and moving it brings the entry within 4,000 bytes.
+    val p = of_plan(sizes.view()).unwrap()
+
+    for i in 0..<p.len()
+        assert_eq(p[i], i == 4)
+
+@test
+several_columns_out_of_line_in_one_row_each_read_back()
+    val u = of_store_of(default_redo_sink(), [8, 0, 0, 0], of_sized([0, 0, 0]).view())
+    val shapes = buf[Buf[usize]]()
+    val a = buf[usize]()
+    a.extend([3000, 3000, 3000])
+    shapes.push(a)
+    val b = buf[usize]()
+    b.extend([3900, OverflowPayload + 1, 3900])
+    shapes.push(b)
+    val c = buf[usize]()
+    c.extend([3899, 3900, 3901])
+    shapes.push(c)
+    val before = u.data.allocated()
+
+    // One-byte keys, as `of_plan` reckons.
+    for i in 0..<shapes.len()
+        val key = s"${i + 1}"
+        val cols = of_sized(shapes[i].view())
+        val plan = of_plan(shapes[i].view()).unwrap()
+        val t = u.begin()
+        of_ok(u.insert(t, 1, key.bytes, 1, cols.view()))
+        u.commit(t).unwrap()
+
+        for j in 1..<4
+            assert_eq(of_stored_at(u, key, j).external, plan[j])
+            assert_eq(of_read(u, key, j), cols[j].bytes)
+
+        of_check(u)
+
+    // 2 + 4 + 2 pages of chains: in the second row all three columns go out of line.
+    assert_eq(u.data.allocated() - before, 8)
+    // Deleting them all and purging frees every chain.
+    val t = u.begin()
+
+    for i in 0..<shapes.len()
+        val key = s"${i + 1}"
+        of_ok(u.delete(t, 1, key.bytes))
+
+    u.commit(t).unwrap()
+    u.purge(of_max()).unwrap()
+    assert_eq(u.data.allocated(), before)
+    of_check(u)
+
+@test
+sixty_mib_out_of_line_is_stored_and_one_byte_more_is_refused_with_nothing_written()
+    val u = of_store_of(null_sink(), [8, 0, 0], of_sized([0, 0]).view())
+    val before = u.data.allocated()
+    val most = of_value(3, MaxChainBytes)
+    val vs = buf[Buf[u8]]()
+    vs.push(most)
+    vs.push(buf[u8]())
+    val t = u.begin()
+    of_ok(u.insert(t, 1, "m".bytes, 1, of_row(vs.view()).view()))
+    u.commit(t).unwrap()
+    val stub = stub_of(of_stored_at(u, "m", 1)).unwrap()
+    assert_eq(u.data.allocated() - before, u64(chain_pages_for(MaxChainBytes)))
+    assert(read_chain(u.data, 1, stub).unwrap() == most, "60 MiB read back")
+    of_check(u)
+    // Kept, it writes no new chain: a second column going out of line beside it is the row write's
+    // only new chain, well within 60 MiB (§4.8 rule 5).
+    vs[1] = of_value(4, 3980)
+    val t2 = u.begin()
+    of_ok(u.update(t2, 1, "m".bytes, 1, of_row(vs.view()).view()))
+    u.commit(t2).unwrap()
+    assert_eq(stub_of(of_stored_at(u, "m", 1)).unwrap(), stub)
+    assert_eq(of_stored_at(u, "m", 2).external, true)
+    assert_eq(of_read(u, "m", 2), vs[1])
+    of_check(u)
+    // One byte more is refused before anything is allocated or logged.
+    val held = u.data.allocated()
+    val end = u.space.end()
+    val over = buf[Buf[u8]]()
+    over.push(of_value(5, MaxChainBytes + 1))
+    over.push(buf[u8]())
+    val t3 = u.begin()
+    assert_eq(of_code(u.insert(t3, 1, "n".bytes, 1, of_row(over.view()).view())), "D2002")
+    assert_eq(of_code(u.update(t3, 1, "m".bytes, 1, of_row(over.view()).view())), "D2002")
+    assert_eq(u.data.allocated(), held)
+    assert_eq(u.space.end(), end)
+    assert(of_absent(u, "n"), "the refused row is not there")
+    u.commit(t3).unwrap()
+    assert_eq(stub_of(of_stored_at(u, "m", 1)).unwrap(), stub)
+    of_check(u)
+
+// -- updates, snapshots, rollback, purge ----------------------------------------------------------
+
+@test
+an_update_of_only_an_inline_column_keeps_the_chain_and_its_pages()
+    val u = of_store()
+    val v = of_value(7, 2 * OverflowPayload + 3)
+    val t = u.begin()
+    of_ok(u.insert(t, 1, "a".bytes, 1, of_cols(v.view()).view()))
+    u.commit(t).unwrap()
+    val stub = of_stub(u, "a")
+    val pids = chain_pages(u.data, 1, stub).unwrap()
+    val held = u.data.allocated()
+    val s = u.take_snapshot()
+    val cols = of_cols(v.view())
+    cols[0] = column_of("ABCDEFGH".bytes)
+    val t2 = u.begin()
+    of_ok(u.update(t2, 1, "a".bytes, 1, cols.view()))
+    u.commit(t2).unwrap()
+    assert_eq(of_stub(u, "a"), stub)
+    assert_eq(chain_pages(u.data, 1, stub).unwrap(), pids)
+    assert_eq(u.data.allocated(), held)
+    assert_eq(of_stored_at(u, "a", 0), column_of("ABCDEFGH".bytes))
+    // The old version shares the chain.
+    assert_eq(of_seen(u, "a", s, 0), column_of("abcdefgh".bytes).bytes)
+    assert_eq(of_seen(u, "a", s, 1), v)
+    of_check(u)
+    assert(u.release_snapshot(s), "the snapshot is released")
+    u.purge(of_max()).unwrap()
+    assert_eq(u.data.allocated(), held)
+    assert_eq(of_read(u, "a", 1), v)
+    of_check(u)
+    // Rolled back, the same update leaves the chain as well.
+    val t3 = u.begin()
+    of_ok(u.update(t3, 1, "a".bytes, 1, of_cols(v.view()).view()))
+    assert_eq(u.abort(t3), Ok(true))
+    assert_eq(of_stub(u, "a"), stub)
+    assert_eq(u.data.allocated(), held)
+    assert_eq(of_read(u, "a", 1), v)
+    of_check(u)
+
+@test
+an_older_snapshot_reads_the_replaced_value_until_purge_frees_its_chain()
+    val u = of_store()
+    val v1 = of_value(1, 2 * OverflowPayload)
+    val v2 = of_value(2, OverflowPayload + 1)
+    val t = u.begin()
+    of_ok(u.insert(t, 1, "a".bytes, 1, of_cols(v1.view()).view()))
+    u.commit(t).unwrap()
+    val old = of_stub(u, "a")
+    val s = u.take_snapshot()
+    val t2 = u.begin()
+    of_ok(u.update(t2, 1, "a".bytes, 1, of_cols(v2.view()).view()))
+    u.commit(t2).unwrap()
+    assert_eq(of_seen(u, "a", s, 1), v1)
+    assert_eq(of_read(u, "a", 1), v2)
+    // Purge stops at the snapshot: the old chain stays and still reads.
+    u.purge(u.horizon()).unwrap()
+    assert(u.data.is_allocated(old.first_pid), "the old chain stays while the snapshot is live")
+    assert_eq(of_seen(u, "a", s, 1), v1)
+    of_check(u)
+    assert(u.release_snapshot(s), "the snapshot is released")
+    val held = u.data.allocated()
+    u.purge(u.horizon()).unwrap()
+    assert_eq(u.data.allocated(), held - 2)
+    assert_eq(u.data.is_allocated(old.first_pid), false)
+    assert_eq(of_read(u, "a", 1), v2)
+    of_check(u)
+
+@test
+a_delete_keeps_the_chain_for_its_ghost_and_purge_frees_it()
+    val u = of_store()
+    val before = u.data.allocated()
+    val v = of_value(8, 3 * OverflowPayload)
+    val t = u.begin()
+    of_ok(u.insert(t, 1, "a".bytes, 1, of_cols(v.view()).view()))
+    u.commit(t).unwrap()
+    val stub = of_stub(u, "a")
+    // A delete rolled back leaves the chain.
+    val t2 = u.begin()
+    of_ok(u.delete(t2, 1, "a".bytes))
+    assert_eq(u.abort(t2), Ok(true))
+    assert_eq(of_read(u, "a", 1), v)
+    of_check(u)
+    val s = u.take_snapshot()
+    val t3 = u.begin()
+    of_ok(u.delete(t3, 1, "a".bytes))
+    u.commit(t3).unwrap()
+    // The ghost names the chain until purge passes the delete.
+    assert_eq(u.data.allocated(), before + 3)
+    assert_eq(of_seen(u, "a", s, 1), v)
+    of_check(u)
+    assert(u.release_snapshot(s), "the snapshot is released")
+    u.purge(of_max()).unwrap()
+    assert(of_absent(u, "a"), "purge removed the ghost")
+    assert_eq(u.data.is_allocated(stub.first_pid), false)
+    assert_eq(u.data.allocated(), before)
+    of_check(u)
+
+@test
+a_rolled_back_update_frees_the_new_chain_and_keeps_the_old()
+    val u = of_store()
+    val v1 = of_value(1, OverflowPayload + 1)
+    val t = u.begin()
+    of_ok(u.insert(t, 1, "a".bytes, 1, of_cols(v1.view()).view()))
+    u.commit(t).unwrap()
+    val old = of_stub(u, "a")
+    val held = u.data.allocated()
+    val t2 = u.begin()
+    of_ok(u.update(t2, 1, "a".bytes, 1, of_cols(of_value(2, 3 * OverflowPayload).view()).view()))
+    val fresh = of_stub(u, "a")
+    assert_eq(u.data.allocated(), held + 3)
+    // A second update in the same transaction replaces its own new chain at once.
+    of_ok(u.update(t2, 1, "a".bytes, 1, of_cols(of_value(3, OverflowPayload).view()).view()))
+    of_check(u)
+    assert_eq(u.abort(t2), Ok(true))
+    assert_eq(of_stub(u, "a"), old)
+    assert_eq(u.data.allocated(), held)
+    assert_eq(u.data.is_allocated(fresh.first_pid), false)
+    assert_eq(of_read(u, "a", 1), v1)
+    of_check(u)
+    u.purge(of_max()).unwrap()
+    assert_eq(u.data.allocated(), held)
+    assert_eq(of_read(u, "a", 1), v1)
+    of_check(u)
+
+@test
+a_savepoint_rollback_frees_the_chains_of_several_rows_and_restores_the_rest()
+    val u = of_store()
+    val va = of_value(1, OverflowPayload + 1)
+    val vd = of_value(4, OverflowPayload)
+    val t0 = u.begin()
+    of_ok(u.insert(t0, 1, "d".bytes, 1, of_cols(vd.view()).view()))
+    u.commit(t0).unwrap()
+    val t = u.begin()
+    of_ok(u.insert(t, 1, "a".bytes, 1, of_cols(va.view()).view()))
+    val held = u.data.allocated()
+    val mark = u.last_record(t)
+    of_ok(u.insert(t, 1, "b".bytes, 1, of_cols(of_value(2, 2 * OverflowPayload).view()).view()))
+    of_ok(u.insert(t, 1, "c".bytes, 1, of_cols(of_value(3, 3 * OverflowPayload).view()).view()))
+    of_ok(u.update(t, 1, "a".bytes, 1, of_cols(of_value(5, OverflowPayload).view()).view()))
+    of_ok(u.update(t, 1, "d".bytes, 1, of_cols(of_value(6, OverflowPayload).view()).view()))
+    of_ok(u.delete(t, 1, "d".bytes))
+    assert_eq(u.data.allocated(), held + 7)
+    of_check(u)
+    assert_eq(u.rollback_to(t, mark), Ok(true))
+    assert_eq(u.data.allocated(), held)
+    assert(of_absent(u, "b"), "b is gone")
+    assert(of_absent(u, "c"), "c is gone")
+    assert_eq(of_read(u, "a", 1), va)
+    assert_eq(of_read(u, "d", 1), vd)
+    of_check(u)
+    u.commit(t).unwrap()
+    u.purge(of_max()).unwrap()
+    assert_eq(u.data.allocated(), held)
+    assert_eq(of_read(u, "a", 1), va)
+    assert_eq(of_read(u, "d", 1), vd)
+    of_check(u)
+
+@test
+a_schema_changing_update_copies_each_chain_and_each_copy_is_freed_once()
+    val u = of_store()
+    u.layout(1, 2, [8, 0, 0])
+    u.layout(1, 3, [8, 0, 0, 0])
+    val v = of_value(9, 2 * OverflowPayload + 1)
+    val t = u.begin()
+    of_ok(u.insert(t, 1, "a".bytes, 1, of_cols(v.view()).view()))
+    u.commit(t).unwrap()
+    val old = of_stub(u, "a")
+    val s = u.take_snapshot()
+    val held = u.data.allocated()
+    val vs = buf[Buf[u8]]()
+    vs.push(v)
+    vs.push(buf[u8]())
+    val t2 = u.begin()
+    of_ok(u.update(t2, 1, "a".bytes, 2, of_row(vs.view()).view()))
+    u.commit(t2).unwrap()
+    // Q463: the new version names a chain of its own holding the same value.
+    val fresh = of_stub(u, "a")
+    assert(fresh.first_pid != old.first_pid, "a new chain")
+    assert_eq(u.data.allocated(), held + 3)
+    assert_eq(of_read(u, "a", 1), v)
+    assert_eq(of_seen(u, "a", s, 1), v)
+    of_check(u)
+    // A schema-changing update rolled back frees only its own copy.
+    vs.push(buf[u8]())
+    val t3 = u.begin()
+    of_ok(u.update(t3, 1, "a".bytes, 3, of_row(vs.view()).view()))
+    assert_eq(u.data.allocated(), held + 6)
+    of_check(u)
+    assert_eq(u.abort(t3), Ok(true))
+    assert_eq(of_stub(u, "a"), fresh)
+    assert_eq(u.data.allocated(), held + 3)
+    of_check(u)
+    assert(u.release_snapshot(s), "the snapshot is released")
+    u.purge(of_max()).unwrap()
+    assert_eq(u.data.allocated(), held)
+    assert_eq(u.data.is_allocated(old.first_pid), false)
+    assert_eq(read_chain(u.data, 1, fresh).unwrap(), v)
+    of_check(u)
+
+@test
+dropping_a_table_frees_every_chain_its_rows_and_its_undo_records_name()
+    val u = of_store()
+    u.layout(2, 1, [8, 0])
+    val before = u.data.allocated()
+    val t = u.begin()
+
+    for i in 0..<6
+        val key = s"k$i"
+        of_ok(u.insert(t, 2, key.bytes, 1, of_cols(of_value(u8(i), OverflowPayload * (i % 3 + 1)).view()).view()))
+
+    u.commit(t).unwrap()
+    val t2 = u.begin()
+    of_ok(u.update(t2, 2, "k1".bytes, 1, of_cols(of_value(40, OverflowPayload).view()).view()))
+    of_ok(u.delete(t2, 2, "k2".bytes))
+    u.commit(t2).unwrap()
+    of_check(u)
+    u.drop_table(2)
+    of_check(u)
+    u.purge(of_max()).unwrap()
+    assert_eq(u.data.allocated(), before)
+    of_check(u)
+    // Table 1 is untouched.
+    assert_eq(of_read(u, "0", 1), column_of("x".bytes).bytes)
+
+// -- the log --------------------------------------------------------------------------------------
+
+@test
+a_transaction_of_chained_rows_and_a_rollback_replay_to_the_same_pages()
+    val d = sim_wal_dir(31)
+    val dir: &WalDir = d
+    val wal = wal_create(dir, rp_cfg()).unwrap()
+    val u = undo_rows_with(wal_sink(wal))
+    u.layout(1, 1, [8, 0])
+    val t = u.begin()
+
+    for i in 0..<5
+        val key = s"k$i"
+        of_ok(u.insert(t, 1, key.bytes, 1, of_cols(of_value(u8(i), OverflowPayload * (i % 3) + 5000).view()).view()))
+
+    u.commit(t).unwrap()
+    val t2 = u.begin()
+    of_ok(u.update(t2, 1, "k1".bytes, 1, of_cols(of_value(40, 3 * OverflowPayload).view()).view()))
+    of_ok(u.insert(t2, 1, "k9".bytes, 1, of_cols(of_value(41, OverflowPayload + 7).view()).view()))
+    of_ok(u.delete(t2, 1, "k2".bytes))
+    assert_eq(u.abort(t2), Ok(true))
+    val t3 = u.begin()
+    of_ok(u.update(t3, 1, "k3".bytes, 1, of_cols(of_value(42, 2 * OverflowPayload).view()).view()))
+    val mark = u.last_record(t3)
+    of_ok(u.update(t3, 1, "k0".bytes, 1, of_cols(of_value(43, OverflowPayload).view()).view()))
+    assert_eq(u.rollback_to(t3, mark), Ok(true))
+    of_ok(u.delete(t3, 1, "k4".bytes))
+    u.commit(t3).unwrap()
+    u.purge(u.horizon()).unwrap()
+    of_check(u)
+    wal.flush().unwrap()
+    val (pages, recs) = rp_replay(dir)
+    rp_same(u, pages, "chains replayed once")
+
+    for r in recs
+        assert_eq(pages.apply(r), Ok(false), s"record at LSN ${r.lsn} is already in its page")
+
+    rp_same(u, pages, "chains replayed twice")
+
+// -- through the store ----------------------------------------------------------------------------
+
+/** `seed` doubled `times` times. */
+private of_text(seed: string, times: usize) -> string
+    var out = seed
+
+    for _ in 0..<times
+        out = out + out
+
+    out
+
+@test
+text_and_bytes_values_out_of_line_are_inserted_read_updated_and_deleted_through_the_store()
+    var c = st_catalog()
+    c = cat_ok(c, cat_table("blobs", [cat_col("id", Int64), cat_col("body", Text), cat_col("data", Type.Bytes)], ["id"]))
+    val s = mem_store(c)
+    val oid = st_oid(s, "blobs")
+    val text = Value.Text(of_text("abcdefgh", 12))
+    val text2 = Value.Text(of_text("zyxwvuts", 11))
+    val data = Value.Bytes(of_value(9, 25000))
+    val data2 = Value.Bytes(of_value(10, 2 * OverflowPayload + 1))
+    val small = Value.Bytes(of_value(11, 10))
+    val t = s.begin(Snapshot)
+    st_insert(s, t, oid, [Int(1), text, data])
+    st_insert(s, t, oid, [Int(2), Value.Text("short"), small])
+    st_commit(s, t)
+    val r = s.begin(Snapshot)
+    val one = s.get(r, oid, st_key(1)).unwrap().unwrap()
+    assert(one.at(1) == text, "the text reads back")
+    assert(one.at(2) == data, "the bytes read back")
+    st_commit(s, r)
+    s.check_pages().unwrap()
+    // Only the bytes change; then the short row grows past the limit in both columns.
+    val t2 = s.begin(Snapshot)
+    st_done(s.update_where(t2, oid, pred_all(x -> st_int(x.at(0)) == 1), x -> rec([x.at(0), x.at(1), data2])))
+    st_done(s.update_where(t2, oid, pred_all(x -> st_int(x.at(0)) == 2), x -> rec([x.at(0), text2, data])))
+    st_commit(s, t2)
+    val r2 = s.begin(Snapshot)
+    val a = s.get(r2, oid, st_key(1)).unwrap().unwrap()
+    val b = s.get(r2, oid, st_key(2)).unwrap().unwrap()
+    assert(a.at(1) == text, "the kept text reads back")
+    assert(a.at(2) == data2, "the new bytes read back")
+    assert(b.at(1) == text2, "the grown text reads back")
+    assert(b.at(2) == data, "the grown bytes read back")
+    st_commit(s, r2)
+    s.check_pages().unwrap()
+    val t3 = s.begin(Snapshot)
+    st_done(s.delete_where(t3, oid, pred_all(x -> st_int(x.at(0)) == 1)))
+    st_commit(s, t3)
+    s.purge().unwrap()
+    val r3 = s.begin(Snapshot)
+    assert(s.get(r3, oid, st_key(1)).unwrap() == None, "the deleted row is gone")
+    assert(s.get(r3, oid, st_key(2)).unwrap().unwrap().at(1) == text2, "the other row still reads")
+    st_commit(s, r3)
+    s.check_pages().unwrap()
+
+// -- damaged chains -------------------------------------------------------------------------------
+
+/** A three-page chain of owner 7 in a space of its own: the space, the stub and its pages. */
+private of_chain() -> (&PageSpace, OverflowStub, Buf[u64])
+    val space = page_space_with(null_sink())
+    var m = mtr(null_sink(), 0)
+    val stub = write_chain(&*space, &m, 7, of_value(5, 2 * OverflowPayload + 100).view())
+    m.commit()
+    (space, stub, chain_pages(space, 7, stub).unwrap())
+
+/** Reading the chain answers `code`, and freeing it is refused the same way with nothing freed. */
+private of_refused(space: &PageSpace, stub: OverflowStub, code: string)
+    assert_eq(of_code(read_chain(space, 7, stub)), code)
+    val held = space.allocated()
+    var m = mtr(null_sink(), 0)
+    assert_eq(of_code(free_chain(space, &m, 7, stub)), if code == "D3001" then "ok" else code)
+    m.commit()
+    if code != "D3001" then assert_eq(space.allocated(), held)
+
+@test
+a_chain_page_of_another_type_is_data_corrupted()
+    val (space, stub, pids) = of_chain()
+    val p = &*space.frame(pids[1]).unwrap()
+    p.page[6] = 0x01
+    of_refused(space, stub, "D1001")
+
+@test
+a_chain_page_of_another_owner_is_data_corrupted()
+    val (space, stub, pids) = of_chain()
+    val p = &*space.frame(pids[2]).unwrap()
+    p.page[24] = 8
+    of_refused(space, stub, "D1001")
+    // The whole chain read as another table's is refused too.
+    assert_eq(of_code(read_chain(space, 8, stub)), "D1001")
+
+@test
+a_chain_whose_next_ends_it_early_or_names_a_free_page_is_data_corrupted()
+    val (space, stub, pids) = of_chain()
+    val p = &*space.frame(pids[0]).unwrap()
+    wr64(p, 32, 0)
+    of_refused(space, stub, "D1001")
+    val (space2, stub2, pids2) = of_chain()
+    val q = &*space2.frame(pids2[1]).unwrap()
+    wr64(q, 32, pids2[2] + 100)
+    of_refused(space2, stub2, "D1001")
+    // The last page naming a next page runs past the value.
+    val (space3, stub3, pids3) = of_chain()
+    val r = &*space3.frame(pids3[2]).unwrap()
+    wr64(r, 32, pids3[0])
+    of_refused(space3, stub3, "D1001")
+
+@test
+a_chain_whose_length_differs_from_its_stub_is_data_corrupted()
+    val (space, stub, _) = of_chain()
+    val longer = OverflowStub(stub.first_pid, stub.raw_len + 1, stub.stored_len + 1, stub.raw_crc, 0)
+    of_refused(space, longer, "D1001")
+    val shorter = OverflowStub(stub.first_pid, stub.raw_len - 1, stub.stored_len - 1, stub.raw_crc, 0)
+    of_refused(space, shorter, "D1001")
+    val skewed = OverflowStub(stub.first_pid, stub.raw_len + 1, stub.stored_len, stub.raw_crc, 0)
+    assert_eq(of_code(read_chain(space, 7, skewed)), "D1001")
+    val empty = OverflowStub(stub.first_pid, 0, 0, stub.raw_crc, 0)
+    of_refused(space, empty, "D1001")
+    // A page's `used` out of 1–16,336, or short of full before the end.
+    val (space2, stub2, pids2) = of_chain()
+    val p = &*space2.frame(pids2[0]).unwrap()
+    wr32(p, 40, u32(OverflowPayload - 1))
+    of_refused(space2, stub2, "D1001")
+    wr32(p, 40, 0)
+    of_refused(space2, stub2, "D1001")
+    wr32(p, 40, u32(OverflowPayload + 1))
+    of_refused(space2, stub2, "D1001")
+
+@test
+a_chain_failing_its_crc_is_data_corrupted_and_a_compressed_one_unsupported()
+    val (space, stub, pids) = of_chain()
+    val p = &*space.frame(pids[1]).unwrap()
+    p.page[OverflowHeaderSize + 17] ^= 0xff
+    assert_eq(of_code(read_chain(space, 7, stub)), "D1001")
+    val (space2, stub2, _) = of_chain()
+    assert_eq(of_code(read_chain(space2, 7, OverflowStub(stub2.first_pid, stub2.raw_len, stub2.stored_len, stub2.raw_crc ^ 1, 0))), "D1001")
+    assert_eq(of_code(read_chain(space2, 7, OverflowStub(stub2.first_pid, stub2.raw_len, stub2.stored_len, stub2.raw_crc, 1))), "D3001")
+    assert_eq(of_code(read_chain(space2, 7, OverflowStub(stub2.first_pid, stub2.raw_len, stub2.stored_len, stub2.raw_crc, 2))), "D3001")
+
+// -- randomized against a model -------------------------------------------------------------------
+
+/** The model of one row: absent, or its fixed column's byte and the pool index of its value. */
+struct OfRow derives Eq
+    live: bool
+    tag: u8
+    v: usize
+end OfRow
+
+private of_gone() -> OfRow = OfRow(false, 0, 0)
+
+private of_copy(xs: []const OfRow) -> Buf[OfRow]
+    val b = buf[OfRow]()
+    b.extend(xs)
+    b
+
+/** Values inline, at the threshold, and of one to three overflow pages. */
+private of_pool() -> Buf[Buf[u8]]
+    val sizes = buf[usize]()
+    sizes.extend([0, 1, 255, 256, of_threshold(), of_threshold() + 1, 5000, OverflowPayload, OverflowPayload + 1,
+        2 * OverflowPayload + 17, 40000, 3 * OverflowPayload])
+    val out = buf[Buf[u8]]()
+
+    for i in 0..<sizes.len()
+        out.push(of_value(u8(i * 13), sizes[i]))
+
+    out
+
+private of_model_cols(pool: []const Buf[u8], r: OfRow) -> Buf[ColumnImage]
+    val tag = buf[u8]()
+
+    for _ in 0..<8
+        tag.push(r.tag)
+
+    val out = buf[ColumnImage]()
+    out.push(column_of(tag.view()))
+    out.push(column_of(pool[r.v].view()))
+    out
+
+private of_key(k: usize) -> string = s"r$k"
+
+/** Every row a reader with snapshot `s` in transaction `own` sees, against `model`. */
+private of_agree(u: &UndoRows, pool: []const Buf[u8], model: []const OfRow, s: u64, own: u64, what: string)
+    for k in 0..<model.len
+        val key = of_key(k)
+
+        u.read(1, key.bytes, s, own).unwrap() match
+            None -> assert(!model[k].live, s"$what: row $k is missing")
+            Some(img) ->
+                assert(model[k].live, s"$what: row $k is there but should not be")
+
+                if model[k].live
+                    val full = u.resolve(1, img).unwrap()
+                    assert(full.cols[0].bytes[0] == model[k].tag, s"$what: row $k's fixed column")
+                    assert(full.cols[1].bytes == pool[model[k].v], s"$what: row $k's value")
+
+private of_random(seed: u64)
+    val u = of_store()
+    val pool = of_pool()
+    var g = rng(seed, 0x4f564552)
+    var committed = buf[OfRow]()
+
+    for _ in 0..<8
+        committed.push(of_gone())
+
+    for step in 0..<30
+        val snap = g.below(3) == 0
+        val s = if snap then u.take_snapshot() else 0
+        val frozen = of_copy(committed.view())
+        var work = of_copy(committed.view())
+        var marked = of_copy(committed.view())
+        var mark: u64 = 0
+        var has_mark = false
+        val t = u.begin()
+        val ops = 1 + g.below(5)
+
+        for op in 0..<ops
+            val k = usize(g.below(8))
+            val key = of_key(k)
+            val r = work[k]
+            val pick = g.below(100)
+
+            if !r.live
+                val next = OfRow(true, u8(g.below(256)), usize(g.below(u64(pool.len()))))
+                of_ok(u.insert(t, 1, key.bytes, 1, of_model_cols(pool.view(), next).view()))
+                work[k] = next
+            elif pick < 30
+                val next = OfRow(true, u8(g.below(256)), r.v)
+                of_ok(u.update(t, 1, key.bytes, 1, of_model_cols(pool.view(), next).view()))
+                work[k] = next
+            elif pick < 70
+                val next = OfRow(true, r.tag, usize(g.below(u64(pool.len()))))
+                of_ok(u.update(t, 1, key.bytes, 1, of_model_cols(pool.view(), next).view()))
+                work[k] = next
+            else
+                of_ok(u.delete(t, 1, key.bytes))
+                work[k] = of_gone()
+
+            if g.below(4) == 0
+                mark = u.last_record(t)
+                marked = of_copy(work.view())
+                has_mark = true
+            elif has_mark && g.below(4) == 0
+                assert_eq(u.rollback_to(t, mark), Ok(true))
+                work = of_copy(marked.view())
+
+            of_agree(u, pool.view(), work.view(), of_max(), t, s"seed $seed step $step op $op")
+            of_check(u)
+
+        if g.below(4) == 0
+            assert_eq(u.abort(t), Ok(true))
+        else
+            u.commit(t).unwrap()
+            committed = work
+
+        of_agree(u, pool.view(), committed.view(), of_max(), 0, s"seed $seed step $step, ended")
+        if g.below(3) == 0 then u.purge(u.horizon()).unwrap()
+        of_check(u)
+
+        if snap
+            of_agree(u, pool.view(), frozen.view(), s, 0, s"seed $seed step $step, the snapshot")
+            assert(u.release_snapshot(s), "the snapshot is released")
+
+    // Everything deleted and purged leaves no chain.
+    val t = u.begin()
+
+    for k in 0..<8
+        if committed[k].live then of_ok(u.delete(t, 1, of_key(k).bytes))
+
+    u.commit(t).unwrap()
+    u.purge(of_max()).unwrap()
+    of_check(u)
+
+@test
+random_writes_rollbacks_and_purges_of_large_values_agree_with_a_model()
+    for seed in 1..<21
+        of_random(u64(seed))
