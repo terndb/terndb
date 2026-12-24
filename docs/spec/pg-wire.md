@@ -1,0 +1,613 @@
+# TernDB PostgreSQL wire protocol compatibility
+
+**Status:** normative, draft. **PostgreSQL protocol served:** 3.0. **Compatibility level reported:** PostgreSQL 16.
+
+This document defines TernDB's **PostgreSQL listener**: a second front end that speaks the PostgreSQL
+frontend/backend protocol, version 3.0, so that unchanged PostgreSQL clients (`psql`, libpq and everything built on
+it, JDBC, `avin-lang/pg`) can connect to a TernDB server. It is written against the PostgreSQL 16 documentation,
+chapter 55 ("Frontend/Backend Protocol"), cited below as [PG] with its section numbers.
+
+The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as in RFC 2119. Text marked *Rationale* explains
+a choice and is not itself a rule. Decisions taken while writing this document are rows Q335–Q349 of
+`docs/decisions.md`.
+
+## 0. Scope and relation to the native protocol
+
+1. TernDB's **native protocol** (`wire-protocol.md`) is TernDB's own and stays its primary, superior protocol:
+   typed query trees in, nested columnar results out, multiplexed streams, credit, typed transaction handles and
+   one result encoding shared with the C ABI. This listener exists so that existing tools work; it is never the
+   way TernDB's own clients talk to it.
+2. **Nothing of TernDB's own depends on this listener.** It is a front end over the same engine: it opens no
+   path into the engine that the native protocol lacks, and the native protocol's behaviour never changes to suit
+   it. Removing it removes `pg_*.sysl` and the listener settings, and nothing else.
+3. **The SQL carried is TernDB's dialect** (`sql.md`), not PostgreSQL's. A statement means here exactly what it
+   means in the shell and in `ExecuteSql`. Where PostgreSQL's SQL differs, a client sees the difference (§13 lists
+   the known ones). The listener adds no PostgreSQL syntax, with one exception: the session-parameter statements
+   `SET`, `SHOW` and `RESET` of the parameters of §4, which configure this listener's session and are answered by
+   it (§5.6).
+4. **Inside, the listener drives a native session.** Each PostgreSQL connection owns one native server session
+   (`session_server.sysl`), created already authenticated (§3.6), to which it sends native requests (`ExecuteSql`,
+   `Begin`, `Commit`, `Rollback`, the savepoint requests, `Cancel`) and from whose responses it builds PostgreSQL
+   messages. Transactions, isolation, row-lock waits, statement timeouts and cancellation therefore behave exactly
+   as the native protocol specifies them.
+
+*Rationale (4): one implementation of the transaction and scheduling rules, and a listener that cannot drift from
+them. The cost is an in-process message translation per request, which is small next to parsing.*
+
+## 1. Listeners and transport
+
+1. The listener is **off unless configured**. A server MAY listen on:
+   - a **Unix-domain socket** named `.s.PGSQL.<port>` in a configured directory, which is where libpq looks for
+     `host=<dir> port=<port>` (`terndb serve --pg-socket-dir <dir>`, port 5432 unless `--pg-port` names another);
+   - **TCP** on `127.0.0.1:<port>` (`terndb serve --pg-port <port>`).
+   Sockets are opened only by `server.sysl`; the session machine of `pg_session.sysl` opens none (§14).
+2. **TLS hook.** A connection may open with an `SSLRequest` ([PG] §55.2.10). The server answers one octet:
+   `S` when it can serve TLS on that transport, then a TLS 1.3 handshake follows and the startup continues inside
+   it; `N` otherwise, and the startup continues in plaintext on the same connection. Until the server has TLS
+   (branch `tcptls`) it always answers `N`. TLS is never offered on the Unix socket.
+3. A first octet `0x16` (a TLS record: PostgreSQL 17's `sslnegotiation=direct`) is closed without a response
+   until the server has TLS; then it starts the TLS handshake directly and requires ALPN `postgresql`.
+4. A `GSSENCRequest` is answered `N`; GSSAPI is not served.
+5. **Plaintext TCP.** A plaintext startup on TCP is accepted only when the listener is bound to a loopback address
+   (`127.0.0.0/8`, `::1`); on any other address it is refused with `FATAL` `W3003` (`28000`) before authentication.
+   Once TLS exists, a non-loopback listener requires it.
+
+*Rationale (5): the native protocol refuses plaintext TCP outright (`wire-protocol.md` §1.1). PostgreSQL clients
+default to `sslmode=prefer`, which falls back to plaintext on `N`; refusing that on loopback would break every
+local tool for no gain, while SCRAM still keeps the password off the wire.*
+
+## 2. Framing and limits
+
+1. Before the startup completes, a client message is an `int32` length (counting itself) followed by the body,
+   with no type octet ([PG] §55.7: `StartupMessage`, `SSLRequest`, `GSSENCRequest`, `CancelRequest`). The length
+   MUST be at least 8 and at most **10,000** octets.
+2. After it, every client message is one type octet, an `int32` length counting itself and the body. The length
+   MUST be at least 4. During authentication a message MUST be at most 10,000 octets; afterwards at most
+   `max_message_size`, **16 MiB** unless configured.
+3. A length out of range, a body that does not parse as its type ([PG] §55.7), a string without its terminating
+   NUL, octets left over after the last field, an unknown type octet, or a type not allowed in the current state
+   (for example `Query` before authentication) is **connection-fatal**: the server sends `ErrorResponse` with
+   severity `FATAL` (code `W1001` or `W1004`, SQLSTATE `08P01`; `W1003`, `54000`, for a length past the limit)
+   and closes the connection. It does not try to resynchronise. An unknown type octet is refused as soon as it
+   arrives, before its length, as PostgreSQL refuses it; so a `StartupMessage` or `SSLRequest` sent after the
+   startup (its first octet is 0) is refused at once rather than read as the length of a message that never
+   comes. A length out of range is refused as soon as its four octets arrive, before the body.
+4. A client that closes the connection mid-message, or during any phase, is treated as `Terminate`: the native
+   session rolls back every open transaction (`wire-protocol.md` §5.1 rule 3).
+5. All integers are big-endian. A string is UTF-8 terminated by one NUL; a string that is not UTF-8 is malformed
+   (rule 3).
+
+## 3. Startup and authentication
+
+### 3.1 The startup message
+
+1. `StartupMessage` carries the protocol version and name/value pairs. The server serves **3.0**. A major other
+   than 3 is refused with `FATAL` `W1005` (`0A000`). A request for 3.*n*, *n* > 0, is answered with
+   `NegotiateProtocolVersion` naming minor 0 and the startup continues at 3.0; so is any parameter whose name
+   starts with `_pq_.`, each listed as unrecognised ([PG] §55.2.1).
+2. `user` is required; its absence is `FATAL` `W2011` (`28000`). `database` defaults to `user`.
+3. `replication` other than `false`/`off`/`0` is refused with `FATAL` `W2018` (`0A000`): this listener serves no
+   replication; TernDB's replication is a native-protocol stream (`replication.md`).
+4. `client_encoding` MUST be `UTF8` (or `UTF-8`, `UNICODE`, any case) or `SQL_ASCII`, which is served as UTF-8;
+   any other is `FATAL` `W2011` (`22023`). `application_name` is kept and reported (§4). `options` (command-line
+   style, words separated by spaces: `-c name=value`, `-cname=value` or `--name=value`) sets parameters of §4 as
+   `SET` would; an unknown name, a word of another form and a word with no `=` are ignored with no error.
+   Every parameter of §4 given in the startup message is set as `SET` would set it; a value the parameter refuses is
+   `FATAL` `W2011` (`22023`). Any other name is ignored, as PostgreSQL ignores unknown GUCs it does not know to
+   refuse.
+
+### 3.2 Methods
+
+1. **SCRAM-SHA-256** ([PG] §55.3.1, RFC 5802, RFC 7677) is served on every transport. The server sends
+   `AuthenticationSASL` listing `SCRAM-SHA-256` (and, once TLS is served and the connection uses it,
+   `SCRAM-SHA-256-PLUS` first, with channel binding `tls-server-end-point`, which is what libpq implements). The
+   client answers `SASLInitialResponse`; the server `AuthenticationSASLContinue` with the server-first-message;
+   the client `SASLResponse`; the server `AuthenticationSASLFinal` then `AuthenticationOk`.
+2. The user name is the startup message's `user`; the SCRAM `n=` attribute is ignored, as PostgreSQL ignores it
+   (libpq sends it empty). The nonce, salt and iteration count are the native protocol's (`session_auth.sysl`), and
+   the role's verifier is the one the native protocol uses: one role directory serves both listeners.
+3. **trust** is served only on the Unix socket, and only when the server is started with `--pg-trust-local`: the
+   startup's `user` is logged in with `AuthenticationOk` if that role exists with `login`, and refused as a failed
+   authentication otherwise. Trust is never served on TCP.
+4. Cleartext passwords, MD5, GSSAPI, SSPI and certificate authentication are not served. A client that cannot do
+   SCRAM fails at the first message it cannot answer.
+
+*Rationale (4): MD5 is deprecated in PostgreSQL itself and a cleartext password is never needed when SCRAM is
+available to every libpq since version 10.*
+
+### 3.3 Failures
+
+1. An unknown role, a role without `login` and a wrong password are indistinguishable: the exchange runs to its
+   end against a decoy verifier, then `FATAL` `W3001` (`28P01`, message `password authentication failed for user
+   "<user>"`), and the connection closes. A SCRAM message that does not parse is the same failure.
+2. A `database` other than the one the server serves is `FATAL` `W3004` (`3D000`, `database "<name>" does not
+   exist`), sent after authentication succeeds, as the native protocol orders it (`wire-protocol.md` §3.4 rule 2).
+3. A connection that has not completed the startup within the server's handshake timeout (ten seconds by default)
+   is closed without a response.
+4. A `SASLInitialResponse` naming a mechanism the server did not offer is `FATAL` `W3002` (`28000`).
+
+### 3.4 After authentication
+
+In order: `AuthenticationOk`; one `ParameterStatus` per parameter of §4 marked *reported*; `BackendKeyData`
+(§10); `ReadyForQuery` with status `I`.
+
+### 3.5 Roles
+
+The role is the startup's `user`, looked up in the catalog exactly as a native login is (`ddl.md` §2.10 rule 1).
+The bootstrap role is `terndb`; a PostgreSQL client therefore connects with `-U terndb` unless other login roles
+exist. Statements run as that role, with its privileges.
+
+### 3.6 The native session
+
+Once authenticated, the listener creates its native session already serving (`front_end_session`), as the role
+and database it authenticated, with no session defaults; the native handshake is not run, since the PostgreSQL
+startup has done its work. The native session's limits are a native server's, except that it has **no idle
+timeout**, in a transaction or out of one: a PostgreSQL client has no `Ping` to keep a quiet connection alive
+(`wire-protocol.md` §7.4), and PostgreSQL's own `idle_session_timeout` is off by default. The startup deadline
+(§3.3 rule 3) ends once `AuthenticationOk` is sent.
+
+## 4. Session parameters and ParameterStatus
+
+1. The listener keeps these parameters per session. *Reported* ones are sent in `ParameterStatus` after
+   authentication and again whenever their value changes.
+
+| Parameter | Value | Settable | Reported |
+|---|---|---|---|
+| `server_version` | `16.0 (TernDB <version>)` | no | yes |
+| `server_encoding` | `UTF8` | no | yes |
+| `client_encoding` | `UTF8` | `UTF8`, `SQL_ASCII` and aliases (§3.1 rule 4); always reported as `UTF8` | yes |
+| `application_name` | the startup's, else empty | any text | yes |
+| `DateStyle` | `ISO, MDY` | only `ISO` with `MDY`, `DMY` or `YMD` | yes |
+| `IntervalStyle` | `postgres` | only `postgres` | yes |
+| `TimeZone` | `UTC` | only `UTC`, `Etc/UTC`, `GMT`, `Z`, `+00`, `00:00` | yes |
+| `integer_datetimes` | `on` | no | yes |
+| `standard_conforming_strings` | `on` | only `on` | yes |
+| `is_superuser` | `on` for the bootstrap role, else `off` | no | yes |
+| `session_authorization` | the role | no | yes |
+| `default_transaction_read_only` | `off` | no | yes |
+| `in_hot_standby` | `off` on a primary, `on` on a replica | no | yes |
+| `scram_iterations` | `4096` | no | yes |
+| `extra_float_digits` | `1` | an integer −15 to 3 | no |
+| `search_path` | `public` | only `public` | no |
+| `statement_timeout` | `0` | milliseconds, 0 for none | no |
+| `lock_timeout` | `0` | milliseconds, 0 for the server's default | no |
+| `transaction_isolation` | the current transaction's, else `snapshot` | no (use `BEGIN ISOLATION LEVEL`) | no |
+| `lc_monetary` | `C` (the `money` text form of §8.3 follows it) | no | no |
+
+2. `server_version` begins with `16.0` so that libpq computes `server_version_num` 160000 and clients choose the
+   PostgreSQL 16 variant of their catalog queries (§12).
+3. A value outside a parameter's set is an `ERROR` `W2011` (`22023`, `invalid value for parameter`); an unknown
+   parameter name is `W2011` (`42704`, `unrecognized configuration parameter`).
+4. `statement_timeout` and `lock_timeout` are passed to the native requests the session sends
+   (`ExecOptions.statement_timeout_ms`, `TxnOptions.lock_timeout_ms`).
+
+## 5. The simple query protocol
+
+### 5.1 Query
+
+1. `Query` carries text that may hold several statements ([PG] §55.2.2). The listener splits it with TernDB's
+   SQL parser (`sql_parse`). A lexical or syntax error anywhere in the text is reported before anything runs:
+   `ErrorResponse`, then `ReadyForQuery`; inside a transaction block the block becomes failed (§6).
+2. Text with no statement (empty, white space, comments, `;`) is answered `EmptyQueryResponse`, then
+   `ReadyForQuery`.
+3. Statements run one after another, each finishing before the next is sent. A statement that is not
+   transaction control, `SET`, `SHOW` or `RESET` is sent to the native session as `ExecuteSql` with its own text
+   (the bytes `start ..< end` the parser gives), in the open transaction block if there is one, else in an
+   implicit transaction. The native session translates it against the catalog its transaction sees
+   (`wire-protocol.md` §4.7 rule 1), so a statement sees the DDL of the statements before it.
+4. **Implicit block.** A `Query` with more than one statement, none of them transaction control, sent while no
+   block is open, runs inside one transaction the listener opens before the first and commits after the last, so
+   the text is atomic, as PostgreSQL makes it. An error rolls it back. A `Query` that holds a transaction-control
+   statement runs each statement as written, with no implicit block.
+5. The first error ends the `Query`: the statements after it are not run. Then `ReadyForQuery`.
+
+### 5.2 Results
+
+For each statement, in order:
+
+1. If the statement returns rows (a query, `EXPLAIN`, DML with `RETURNING`), `RowDescription` when its
+   `ResultHeader` arrives, then one `DataRow` per row of each batch, in text format (§8).
+2. `CommandComplete` with the tag:
+
+| Statement | Tag |
+|---|---|
+| query | `SELECT <rows>` |
+| `INSERT` | `INSERT 0 <n>` |
+| `UPDATE` | `UPDATE <n>` |
+| `DELETE` | `DELETE <n>` |
+| `EXPLAIN` | `EXPLAIN` |
+| `CREATE TABLE`, `DROP TABLE`, `ALTER TABLE`, `CREATE INDEX`, `DROP INDEX`, `CREATE VIEW`, `DROP VIEW`, `CREATE TYPE`, `ALTER TYPE`, `DROP TYPE`, `CREATE DOMAIN`, `ALTER DOMAIN`, `DROP DOMAIN`, `CREATE COLLATION`, `DROP COLLATION` | the statement's name |
+| `CREATE SCHEMA`, `DROP SCHEMA` | `CREATE SCHEMA`, `DROP SCHEMA` |
+| `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`, `ROLLBACK TO` | `BEGIN`, `COMMIT` (or `ROLLBACK`, §6 rule 4), `ROLLBACK`, `SAVEPOINT`, `RELEASE`, `ROLLBACK` |
+| `SET`, `RESET`, `SHOW` | `SET`, `RESET`, `SHOW` |
+
+   `<n>` is the sum of the native `Complete.counts`; `<rows>` is the number of `DataRow`s sent.
+3. A result column is named by its record field. A result whose element is not a record has one column named
+   `?column?`. `EXPLAIN` has one `text` column `QUERY PLAN`, one row per line of its text rendering
+   (`query-tree.md` §15.1).
+
+### 5.3 Terminate
+
+`Terminate` closes the connection; open transactions are rolled back.
+
+### 5.4 Extended-protocol messages before stage 2
+
+Until the extended protocol is served (§15), `Parse`, `Bind`, `Describe`, `Execute`, `Close` and `Flush` are
+answered with one `ErrorResponse` `W2018` (`0A000`, `the extended query protocol is not served yet`) for the first
+of a run, and the rest up to `Sync` are discarded; `Sync` answers `ReadyForQuery`. `FunctionCall` is `W2018`
+(`0A000`) followed by `ReadyForQuery`. `CopyData`, `CopyDone` and `CopyFail` outside a COPY are ignored, as
+PostgreSQL ignores them.
+
+### 5.5 Errors inside a Query
+
+An error reported by the native session keeps its code; the listener maps it (§9). One raised by the listener
+itself uses the code its rule names.
+
+### 5.6 SET, SHOW and RESET
+
+1. Before parsing a statement with TernDB's parser, the listener recognises, case-insensitively, `SET [SESSION]
+   name { = | TO } value`, `SET TIME ZONE value`, `SET NAMES value` (`client_encoding`), `RESET name`, `RESET ALL`
+   and `SHOW name` (and `SHOW ALL`) for the parameters of §4. `SET LOCAL` is accepted and treated as `SET`. A
+   value is one word, number or single-quoted string, or a comma-separated list of them (`DateStyle`), or
+   `DEFAULT`.
+2. `SHOW name` answers one `text` column named after the parameter (lower case) and one row. `SHOW ALL` answers
+   `name`, `setting`, `description` for every parameter.
+3. A changed *reported* parameter is followed by its `ParameterStatus` before `CommandComplete`.
+4. `SET` inside a failed block is refused like every other statement there (§6 rule 2).
+
+*Rationale: drivers send these on connect (JDBC's `SET extra_float_digits = 3`, `SET application_name`), and they
+configure the PostgreSQL session, which TernDB's dialect has no business knowing about.*
+
+## 6. Transaction status and transaction statements
+
+1. `ReadyForQuery` carries `I` when no block is open, `T` in a block, `E` in a failed block.
+2. An error in a block makes it **failed**: every statement but `COMMIT`, `ROLLBACK` and `ROLLBACK TO` is then
+   refused with `W2003` (`25P02`, `current transaction is aborted, commands ignored until end of transaction
+   block`) without being run.
+3. The transaction-control statements of `sql.md` §6 map onto native requests:
+
+| Statement | No block (`I`) | Block (`T`) | Failed (`E`) |
+|---|---|---|---|
+| `BEGIN`/`START TRANSACTION` | native `Begin` with the statement's options → `T` | `WARNING` `25001` `there is already a transaction in progress`; stays `T` | `25P02` |
+| `COMMIT` | `WARNING` `25P01` `there is no transaction in progress` | native `Commit` → `I` | native `Rollback`, tag `ROLLBACK` → `I` |
+| `ROLLBACK` | `WARNING` `25P01` | native `Rollback` → `I` | native `Rollback` → `I` |
+| `SAVEPOINT n` | `ERROR` `25P01` `SAVEPOINT can only be used in transaction blocks` | native `Savepoint` | `25P02` |
+| `RELEASE n` | `ERROR` `25P01` | native `ReleaseSavepoint` | `25P02` |
+| `ROLLBACK TO n` | `ERROR` `25P01` | native `RollbackToSavepoint` | native `RollbackToSavepoint`; success → `T` |
+
+4. A native `Commit` that fails (serialization, a deferred constraint) reports its error, and the block ends:
+   `I`. A native `T2002` on commit (committed, quorum not confirmed) is reported as a `WARNING` notice with
+   SQLSTATE `01000` and the tag `COMMIT`, since the transaction did commit.
+5. A connection that ends with a block open rolls it back.
+
+## 7. The extended query protocol (stage 2)
+
+1. `Parse(name, text, types)` translates one statement: it is sent to the native session as `PrepareSql` with a
+   new native handle, and the statement is kept under `name` (the unnamed statement `""` is replaced by the next
+   `Parse`). Transaction-control text is kept by the listener and run as §6 maps it when executed. Parameter types
+   given as OIDs MUST match the types the front end infers (`sql.md` §2.7) after mapping (§8); `0` means
+   unspecified. `ParseComplete`.
+2. `Bind(portal, statement, formats, values, result formats)` decodes each value by its format and the parameter's
+   type (text through the type's PostgreSQL input form, binary through §8.3) and keeps the portal. `BindComplete`.
+3. `Describe('S', name)` answers `ParameterDescription` (OIDs of the native `Prepared.params`) then
+   `RowDescription` or `NoData`; `Describe('P', name)` answers `RowDescription` (with the portal's result formats)
+   or `NoData`.
+4. `Execute(portal, max_rows)` runs the portal by `ExecutePrepared` with the bound parameters. With `max_rows` > 0
+   the portal is suspended after that many rows (`PortalSuspended`) and resumed by the next `Execute`, using
+   native credit to hold the statement; otherwise it runs to `CommandComplete`.
+5. `Close('S'|'P', name)` releases the statement (native `ClosePrepared`) or the portal. `CloseComplete`.
+6. `Sync` ends the implicit transaction of the run if one is open, then `ReadyForQuery`. After an error, messages
+   up to `Sync` are discarded ([PG] §55.2.3).
+7. `Flush` sends what is buffered.
+8. A native `W2007` (a prepared statement's result type changed) is reported as `0A000` `cached plan must not
+   change result type`, as PostgreSQL reports it; the client re-prepares.
+
+## 8. Types
+
+### 8.1 OIDs
+
+Every TernDB type that has a PostgreSQL counterpart is sent under that type's OID; a nullable type has its base's.
+`typlen` and `typmod` in `RowDescription` are PostgreSQL's for the type.
+
+| TernDB type | PostgreSQL type | OID | `typlen` | `typmod` |
+|---|---|---|---|---|
+| `bool` | `bool` | 16 | 1 | −1 |
+| `bytes` | `bytea` | 17 | −1 | −1 |
+| `int8`, `uint8`, `int16` | `int2` | 21 | 2 | −1 |
+| `uint16`, `int32` | `int4` | 23 | 4 | −1 |
+| `uint32`, `int64` | `int8` | 20 | 8 | −1 |
+| `text` | `text` | 25 | −1 | −1 |
+| `json` | `json` | 114 | −1 | −1 |
+| `xml` | `xml` | 142 | −1 | −1 |
+| `cidr` | `cidr` | 650 | −1 | −1 |
+| `float32` | `float4` | 700 | 4 | −1 |
+| `float64` | `float8` | 701 | 8 | −1 |
+| `macaddr8` | `macaddr8` | 774 | 8 | −1 |
+| `money` | `money` | 790 | 8 | −1 |
+| `macaddr` | `macaddr` | 829 | 6 | −1 |
+| `inet` | `inet` | 869 | −1 | −1 |
+| `char(n)` | `bpchar` | 1042 | −1 | n + 4 |
+| `varchar(n)` | `varchar` | 1043 | −1 | n + 4 |
+| `date` | `date` | 1082 | 4 | −1 |
+| `time`, `time(p)` | `time` | 1083 | 8 | −1, p |
+| `timestamp`, `timestamp(p)` | `timestamp` | 1114 | 8 | −1, p |
+| `timestamptz`, `timestamptz(p)` | `timestamptz` | 1184 | 8 | −1, p |
+| `interval`, `interval_ym`, `interval_dt` | `interval` | 1186 | 16 | −1 |
+| `timetz(p)` | `timetz` | 1266 | 12 | p |
+| `bit(n)` | `bit` | 1560 | −1 | n |
+| `varbit(n)` | `varbit` | 1562 | −1 | n, or −1 unbounded |
+| `decimal(p, s)` (any p), `numeric` | `numeric` | 1700 | −1 | ((p << 16) \| s) + 4, or −1 |
+| `uint64`, `int128`, `decfloat(p)` | `numeric` | 1700 | −1 | −1 |
+| `uuid` | `uuid` | 2950 | 16 | −1 |
+| `jsonb` | `jsonb` | 3802 | −1 | −1 |
+| `array<T>` | `T`'s array type (`_int4` 1007, `_text` 1009, …, PostgreSQL's `typarray`) | | −1 | −1 |
+| `range<int32>`, `range<int64>`, `range<decimal>`, `range<timestamp>`, `range<timestamptz>`, `range<date>` | `int4range` 3904, `int8range` 3926, `numrange` 3906, `tsrange` 3908, `tstzrange` 3910, `daterange` 3912 | | −1 | −1 |
+| `multirange<…>` of the same subtypes | `int4multirange` 4451, `int8multirange` 4536, `nummultirange` 4532, `tsmultirange` 4533, `tstzmultirange` 4534, `datemultirange` 4535 | | −1 | −1 |
+| a record of types with a text form | `record` | 2249 | −1 | −1 |
+
+### 8.2 TernDB-only types
+
+1. A TernDB integer type without a PostgreSQL counterpart is sent as the narrowest PostgreSQL integer type that
+   holds every value of it (`uint8` as `int2`, `uint16` as `int4`, `uint32` as `int8`), and as `numeric` where none
+   does (`uint64`, `int128`); `decfloat` is `numeric`, whose text form covers its specials (`NaN`, `Infinity`,
+   `-Infinity`). No value is ever changed.
+2. A nested relation (`bag`, `list`), a union that is not an enum, a record holding either, and a distinct or
+   structured type whose representation is one of them are sent as **`text` (OID 25)** in TernDB's compact text
+   form (`{field: value, …}`, `[…]`, `variant {…}`), the form the shell prints. They have no binary format.
+3. An enum is sent as `text` (OID 25), its value its label, until the catalog views (§12) give enum types OIDs.
+4. A range or multirange whose subtype has no PostgreSQL range type is sent as `text` (OID 25) in its text form.
+
+*Rationale (2): flattening is the listener's job (`wire-protocol.md` §0 rule 2), but a nested value has no faithful
+PostgreSQL form, and inventing one in JSON would make one TernDB value print two ways. A client that wants the
+nesting uses the native protocol.*
+
+### 8.3 Text format
+
+The text form of a value is PostgreSQL's output form for its type under the parameters of §4. Where it is
+TernDB's canonical text form (`query-tree.md` §3.5) the listener sends that; it differs for these types:
+
+| Type | PostgreSQL's form, sent | TernDB's canonical form |
+|---|---|---|
+| `bool` | `t`, `f` | `true`, `false` |
+| `float32`, `float64` | shortest round-trip digits; exponent form `1e+21`, `1e-05` (sign, at least two digits) when the decimal exponent is below −4 or at least 15 (`float64`) / 6 (`float32`); `NaN`, `Infinity`, `-Infinity` | `1e21`, `nan`, `inf` |
+| `timestamp` | `2024-01-02 03:04:05.5`; a year ≤ 0 as `<1 − year> BC` | `2024-01-02T03:04:05.5` |
+| `timestamptz` | `2024-01-02 03:04:05.5+00` (the session time zone is UTC) | `…T…Z` |
+| `date` | a year ≤ 0 as `0044-03-15 BC` | `-0043-03-15` |
+| `timetz` | `03:04:05+00`, `03:04:05+05:30` (minutes and seconds of the offset only when not zero) | `03:04:05+00:00` |
+| `interval`, `interval_ym`, `interval_dt` | `postgres` style: `1 year 2 mons 3 days 04:05:06.5`, `-1 years`, `00:00:00` | ISO 8601 `P1Y2M3DT4H5M6.5S` |
+| `decfloat`, `numeric` specials | `NaN`, `Infinity`, `-Infinity` | as TernDB prints them |
+| `money` | under `lc_monetary` `C` (§4): `$1,234.50`, `-$0.05` — `$`, the whole part grouped by `,` in threes, always two fraction digits, a leading `-` before the `$` | as `query-tree.md` §3.5 gives it |
+
+`extra_float_digits` ≤ 0 is accepted and rounds `float64` to 15 + `extra_float_digits` significant digits and
+`float32` to 6 + `extra_float_digits` (at least one), as PostgreSQL's `%.*g` does; the exponent form then begins
+at that digit count rather than at 15 or 6 (`extra_float_digits` −10: `12345`, `1.2346e+05`). Above 0 the shortest
+form is sent.
+
+Infinite `date`, `timestamp` and `timestamptz` values are `infinity` and `-infinity` in both.
+
+### 8.4 Binary format (stage 3)
+
+1. A type of §8.1 has PostgreSQL's binary send/receive form ([PG] `typsend`/`typreceive`): network-order
+   integers and floats, `bool` one octet, `numeric` as base-10000 digit groups with weight, sign and display
+   scale, `date` as days since 2000-01-01, `time`/`timestamp`/`timestamptz` as microseconds since midnight /
+   2000-01-01 00:00, `interval` as microseconds, days, months, `uuid` 16 octets, `jsonb` a version octet 1 then
+   the text, arrays and records by PostgreSQL's array and record binary layouts.
+2. A TernDB type sent under a wider PostgreSQL type (§8.2 rule 1) is sent in that type's binary form.
+3. A result column of a type of §8.2 rules 2–4 requested in binary is refused at `Bind` with `W2018` (`0A000`).
+
+### 8.5 Parameters (stage 2)
+
+A parameter's type is the one TernDB's front end infers; a client-declared OID is checked against it (§7 rule 1).
+A text parameter value is read by PostgreSQL's input form for the type (the forms of §8.3, plus TernDB's canonical
+forms, which are also accepted).
+
+## 9. Errors and notices
+
+### 9.1 ErrorResponse
+
+1. A TernDB error is sent as `ErrorResponse` with fields:
+   - `S` and `V`: `ERROR`, or `FATAL` for a connection-fatal code (the F column of `errors.md`, and every error of
+     §2 and §3);
+   - `C`: the SQLSTATE of §9.2;
+   - `M`: the first entry's message;
+   - `D`: `terndb code <code>`, then one line per detail `key: value` of the first entry, in its order;
+   - `P`: for an error with an `offset` detail (a front-end error, `wire-protocol.md` §4.7 rule 4), the 1-based
+     character position in the `Query` text, counted from the start of the whole text, not the statement;
+   - `H`: absent unless the listener has a hint of its own.
+2. Further entries of a native `Error` (validation reports several) follow in `D`, one line each:
+   `<code>: <message>`.
+3. `NoticeResponse` has the same fields with severity `WARNING` or `NOTICE`.
+4. After `FATAL` the server closes the connection; after `ERROR` it continues with `ReadyForQuery` (simple
+   protocol) or discards until `Sync` (extended).
+
+### 9.2 SQLSTATE of every code
+
+Every live code of `errors.md` has exactly one SQLSTATE here. Where `errors.md` names a SQLSTATE for a code (its
+§1 rule 6) it is the same. `pg_errors_tests.sysl` holds this table, `errors.md` and `pg_sqlstate` to each other,
+row for row. The `C` codes are never sent on the wire and are listed for completeness.
+
+| Code | SQLSTATE | Code | SQLSTATE | Code | SQLSTATE | Code | SQLSTATE |
+|---|---|---|---|---|---|---|---|
+| `Q1001` | `08P01` | `Q1002` | `08P01` | `Q1003` | `08P01` | `Q1004` | `22021` |
+| `Q1005` | `08P01` | `Q1006` | `54001` | `Q1007` | `22P02` | `Q2001` | `42P01` |
+| `Q2002` | `42P01` | `Q2003` | `42703` | `Q2004` | `42712` | `Q2005` | `42701` |
+| `Q2006` | `42P01` | `Q2007` | `42883` | `Q2008` | `42P01` | `Q2010` | `42704` |
+| `Q2011` | `42703` | `Q3001` | `42804` | `Q3002` | `42883` | `Q3003` | `42725` |
+| `Q3004` | `42804` | `Q3005` | `42804` | `Q3006` | `42883` | `Q3007` | `42883` |
+| `Q3008` | `42P10` | `Q3009` | `42000` | `Q3010` | `42804` | `Q3011` | `22003` |
+| `Q3012` | `42846` | `Q3013` | `42803` | `Q3014` | `42804` | `Q3015` | `42701` |
+| `Q3016` | `54011` | `Q3017` | `42804` | `Q3018` | `42883` | `Q3019` | `22023` |
+| `Q3020` | `22023` | `Q3021` | `42704` | `Q4001` | `42P02` | `Q4002` | `08P01` |
+| `Q4003` | `42804` | `Q4004` | `08P01` | `Q4005` | `22004` | `Q4006` | `22023` |
+| `Q5001` | `42P19` | `Q5002` | `0A000` | `Q5003` | `42809` | `Q5004` | `42P10` |
+| `Q5005` | `42701` | `Q5006` | `0A000` | `Q5008` | `42P20` | `Q5009` | `42000` |
+| `Q6001` | `0A000` | `Q6002` | `42710` | `Q6003` | `42704` | `Q6004` | `42704` |
+| `Q6005` | `42P16` | `Q6006` | `42P17` | `Q6007` | `2BP01` | `Q6008` | `42804` |
+| `Q6009` | `42P16` | `Q6010` | `25001` | `Q6011` | `54011` | `Q6012` | `54000` |
+| `Q6013` | `42830` | `Q6014` | `42939` | `Q6015` | `42501` | `Q6016` | `42701` |
+| `Q6017` | `22023` | `Q6018` | `0A000` | `Q6019` | `42602` | `Q6020` | `0LP01` |
+| `Q6021` | `0LP01` | `Q6022` | `54000` | `Q6023` | `55000` | `Q6024` | `55000` |
+| `Q7001` | `0A000` | `Q7002` | `0A000` | `Q7003` | `0A000` | `Q7004` | `0A000` |
+| `Q8001` | `42601` | `Q8002` | `42601` | `Q8003` | `42601` | `Q8004` | `22P02` |
+| `Q8005` | `0A000` | `Q8006` | `42704` | `Q8007` | `42P18` | `Q8008` | `42702` |
+| `Q8009` | `42803` | `Q8010` | `42P01` | `Q8011` | `42P10` | `Q8012` | `42601` |
+| `Q8013` | `42P16` | `Q8014` | `42P21` | `Q8015` | `42601` | `Q8016` | `42601` |
+| `Q8017` | `25000` | `R0001` | `22003` | `R0002` | `22012` | `R0003` | `21000` |
+| `R0004` | `22004` | `R0005` | `54001` | `R0006` | `22P02` | `R0007` | `21000` |
+| `R0008` | `2200H` | `R0009` | `22001` | `R0010` | `22026` | `R0011` | `2202E` |
+| `R0012` | `2202F` | `R0013` | `2200M` | `R0014` | `2200N` | `R0015` | `22000` |
+| `R0016` | `22000` | `R0017` | `2201B` | `R0018` | `2200L` | `R0019` | `42601` |
+| `R0020` | `22000` | `R0029` | `10000` | `R0030` | `21000` | | |
+| `T1001` | `40001` | `T1002` | `40P01` | `T1003` | `55P03` | `T1004` | `40001` |
+| `T1005` | `57014` | `T1006` | `40001` | `T1007` | `57014` | `T1008` | `53000` |
+| `T2001` | `08007` | `T2002` | `01000` | `T2003` | `72000` | `T3001` | `23505` |
+| `T3002` | `23514` | `T3003` | `23503` | `T3004` | `23502` | `T4001` | `25006` |
+| `W1001` | `08P01` | `W1003` | `54000` | `W1004` | `08P01` | `W1005` | `0A000` |
+| `W1006` | `08P01` | `W1007` | `08P01` | `W1008` | `08P01` | `W2001` | `25P01` |
+| `W2002` | `25001` | `W2003` | `25P02` | `W2004` | `26000` | `W2005` | `26000` |
+| `W2006` | `42P05` | `W2007` | `0A000` | `W2008` | `54000` | `W2010` | `55000` |
+| `W2011` | `22023` | `W2012` | `3B001` | `W2014` | `54000` | `W2016` | `54000` |
+| `W2018` | `0A000` | `W3001` | `28P01` | `W3002` | `28000` | `W3003` | `28000` |
+| `W3004` | `3D000` | `W4001` | `57P01` | `W4002` | `57P05` | `D1001` | `XX001` |
+| `D2001` | `54000` | `D2002` | `54000` | `D2003` | `54000` | `D3001` | `0A000` |
+| `D3002` | `25006` | `D3003` | `0A000` | `D4001` | `55006` | `D4002` | `3D000` |
+| `D4003` | `42P04` | `D4004` | `58030` | `C1001` | `XX000` | `C1002` | `XX000` |
+| `C1003` | `XX000` | `C1004` | `XX000` | `C1005` | `XX000` | `C1006` | `XX000` |
+| `C1007` | `0A000` | `C1008` | `XX000` | `C1009` | `XX000` | `C2001` | `53200` |
+| `S1001` | `25006` | `S1002` | `55000` | `S1003` | `55000` | `S1004` | `55000` |
+| `S1005` | `55000` | `S1006` | `42501` | `S1007` | `53300` | `S1008` | `55000` |
+| `S1009` | `08P01` | `S2001` | `42704` | `S2002` | `55006` | `S2003` | `55000` |
+| `S3001` | `55000` | `S3002` | `55000` | `S3003` | `55000` | `S3004` | `55000` |
+
+A code added to `errors.md` adds its row here in the same commit; a code this table lacks is sent as `XX000`.
+
+Three rows of the table, each following `errors.md` and PostgreSQL:
+
+1. `R0020` (`sql_json_path_error`) is sent with the SQLSTATE its `reason` detail names, PostgreSQL's
+   condition of that name as `errors.md` lists it (`sql_json_member_not_found` `2203A`,
+   `singleton_sql_json_item_required` `22038`, `undefined_object` `42704`, and the rest of that list).
+   An `R0020` without a reason, or with one the list lacks, is sent as `22000`, the general state of
+   class 22 (data exception), where all but two of PostgreSQL's SQL/JSON conditions sit.
+2. `R0029` (`invalid_xpath`) is `10000`, the XQuery error class `errors.md` names. PostgreSQL reports
+   a bad XPath as `10608` (`invalid_argument_for_xquery`) of the same class; `errors.md` names the
+   class because `R0029` also covers an XPath that fails as it runs.
+3. `R0030` (`more_than_one_xml_item`) is `21000` (`cardinality_violation`), as PostgreSQL reports an
+   `xmltable` column path giving more than one value.
+
+## 10. Cancel requests
+
+1. `BackendKeyData` carries a process id, the native connection id taken modulo 2³¹, and a secret key of four
+   octets from the operating system's cryptographic generator.
+2. A `CancelRequest` arrives on a new connection, before any startup. The server looks for a PostgreSQL
+   connection whose process id and secret match, comparing the secret in constant time; if one is running a
+   statement, that statement is cancelled through the native `Cancel` of its stream (`wire-protocol.md` §7.3),
+   which ends it with `T1007` (`57014`, `canceling statement due to user request`). Then, match or not, the
+   cancelling connection is closed without a response ([PG] §55.2.7).
+3. A cancel that arrives when nothing runs has no effect.
+
+## 11. COPY
+
+**Not served before stage 4.** `COPY` is not part of TernDB's dialect (`sql.md` §8), so `COPY … FROM STDIN` and
+`COPY … TO STDOUT` fail at parsing with `Q8005` (`0A000`) and no COPY sub-protocol is entered. Stage 4 adds
+`COPY table [(columns)] FROM STDIN` and `COPY { table | (query) } TO STDOUT` in `text` and `csv` formats, as a
+listener-level statement over native `ExecuteSql` (`INSERT` batches with a parameter block) and the result stream.
+
+*Rationale: COPY is the bulk-load path for `pg_dump` output and ETL tools, which is valuable, but it needs the
+parameter encoding of stage 2 to load efficiently; doing it first would mean doing it twice.*
+
+## 12. Catalog compatibility
+
+### 12.1 What real clients send
+
+1. **psql** sends no catalog query on connect. Its backslash commands do: `\d`, `\dt`, `\di`, `\dv`, `\dn`, `\du`,
+   `\l`, `\dT` read `pg_catalog.pg_class`, `pg_namespace`, `pg_attribute`, `pg_type`, `pg_index`, `pg_constraint`,
+   `pg_attrdef`, `pg_description`, `pg_roles`, `pg_database`, `pg_am`, `pg_collation`, `pg_inherits`,
+   `pg_tablespace`, and call `pg_table_is_visible`, `format_type`, `pg_get_expr`, `pg_get_indexdef`,
+   `pg_get_constraintdef`, `pg_get_userbyid`, `obj_description`, `col_description`, `pg_encoding_to_char`, with
+   `oid::regclass` casts and `OPERATOR(pg_catalog.~)` regular-expression matches.
+2. **JDBC** (pgjdbc) sends its settings in the startup message and, if configured, `SET extra_float_digits = 3`
+   and `SET application_name`; it reads `pg_catalog.pg_type` (by `oid` and by `typname`, with `typtype`,
+   `typelem`, `typarray`, `typinput`) the first time it meets a type OID it does not know, and its
+   `DatabaseMetaData` reads `pg_class`, `pg_namespace`, `pg_attribute`, `pg_type`, `pg_attrdef`,
+   `pg_description`, `pg_index`, `pg_constraint`, `pg_proc` and `information_schema.columns`.
+3. Most drivers run `SELECT version()`, `SHOW server_version`, `SHOW transaction_isolation` or
+   `current_setting('…')` sooner or later.
+
+### 12.2 Design
+
+1. A namespace **`pg_catalog`**, read-only (`ddl.md` §2.10 rule 7 extended to it), holds views over TernDB's
+   catalog relations (`ddl.md`'s `catalog` namespace): `pg_namespace`, `pg_class`, `pg_attribute`, `pg_type`,
+   `pg_index`, `pg_constraint`, `pg_attrdef`, `pg_description` (empty), `pg_roles`, `pg_database` (one row),
+   `pg_am` (`btree`), `pg_collation`, `pg_inherits` (empty), `pg_tablespace` (`pg_default`), `pg_proc` (the
+   functions of `query-tree.md`), `pg_settings` (§4). Columns are PostgreSQL 16's, in its order; a column TernDB
+   has no fact for holds PostgreSQL's neutral value (`false`, `0`, empty array, `NULL`).
+2. **OIDs.** A built-in type has its PostgreSQL OID (§8.1). A TernDB catalog object has OID `16384 +` its catalog
+   id, stable for the object's life; an enum type therefore has one too, and from then on is sent under it (§8.2
+   rule 3 is withdrawn when this lands). Namespaces `pg_catalog` 11 and `public` 2200 keep PostgreSQL's.
+3. **`information_schema`**, read-only, holds the standard views `schemata`, `tables`, `columns`, `views`,
+   `table_constraints`, `key_column_usage`, `referential_constraints`, over the same relations.
+4. The functions psql and JDBC call (rule 12.1) are added to `pg_catalog` as listener-visible functions; the types
+   `oid`, `name`, `regclass`, `regtype`, `regproc` are added as distinct types over `uint32`/`text` with their casts.
+5. psql's `OPERATOR(pg_catalog.~)` and `COLLATE pg_catalog.default` are dialect divergences (§13); stage 5
+   decides between adding them to TernDB's dialect and rewriting them in the listener, and records it.
+
+### 12.3 Built now
+
+Stage 1 builds the parts drivers use on connect: `SET`, `SHOW`, `RESET` of the parameters of §4 (§5.6), which
+answer `SHOW server_version`, `SHOW transaction_isolation` and JDBC's connect-time `SET`s. The views are stage 5.
+
+## 13. Dialect divergences a PostgreSQL client will hit
+
+The text is TernDB SQL (`sql.md`). Known differences, each failing with the code shown rather than running with a
+different meaning:
+
+1. Everything `sql.md` §8 lists as not yet in the dialect: window functions, `WITH RECURSIVE`, `LATERAL`,
+   `DISTINCT ON`, `ILIKE`, `SIMILAR TO`, `NULLIF`, dollar-quoted strings, sequences as objects, roles and `GRANT`,
+   `CREATE TABLE AS`, `COPY`, `PREPARE`/`EXECUTE` statements (`Q8005`, `0A000`).
+2. `SET`/`SHOW`/`RESET` of any parameter not in §4 (`W2011`, `42704`).
+3. The `pg_catalog` and `information_schema` views, the `oid`/`regclass` family and the catalog functions, until
+   stage 5 (`Q2001` `42P01` for a view, `Q2007` `42883` for a function); so psql's `\d` family does not work yet.
+4. `OPERATOR(schema.op)` syntax and `COLLATE pg_catalog.default` (`Q8001`, `42601`).
+5. PostgreSQL-only types: `oid`, `name`, `regclass`, `point`, `polygon`, `tsvector`, `hstore`, … (`Q8006`,
+   `42704`); TernDB-only types are sent as §8.2 says.
+6. Functions PostgreSQL has and `query-tree.md` does not, including `version()`, `current_setting()`,
+   `pg_backend_pid()` (`Q2007`, `42883`).
+7. Implicit casts: TernDB types constants from context (`sql.md` §5.9) and refuses some of PostgreSQL's implicit
+   coercions between unrelated types (`Q3001`, `42804`).
+8. Every table has a primary key (`Q6009`, `42P16`).
+9. Isolation names: `REPEATABLE READ` is snapshot isolation (`sql.md` §6), as in PostgreSQL; `SERIALIZABLE` is
+   TernDB's serializable.
+10. Unqualified names resolve in `public` only; `search_path` cannot be changed (§4).
+
+One difference runs rather than fails, because it changes no value:
+
+11. A result column with no name of its own (an expression without `AS`) is named as TernDB names it, `column<n>`
+    for the *n*-th column (`SELECT 1 + 1` → `column1`), where PostgreSQL sends `?column?`. Its type is TernDB's
+    (`1 + 1` is `int32`, OID 23). A client that reads such a column by name needs an `AS`.
+
+## 14. Implementation map
+
+| File | What it holds |
+|---|---|
+| `pg_codec.sysl` | The message codec: the client-message framer and decoder (§2), the server-message encoder |
+| `pg_types.sysl` | §8: OIDs, `typlen`, `typmod`, the text forms |
+| `pg_errors.sysl` | §9: SQLSTATEs and the `ErrorResponse` fields |
+| `pg_session.sysl` | The session machine: startup, authentication, simple query, transaction status, `SET`/`SHOW`; pure, no sockets |
+| `server.sysl` | The listeners and connections, beside the native ones; cancel routing |
+
+## 15. Stages
+
+1. **Stage 1 (built).** Listeners (`--pg-port`, `--pg-socket-dir`, `--pg-trust-local`), the codec, startup,
+   `SSLRequest`/`GSSENCRequest` answered `N`, trust and SCRAM-SHA-256, `ParameterStatus`, the simple query
+   protocol with implicit blocks and transaction status, text results for every type of §8.1–§8.2, `ErrorResponse`
+   with SQLSTATE, `SET`/`SHOW`/`RESET`, cancel requests.
+2. **Stage 2.** The extended protocol (§7): `Parse`, `Bind`, `Describe`, `Execute` with `max_rows`, `Close`,
+   `Sync`, `Flush`; text-format parameters (§8.5).
+3. **Stage 3.** Binary formats for results and parameters (§8.4).
+4. **Stage 4.** `COPY FROM STDIN` and `COPY TO STDOUT`, `text` and `csv` (§11).
+5. **Stage 5.** `pg_catalog` and `information_schema` (§12.2), so psql's `\d` family and JDBC's `DatabaseMetaData`
+   work; enum OIDs.
+6. **Stage 6.** TLS once the server has it: `SSLRequest` answered `S`, direct TLS with ALPN, `SCRAM-SHA-256-PLUS`
+   with `tls-server-end-point` (§1 rules 2–3, §3.2 rule 1).
+7. **Stage 7.** Protocol 3.2 (PostgreSQL 18: variable-length cancel keys), and the remaining session parameters
+   clients ask for.

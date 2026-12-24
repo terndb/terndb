@@ -5,7 +5,7 @@ import sysl.encoding.hex_string
 import sysl.fs.{IoError, read_bytes}
 import sysl.io.poll.{Event as PollEvent, Poller}
 import sysl.io.wait.{Readable, Writable}
-import sysl.net.{Address, Shutdown, Socket, UnixListener, resolve, socket, unix, unix_listen, would_block}
+import sysl.net.{Address, Family, Shutdown, Socket, UnixListener, resolve, socket, unix, unix_listen, would_block}
 import sysl.posix.rand.entropy_from_os
 import sysl.signal.Listener
 import sysl.text.parse_int
@@ -31,6 +31,10 @@ import sysl.time.{Duration, millis}
 // opened by its `TlsLink`. A probe that has not finished within the handshake timeout is closed, as
 // a connection that has not reached `Ready` is (§2.1 rule 4), and the session's own deadline counts
 // from when the TCP connection was accepted.
+//
+// The PostgreSQL listener (`pg-wire.md`), when configured, has a Unix socket and a TCP listener of its
+// own beside these; each of its connections is a `PgSession`, driven by the same loop, which routes a
+// `CancelRequest` to the connection it names (§10).
 
 /** The protocol versions this server speaks: wire 1.2 (SQL text requests, §4.7; it serves no
  * replication, whose 1.1 requests it refuses with `W2018`), and the tree schema of `qtree.sysl`.
@@ -70,6 +74,14 @@ struct ServerSettings
      * of the `Goodbye` (§3.4 rule 5).
      */
     shutdown_grace_ms: u64
+    /** Where the PostgreSQL listener's Unix-domain socket is made (`pg-wire.md` §1 rule 1); `None` makes none. */
+    pg_unix_path: Option[string]
+    /** Where the PostgreSQL listener listens on TCP; `None` listens on none. */
+    pg_tcp: Option[Address]
+    /** Whether the PostgreSQL listener serves `trust` on its Unix socket (`pg-wire.md` §3.2 rule 3). */
+    pg_trust_local: bool
+    /** The largest PostgreSQL message after authentication (`pg-wire.md` §2 rule 2). */
+    pg_max_message_size: usize
 
 /** The grace a shutdown gives requests in flight unless told otherwise: five seconds, which ends well
  * inside the ten seconds a container runtime waits after SIGTERM before it sends SIGKILL.
@@ -84,10 +96,11 @@ grace_ms_of(text: string) -> Option[u64] = parse_int(text) match
     Err(_) -> None
 
 /** The settings a server takes unless told otherwise: no listener, the database `terndb`, a
- * ten-second handshake, no idle limit and a five-second shutdown grace.
+ * ten-second handshake, no idle limit and a five-second shutdown grace; no PostgreSQL listener, and
+ * 16 MiB PostgreSQL messages.
  */
 server_settings(password: string) -> ServerSettings =
-    ServerSettings(None, None, "terndb", password, 10000, None, DefaultShutdownGraceMs)
+    ServerSettings(None, None, "terndb", password, 10000, None, DefaultShutdownGraceMs, None, None, false, PgMessageLimit)
 
 /** The server's own credentials, which `CatalogAuthority` narrows to the catalog's login roles: the
  * bootstrap role's SCRAM verifier, made from the configured password with a salt drawn at start; no
@@ -120,6 +133,29 @@ random_octets(n: usize) -> Result[Buf[u8], IoError]
 /** Which listener or connection a poller event is for. */
 const UnixToken: u64 = 0
 const TcpToken: u64 = 1
+const PgUnixToken: u64 = 2
+const PgTcpToken: u64 = 3
+
+/** One connection speaking the PostgreSQL protocol (`pg-wire.md`), on either of its listeners. */
+struct PgConn
+    token: u64
+    sock: Socket
+    session: PgSession
+    out: Buf[u8]
+    sent: usize
+    armed: bool
+    closing: bool
+    gone: bool
+
+/** Whether `a` is a loopback address, `127.0.0.0/8` or `::1` (`pg-wire.md` §1 rule 5). */
+is_loopback(a: Address) -> bool
+    val o = a.octets()
+    a.family() match
+        Ipv4 -> return o[0] == 127
+        Ipv6 -> ()
+    for i in 0..<15
+        if o[i] != 0 then return false
+    o[15] == 1
 
 /** One connection speaking the protocol, over the Unix socket or over TLS on TCP. */
 struct Conn
@@ -177,6 +213,9 @@ struct Server
     private tcp_listener: Option[Socket]
     private conns: Buf[&Conn]
     private probes: Buf[&Probe]
+    private pg_unix_listener: Option[UnixListener]
+    private pg_tcp_listener: Option[Socket]
+    private pg_conns: Buf[&PgConn]
     private next_token: u64
     private next_connection: u64
     private stopping: bool
@@ -193,6 +232,11 @@ struct Server
         Some(l) -> l.local().ok()
         None -> None
 
+    /** Where the PostgreSQL listener listens on TCP, with the port the system chose for port 0. */
+    pg_tcp_address(self) -> Option[Address] = self.pg_tcp_listener match
+        Some(l) -> l.local().ok()
+        None -> None
+
     /** How many protocol connections are open; one that has said everything and only lingers for
      * its peer to end is not counted.
      */
@@ -202,10 +246,15 @@ struct Server
             if !c.gone && !c.lingering then n += 1
         n
 
+    /** How many PostgreSQL connections are open. */
+    pg_connections(self) -> usize = self.pg_conns.len()
+
     /** Whether any connection has a request in flight, or lingers, for which the loop must turn often. */
     busy(self) -> bool
         for c in self.conns
             if c.lingering || c.session.in_flight() > 0 then return true
+        for p in self.pg_conns
+            if p.session.phase == PgBusy then return true
         false
 
     /** Serves until `stop` answers that a stop signal has arrived, then shuts down (§3.4 rule 5) and
@@ -229,7 +278,7 @@ struct Server
     run(*self, stop: () -> bool) -> Result[unit, IoError]
         loop
             if self.stop_asked(stop) then self.signalled()
-            if self.stopping && self.conns.len() == 0 && self.probes.len() == 0 then return Ok(())
+            if self.stopping && self.conns.len() == 0 && self.probes.len() == 0 && self.pg_conns.len() == 0 then return Ok(())
             val late = self.stopping && self.engine.clock.now_ms() >= self.stop_at
             self.watch_turn(Some(if self.stopping || self.busy() then millis(10) else millis(1000)), stop)?
             // What lingers is left to its peer's end or its own deadline, both of which come soon.
@@ -284,6 +333,8 @@ struct Server
         for e in events[0..<n]
             if e.token == UnixToken then self.accept_unix()
             elif e.token == TcpToken then self.accept_tcp()
+            elif e.token == PgUnixToken then self.accept_pg(true)
+            elif e.token == PgTcpToken then self.accept_pg(false)
             else self.ready(e)
 
         val now = self.engine.clock.now_ms()
@@ -295,11 +346,15 @@ struct Server
         // session that has not reached `Ready` (§2.1 rule 4), and is closed without a message.
         for p in self.probes
             if !p.gone && now >= p.accepted_ms + self.settings.handshake_timeout_ms then self.drop_probe(p)
+        for p in self.pg_conns
+            if !p.gone then self.take_pg(p, p.session.tick(now))
 
         for c in self.conns
             if !c.gone && !c.lingering then self.write(c)
         for p in self.probes
             if !p.gone then self.write_probe(p)
+        for p in self.pg_conns
+            if !p.gone then self.write_pg(p)
 
         self.reap()
         Ok(())
@@ -328,11 +383,29 @@ struct Server
             None -> ()
         self.unix_listener = None
         self.tcp_listener = None
+        self.pg_unix_listener match
+            Some(l) ->
+                var listener = l
+                val _ = listener.close()
+                self.settings.pg_unix_path match
+                    Some(p) ->
+                        val _ = sysl.fs.remove_file(p)
+                    None -> ()
+            None -> ()
+        self.pg_tcp_listener match
+            Some(l) ->
+                var listener = l
+                val _ = listener.close()
+            None -> ()
+        self.pg_unix_listener = None
+        self.pg_tcp_listener = None
 
         val now = self.engine.clock.now_ms()
         self.stop_at = now + grace_ms
         for c in self.conns
             if !c.gone && !c.lingering then self.take(c, c.session.shutdown(now, grace_ms))
+        for p in self.pg_conns
+            if !p.gone then self.take_pg(p, p.session.shutdown(now, grace_ms))
         for p in self.probes
             if !p.gone then self.drop_probe(p)
 
@@ -345,16 +418,22 @@ struct Server
         if now < self.stop_at then self.stop_at = now
         for c in self.conns
             if !c.gone && !c.lingering then self.take(c, c.session.hurry(now))
+        for p in self.pg_conns
+            if !p.gone then self.take_pg(p, p.session.hurry(now))
 
-    /** Every connection still open is dropped, its session's transactions rolled back, and every TCP
-     * probe closed: the end of a shutdown whose grace is over. A lingering connection has already said
-     * everything and is left to finish lingering.
+    /** Every connection still open, native or PostgreSQL, is dropped, its session's transactions rolled
+     * back, and every TCP probe closed: the end of a shutdown whose grace is over. A lingering
+     * connection has already said everything and is left to finish lingering.
      */
     private abandon(*self)
         for c in self.conns
             if !c.gone && !c.lingering then self.lost(c)
         for p in self.probes
             if !p.gone then self.drop_probe(p)
+        for p in self.pg_conns
+            if !p.gone
+                val _ = p.session.lost()
+                self.drop_pg(p)
         self.reap()
 
     // -- accepting -------------------------------------------------------------------------------
@@ -435,6 +514,11 @@ struct Server
             if p.token == e.token && !p.gone
                 if e.readable || e.hangup || e.error then self.read_probe(p)
                 if e.writable && !p.gone then self.write_probe(p)
+                return
+        for p in self.pg_conns
+            if p.token == e.token && !p.gone
+                if e.readable || e.hangup || e.error then self.read_pg(p)
+                if e.writable && !p.gone then self.write_pg(p)
                 return
 
     /** Everything that has arrived on `c`, through its reassembler and into its session. */
@@ -704,6 +788,116 @@ struct Server
         p.gone = true
         self.close_socket(p.sock)
 
+    // -- the PostgreSQL listener (`pg-wire.md`) --------------------------------------------------
+
+    /** Every connection waiting on a PostgreSQL listener, the Unix socket's if `local`. */
+    private accept_pg(*self, local: bool)
+        loop
+            val accepted = if local
+                self.pg_unix_listener match
+                    Some(l) ->
+                        var listener = l
+                        listener.accept().ok()
+                    None -> None
+            else
+                self.pg_tcp_listener match
+                    Some(l) ->
+                        var listener = l
+                        listener.accept() match
+                            Ok((s, _)) -> Some(s)
+                            Err(_) -> None
+                    None -> None
+            accepted match
+                Some(s) -> self.open_pg(s, local)
+                None -> return
+
+    private open_pg(*self, s: Socket, local: bool)
+        var sock = s
+        if sock.non_blocking().is_err() then return
+        val nonce = random_octets(18) match
+            Ok(b) -> hex_string(b.view())
+            Err(_) -> return
+        val secret = random_octets(4) match
+            Ok(b) -> b
+            Err(_) -> return
+        val token = self.token()
+        self.next_connection += 1
+        val native = ServerConfig(server_wire_versions(), server_tree_versions(), "terndb 0.0.1", 1048576, 64, 16,
+            MinMessageSize, self.next_connection, Primary, OverUnix, nonce, buf(), None, buf(),
+            self.settings.handshake_timeout_ms, None)
+        val plaintext = local || self.settings.pg_tcp.map(a -> is_loopback(a)).unwrap_or(false)
+        val config = PgConfig(self.next_connection, secret, nonce, local, self.settings.pg_trust_local, plaintext, "0.0.1",
+            self.settings.pg_max_message_size, self.settings.handshake_timeout_ms, native)
+        val session = pg_session(config, self.engine.connect(""), self.authority, self.engine.clock.now_ms())
+
+        sock.fd() match
+            Ok(fd) ->
+                if self.poller.register(fd, [Readable], token).is_ok() then
+                    self.pg_conns.push(PgConn(token, sock, session, buf(), 0, false, false, false))
+            Err(_) -> ()
+
+    private read_pg(*self, p: &PgConn)
+        var into = [0u8; 65536]
+        loop
+            p.sock.recv(into[..]) match
+                Ok(0) ->
+                    val _ = p.session.lost()
+                    self.drop_pg(p)
+                    return
+                Ok(n) ->
+                    self.take_pg(p, p.session.receive(into[0..<n], self.engine.clock.now_ms()))
+                    if p.closing then return
+                Err(e) ->
+                    if !would_block(e)
+                        val _ = p.session.lost()
+                        self.drop_pg(p)
+                    return
+
+    /** What a PostgreSQL session answered: its octets queued, its close noted, and a `CancelRequest`
+     * routed to the connection whose process id and secret it names (`pg-wire.md` §10 rule 2).
+     */
+    private take_pg(*self, p: &PgConn, st: PgStep)
+        p.out.extend(st.out.view())
+        if st.close then p.closing = true
+        st.cancel match
+            Some(c) ->
+                for q in self.pg_conns
+                    if !q.gone && q.token != p.token && q.session.pid() == c.pid && q.session.secret_matches(c.key.view())
+                        val step = q.session.cancel(self.engine.clock.now_ms())
+                        q.out.extend(step.out.view())
+                        if step.close then q.closing = true
+                        self.write_pg(q)
+            None -> ()
+        if p.closing && p.out.len() == p.sent then self.drop_pg(p)
+
+    private write_pg(*self, p: &PgConn)
+        while p.sent < p.out.len()
+            p.sock.send(p.out.view()[p.sent..<p.out.len()]) match
+                Ok(n) -> p.sent += n
+                Err(e) ->
+                    if would_block(e) then break
+                    val _ = p.session.lost()
+                    self.drop_pg(p)
+                    return
+
+        if p.sent == p.out.len()
+            p.out.clear()
+            p.sent = 0
+            if p.closing
+                self.drop_pg(p)
+                return
+            if p.armed then p.armed = !self.interest(p.sock, p.token, false)
+        elif !p.armed
+            p.armed = self.interest(p.sock, p.token, true)
+
+    /** Closes `p`'s socket as every other one is closed (`close_socket`): input it never read is
+     * discarded first, so the close does not reset away its last messages.
+     */
+    private drop_pg(*self, p: &PgConn)
+        if p.gone then return
+        p.gone = true
+        self.close_socket(p.sock)
+
     private reap(*self)
         var i: usize = 0
         while i < self.conns.len()
@@ -711,6 +905,9 @@ struct Server
         i = 0
         while i < self.probes.len()
             if self.probes[i].gone then val _ = self.probes.remove(i) else i += 1
+        i = 0
+        while i < self.pg_conns.len()
+            if self.pg_conns[i].gone then val _ = self.pg_conns.remove(i) else i += 1
 
 /** `abandon` for a test, which `run` reaches only after every session has been ticked. */
 @test_only
@@ -837,5 +1034,27 @@ serve(engine: &Engine, settings: ServerSettings) -> Result[Server, IoError]
             tcp_listener = Some(l)
         None -> ()
 
+    var pg_unix_listener: Option[UnixListener] = None
+    settings.pg_unix_path match
+        Some(p) ->
+            if sysl.fs.exists(p) then sysl.fs.remove_file(p)?
+            var l = unix_listen(unix(p)?)?
+            l.non_blocking()?
+            poller.register(l.fd()?, [Readable], PgUnixToken)?
+            pg_unix_listener = Some(l)
+        None -> ()
+
+    var pg_tcp_listener: Option[Socket] = None
+    settings.pg_tcp match
+        Some(at) ->
+            var l = socket(at)?
+            l.reuse_address()?
+            l.bind(at)?
+            l.listen()?
+            l.non_blocking()?
+            poller.register(l.fd()?, [Readable], PgTcpToken)?
+            pg_tcp_listener = Some(l)
+        None -> ()
+
     Ok(Server(engine, settings, catalog_authority(engine, credentials), poller, unix_listener, tcp_listener, buf(), buf(),
-        TcpToken, 0, false, 0, buf()))
+        pg_unix_listener, pg_tcp_listener, buf(), PgTcpToken, 0, false, 0, buf()))

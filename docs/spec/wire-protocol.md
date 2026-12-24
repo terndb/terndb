@@ -20,10 +20,10 @@ RFC 9266 (TLS channel binding `tls-exporter`), RFC 8446 (TLS 1.3), RFC 7301 (ALP
 
 1. This is TernDB's **native protocol**: typed query trees in, nested columnar results out. Every TernDB typed
    client (the sysl client, the avin client, the C ABI's network mode) uses it.
-2. **The Postgres wire protocol is a separate Phase 2 compatibility layer**, served on its own port by its own
-   front end, which parses SQL text in TernDB's dialect, builds query trees, and runs them through the same
-   validator and executor. It shares nothing with this protocol on the wire, and nothing in this document depends
-   on it. A result delivered through it is flattened to Postgres rows by that layer; this protocol never flattens.
+2. **The PostgreSQL wire protocol is a separate compatibility listener** (`pg-wire.md`), served on its own
+   socket by its own front end, which carries SQL text in TernDB's dialect and runs it through a native session of
+   this protocol. It shares nothing with this protocol on the wire, and nothing in this document depends on it. A
+   result delivered through it is flattened to PostgreSQL rows by that listener; this protocol never flattens.
 3. **Replication** (the WAL stream from a primary to its replicas) is specified in `replication.md`, as messages
    of this protocol in the type ranges this document reserves for it (§3.2), from wire version 1.1.
 4. **DDL** arrives as trees, like every other statement: an `Execute` or `Prepare` whose envelope's root is a DDL

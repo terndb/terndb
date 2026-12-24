@@ -1,0 +1,255 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{exists, make_temp_dir, remove_dir_all}
+import sysl.net.{Socket, ipv4, ipv6, peer_closed, socket, unix, unix_connect, would_block}
+import sysl.path.join
+import sysl.process.pid
+import sysl.time.{millis, monotonic}
+
+// The PostgreSQL listener over real sockets (`server.sysl`, `pg-wire.md` §1, §10): a client speaking
+// the PostgreSQL protocol connects to the Unix socket or to loopback TCP, logs in, queries, cancels and
+// vanishes, with the test turning the server's loop by hand.
+
+/** A PostgreSQL client's socket and everything the server has sent it. */
+struct PgNet
+    sock: Socket
+    got: Buf[u8]
+    eof: bool
+
+impl PgNet
+    put(*self, bytes: Buf[u8]) = self.sock.send_all(bytes.view()).unwrap()
+
+    drain(*self) -> bool
+        var into = [0u8; 65536]
+        var moved = false
+        loop
+            if self.eof then return moved
+            self.sock.recv(into[..]) match
+                Ok(0) ->
+                    self.eof = true
+                    return moved
+                Ok(n) ->
+                    self.got.extend(into[0..<n])
+                    moved = true
+                Err(e) ->
+                    if peer_closed(e)
+                        self.eof = true
+                        return moved
+                    assert(would_block(e), "a read either has bytes or would block")
+                    return moved
+
+    /** The messages received since the last call. */
+    take(*self) -> Buf[PgsMsg]
+        val ms = pgs_parse(self.got)
+        self.got = buf()
+        ms
+
+/** Turns `srv` and drains every client until a round moves nothing. */
+pn_pump(srv: *Server, clients: []const &PgNet)
+    var quiet = 0
+    for _ in 0..<500
+        srv.turn(Some(millis(0))).unwrap()
+        var moved = false
+        for c in clients
+            if c.drain() then moved = true
+        quiet = if moved then 0 else quiet + 1
+        if quiet >= 3 then return
+
+/** Turns `srv` and drains every client until `cond` holds or five seconds pass. A reply is waited for
+ * with this, not `pn_pump`: loopback TCP data can arrive after the sender's `send_all` has returned,
+ * so any number of quiet rounds can go by first.
+ */
+pn_pump_until(srv: *Server, clients: []const &PgNet, cond: (*Server) -> bool)
+    val deadline = monotonic().us + 5_000_000
+    loop
+        srv.turn(Some(millis(1))).unwrap()
+        for c in clients
+            val _ = c.drain()
+        if cond(srv) || monotonic().us >= deadline then return
+
+/** Whether a whole message of type `kind` has arrived at `c` and not been taken. */
+pn_got(c: &PgNet, kind: u8) -> bool
+    var at: usize = 0
+    while at + 5 <= c.got.len()
+        val len = (usize(c.got[at + 1]) << 24) | (usize(c.got[at + 2]) << 16) | (usize(c.got[at + 3]) << 8) | usize(c.got[at + 4])
+        if at + 1 + len > c.got.len() then return false
+        if c.got[at] == kind then return true
+        at += 1 + len
+    false
+
+/** Sends `rest` on the twentieth call, and answers whether a reply to it has reached `c`. */
+pn_send_late(c: &PgNet, rest: Buf[u8], calls: Buf[u8]) -> bool
+    calls.push(0)
+    if calls.len() == 20 then c.put(rest)
+    c.got.len() > 0
+
+/** A server with a PostgreSQL Unix socket (trust on it if `trust`) and a loopback PostgreSQL TCP port. */
+pn_server(name: string, trust: bool) -> (Server, string)
+    val dir = make_temp_dir(f"terndb-pn-${pid()}-${name}-").unwrap()
+    var settings = server_settings("pencil")
+    settings.pg_unix_path = Some(join(dir, ".s.PGSQL.5432"))
+    settings.pg_tcp = Some(ipv4(127, 0, 0, 1, 0))
+    settings.pg_trust_local = trust
+    (serve(ew_doctors(), settings).unwrap(), dir)
+
+pn_unix(srv: *Server) -> &PgNet
+    var sock = unix_connect(unix(srv.settings.pg_unix_path.unwrap()).unwrap()).unwrap()
+    sock.non_blocking().unwrap()
+    PgNet(sock, buf(), false)
+
+pn_tcp(srv: *Server) -> &PgNet
+    val at = srv.pg_tcp_address().unwrap()
+    var sock = socket(at).unwrap()
+    sock.connect(at).unwrap()
+    sock.non_blocking().unwrap()
+    PgNet(sock, buf(), false)
+
+/** A client logged in by trust over the Unix socket. */
+pn_login(srv: *Server) -> (&PgNet, Buf[PgsMsg])
+    val c = pn_unix(srv)
+    c.put(pgs_startup(["user", BootstrapRole]))
+    pn_pump_until(srv, [c], _ -> pn_got(c, u8('Z')))
+    val ms = c.take()
+    assert_eq(pgs_status(ms), "I")
+    (c, ms)
+
+@test
+a_psql_style_client_logs_in_over_the_unix_socket_by_trust_and_queries()
+    var (srv, dir) = pn_server("trust", true)
+    assert(exists(srv.settings.pg_unix_path.unwrap()), "the socket file is made")
+    val (c, _) = pn_login(&srv)
+    assert_eq(srv.pg_connections(), 1)
+    c.put(pgs_query("SELECT id FROM app.doc ORDER BY id"))
+    pn_pump_until(&srv, [c], _ -> pn_got(c, u8('Z')))
+    val ms = c.take()
+    assert_eq(pgs_rows(ms), "1;2")
+    assert_eq(pgs_tags(ms), "SELECT 2")
+
+    c.put(hex("58 00 00 00 04"))
+    pn_pump_until(&srv, [c], _ -> c.eof)
+    assert(c.eof, "the server closed after Terminate")
+    assert_eq(srv.pg_connections(), 0)
+    val _ = remove_dir_all(dir)
+
+@test
+the_unix_socket_without_trust_asks_for_scram()
+    var (srv, dir) = pn_server("notrust", false)
+    val c = pn_unix(&srv)
+    c.put(pgs_startup(["user", BootstrapRole]))
+    pn_pump_until(&srv, [c], _ -> pn_got(c, u8('R')))
+    assert_eq(pgs_kinds(c.take()), "R")
+    val _ = remove_dir_all(dir)
+
+@test
+a_loopback_tcp_client_logs_in_by_scram()
+    var (srv, dir) = pn_server("tcp", true)
+    val c = pn_tcp(&srv)
+    c.put(pgs_startup(["user", BootstrapRole]))
+    pn_pump_until(&srv, [c], _ -> pn_got(c, u8('R')))
+    assert_eq(pgs_kinds(c.take()), "R")
+
+    c.put(pgs_sasl_initial("SCRAM-SHA-256", client_first(ScramPlain, BootstrapRole, "CLIENTNONCE")))
+    pn_pump_until(&srv, [c], _ -> pn_got(c, u8('R')))
+    val cont = c.take()
+    val sf = pgs_text(cont[0].body.view()[4..])
+    val fin = client_final("pencil", BootstrapRole, "CLIENTNONCE", gs2_header(ScramPlain), buf[u8]().view(), sf).unwrap()
+    c.put(pgs_sasl_response(fin.message))
+    pn_pump_until(&srv, [c], _ -> pn_got(c, u8('Z')))
+    val ms = c.take()
+    assert_eq(pgs_kinds_no_params(ms), "RRKZ")
+
+    c.put(pgs_query("SELECT 41 + 1"))
+    pn_pump_until(&srv, [c], _ -> pn_got(c, u8('Z')))
+    assert_eq(pgs_rows(c.take()), "42")
+    val _ = remove_dir_all(dir)
+
+@test
+an_ssl_request_over_tcp_is_answered_n()
+    var (srv, dir) = pn_server("ssl", true)
+    val c = pn_tcp(&srv)
+    c.put(hex("00 00 00 08 04 d2 16 2f"))
+    pn_pump_until(&srv, [c], _ -> c.got.len() > 0)
+    same_bytes(c.got, hex("4e"), "N")
+    val _ = remove_dir_all(dir)
+
+@test
+an_ssl_request_arriving_late_and_in_two_parts_is_answered()
+    var (srv, dir) = pn_server("ssllate", true)
+    val c = pn_tcp(&srv)
+    c.put(hex("00 00 00 08"))
+    pn_pump(&srv, [c])
+    assert_eq(c.got.len(), 0)
+
+    // The second half is written only after many more quiet rounds than `pn_pump` sits through.
+    val rest = hex("04 d2 16 2f")
+    val calls = buf[u8]()
+    pn_pump_until(&srv, [c], _ -> pn_send_late(c, rest, calls))
+    same_bytes(c.got, hex("4e"), "N")
+    val _ = remove_dir_all(dir)
+
+@test
+a_cancel_request_on_a_second_connection_closes_it_and_spares_the_first()
+    var (srv, dir) = pn_server("cancel", true)
+    val (a, ms) = pn_login(&srv)
+    var key = buf[u8]()
+    for m in ms
+        if m.kind == u8('K') then key = m.body
+
+    val b = pn_unix(&srv)
+    val cancel = hex("00 00 00 10 04 d2 16 2e")
+    cancel.extend(key.view())
+    b.put(cancel)
+    pn_pump_until(&srv, [a, b], _ -> b.eof)
+    assert(b.eof, "the cancel connection is closed")
+    assert_eq(b.got.len(), 0)
+    assert(!a.eof, "the named connection stays open")
+
+    a.put(pgs_query("SELECT 1"))
+    pn_pump_until(&srv, [a], _ -> pn_got(a, u8('Z')))
+    assert_eq(pgs_rows(a.take()), "1")
+    val _ = remove_dir_all(dir)
+
+@test
+a_cancel_request_with_a_wrong_key_does_nothing_visible()
+    var (srv, dir) = pn_server("badcancel", true)
+    val (a, _) = pn_login(&srv)
+    val b = pn_unix(&srv)
+    b.put(hex("00 00 00 10 04 d2 16 2e 00 00 00 01 de ad be ef"))
+    pn_pump_until(&srv, [a, b], _ -> b.eof)
+    assert(b.eof, "closed")
+    assert(!a.eof, "open")
+    val _ = remove_dir_all(dir)
+
+@test
+a_client_that_vanishes_mid_message_is_dropped()
+    var (srv, dir) = pn_server("vanish", true)
+    val (c, _) = pn_login(&srv)
+    c.put(hex("51 00 00 00 20 53 45"))
+    pn_pump(&srv, [c])
+    val _ = c.sock.close()
+    pn_pump_until(&srv, [], s -> s.pg_connections() == 0)
+    assert_eq(srv.pg_connections(), 0)
+    val _ = remove_dir_all(dir)
+
+@test
+shutdown_closes_pg_connections_and_removes_the_socket()
+    var (srv, dir) = pn_server("shutdown", true)
+    val (c, _) = pn_login(&srv)
+    srv.shutdown(0)
+    pn_pump_until(&srv, [c], _ -> c.eof)
+    assert(c.eof, "closed at shutdown")
+    assert_eq(pgs_state(c.take()), "57P01")
+    assert(!exists(srv.settings.pg_unix_path.unwrap()), "the socket file is removed")
+    val _ = remove_dir_all(dir)
+
+@test
+loopback_addresses_are_recognised()
+    assert(is_loopback(ipv4(127, 0, 0, 1, 5432)), "127.0.0.1")
+    assert(is_loopback(ipv4(127, 1, 2, 3, 5432)), "127.1.2.3")
+    assert(!is_loopback(ipv4(10, 0, 0, 1, 5432)), "10.0.0.1")
+    assert(!is_loopback(ipv4(0, 0, 0, 0, 5432)), "0.0.0.0")
+    assert(is_loopback(ipv6([0, 0, 0, 0, 0, 0, 0, 1], 5432)), "::1")
+    assert(!is_loopback(ipv6([0, 0, 0, 0, 0, 0, 0, 0], 5432)), "::")
+    assert(!is_loopback(ipv6([0xfe80, 0, 0, 0, 0, 0, 0, 1], 5432)), "fe80::1")
