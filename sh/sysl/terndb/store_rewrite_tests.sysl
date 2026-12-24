@@ -1,0 +1,686 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.rand.{Rng, rng}
+
+// `AlterTable rewrite` (`ddl.md` §8.11, §5.5, Q440): the `rebuild_table` job under the key the table
+// has, which re-encodes every row in the current schema version, moves the table to a new oid and
+// restarts its schema versions at 1. Tables empty, of one row and of rows in many old versions;
+// the version counter and `Q6012`; indexes, constraints, foreign keys both ways, views and grants
+// carried over; transactions that used the old table; a rewrite rolled back, repeated and combined
+// with other actions; then a property test against a reference model.
+
+// -- helpers ---------------------------------------------------------------------------------------
+
+/** A session over a new engine with the schema `public`. */
+private rw_sql() -> SqSession
+    val e = ew_engine()
+    var s = SqSession(e, ew_duo(e), 0)
+    s.ok("CREATE SCHEMA public")
+    s
+
+/** Each of `sts` in one transaction of `st`, which commits: "ok" and the transaction's id, or the
+ * code that refused a statement or the commit.
+ */
+private rw_run(st: &Store, sts: []const Statement) -> (string, u64)
+    val t = st.begin(Snapshot)
+    st.enter(t).unwrap()
+
+    for x in sts
+        val r = st.ddl(t, envelope([], x), BootstrapRole) match
+            Ok(Done(_)) -> "ok"
+            Ok(Wait(h)) -> s"waits for $h"
+            Err(e) -> e.code
+
+        if r != "ok"
+            if t.state == Live then st.rollback(t, r)
+            return (r, t.id)
+
+    (st_code(st.commit(t)), t.id)
+
+/** Each job transaction `txid` started, as `kind:succeeded` or `kind:<code>`, in order. */
+private rw_jobs(st: &Store, txid: u64) -> string
+    var out = ""
+
+    for j in st.jobs_of(txid)
+        val end = j.end match
+            JobSucceeded -> "succeeded"
+            JobFailed(code, _) -> code
+
+        if out != "" then out = out + " "
+        out = out + s"${j.kind}:$end"
+
+    out
+
+/** `alter table <ns>.<name> <actions>` alone in a transaction of `st`: the jobs it started as
+ * `rw_jobs` writes them, "ok" when it started none, or the code that refused it.
+ */
+private rw_alter(st: &Store, actions: []const AlterAction, name: string = "t", ns: string = "public") -> string
+    val (r, id) = rw_run(st, [AlterTable(QualName(ns, name), items_of(actions))])
+    if r != "ok" then return r
+    val jobs = rw_jobs(st, id)
+    if jobs == "" then "ok" else jobs
+
+/** `alter table <ns>.<name> rewrite` alone in a transaction of `st`. */
+private rw_rewrite(st: &Store, name: string = "t", ns: string = "public") -> string = rw_alter(st, [Rewrite], name, ns)
+
+/** `v` as text: an integer or a string as written, null as `null`, a record as `(a,b)`. */
+private rw_show(v: Value) -> string = v match
+    Value.Int(n) -> s"$n"
+    Value.Text(x) -> x
+    Value.Null -> "null"
+    Value.Record(fs) ->
+        var out = "("
+
+        for i in 0..<fs.len()
+            if i > 0 then out = out + ","
+            out = out + rw_show(fs[i])
+
+        out + ")"
+    _ -> "?"
+
+/** The rows of `sql`, each as `rw_show` writes it, separated by spaces. */
+private rw_rows(s: *SqSession, sql: string, file: string = __FILE__, line: long = __LINE__) -> string
+    var out = ""
+
+    for r in s.rows(sql, [], file, line)
+        if out != "" then out = out + " "
+        out = out + rw_show(r)
+
+    out
+
+/** The schema version each row of table `name` is stored in, in key order, separated by spaces. */
+private rw_schemas(st: &Store, name: string = "t") -> string
+    val t = st.begin(Snapshot)
+    st.enter(t).unwrap()
+    var out = ""
+
+    for h in st.scan(t, rw_oid(st, name), all_rows()).unwrap()
+        if out != "" then out = out + " "
+        out = out + s"${h.row.schema}"
+
+    st.abort(t).unwrap()
+    out
+
+/** `n` copies of `1`, separated by spaces: the schemas of `n` rewritten rows. */
+private rw_ones(n: usize) -> string
+    var out = ""
+
+    for i in 0..<n
+        if i > 0 then out = out + " "
+        out = out + "1"
+
+    out
+
+/** Table `name` of `c`, in whichever namespace. */
+private rw_table(c: MemCatalog, name: string) -> CatTable
+    for t in c.tables
+        if t.name == name then return t
+
+    assert(false, s"no table '$name'")
+    c.tables[0]
+
+private rw_oid(st: &Store, name: string = "t") -> u64 = rw_table(st.latest_catalog(), name).oid
+
+private rw_version(st: &Store, name: string = "t") -> u64 = rw_table(st.latest_catalog(), name).schema_version()
+
+private rw_history(st: &Store, name: string = "t") -> usize = rw_table(st.latest_catalog(), name).versions.len()
+
+/** `t(id int64 primary key, a int32, b text)` after an `add`, a `drop`, a `rename` and a widening,
+ * with one row inserted under each of the five versions.
+ */
+private rw_versions() -> SqSession
+    var s = rw_sql()
+    s.ok("CREATE TABLE t (id int64 PRIMARY KEY, a int32, b text); INSERT INTO t VALUES (1, 10, 'one')")
+    s.ok("ALTER TABLE t ADD COLUMN c int64 DEFAULT 7; INSERT INTO t VALUES (2, 20, 'two', 22)")
+    s.ok("ALTER TABLE t DROP COLUMN b; INSERT INTO t VALUES (3, 30, 33)")
+    s.ok("ALTER TABLE t RENAME COLUMN a TO aa; INSERT INTO t VALUES (4, 40, 44)")
+    s.ok("ALTER TABLE t ALTER COLUMN aa TYPE int64; INSERT INTO t VALUES (5, 5000000000, null)")
+    s
+
+// -- rows ------------------------------------------------------------------------------------------
+
+@test
+an_empty_table_is_rewritten_under_a_new_oid()
+    var s = rw_sql()
+    s.ok("CREATE TABLE t (id int64 PRIMARY KEY, a text)")
+    val old = rw_oid(s.e.store, "t")
+    assert_eq(rw_rewrite(s.e.store), "rebuild_table:succeeded")
+    assert(rw_oid(s.e.store, "t") != old, "a new oid")
+    assert_eq(rw_rows(&s, "SELECT * FROM t"), "")
+    assert_eq(rw_version(s.e.store), 1)
+    s.ok("INSERT INTO t VALUES (1, 'x')")
+    assert_eq(rw_rows(&s, "SELECT * FROM t"), "(1,x)")
+
+@test
+a_one_row_table_is_rewritten_row_for_row()
+    var s = rw_sql()
+    s.ok("CREATE TABLE t (id int64 PRIMARY KEY, a text); INSERT INTO t VALUES (1, 'x')")
+    s.ok("ALTER TABLE t ADD COLUMN n int64")
+    assert_eq(rw_schemas(s.e.store), "1")
+    assert_eq(rw_rewrite(s.e.store), "rebuild_table:succeeded")
+    assert_eq(rw_rows(&s, "SELECT * FROM t"), "(1,x,null)")
+    assert_eq(rw_schemas(s.e.store), "1", "stored in the restarted version 1, which has n")
+    assert_eq(rw_history(s.e.store), 1)
+
+@test
+rows_of_many_schema_versions_read_the_same_after_a_rewrite()
+    var s = rw_versions()
+    val before = rw_rows(&s, "SELECT * FROM t ORDER BY id")
+    assert_eq(before, "(1,10,7) (2,20,22) (3,30,33) (4,40,44) (5,5000000000,null)")
+    assert_eq(rw_schemas(s.e.store), "1 2 3 4 5", "each row in the version it was written in")
+    assert_eq(rw_rewrite(s.e.store), "rebuild_table:succeeded")
+    assert_eq(rw_rows(&s, "SELECT * FROM t ORDER BY id"), before)
+    assert_eq(rw_schemas(s.e.store), "1 1 1 1 1", "every row re-encoded in the current columns")
+    assert_eq(rw_rows(&s, "SELECT aa FROM t WHERE id = 3"), "(30)", "the renamed column by its new name")
+
+@test
+the_schema_version_restarts_at_one_and_counts_on_from_there()
+    var s = rw_versions()
+    assert_eq(rw_version(s.e.store), 5)
+    assert_eq(rw_history(s.e.store), 5)
+    assert_eq(rw_rewrite(s.e.store), "rebuild_table:succeeded")
+    assert_eq(rw_version(s.e.store), 1)
+    assert_eq(rw_history(s.e.store), 1, "the old versions are gone from the new table")
+    s.ok("ALTER TABLE t ADD COLUMN d text; INSERT INTO t VALUES (6, 60, 66, 'six')")
+    assert_eq(rw_version(s.e.store), 2)
+    assert_eq(rw_schemas(s.e.store), "1 1 1 1 1 2")
+    assert_eq(rw_rows(&s, "SELECT * FROM t WHERE id >= 5 ORDER BY id"), "(5,5000000000,null,null) (6,60,66,six)")
+
+// -- the last schema version -----------------------------------------------------------------------
+
+/** `app.t(id int64, b int64?)` whose current schema version is `last`, holding `(1, 10)`. */
+private rw_last(last: u64) -> &Store
+    var c = cat_ok(mem_catalog(), CreateNamespace("app", false))
+    c = cat_ok(c, cat_table("t", [cat_col("id", Int64), cat_col("b", nullable(Int64))], ["id"]))
+    val ti = c.table_by_oid(cat_table_of(c, "t").oid).unwrap()
+    c.tables[ti].versions.push(SchemaVersion(last, c.tables[ti].columns.copy(), buf[u32]()))
+    val st = mem_store(c)
+    val t = st.begin(Snapshot)
+    st.enter(t).unwrap()
+    val oid = rw_oid(st, "t")
+    assert_eq(st_code(st.insert(t, oid, store_row(st, oid, rec([Int(1), Int(10)])))), "ok")
+    st_commit(st, t)
+    st
+
+private rw_add(name: string) -> AlterAction = AddColumn(cat_col(name, nullable(Int64)))
+
+@test
+a_table_at_the_last_schema_version_is_refused_with_q6012_until_rewritten()
+    val st = rw_last(65535)
+    assert_eq(rw_schemas(st), "65535")
+    assert_eq(rw_alter(st, [rw_add("c")], "t", "app"), "Q6012")
+    assert_eq(rw_rewrite(st, "t", "app"), "rebuild_table:succeeded")
+    assert_eq(rw_version(st), 1)
+    assert_eq(rw_schemas(st), "1")
+    assert_eq(rw_alter(st, [rw_add("c")], "t", "app"), "ok", "it may change again")
+    assert_eq(rw_version(st), 2)
+
+@test
+a_table_one_short_of_the_last_version_changes_once_then_refuses()
+    val st = rw_last(65534)
+    assert_eq(rw_alter(st, [rw_add("c")], "t", "app"), "ok")
+    assert_eq(rw_version(st), 65535)
+    assert_eq(rw_alter(st, [rw_add("d")], "t", "app"), "Q6012")
+
+@test
+a_rewrite_combined_with_a_new_version_at_the_last_one_is_refused_with_q6012()
+    val st = rw_last(65535)
+    val old = rw_oid(st, "t")
+    assert_eq(rw_alter(st, [rw_add("c"), Rewrite], "t", "app"), "Q6012")
+    assert_eq(rw_oid(st, "t"), old, "nothing ran")
+    assert_eq(rw_version(st), 65535)
+
+// -- what the table carries over -------------------------------------------------------------------
+
+/** `o(id)`; `t(id, code unique, n references o)` indexed on `n`; `c(cid, tid references t)`; and the
+ * view `v` over `t`, holding `o` 7 and 8, `t` (1,a,7) and (2,b,8), and `c` (10, 1).
+ */
+private rw_related() -> SqSession
+    var s = rw_sql()
+    s.ok("CREATE TABLE o (id int64 PRIMARY KEY); INSERT INTO o VALUES (7), (8)")
+    s.ok("CREATE TABLE t (id int64 PRIMARY KEY, code text UNIQUE, n int64 REFERENCES o)")
+    s.ok("CREATE INDEX t_n ON t (n); INSERT INTO t VALUES (1, 'a', 7), (2, 'b', 8)")
+    s.ok("CREATE TABLE c (cid int64 PRIMARY KEY, tid int64 REFERENCES t); INSERT INTO c VALUES (10, 1)")
+    s.ok("CREATE VIEW v AS SELECT id, code FROM t")
+    s
+
+@test
+indexes_and_unique_constraints_move_to_the_rewritten_table()
+    var s = rw_related()
+    val old = rw_oid(s.e.store, "t")
+    assert_eq(rw_rewrite(s.e.store), "rebuild_table:succeeded")
+    val t = rw_oid(s.e.store, "t")
+    assert(t != old)
+    var n = 0
+
+    for x in s.e.store.latest_catalog().indexes
+        assert(x.table != old, s"index ${x.name} left on the old oid")
+
+        if x.table == t
+            n += 1
+            assert(x.state == IndexReady, s"index ${x.name} ready")
+
+    assert(n >= 2, s"t_n and the unique index of code, not $n")
+    assert_eq(rw_rows(&s, "SELECT id FROM t WHERE n = 8"), "(2)", "through the index on n")
+    assert_eq(rw_rows(&s, "SELECT id FROM t WHERE code = 'a'"), "(1)")
+    assert_eq(s.code("INSERT INTO t VALUES (3, 'a', 7)"), "T3001", "code is still unique")
+    s.ok("INSERT INTO t VALUES (3, 'c', 7)")
+    assert_eq(rw_rows(&s, "SELECT id FROM t WHERE n = 7 ORDER BY id"), "(1) (3)", "the index takes new rows")
+
+@test
+foreign_keys_to_and_from_the_rewritten_table_are_still_enforced()
+    var s = rw_related()
+    assert_eq(rw_rewrite(s.e.store), "rebuild_table:succeeded")
+    val t = rw_oid(s.e.store, "t")
+    assert_eq(foreign_keys(s.e.store.latest_catalog(), rw_oid(s.e.store, "c"), false)[0].ref_table, t)
+    assert_eq(foreign_keys(s.e.store.latest_catalog(), t, false)[0].table, t)
+    assert_eq(s.code("INSERT INTO c VALUES (11, 9)"), "T3003", "c references t's new tree")
+    s.ok("INSERT INTO c VALUES (11, 2)")
+    assert_eq(s.code("DELETE FROM t WHERE id = 1"), "T3003", "a referenced row may not go")
+    assert_eq(s.code("INSERT INTO t VALUES (4, 'd', 9)"), "T3003", "t's own foreign key")
+    s.ok("INSERT INTO t VALUES (4, 'd', 8)")
+    assert_eq(s.code("DELETE FROM o WHERE id = 8"), "T3003", "o is referenced from the new tree")
+
+@test
+a_view_over_the_rewritten_table_reads_the_new_tree()
+    var s = rw_related()
+    assert_eq(rw_rewrite(s.e.store), "rebuild_table:succeeded")
+    assert_eq(rw_rows(&s, "SELECT * FROM v ORDER BY id"), "(1,a) (2,b)")
+    s.ok("INSERT INTO t VALUES (3, 'c', 7)")
+    assert_eq(rw_rows(&s, "SELECT * FROM v ORDER BY id"), "(1,a) (2,b) (3,c)")
+
+@test
+grants_on_the_table_are_kept_by_the_rewrite()
+    var s = rw_sql()
+    s.ok("CREATE TABLE t (id int64 PRIMARY KEY)")
+    val st = s.e.store
+    val (r, _) = rw_run(st, [cat_role("alice"), Grant(items_of([PrivSelect]), OnTable(QualName("public", "t")), "alice", false),
+        Grant(items_of([PrivUsage]), OnNamespace("public"), "alice", false)])
+    assert_eq(r, "ok")
+    val old = rw_oid(st, "t")
+    assert_eq(rw_rewrite(st), "rebuild_table:succeeded")
+    val t = rw_oid(st, "t")
+    var on_new = 0
+
+    for g in st.latest_catalog().grants
+        assert(g.object != Obj(KindTable, old), "no grant is left on the old oid")
+        if g.object == Obj(KindTable, t) then on_new += 1
+
+    assert_eq(on_new, 1)
+    val v = CreateView(QualName("public", "v"), Project(scan("public", "t", "x"), "r", items_of([item("id", col("x", "id"))])), false)
+    assert_eq(cat_code(st.latest_catalog(), v, "alice"), "ok", "alice may still read t")
+
+// -- running transactions --------------------------------------------------------------------------
+
+@test
+a_reader_of_the_table_before_the_rewrite_keeps_reading_and_commits()
+    // A transaction with an empty write set is serialized at its snapshot, before the rewrite, and
+    // is not aborted at commit (§6.3 rule 1).
+    var s = rw_sql()
+    s.ok("CREATE TABLE t (id int64 PRIMARY KEY, v int64); INSERT INTO t VALUES (1, 10)")
+    var w = SqSession(s.e, ew_duo(s.e), 0)
+    w.ok("BEGIN")
+    assert_eq(rw_rows(&w, "SELECT v FROM t"), "(10)")
+    assert_eq(rw_rewrite(s.e.store), "rebuild_table:succeeded")
+    assert_eq(rw_rows(&w, "SELECT v FROM t"), "(10)", "it reads the table it began with")
+    assert_eq(w.code("COMMIT"), "ok")
+    assert_eq(rw_rows(&s, "SELECT * FROM t"), "(1,10)")
+
+@test
+a_reader_that_writes_another_table_after_the_rewrite_conflicts_at_commit()
+    // With a write set, a transaction that used `t` before its rewrite conflicts (§6.3, table row
+    // "rewrite it (a new oid)": `T` used `t` at all).
+    var s = rw_sql()
+    s.ok("CREATE TABLE t (id int64 PRIMARY KEY, v int64); CREATE TABLE u (id int64 PRIMARY KEY); INSERT INTO t VALUES (1, 10)")
+    var w = SqSession(s.e, ew_duo(s.e), 0)
+    w.ok("BEGIN")
+    assert_eq(rw_rows(&w, "SELECT v FROM t"), "(10)")
+    assert_eq(rw_rewrite(s.e.store), "rebuild_table:succeeded")
+    val wrote = w.code("INSERT INTO u VALUES (1)")
+    val code = if wrote == "ok" then w.code("COMMIT") else wrote
+    assert_eq(code, "T1004", "it used t, whose oid changed")
+    assert_eq(rw_rows(&s, "SELECT * FROM u"), "")
+
+@test
+a_writer_holding_a_row_lock_when_the_table_is_rewritten_is_rolled_back()
+    var s = rw_sql()
+    s.ok("CREATE TABLE t (id int64 PRIMARY KEY, v int64); INSERT INTO t VALUES (1, 10)")
+    var w = SqSession(s.e, ew_duo(s.e), 0)
+    w.ok("BEGIN")
+    w.ok("INSERT INTO t VALUES (2, 20)")
+    assert_eq(rw_rewrite(s.e.store), "rebuild_table:succeeded", "the job did not wait")
+    assert_eq(w.code("COMMIT"), "T1004")
+    assert_eq(rw_rows(&s, "SELECT * FROM t"), "(1,10)", "the writer's row never appears")
+
+@test
+a_writer_begun_before_the_rewrite_that_writes_after_it_fails()
+    var s = rw_sql()
+    s.ok("CREATE TABLE t (id int64 PRIMARY KEY, v int64); INSERT INTO t VALUES (1, 10)")
+    var w = SqSession(s.e, ew_duo(s.e), 0)
+    w.ok("BEGIN")
+    assert_eq(rw_rows(&w, "SELECT v FROM t"), "(10)")
+    assert_eq(rw_rewrite(s.e.store), "rebuild_table:succeeded")
+    val wrote = w.code("INSERT INTO t VALUES (2, 20)")
+    val code = if wrote == "ok" then w.code("COMMIT") else wrote
+    assert_eq(code, "T1004")
+    assert_eq(rw_rows(&s, "SELECT * FROM t"), "(1,10)")
+
+@test
+a_transaction_that_never_touched_the_table_commits_across_the_rewrite()
+    var s = rw_sql()
+    s.ok("CREATE TABLE t (id int64 PRIMARY KEY); CREATE TABLE u (id int64 PRIMARY KEY)")
+    var w = SqSession(s.e, ew_duo(s.e), 0)
+    w.ok("BEGIN")
+    w.ok("INSERT INTO u VALUES (1)")
+    assert_eq(rw_rewrite(s.e.store), "rebuild_table:succeeded")
+    assert_eq(w.code("COMMIT"), "ok")
+    assert_eq(rw_rows(&s, "SELECT * FROM u"), "(1)")
+
+// -- transactions around the rewrite ---------------------------------------------------------------
+
+@test
+a_rewrite_rolled_back_runs_no_job_and_leaves_the_table_as_it_was()
+    var s = rw_versions()
+    val st = s.e.store
+    val old = rw_oid(st, "t")
+    val t = st.begin(Snapshot)
+    st.enter(t).unwrap()
+    assert_eq(st_code(st.ddl(t, envelope([], AlterTable(QualName("public", "t"), items_of([Rewrite]))), BootstrapRole)), "ok")
+    st.abort(t).unwrap()
+    assert_eq(rw_jobs(st, t.id), "")
+    assert_eq(rw_oid(st, "t"), old)
+    assert_eq(rw_version(st), 5)
+    assert_eq(rw_schemas(st), "1 2 3 4 5")
+    assert(!st.latest_catalog().rewrite_pending(st.latest_catalog().table_by_oid(old).unwrap()), "no rewrite is left due")
+    assert_eq(rw_rows(&s, "SELECT * FROM t ORDER BY id"), "(1,10,7) (2,20,22) (3,30,33) (4,40,44) (5,5000000000,null)")
+
+@test
+rows_written_before_the_rewrite_in_its_transaction_are_rewritten_too()
+    var s = rw_sql()
+    s.ok("CREATE TABLE t (id int64 PRIMARY KEY, v int64); INSERT INTO t VALUES (1, 10)")
+    s.ok("ALTER TABLE t ADD COLUMN w int64")
+    val st = s.e.store
+    val t = st.begin(Snapshot)
+    st.enter(t).unwrap()
+    val oid = rw_oid(st, "t")
+    assert_eq(st_code(st.insert(t, oid, store_row(st, oid, rec([Int(2), Int(20), Int(200)])))), "ok")
+    assert_eq(st_code(st.ddl(t, envelope([], AlterTable(QualName("public", "t"), items_of([Rewrite]))), BootstrapRole)), "ok")
+    st_commit(st, t)
+    assert_eq(rw_jobs(st, t.id), "rebuild_table:succeeded")
+    assert_eq(rw_rows(&s, "SELECT * FROM t ORDER BY id"), "(1,10,null) (2,20,200)")
+    assert_eq(rw_schemas(st), "1 1")
+
+@test
+a_table_rewritten_twice_keeps_its_rows_under_a_third_oid()
+    var s = rw_versions()
+    val before = rw_rows(&s, "SELECT * FROM t ORDER BY id")
+    val first = rw_oid(s.e.store, "t")
+    assert_eq(rw_rewrite(s.e.store), "rebuild_table:succeeded")
+    val second = rw_oid(s.e.store, "t")
+    assert_eq(rw_rewrite(s.e.store), "rebuild_table:succeeded")
+    val third = rw_oid(s.e.store, "t")
+    assert(first != second && second != third && first != third, "three oids")
+    assert_eq(rw_rows(&s, "SELECT * FROM t ORDER BY id"), before)
+    assert_eq(rw_version(s.e.store), 1)
+    assert_eq(rw_schemas(s.e.store), "1 1 1 1 1")
+
+@test
+two_rewrites_in_one_statement_or_transaction_run_one_job()
+    var s = rw_versions()
+    assert_eq(rw_alter(s.e.store, [Rewrite, Rewrite]), "rebuild_table:succeeded")
+    val (r, id) = rw_run(s.e.store, [AlterTable(QualName("public", "t"), items_of([Rewrite])), AlterTable(QualName("public", "t"), items_of([Rewrite]))])
+    assert_eq(r, "ok")
+    assert_eq(rw_jobs(s.e.store, id), "rebuild_table:succeeded")
+    assert_eq(rw_schemas(s.e.store), "1 1 1 1 1")
+
+// -- NULLs, defaults and generated columns ---------------------------------------------------------
+
+@test
+nulls_defaults_and_generated_columns_are_preserved_by_a_rewrite()
+    var s = rw_sql()
+    s.ok("CREATE TABLE t (id int64 PRIMARY KEY, a int64, b int64 DEFAULT 5); INSERT INTO t (id) VALUES (1)")
+    s.ok("INSERT INTO t VALUES (2, null, null), (3, 30, 3)")
+    s.ok("ALTER TABLE t ADD COLUMN g int64 GENERATED ALWAYS AS (b * 2) STORED")
+    s.ok("ALTER TABLE t ADD COLUMN d int64 DEFAULT 9; INSERT INTO t (id, a) VALUES (4, 40)")
+    val before = rw_rows(&s, "SELECT * FROM t ORDER BY id")
+    assert_eq(before, "(1,null,5,10,9) (2,null,null,null,9) (3,30,3,6,9) (4,40,5,10,9)")
+    assert_eq(rw_rewrite(s.e.store), "rebuild_table:succeeded")
+    assert_eq(rw_rows(&s, "SELECT * FROM t ORDER BY id"), before)
+    s.ok("INSERT INTO t (id) VALUES (5)")
+    assert_eq(rw_rows(&s, "SELECT * FROM t WHERE id = 5"), "(5,null,5,10,9)", "the defaults and the generation still apply")
+    s.ok("UPDATE t SET b = 7 WHERE id = 2")
+    assert_eq(rw_rows(&s, "SELECT g FROM t WHERE id = 2"), "(14)", "the generated column follows its input")
+
+// -- edge cases ------------------------------------------------------------------------------------
+
+@test
+a_rewrite_of_a_missing_table_is_refused_with_q2001()
+    var s = rw_sql()
+    assert_eq(rw_rewrite(s.e.store, "nope"), "Q2001")
+
+@test
+a_rewrite_by_a_role_that_does_not_own_the_table_is_refused_with_q6015()
+    var s = rw_sql()
+    s.ok("CREATE TABLE t (id int64 PRIMARY KEY)")
+    val st = s.e.store
+    val (r, _) = rw_run(st, [cat_role("bob"), Grant(items_of([PrivSelect]), OnTable(QualName("public", "t")), "bob", false)])
+    assert_eq(r, "ok")
+    val old = rw_oid(st, "t")
+    val t = st.begin(Snapshot)
+    st.enter(t).unwrap()
+    assert_eq(st_code(st.ddl(t, envelope([], AlterTable(QualName("public", "t"), items_of([Rewrite]))), "bob")), "Q6015")
+    if t.state == Live then st.rollback(t, "Q6015")
+    assert_eq(rw_oid(st, "t"), old)
+
+@test
+a_rewrite_with_a_column_added_in_the_same_statement_encodes_every_row_with_it()
+    var s = rw_versions()
+    assert_eq(rw_alter(s.e.store, [AddColumn(ColumnDef("e", nullable(Int64), Some(cat_int(3)), None, NoIdentity, None)), Rewrite]),
+        "rebuild_table:succeeded")
+    assert_eq(rw_version(s.e.store), 1)
+    assert_eq(rw_schemas(s.e.store), "1 1 1 1 1")
+    assert_eq(rw_rows(&s, "SELECT id, e FROM t ORDER BY id"), "(1,3) (2,3) (3,3) (4,3) (5,3)")
+
+@test
+a_rewrite_and_a_new_primary_key_in_one_statement_rebuild_once_under_the_new_key()
+    var s = rw_sql()
+    s.ok("CREATE TABLE t (id int64 PRIMARY KEY, code text NOT NULL); INSERT INTO t VALUES (1, 'b'), (2, 'a')")
+    s.ok("ALTER TABLE t ADD COLUMN n int64")
+    assert_eq(rw_alter(s.e.store, [Rewrite, SetPrimaryKey(items_of(["code"]))]), "rebuild_table:succeeded")
+    assert_eq(rw_rows(&s, "SELECT * FROM t"), "(2,a,null) (1,b,null)", "in the new key's order")
+    assert_eq(rw_schemas(s.e.store), "1 1")
+    assert_eq(rw_version(s.e.store), 1)
+
+@test
+the_same_primary_key_named_after_a_rewrite_keeps_the_rewrite_due()
+    var s = rw_versions()
+    val old = rw_oid(s.e.store, "t")
+    assert_eq(rw_alter(s.e.store, [Rewrite, SetPrimaryKey(items_of(["id"]))]), "rebuild_table:succeeded")
+    assert(rw_oid(s.e.store, "t") != old)
+    assert_eq(rw_schemas(s.e.store), "1 1 1 1 1")
+
+@test
+a_new_primary_key_alone_restarts_the_schema_versions_too()
+    var s = rw_sql()
+    s.ok("CREATE TABLE t (id int64 PRIMARY KEY, k int64 NOT NULL); INSERT INTO t VALUES (1, 20)")
+    s.ok("ALTER TABLE t ADD COLUMN n int64; INSERT INTO t VALUES (2, 10, 5)")
+    assert_eq(rw_schemas(s.e.store), "1 2")
+    assert_eq(rw_alter(s.e.store, [SetPrimaryKey(items_of(["k"]))]), "rebuild_table:succeeded")
+    assert_eq(rw_version(s.e.store), 1)
+    assert_eq(rw_history(s.e.store), 1)
+    assert_eq(rw_schemas(s.e.store), "1 1")
+    assert_eq(rw_rows(&s, "SELECT * FROM t"), "(2,10,5) (1,20,null)")
+
+@test
+a_deleted_row_is_not_carried_into_the_rewritten_table()
+    var s = rw_versions()
+    s.ok("DELETE FROM t WHERE id = 2; UPDATE t SET c = 99 WHERE id = 1")
+    assert_eq(rw_rewrite(s.e.store), "rebuild_table:succeeded")
+    assert_eq(rw_rows(&s, "SELECT * FROM t ORDER BY id"), "(1,10,99) (3,30,33) (4,40,44) (5,5000000000,null)")
+    assert_eq(rw_schemas(s.e.store), "1 1 1 1")
+    s.ok("INSERT INTO t VALUES (2, 2, 2)")
+    assert_eq(rw_rows(&s, "SELECT * FROM t WHERE id = 2"), "(2,2,2)", "its key is free")
+
+@test
+a_composite_key_table_is_rewritten_in_its_key_order()
+    var s = rw_sql()
+    s.ok("CREATE TABLE t (a int64, b text, v int64, PRIMARY KEY (a, b)); INSERT INTO t VALUES (2, 'x', 1), (1, 'z', 2), (1, 'y', 3)")
+    s.ok("ALTER TABLE t DROP COLUMN v")
+    assert_eq(rw_rewrite(s.e.store), "rebuild_table:succeeded")
+    assert_eq(rw_rows(&s, "SELECT * FROM t"), "(1,y) (1,z) (2,x)")
+    assert_eq(s.code("INSERT INTO t VALUES (1, 'y')"), "T3001")
+
+@test
+a_table_spanning_many_pages_is_rewritten_row_for_row()
+    var s = rw_sql()
+    s.ok("CREATE TABLE t (id int64 PRIMARY KEY, pad text)")
+
+    for i in 0..<300
+        s.ok(s"INSERT INTO t VALUES ($i, repeat('p', 200))")
+
+    s.ok("ALTER TABLE t ADD COLUMN n int64 DEFAULT 1")
+    assert_eq(rw_rewrite(s.e.store), "rebuild_table:succeeded")
+    assert_eq(rw_rows(&s, "SELECT count(*), sum(id), sum(n), min(length(pad)) FROM t"), "(300,44850,300,200)")
+    assert_eq(rw_schemas(s.e.store), rw_ones(300))
+
+@test
+an_older_snapshot_reads_the_old_tree_after_the_rewrite()
+    var s = rw_versions()
+    val st = s.e.store
+    val r = st.begin(Snapshot)
+    st.enter(r).unwrap()
+    val old = rw_oid(st, "t")
+    assert_eq(st.scan(r, old, all_rows()).unwrap().len(), 5)
+    assert_eq(rw_rewrite(st), "rebuild_table:succeeded")
+    val hits = st.scan(r, old, all_rows()).unwrap()
+    assert_eq(hits.len(), 5, "the old tree still holds every row for it")
+    assert_eq(hits[4].row.schema, 5, "in its old encoding")
+    st.abort(r).unwrap()
+
+// -- property: random schema changes and rows, then rewrite ----------------------------------------
+
+/** The reference model of `t`: its non-key columns' names and whether each is `int64` (else `int32`),
+ * in ordinal order, and its rows in key order, each its values with the key first.
+ */
+struct RwModel
+    names: Buf[string]
+    wide: Buf[bool]
+    rows: Buf[Buf[Value]]
+    next_id: i128
+    next_col: u64
+
+private rw_lit(v: Value) -> string = v match
+    Value.Int(n) -> s"$n"
+    _ -> "NULL"
+
+private rw_value(g: *Rng) -> Value = if g.below(4) == 0 then Null else Int(i128(g.below(100)))
+
+/** The model's rows as `rw_rows` writes them. */
+private rw_model_rows(m: *RwModel) -> string
+    var out = ""
+
+    for r in m.rows
+        if out != "" then out = out + " "
+        out = out + rw_show(rec(r.view()))
+
+    out
+
+/** One random change of `t` through `s`, applied to `m` too: an insert, a delete, an update, or a
+ * column added (with or without a default), dropped, renamed or widened.
+ */
+private rw_step(g: *Rng, s: *SqSession, m: *RwModel, what: string)
+    val cols = m.names.len()
+    val op = g.below(8)
+
+    if op <= 1
+        val row = buf[Value]()
+        row.push(Int(m.next_id))
+        var names = "id"
+        var vals = s"${m.next_id}"
+
+        for i in 0..<cols
+            val v = rw_value(g)
+            row.push(v)
+            names = names + ", " + m.names[i]
+            vals = vals + ", " + rw_lit(v)
+
+        s.ok(s"INSERT INTO t ($names) VALUES ($vals)")
+        m.rows.push(row)
+        m.next_id += 1
+    else if op == 2
+        val name = s"c${m.next_col}"
+        m.next_col += 1
+
+        if g.below(2) == 0
+            s.ok(s"ALTER TABLE t ADD COLUMN $name int32")
+            for r in m.rows
+                r.push(Null)
+        else
+            val d = i128(g.below(50))
+            s.ok(s"ALTER TABLE t ADD COLUMN $name int32 DEFAULT $d")
+            for r in m.rows
+                r.push(Int(d))
+
+        m.names.push(name)
+        m.wide.push(false)
+    else if op == 3 && cols > 0
+        val p = usize(g.below(u64(cols)))
+        s.ok(s"ALTER TABLE t DROP COLUMN ${m.names[p]}")
+        m.names.remove(p)
+        m.wide.remove(p)
+        for r in m.rows
+            r.remove(p + 1)
+    else if op == 4 && cols > 0
+        val p = usize(g.below(u64(cols)))
+        val name = s"r${m.next_col}"
+        m.next_col += 1
+        s.ok(s"ALTER TABLE t RENAME COLUMN ${m.names[p]} TO $name")
+        m.names[p] = name
+    else if op == 5 && cols > 0
+        val p = usize(g.below(u64(cols)))
+
+        if !m.wide[p]
+            s.ok(s"ALTER TABLE t ALTER COLUMN ${m.names[p]} TYPE int64")
+            m.wide[p] = true
+    else if op == 6 && m.rows.len() > 0
+        val i = usize(g.below(u64(m.rows.len())))
+        s.ok(s"DELETE FROM t WHERE id = ${rw_lit(m.rows[i][0])}")
+        m.rows.remove(i)
+    else if op == 7 && m.rows.len() > 0 && cols > 0
+        val i = usize(g.below(u64(m.rows.len())))
+        val p = usize(g.below(u64(cols)))
+        val v = rw_value(g)
+        s.ok(s"UPDATE t SET ${m.names[p]} = ${rw_lit(v)} WHERE id = ${rw_lit(m.rows[i][0])}")
+        m.rows[i][p + 1] = v
+
+/** Seed `seed`: `ops` random steps, a rewrite, more steps and a second rewrite, the table checked
+ * against the model after each part.
+ */
+private rw_property(seed: u64, ops: usize)
+    var g = rng(seed, 440)
+    var s = rw_sql()
+    s.ok("CREATE TABLE t (id int64 PRIMARY KEY)")
+    var m = RwModel(buf[string](), buf[bool](), buf[Buf[Value]](), 1, 0)
+
+    for i in 0..<ops
+        rw_step(&g, &s, &m, s"seed $seed, op $i")
+
+    assert_eq(rw_rows(&s, "SELECT * FROM t ORDER BY id"), rw_model_rows(&m), s"seed $seed, before the rewrite")
+    assert_eq(rw_rewrite(s.e.store), "rebuild_table:succeeded", s"seed $seed")
+    assert_eq(rw_rows(&s, "SELECT * FROM t ORDER BY id"), rw_model_rows(&m), s"seed $seed, after the rewrite")
+    assert_eq(rw_schemas(s.e.store), rw_ones(m.rows.len()), s"seed $seed, every row in version 1")
+    assert_eq(rw_version(s.e.store), 1, s"seed $seed")
+
+    for i in 0..<ops / 2
+        rw_step(&g, &s, &m, s"seed $seed, op $i after the rewrite")
+
+    assert_eq(rw_rows(&s, "SELECT * FROM t ORDER BY id"), rw_model_rows(&m), s"seed $seed, changed after the rewrite")
+    assert_eq(rw_rewrite(s.e.store), "rebuild_table:succeeded", s"seed $seed, again")
+    assert_eq(rw_rows(&s, "SELECT * FROM t ORDER BY id"), rw_model_rows(&m), s"seed $seed, after the second rewrite")
+
+@test
+random_schema_changes_and_rows_read_the_same_after_a_rewrite()
+    for seed in 1..<25
+        rw_property(u64(seed), 24)
