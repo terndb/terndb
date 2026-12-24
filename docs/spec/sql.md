@@ -228,14 +228,15 @@ set      = name "=" expr
 ```
 update = UPDATE qname [[AS] name] SET set {"," set} [FROM from {"," from}] [WHERE expr] [RETURNING item {"," item}]
 delete = DELETE FROM qname [[AS] name] [USING from {"," from}] [WHERE expr] [RETURNING item {"," item}]
-set    = name {"[" expr "]"} "=" expr
+set    = name ( {"." name} | {"[" expr "]"} ) "=" expr
 ```
 
 1. `UPDATE` is `Update { table, as, old: absent, from, filter, set, returning }` and `DELETE` is `Delete { table, as,
    old: absent, using, filter, returning }` ([QT] §9.4). `from`/`using` is the `FROM` list of §5.1 (comma items
    cross-joined); `filter` is the `WHERE`; each `SET` value is an assignment to its column (§5.9).
 2. A `SET` target names a column of the table (`Q2003` when the table is known and has none). `SET c = DEFAULT`
-   and assigning a parenthesised row of columns are `Q8005`.
+   and assigning a parenthesised row of columns are `Q8005`. `SET c.f = v` assigns one field of a composite
+   column (§3.8a rule 8).
 3. The `FROM`/`USING` items and the target are one scope; a `FROM` item named as the target is `Q2004`.
 4. **Subscripted assignment** (Q237). `SET c[k₁]…[kₙ] = v` assigns `element_assign(c, v, k₁, …, kₙ)` to `c`
    ([QT] §2.16 rule 5.6 for a `jsonb` column, §2.13 rule 6 for an array), `c` read from the target row, so
@@ -300,8 +301,9 @@ create_view   = CREATE [OR REPLACE] VIEW qname AS query
 
 1. `DropTable { table, if_exists, cascade }`, `DropView`, `DropNamespace { name, … }`, `DropIndex { index,
    if_exists }` and `DropType { type_name, if_exists }` ([DDL] §3.2), which `DROP DOMAIN` is too (§3.9 rule 4). A
-   list of names is `Q8005`; `DROP INDEX … CASCADE`, `DROP TYPE … CASCADE` and `DROP DOMAIN … CASCADE` are
-   `Q8005`.
+   list of names is `Q8005`; `DROP INDEX … CASCADE`, `DROP TYPE … CASCADE` (Q437) and `DROP DOMAIN …
+   CASCADE` are `Q8005`. `DROP TYPE` drops an enum and a composite type alike; one still in use is the
+   catalog's `Q6007` ([DDL] §2.8 rule 6).
 2. `CreateIndex { name, def: { table, unique, keys, predicate }, if_not_exists }`: a column key is `column`, a
    parenthesised one `expr` (§3.4 rule 7); `NULLS FIRST`/`LAST` is `Q8005` (an index orders nulls itself, [DDL]
    §2.5 rule 1), and so is `CONCURRENTLY`. An index needs a name.
@@ -362,19 +364,69 @@ alter_type  = ALTER TYPE qname ( ADD VALUE [IF NOT EXISTS] string [(BEFORE | AFT
 
 1. `CREATE TYPE e AS ENUM ('l₁', …)` is `CreateType { e, union<l₁: {}, …>, if_not_exists: false, def: alias }`
    ([DDL] §2.8 rule 1), the labels in the order written. No label at all is a union of no variants, which
-   validation refuses (`Q3016`, [QT] §2.4 rule 1); a label twice, or an empty label, is `Q3015`. Any other form
-   of `CREATE TYPE` is `Q8005`.
+   validation refuses (`Q3016`, [QT] §2.4 rule 1); a label twice, or an empty label, is `Q3015`. `CREATE TYPE
+   AS (…)` is a composite type (§3.8a); any other form of `CREATE TYPE`, and `IF NOT EXISTS` on an enum, is
+   `Q8005`.
 2. `ADD VALUE 'v'` is `AlterType { e, append_variants [(v, {})] }`, so `v` sorts last ([DDL] §2.8 rule 7);
    `BEFORE` or `AFTER` is `Q6018`, at that word. With `IF NOT EXISTS` a label the type already has is
    `append_variants []`, which changes nothing; deciding it needs the type's labels, from the resolver or an
    earlier statement of the script (§1 rule 5), and is `Q8010` when they are not known.
    *Rationale: PostgreSQL skips an existing label with a notice; the tree has no flag for it, and an empty append
    is the statement that changes nothing.*
-3. `RENAME VALUE 'a' TO 'b'` is `rename_member { a, b }`; `RENAME TO n` is `rename { n }`. Any other
-   `ALTER TYPE` action is `Q8005`.
+3. `RENAME VALUE 'a' TO 'b'` is `rename_member { a, b }`; `RENAME TO n` is `rename { n }`, of an enum or a
+   composite type alike. The attribute actions are §3.8a's; any other `ALTER TYPE` action is `Q8005`.
 4. A type a script creates, changes or drops is known as it then is to the statements after it, as a table is
    (§1 rule 5): its name, its labels after `ADD VALUE` and `RENAME VALUE`, and, after `RENAME TO` or `DROP TYPE`,
    no longer under the old name.
+
+### 3.8a CREATE TYPE and ALTER TYPE (composite types)
+
+```
+create_record = CREATE TYPE [IF NOT EXISTS] qname AS "(" [attribute {"," attribute}] ")"
+attribute     = name type
+alter_record  = ALTER TYPE qname ( attr_action {"," attr_action}
+                                 | RENAME ATTRIBUTE name TO name [CASCADE | RESTRICT] )
+attr_action   = ADD ATTRIBUTE name type [CASCADE | RESTRICT]
+              | ( DROP | ALTER ) ATTRIBUTE …
+```
+
+1. `CREATE TYPE q AS (f₁ T₁, …)` is `CreateType { q, {f₁: T₁?, …}, if_not_exists, def: alias }` ([DDL] §2.8
+   rule 1): a record of the fields in the order written, each nullable as a column without `NOT NULL` is, and
+   `if_not_exists` set by `IF NOT EXISTS`. A field's type is any type of §4.1, arrays and catalog types
+   included — another composite type, an enum, a domain — known from the resolver or an earlier statement of the
+   script (§1 rule 5), else `Q8006` at its name. A type is not known to its own statement, so one that names
+   itself, directly or as an array's element, is `Q8006`; a cycle through other types is refused by validation
+   (`Q6005`, [DDL] §2.8 rule 4). A field named twice is `Q3015` at the second, and a reserved word is a field
+   name only when quoted (§2.2). `AS ()` is a record of no fields, which is allowed (Q435).
+2. `ADD ATTRIBUTE f T` is `AlterType { q, append_fields [(f, T?, absent)] }` ([DDL] §2.8 rule 5): the field
+   is appended last, nullable, and every value stored before the change reads it as null. Several `ADD
+   ATTRIBUTE` actions are one `append_fields` of all their fields, in the order written (Q434); a field named
+   twice in the list is `Q3015` at the second, and one the type already has is validation's `Q6002`. An
+   attribute's `COLLATE` is `Q8005`.
+3. `RENAME ATTRIBUTE a TO b` is `rename_member { a, b }`, and stands alone: after another action, or with one
+   after it, it is `Q8001`.
+4. `CASCADE` and `RESTRICT` after an attribute action are accepted and change nothing (Q432): the tree's
+   changes already carry every table whose column uses the type to a new schema version ([DDL] §2.8 rule 5),
+   which is what PostgreSQL's `CASCADE` asks for, and a change that a view or definition depends on is refused
+   whichever word is written ([DDL] §2.13 rule 6).
+5. `DROP ATTRIBUTE` and `ALTER ATTRIBUTE … TYPE` are `Q6018` at their first word, wherever they stand in the
+   list (Q433): the tree changes a type only by appending and renaming, which no stored value has to be
+   rewritten for ([DDL] §2.8 rule 5).
+6. A composite type a script creates or changes is known as it then is to the statements after it (§1 rule 5),
+   as an enum is (§3.8 rule 4): after `ADD ATTRIBUTE` a row cast to it takes the new field, after `RENAME
+   ATTRIBUTE` the new name. `CREATE TYPE IF NOT EXISTS` of a type the script already has keeps the type as
+   it was. `DROP TYPE` is §3.5's, and `DROP TYPE … CASCADE` stays `Q8005` (Q437).
+7. **Composite values** are §5.8 rule 11's rows, with field access `(x).f`; `c.f` stays table `c`'s column `f`,
+   as in PostgreSQL (Q430), and `(x).*` is `Q8005` (Q436). A string beside a composite value, or cast to a
+   composite type, is its text form ([QT] §2.15 rule 3), and `IS [NOT] NULL` on one tests every field (§5.8 rule
+   12).
+8. **`SET c.f₁…fₙ = v`** in `UPDATE` (and `ON CONFLICT … DO UPDATE SET`) assigns to `c` the record of its
+   fields with `f₁` replaced, down the path, by `v`, typed as its field (Q431): `UPDATE t SET p.x = 1` is
+   `p := {x: 1, y: Field(p, y)}`, so the other fields keep their values, and a null `p` becomes a record whose
+   other fields are null. Several field assignments of one column apply in turn, left to right, as subscripted
+   ones do (§3.3 rule 4); one after the column is assigned whole, or the other way round, is `Q8001`. A field the
+   type lacks is `Q2011`; a column whose type's fields are not known — not a record, or a table the resolver
+   does not know — is `Q8010`; a subscript after a field (`SET c.f[k] = v`) is `Q8005`.
 
 ### 3.9 CREATE DOMAIN, ALTER DOMAIN and DROP DOMAIN
 
@@ -1011,8 +1063,9 @@ Each of these is refused with `Q8005` (or `Q8006` for a type), so a script that 
   `POSITION`, `SUBSTRING` and `TRIM`;
 - `DEFAULT` as a `VALUES` or `SET` value, row assignments in `SET`, data-modifying CTEs, `RETURNING` with `old`;
 - `CREATE TABLE AS`, `LIKE`/`EXCLUDE` in `CREATE TABLE`, identity options, `CREATE INDEX CONCURRENTLY`, index
-  `NULLS`, view column lists, sequences, named types other than enums (§3.8), roles and privileges (`GRANT`,
-  `REVOKE`), `DROP` of several objects, `ALTER` of anything but a table or an enum, `IF [NOT] EXISTS` on columns;
+  `NULLS`, view column lists, sequences, named types other than enums, composite types and domains (§3.8–§3.9), roles and
+  privileges (`GRANT`, `REVOKE`), `DROP` of several objects, `ALTER` of anything but a table, a named type or a
+  domain, `IF [NOT] EXISTS` on columns;
 - `COMMIT AND CHAIN`, `DEFERRABLE` transactions, `SET`, `SHOW`, `COPY`, `PREPARE`, dollar-quoted
   strings, typed parameters other than by a cast or context, and source spans in envelopes (§1 rule 7).
 
