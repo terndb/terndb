@@ -30,6 +30,10 @@ struct PgConfig
     handshake_timeout_ms: u64
     /** The settings of the native session behind the connection. */
     native: ServerConfig
+    /** The PostgreSQL listener's TLS identity (ALPN `postgresql`); `None` when TLS is not configured, and
+     * never used on the Unix socket (§1 rules 2–3).
+     */
+    tls: Option[TlsIdentity]
 
 /** A `CancelRequest`: the process id and secret the server looks a connection up by (§10 rule 2). */
 struct PgCancel derives Eq
@@ -130,6 +134,18 @@ struct PgSession
     private out: Buf[u8]
     private closing: bool
     private cancel_request: Option[PgCancel]
+    /** The TLS session, from the `S` answer or a direct TLS first octet on (§1 rules 2–3). */
+    private tls: Option[&TlsLink]
+    /** The octets for the socket: `out`, sealed into TLS records once TLS is established. */
+    private wire: Buf[u8]
+    /** An `SSLRequest` has been answered; a second is a protocol violation. */
+    private ssl_answered: bool
+    /** A `GSSENCRequest` has been answered, after which direct TLS no longer may start. */
+    private gss_answered: bool
+    /** `SCRAM-SHA-256-PLUS` was offered, so a client sending GS2 flag `y` is a downgrade (§3.2 rule 1). */
+    private plus_offered: bool
+    /** The client chose `SCRAM-SHA-256-PLUS`: its final message binds `tls-server-end-point`. */
+    private plus: bool
 
     /** The `BackendKeyData` process id (§10 rule 1). */
     pid(self) -> u32 = u32(self.config.connection_id & 0x7fff_ffff)
@@ -148,7 +164,24 @@ struct PgSession
     /** Octets from the client, at `now`. */
     receive(*self, bytes: []const u8, now: u64) -> PgStep
         if self.phase == PgClosed then return self.step()
-        self.framer.feed(bytes)
+        self.tls match
+            Some(held) ->
+                val link = held
+                val plain = buf[u8]()
+                link.feed(bytes, plain, self.wire) match
+                    Ok(TlsState.Handshaking) -> ()
+                    Ok(TlsState.Established) -> self.framer.feed(plain.view())
+                    Ok(TlsState.PeerClosed) ->
+                        // What came before the close-notify is served; then the client has gone (§2 rule 4).
+                        self.framer.feed(plain.view())
+                        self.drain(now)
+                        self.close()
+                        return self.step()
+                    Err(_) ->
+                        // A failed handshake or a corrupt record: the alert, if any, is in `wire`.
+                        self.close()
+                        return self.step()
+            None -> self.framer.feed(bytes)
         self.drain(now)
         self.step()
 
@@ -197,10 +230,42 @@ struct PgSession
     // -- framing -----------------------------------------------------------------------------------
 
     private step(*self) -> PgStep
-        val s = PgStep(self.out, self.closing, self.cancel_request)
-        self.out = buf()
+        self.flush()
+        val s = PgStep(self.wire, self.closing, self.cancel_request)
+        self.wire = buf()
         self.cancel_request = None
         s
+
+    /** Moves the session's messages to `wire`: as they are in plaintext, sealed once TLS is established
+     * (with the close-notify after them when the connection closes), and dropped while the handshake
+     * runs, when nothing of the session's may go out.
+     */
+    private flush(*self)
+        self.tls match
+            Some(held) ->
+                val link = held
+                if link.is_established()
+                    if self.out.len() > 0
+                        link.seal(self.out.view(), self.wire) match
+                            Ok(_) -> ()
+                            Err(_) ->
+                                self.teardown()
+                                self.closing = true
+                    if self.closing then link.goodbye(self.wire)
+            None -> self.wire.extend(self.out.view())
+        self.out = buf()
+
+    /** Whether the connection is inside an established TLS session. */
+    private over_tls(self) -> bool = self.tls match
+        Some(link) -> link.is_established()
+        None -> false
+
+    /** The `tls-server-end-point` binding of this connection's TLS session, when there is one. */
+    private end_point(self) -> Option[Buf[u8]]
+        if !self.over_tls() then return None
+        self.config.tls match
+            Some(id) -> id.end_point
+            None -> None
 
     private send(*self, m: PgBack) = pg_encode(self.out, m)
 
@@ -261,17 +326,61 @@ struct PgSession
 
     private startup_phase(*self, m: PgFront, now: u64)
         m match
-            PgSslRequest -> self.send(PgSslAnswer(false))
-            PgGssRequest -> self.send(PgSslAnswer(false))
+            PgSslRequest -> self.ssl_request()
+            PgGssRequest ->
+                self.gss_answered = true
+                self.send(PgSslAnswer(false))
             PgCancelRequest(pid, key) ->
                 self.cancel_request = Some(PgCancel(pid, key))
                 self.closing = true
                 self.phase = PgClosed
-            PgTlsRecord ->
-                self.closing = true
-                self.phase = PgClosed
+            PgTlsRecord -> self.direct_tls()
             PgStartup(major, minor, params) -> self.startup(major, minor, params, now)
             _ -> self.fatal("W1004", "the client must send a startup message first")
+
+    /** `SSLRequest` (§1 rule 2): `S` and a TLS handshake when this transport serves TLS, `N` otherwise.
+     * Octets that arrived after the request, before the handshake, are refused rather than read as part
+     * of the TLS session or the startup: a man in the middle could have put them there
+     * (CVE-2021-23214). A second `SSLRequest`, whatever the first was answered, is a protocol violation.
+     */
+    private ssl_request(*self)
+        if self.ssl_answered then return self.fatal("W1004", "the client sent a second SSLRequest")
+        self.ssl_answered = true
+        val identity = if self.config.local then None else self.config.tls
+        identity match
+            None -> self.send(PgSslAnswer(false))
+            Some(id) ->
+                if self.framer.buffered() > 0 then return self.fatal("W1004", "received unencrypted data after SSL request")
+                val link = tls_link_negotiated(id) match
+                    Ok(l) -> l
+                    Err(_) -> return self.close()
+                self.send(PgSslAnswer(true))
+                self.flush()
+                self.tls = Some(link)
+
+    /** A first octet `0x16` (§1 rule 3): PostgreSQL 17's direct TLS, which must offer ALPN `postgresql`.
+     * Served only as the very first thing on a TCP connection that serves TLS; anywhere else, and with
+     * no TLS, the connection is closed without a response.
+     */
+    private direct_tls(*self)
+        val identity = if self.config.local || self.ssl_answered || self.gss_answered || self.tls.is_some() then None
+            else self.config.tls
+        val id = identity match
+            Some(i) -> i
+            None ->
+                self.closing = true
+                self.phase = PgClosed
+                return
+        val link = tls_link(id) match
+            Ok(l) -> l
+            Err(_) -> return self.close()
+        self.tls = Some(link)
+        val first = self.framer.take_rest()
+        val plain = buf[u8]()
+        link.feed(first.view(), plain, self.wire) match
+            Ok(TlsState.Handshaking) -> ()
+            Ok(TlsState.Established) -> self.framer.feed(plain.view())
+            _ -> self.close()
 
     private startup(*self, major: u16, minor: u16, params: Buf[PgParam], now: u64)
         if major != 3 then return self.fatal("W1005", s"unsupported frontend protocol $major.$minor: server supports 3.0")
@@ -321,7 +430,8 @@ struct PgSession
                         Ok(_) -> ()
                         Err(e) -> return self.fatal_sqlstate("W2011", "22023", e)
 
-        if !self.config.plaintext then return self.fatal("W3003", "TCP connections must use TLS on a listener that is not loopback")
+        if !self.config.plaintext && !self.over_tls() then
+            return self.fatal("W3003", "TCP connections must use TLS on a listener that is not loopback")
 
         if self.config.local && self.config.trust_local
             if self.authority.login_role(self.user) then self.authenticated(now)
@@ -329,6 +439,8 @@ struct PgSession
             return
 
         val mechs = buf[string]()
+        self.plus_offered = self.end_point().is_some()
+        if self.plus_offered then mechs.push("SCRAM-SHA-256-PLUS")
         mechs.push("SCRAM-SHA-256")
         self.send(PgAuthSasl(mechs))
         self.phase = PgAwaitSaslInitial
@@ -361,17 +473,22 @@ struct PgSession
         val mech = r.cstr() match
             Ok(s) -> s
             Err(_) -> return self.fatal("W1001", "a SASLInitialResponse has no mechanism name")
-        if mech != "SCRAM-SHA-256" then return self.fatal("W3002", s"the SASL mechanism $mech was not offered")
+        self.plus = mech == "SCRAM-SHA-256-PLUS" && self.plus_offered
+        if mech != "SCRAM-SHA-256" && !self.plus then return self.fatal("W3002", s"the SASL mechanism $mech was not offered")
+        val method = if self.plus then ScramPlusEndPoint else ScramPlain
         val len = r.i32() match
             Ok(n) -> n
             Err(_) -> return self.fatal("W1001", "a SASLInitialResponse has no data length")
         if len < 0 || usize(len) != r.bytes.len - r.at then return self.fatal("W1001", "a SASLInitialResponse's data length is wrong")
 
         val first = auth_text(r.rest().view()) match
-            Ok(text) -> parse_client_first(ScramPlain, text)
+            Ok(text) -> parse_client_first(method, text)
             Err(e) -> Err(e)
         first match
             Ok(f) ->
+                // `y`: the client can bind the channel but believes the server cannot, though it offered
+                // SCRAM-SHA-256-PLUS -- someone removed it on the way (RFC 5802 §6).
+                if self.plus_offered && f.gs2.starts_with("y") then return self.auth_failed()
                 val v = self.authority.verifier(self.user).unwrap_or(decoy_verifier(self.user))
                 val sf = server_first(f.nonce, self.config.server_nonce, v)
                 self.scram_first = Some(f)
@@ -387,8 +504,9 @@ struct PgSession
         val first = self.scram_first.unwrap()
         val nonce = s"${first.nonce}${self.config.server_nonce}"
         val known = self.authority.verifier(self.user).is_some()
+        val binding = if self.plus then self.end_point().unwrap_or(buf()) else buf[u8]()
         val r = auth_text(body.view()) match
-            Ok(text) -> server_final(self.scram_verifier.unwrap(), first, self.scram_server_first, nonce, buf[u8]().view(), text)
+            Ok(text) -> server_final(self.scram_verifier.unwrap(), first, self.scram_server_first, nonce, binding.view(), text)
             Err(e) -> Err(e)
         r match
             Ok(text) ->
@@ -892,7 +1010,7 @@ pg_session(config: PgConfig, exec: &Executor, authority: &Authority, now: u64) -
     val no_params = encode_params(buf[Type]().view(), no_params()).expect("the empty parameter block")
     PgSession(config, PgAwaitStartup, pg_framer(), exec, authority, server_session(config.native, exec, authority, now), now, "", "",
         "", "MDY", 1, 0, 0, None, "", None, u8('I'), 0, false, Serializable, "", buf(), 0, None, WaitNothing, 0, 0, 0, None, 0,
-        false, false, buf(), false, no_params, buf(), false, None)
+        false, false, buf(), false, no_params, buf(), false, None, None, buf(), false, false, false, false)
 
 // -- parameters (§4) ---------------------------------------------------------------------------------
 
