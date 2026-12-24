@@ -198,7 +198,7 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    is `char(n + m)` (each `text` when the sum exceeds 2³¹ − 1), any other string operand makes it `text`;
    `length`/`char_length` (code points; a `char(n)` value's is `n`), `octet_length`, `position(s, t) → int64`
    (1-based, 0 when absent), `substring(s, from, for)`, `overlay(s, r, from, for)`, `trim(s, chars, side)` with
-   side `both`, `leading` or `trailing`, `lower`, `upper`, `like`, `similar_to` (ISO/IEC 9075-2 §8.6),
+   side `both`, `leading` or `trailing`, `lower`, `upper`, `like`, `similar_to` (ISO/IEC 9075-2 §8.6), `substring_similar` (§6.32),
    `normalize(s, form)` and `is_normalized(s, form)` for NFC, NFD, NFKC and NFKD; and the PostgreSQL functions
    `replace`, `split_part`, `left`, `right`, `lpad`, `rpad`, `repeat`, `reverse`, `ltrim`, `rtrim`, `btrim`,
    `initcap`, `ascii`, `chr`, `strpos`, `starts_with`, `regexp_like`, `regexp_replace`, `regexp_substr`,
@@ -255,6 +255,15 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
      than 0 or 1, or a negative `subexpr` is `R0006` with a `parameter` detail naming it.
    - `similar_to(s, p, escape) → bool` is whether all of `s` matches the ISO pattern `p`, `escape` empty
      for none (§8.6); an escape of more than one character or a pattern ending with it is `R0006`.
+     Unbalanced parentheses, an unclosed bracket expression and `(?`, which ISO's syntax lacks, are `R0017`;
+     a quantifier after `%` (`%*`, `%+`, `%{2}`) is accepted.
+   - `substring_similar(s, p, escape) → text?` is ISO's `SUBSTRING(s SIMILAR p ESCAPE escape)` (§6.32):
+     `p` holds exactly two separators, the escape followed by `"`, which divide it into three `similar_to`
+     patterns, each standing alone; it is null where `p` does not match all of `s`, and otherwise what the
+     middle part matches, the first part taking the shortest beginning of `s` that lets the rest match and
+     the third the shortest end. Any other number of separators, an escape that is not exactly one code
+     point (the empty one included), and a pattern ending with its escape are `R0006` ("invalid use of
+     escape character"); PostgreSQL's acceptance of one separator or none is not taken.
    - `normalize(s[, form])` and `is_normalized(s[, form]) → bool` take `form` as `NFC` (the default),
      `NFD`, `NFKC` or `NFKD` in any case; any other is `R0006` with a `form` detail.
 7. **Nulls and edges.** The empty string is a value, never null. `char(n)` of the empty string is `n` spaces.
@@ -338,6 +347,11 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    `trim_scale`, `gcd`, `lcm`, `factorial`; for `decfloat` also `quantize(x, y)`, `normalize_decfloat(x)` and
    `totalorder(x, y)` (IEEE 754 §5.3.2, §5.10). `money` has `add`, `sub`, `neg`, `mul` and `div` by an integer,
    `numeric` or `float64` (rounded half away from zero to a hundredth), and `div(money, money) → float64`.
+   A factor is any integer or decimal type, `numeric` or a float, on either side of `mul` and as `div`'s
+   divisor; the product or quotient is exact, a float factor first read as its cast to `numeric` reads it, and
+   rounded once. A NaN factor, an infinite multiplier and a result past the range are `R0001`, dividing by an
+   infinity gives `0.00`. Money has no other operator (`abs`, `mod` and the rest are `Q3002`), and nothing
+   coerces to it implicitly.
    `decfloat` `mod(x, y)` is the **exact truncating remainder** `x − y·trunc(x ÷ y)`: it has `x`'s sign (a zero
    result too) and the smaller of the operands' exponents, and it is always exact and representable (it raises no
    flag but subnormal, for a non-zero subnormal result), so it is
@@ -625,6 +639,26 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    neither holds an element containing a null; otherwise, after pairing off `same` non-null elements, null when
    every remaining element of each side could pair with a null-containing element of the other, else `false`.
    `eq` and the orderings stay refused on relation types (§3.2 rule 4, `Q3006`).
+   **Typing and the rest of the semantics** (decisions Q260–Q263). Every multiset argument is a `bag` (a `list`
+   or an array is `Q3002`), and two multisets' elements take their common type (`Q3001` where none exists).
+   `cardinality(m) → int64` and `is_a_set(m) → bool`, nullable when `m` is; `set(m)` has `m`'s type;
+   `element(m)` the element type, nullable. `member_of`, `submultiset_of` and `multiset_eq` give `bool`,
+   nullable when an argument is or a value compared may hold a null. `multiset_union`, `multiset_intersect`
+   and `multiset_except` take `(m₁, m₂)`, which is `all`, or `(m₁, m₂, all)` with `all` a `bool`, and give
+   `bag<E>` of the common element `E`; `all` keeps counts (the sum, the lesser, the difference), and distinct
+   is `set` of the union and of the intersection and, for except, one of each element of `m₁` absent from
+   `m₂`; a kept element is its first occurrence in `m₁`, then `m₂`. Every operator gives null where an
+   argument is null, except the value `x` of `member_of(x, m)`, which is compared like any other (so
+   `member_of(null, m)` is false for an empty `m` and null otherwise; decision Q266). The predicates compare elements under `eq` where it is defined and, through a relation
+   inside the element, a record's fields and a list's or array's elements pairwise and a bag's `multiset_eq`;
+   "could pair" means one of the two holds a null and that comparison is not false. `member_of(x, m)` is
+   false for an empty `m`, true where an element equals `x`, else null where a comparison is, else false.
+   `submultiset_of(m₁, m₂)`, after pairing off `same` elements that hold no null, is true when none of
+   `m₁` is left, false when more of `m₁` than of `m₂` are left, null when every element of `m₁` left could
+   pair with one of `m₂` left, else false. `set` and `is_a_set` tell duplicates by `same` (two nulls are
+   duplicates); `set` keeps first occurrences in order. The aggregates `fusion(m)` and `intersection(m)`
+   take a `bag` and give it nullable: `multiset_union` and `multiset_intersect` (`all`) of the non-null
+   multisets in reading order, null where there are none.
 3. **Encoding, text.** A bag's (DISK §4.5, WIRE §6.2). A multiset has no text form and is not a key component.
 4. *Required by:* ISO/IEC 9075-2:2023 §6.1 `<multiset type>` (features S271, S272, S274, S275); PostgreSQL has
    none.
@@ -710,7 +744,80 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
       `jsonb_object_keys` of an array or a scalar ("… on an array", "… on a scalar"), and
       `jsonb_array_elements[_text]` of an object or a scalar ("cannot extract elements from an object",
       "… from a scalar") (Q228).
-   5. Not yet in the tree: `@?`, `@@` and the `jsonb_path_*` functions.
+   5. **ISO's SQL/JSON functions** (ISO/IEC 9075-2:2023 §6.33–§6.35, §7.11; PostgreSQL 17 §9.16.3–§9.16.4).
+      A **context item** is a `json`, `jsonb` or character string value; a character string is read as
+      `jsonb` reads text, and text that does not read is `R0006` whatever `ON ERROR` says (Q280). A path is
+      a character string read as rule 5.8 reads one (`R0019`, `R0017`). **`passing`** is a record whose
+      fields are the path's variables, each of a type with a JSON form (rule 5.3), the empty record without
+      `PASSING`; a variable the path names and `passing` does not hold is `R0020` (`undefined_object`),
+      always raised (Q282). A **behaviour** is a lower-case word, its **default** a value of the call's
+      result type (a typed null when the word is not `default`). Running the path can fail with a **soft
+      error**: `R0020` (or `R0002`, `R0001`; Q242) for an error the path raises, `R0024`, `R0026`, or the
+      `R0006` of a conversion to the result type. `ON ERROR` handles a soft error: `null`, `unknown`,
+      `true`, `false`, `empty_array`, `empty_object` and `default` give their value, `error` raises it.
+      `ON EMPTY` handles a path that yields no item; its `error` raises `R0025`, which `ON ERROR` does not
+      catch (Q281). Every query function is null when its context item or path is null. Any other argument
+      types are `Q3002`.
+      1. `is_json(x, kind, unique)` → `bool`, null when `x` is: whether `x` is JSON whose top level is of
+         `kind` (`'value'`, `'array'`, `'object'`, `'scalar'`), and, when `unique`, every object at every depth
+         names each key once. A `json` or `jsonb` value always is JSON with unique keys; a character string
+         is JSON when it reads as `jsonb`, so text holding `\u0000` is not (Q287).
+      2. `json_value(ctx, path, passing, returning, on_empty, empty_default, on_error, error_default)` →
+         `returning`, nullable: the one scalar item the path yields as the type of the typed null
+         `returning`, any type with a JSON form that is not an array, record, union or collection. JSON
+         `null` is SQL null; a string is cast from its text, a number to a numeric, integer, float, decimal
+         or character string type, a boolean to `bool` or a character string; any other conversion is a
+         soft `R0006`. More than one item is a soft `R0024`, an array or object a soft `R0026`. Behaviours:
+         `error`, `null`, `default`.
+      3. `json_query(ctx, path, passing, returning, wrapper, quotes, on_empty, empty_default, on_error,
+         error_default)` → `returning`, nullable; `returning` a `json`, `jsonb` or character string typed
+         null (SQL without `RETURNING` writes `jsonb` for a `jsonb` context item and `json` for any other;
+         Q283). `wrapper` is `'without'`, `'conditional'` (wrap
+         unless the path yields one array or object) or `'unconditional'`; the items wrapped are one array,
+         and unwrapped more than one item is a soft `R0024`. `quotes` `'omit'` (only without a wrapper)
+         takes a string's quotes off: for a character string result the string's own text, for `json` or
+         `jsonb` the string read as JSON (a soft `R0006` when it does not read). A character string result
+         holds the `jsonb` text form (Q283). Behaviours: those of `json_value` and `empty_array`,
+         `empty_object`.
+      4. `json_exists(ctx, path, passing, on_error)` → `bool`, nullable: whether the path yields an item;
+         `on_error` is `'false'`, `'true'`, `'unknown'` or `'error'`. A predicate path whose result is
+         unknown gives null.
+      5. **Constructors.** `json_object(on_null, unique, returning, k₁, v₁, …)` → `returning`: an object of
+         the members in the order written, each key a character string (a null key is `R0006`) and each
+         value of a type with a JSON form, converted as `to_jsonb` converts it (rule 5.3), a `json` or
+         `jsonb` value embedded as itself. `on_null` is `'null'` (a null value is JSON `null`) or `'absent'`
+         (the member is left out). A key named twice is `R0027` when `unique`, and also when `returning` is
+         `json`, which holds a name once (rule 1, Q285); otherwise the last is kept, as `jsonb` keeps it.
+         `json_array(on_null, returning, v…)` → `returning`: an array of the values in order, `on_null` as
+         for `json_object`. `json_scalar(v)` → `json`, null when `v` is: a number, boolean, character string
+         or datetime value as a `json` scalar. `json_serialize(j, returning)` → `returning`, a character
+         string type, null when `j` is: a `json` value's canonical text, a `jsonb` value's text form, a
+         character string as given once it reads as JSON (`R0006` when it does not). None of these is null
+         when its other arguments are. `returning` is a typed null of `json`, `jsonb` or a character string
+         type (the text form, Q283). In SQL, `v FORMAT JSON` is `Cast(v, jsonb)` (Q284). A `DEFAULT` argument
+         of `json_value` and `json_query`, and a `json_table` column's `empty_default` and `error_default`,
+         are the one exception to an argument's evaluation for every row: each is evaluated only for a row
+         whose behaviour takes it, over that row alone, so an error it would raise is raised only there
+         (Q288).
+      6. `json_table(ctx, passing, plan)` → an array of records, one per row, which `Unnest` (§6.14) lays
+         out; SQL writes it as a `FROM` item (`sql.md` §5.10). `plan` is a record of `path`, `on_error`
+         (`'error'` or `'empty'`, the top plan only) and `columns`, a record with one field per column, named
+         by it: `kind` `'ordinality'` (an `int64` counting the plan's items from 1 per parent item); `kind`
+         `'value'`, `'query'` or `'exists'`, with `path`, `type` (a typed null), the behaviours and defaults
+         of the query function of that name and, for `'query'`, `wrapper` and `quotes`; or `kind`
+         `'nested'` with its own `path` and `columns`. Every column is nullable; the record's fields are the
+         columns in order, a nested plan's in its place, and a name twice is `Q2004`. A plan's path run over
+         its parent's item gives the plan's items; each gives one row of its own columns, **outer-joined** to
+         the rows of its nested plans, which are **unioned** with one another: a row of one nested plan has
+         the other nested plans' columns null, and an item no nested plan gives a row for gives one row with
+         every nested column null (PostgreSQL's default plan, `OUTER` and `UNION`; Q289). A path's soft error
+         gives no rows under `'empty'` and is raised under `'error'`; a null context item gives no rows.
+      7. **Aggregates** (§6.7). `json_arrayagg(v, on_null, returning)` → `returning`, nullable: an array of
+         the group's values in the aggregate's `order`, `on_null` `'absent'` by default in SQL;
+         `json_objectagg(k, v, on_null, unique, returning)` → `returning`, nullable: an object of the group's
+         members, keyed as `json_object` keys them (`R0027`, `R0006` likewise). Each is null over no rows,
+         but not when `absent` leaves out every value of a group that has rows: that is `[]` or `{}`, as in
+         PostgreSQL (Q286). Each honours `filter`.
    6. **Aggregates** (§6.7), each honouring `order`, `filter` and `distinct`, and each null over no rows:
       `jsonb_agg(v) → jsonb?`, an array of the values in the call's reading order, each as `to_jsonb` makes it,
       so SQL null is JSON `null` (Q230); `jsonb_object_agg(k, v) → jsonb?`, an object of the pairs, where the
@@ -739,6 +846,33 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
       a scalar, a scalar `j` included (*cannot replace existing key*), a step into an array that reads as no
       integer (*path element at position N is not an integer*), and a negative index before the start (*path
       element at position N is out of range*). A scalar at the last step is replaced.
+   8. **SQL/JSON path functions** (PostgreSQL 17 §9.16.2). A path is a value of a character string type, read
+      as an SQL/JSON path when the call runs (`R0019`, `R0017` for a bad `like_regex` pattern; Q240); `strict`
+      or `lax` (the default) at its head picks the mode. `vars` is a `jsonb` object whose members are the
+      path's `$name` variables, `{}` when left out; `silent`, `false` when left out, makes the errors it
+      suppresses SQL's unknown, as PostgreSQL's does.
+      - `jsonb_path_exists(j, path[, vars[, silent]])` → `bool`: whether the path yields an item.
+      - `jsonb_path_match(j, path[, vars[, silent]])` → `bool`: the one boolean a predicate path yields, JSON
+        `null` being SQL null; any other result is `R0020` (`singleton_sql_json_item_required`).
+      - `jsonb_path_query(j, path[, vars[, silent]])` → `jsonb[]`: every item, in order. In the tree it is an
+        array, which `Unnest` (§6.14) lays out as rows; SQL writes it as a `FROM` item (`sql.md` §5.1 rule 1,
+        Q241).
+      - `jsonb_path_query_array(j, path[, vars[, silent]])` → `jsonb`: every item, in order, as one array.
+      - `jsonb_path_query_first(j, path[, vars[, silent]])` → `jsonb`: the first item, SQL null when none.
+      - `jsonb_path_exists_opr(j, path)` and `jsonb_path_match_opr(j, path)` are `@?` and `@@`: the first two
+        with no variables and `silent` true.
+      - Each `_tz` form, `jsonb_path_exists_tz(j, path, vars, silent, zone)` and so on, takes all four and a
+        time zone, and allows the datetime conversions and comparisons that need one, reading `zone` as
+        `at_zone` does (§7.6; an unknown zone is `R0006`). Without `_tz` such a conversion is `R0020`
+        (`feature_not_supported`) whatever `silent` says, and a datetime keeps the offset it was read with
+        (Q243). A time converted to a time with a zone takes the offset `zone` has on the statement
+        timestamp's date there.
+      Every one is null when an argument is; `jsonb_path_match`, `jsonb_path_query_first`, the operators
+      and any call with `silent` are nullable whatever their arguments. A datetime item is the JSON string of
+      its PostgreSQL text (`"2017-03-10T12:00:00+00:00"`). An error raised while running a path is `R0020`
+      with the condition in the `reason` detail, a division by zero `R0002` and a number past `numeric`'s range
+      `R0001` (Q242); a result string holding U+0000 or nesting past 256 is `R0006`. Any other argument types
+      are `Q3002`.
 6. **Encoding.** `jsonb`: a binary form in rows (DISK §4.4: a kind tag, then a number's `numeric` encoding, a
    string's octets, or a container's count, little-endian `u32` end offsets counted from its first element, and
    the elements; an object's members in stored key order), its text form in parameters and results.
@@ -801,6 +935,37 @@ and edge behaviour; the encodings are fixed by §12.6 (parameters and literals),
    - A constructor's content of type `xml` contributes its nodes, its XML declaration and DOCTYPE left out
      and entities expanded; any other value its text form (§3.5), a binary string in base64. Every
      constructor's result is the serializer's text, so it parses and serialises back to itself.
+   - **Queries** (decisions Q290–Q299). Every path is XPath 1.0, run over the `xml` value parsed as content,
+     so a value that is not a document is queried too, its root the context node (Q290). A path that does
+     not compile, or fails as it runs, is `R0029` (*invalid XPath*), with details `offset` and `reason`. A
+     result that is not a node-set (a number, string or boolean) is one item, and a node-set is as many
+     items as it has nodes (Q291). An item is written as XML: an element or other tree node serialised, an
+     attribute or namespace node, a number, string or boolean as its string value, escaped as text.
+     `PASSING` variables are a `Record` named by the variables, each a scalar other than `xml` (an `xml`
+     variable is `Q3002`, Q293), bound by its text form: a number as an XPath number, a boolean as a
+     boolean, anything else as a string. A null path, context item, namespace array or variable makes the
+     result null (`xmltable`: no rows).
+   - `xpath(path: text, x: xml[, namespaces: text[][]]) → xml[]`: the items, in document order.
+     `namespaces` is an array of `[prefix, uri]` arrays; a pair that is null, not of two, or holding a
+     null is `R0006`. `xpath_exists(…) → bool`, the same arguments: whether there is an item, so
+     `xpath_exists('1=0', x)` is true, as in PostgreSQL (Q291).
+   - `xmlexists(path: text, x: xml, variables: record) → bool`: whether there is an item.
+   - `xmlquery(path: text, x: xml, variables: record[, null_on_empty: bool]) → xml`: the items written one
+     after another; no item gives the empty `xml` unless `null_on_empty` is true, when it gives null (the
+     result is then `xml?`). SQL's default is `EMPTY ON EMPTY` (Q292). `null_on_empty` is never nullable.
+   - `xmltable(row: text, x: xml, variables: record, namespaces: record, columns: record) → list of
+     record`: one record per node `row` selects from the root, in document order. `namespaces` names
+     each URI by its prefix. Each field of `columns` is a column of that name: `Record()` is the
+     ordinality, an `int64` counting the row's nodes from 1 (one at most); `Record(path: text, default:
+     T[, not_null: bool])` a column of type `T`, `xml` or a scalar, nullable unless `not_null` is there.
+     The column path runs with the row node as context. An `xml` column takes the items written one
+     after another, null when there are none; any other column the string value of the one node, or the
+     string of a number, string or boolean, cast from text to `T` (a type text does not cast to is
+     `Q3012`), null when the node-set is empty and `R0030` (*more than one XML item*) when it has more
+     than one node. An empty cell takes `default`, which is evaluated only for empty cells, once each
+     (Q294); one still null in a `not_null` column is `R0004` (Q296). A null row path, column path or
+     namespace URI is `R0006` (Q297); every column path is compiled before the row nodes are read
+     (Q298). SQL's `XMLTABLE` is an `Unnest` of this call (§6.14, Q295).
 5. **Encoding.** Its text everywhere.
 6. *Required by:* ISO/IEC 9075-14:2023 (SQL/XML) `<XML type>` (features X010 onward); PostgreSQL 17 §8.13.
 
@@ -1606,11 +1771,12 @@ conceptually. Output columns follow §6.5 with `cross` as `inner` and `outer` as
    (`decfloat`, `money` among them) is `Q3002`; the statistical aggregates `var_samp`, `var_pop`,
    `stddev_samp` and `stddev_pop` → `numeric` for integer, `decimal` and `numeric` inputs and `float64`
    for floats, any other argument being `Q3002`; `min`, `max` (any type
-   with `cmp`); `bool_and`, `bool_or`; `collect(x)` where `x` is a record, union or scalar (§2.5) → `bag<X>`, or
-   `list<X>` when `order` is non-empty; `array_agg(x)` → `array<X>?` (§2.13 rule 6); `xmlagg(x)` → `xml?`
-   (§2.17 rule 4); `jsonb_agg(v)`, `jsonb_object_agg(k, v)` → `jsonb?` and `json_agg(v)`,
-   `json_object_agg(k, v)` → `json?` (§2.16 rule 5.6); `range_agg` and `range_intersect_agg` of a range or a
-   multirange (§2.19 rule 5). Over an empty set every core aggregate except `count` and
+   with `cmp`); `bool_and`, `bool_or`; `collect(x)` where `x` is a record, union, scalar, array or relation
+   (§2.5 rule 2) → `bag<X>`, or `list<X>` when `order` is non-empty; `fusion` and `intersection` (§2.14 rule 2);
+   `array_agg(x)` → `array<X>?` (§2.13 rule 6); `xmlagg(x)` → `xml?` (§2.17 rule 4); `jsonb_agg(v)`,
+   `jsonb_object_agg(k, v)` → `jsonb?` and `json_agg(v)`, `json_object_agg(k, v)` → `json?` (§2.16 rule 5.6);
+   `range_agg` and `range_intersect_agg` of a range or a multirange (§2.19 rule 5). Over an empty set every
+   core aggregate except `count` and
    `collect` (empty relation) yields null, so its result type is nullable.
 5. A group's key is the value of its first row in input order (it matters where `same` values differ:
    `−0.0` and `+0.0`, two NaN payloads). `filter` is evaluated on every row; the call sees a row on

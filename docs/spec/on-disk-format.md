@@ -322,30 +322,45 @@ The catalog is a set of ordinary B+trees whose roots have fixed PIDs in data seg
 |----:|------|-----|
 | 1 | `sys.objects` | `oid` (u64) |
 | 2 | `sys.columns` | (`table_oid` u64, `schema_version` u16, `ordinal` u16) |
-| 3 | `sys.names` | (`namespace_oid` u64, `name` text) → `oid`. This is a unique secondary index of `sys.objects` |
-| 4 | `sys.depends` | (`oid` u64, `ref_oid` u64): `oid`'s definition refers to `ref_oid` (`ddl.md` §2.11) |
-| 5 | `sys.grants` | (`object_oid` u64, `grantee_oid` u64, `privilege` u8) (`ddl.md` §2.10) |
-| 6 | `sys.jobs` | `job_id` u64 (`ddl.md` §7) |
-| 7 | `sys.sequence_state` | `oid` u64 → `next` i64, `cached_to` i64, `exhausted` u8 (`ddl.md` §2.7 rules 5–6; not versioned, see there) |
+| 3 | `sys.names` | (`namespace_oid` u64, `name` text) → `oid` i64. This is a unique secondary index of `sys.objects` (below) |
+| 4 | `sys.depends` | (`oid` u64, `ref_oid` u64) → `kind` i8, `ref_kind` i8 (the two objects' `sys.objects.kind`): `oid`'s definition refers to `ref_oid` (`ddl.md` §2.11) |
+| 5 | `sys.grants` | (`object_oid` u64, `grantee_oid` u64, `privilege` u8) → `object_kind` i8, `grantable` bool, `grantor_oid` i64 (`ddl.md` §2.10) |
+| 6 | `sys.jobs` | `job_id` u64 → `txid` i64, `kind` text, `object_oid` i64, `state` i8, `code` text, `message` text (`ddl.md` §7) |
+| 7 | `sys.sequence_state` | `oid` u64 → `next` i64, `cached_to` i64, `exhausted` u8 (`ddl.md` §2.7 rules 5–6; below) |
 | 8 | `sys.statistics` | (`object_oid` u64, `column_id` u32, `type_epoch` u32, `kind` u8, `path` text, `ordinal` u32) (`ddl.md` §4.2; below) |
 | 9–15 | reserved for later system trees |
 
 Catalog rows use the row format of §4 and are versioned by the undo log like any table, so DDL is transactional.
-Object ids 1–1023 are reserved for system objects. Every object id is below 2⁴⁸, so that it fits the page
-header's `owner` (§3.1). Object ids are never reused.
+Each tree is a system table with a fixed definition at schema version 1, its key the leading columns listed
+above, and is owned (the page header's `owner`, §3.1) by oid 1000 + its PID: 1001–1008. A DDL commit writes the
+difference between the newest committed catalog and the one it publishes as row writes of the committing
+transaction. Object ids 1–1023 are reserved for system objects: the bootstrap roles and namespaces take 1–4, the
+trees 1001–1008, the role and collation name spaces of `sys.names` 1009 and 1010, the two counter rows of
+`sys.sequence_state` 1011 and 1012; the first user object is 1024. Every object id is below 2⁴⁸, so that it fits
+the page header's `owner` (§3.1). Object ids are never reused: open takes the next oid as the larger of the
+counter row and the largest oid in `sys.objects` plus one.
+
+A new database's trees are created first in an empty data space, so they get PIDs 1–8, and its first committed
+transaction writes the rows of the bootstrap catalog. Open attaches the trees, reads every row visible at the
+newest commit back into a catalog (objects in oid order), attaches each table's tree at its `root_pid`, and
+declares every retained schema version's layout.
+
+`sys.names` keys tables, views, sequences, types, indexes and constraints by their namespace's oid (they share one
+name space per namespace); a namespace is under 0, a role under 1009 and a collation under 1010. An index backing a
+constraint has no entry of its own: its name is the constraint's.
 
 `sys.objects` non-key columns, in order:
 
 | column | type | meaning |
 |--------|------|---------|
-| `kind` | i8 | 1 table, 2 secondary index, 3 sequence, 4 named type, 5 namespace, 6 constraint, 7 view, 8 role; 0x40–0x4F reserved for projections |
+| `kind` | i8 | 1 table, 2 secondary index, 3 sequence, 4 named type, 5 namespace, 6 constraint, 7 view, 8 role, 9 collation; 0x40–0x4F reserved for projections |
 | `namespace_oid` | i64 | 0 for a namespace or a role |
 | `name` | text | |
 | `parent_oid` | i64 | for an index or a constraint, its table; else 0 |
 | `root_pid` | i64 | the tree's root PID; 0 when there is no tree |
-| `schema_version` | i16 | the current version of a table's columns |
+| `schema_version` | u16 | the current version of a table's columns |
 | `key_spec` | bytes | for a table or index: n × (`ordinal` u16, `flags` u8: bit 0 = descending, bit 1 = unique, bit 2 = collated, reserved: v1 writes 0, §4.6); an expression key component has `ordinal` 0xFFFF and its expression in `definition` |
-| `definition` | bytes | the canonical encoding (`ddl.md` §3) of the object's definition record: `IndexDef`, `ConstraintDef`, `TypeDef`, `SequenceDef`, `ViewDef` or `RoleDef`; empty for a table and a namespace |
+| `definition` | bytes | a catalog record: a format octet (1), then the object's state beyond the typed columns in `query-tree.md` §12.1 primitives (booleans, counts, oids and enum ordinals as `uvar`s, signed integers as `svar`s, an embedded expression or statement as its encoding behind a `uvar` length). Types are §12.3 encodings with named references kept; a view's query is `encode_statement(Query(…))`; a named type's structure and definition are `encode_statement(CreateType(…))`, its fills a self-describing tagged value encoding, and its attribute stamps and due checks follow; an index holds its keys, predicate, state and backing constraint; a constraint its kind, validation state and backing index; a sequence its type and options (its position lives only in `sys.sequence_state`); a role its flags and memberships; a collation its locale and determinism; a table its primary key by column id and its next column id; a namespace's is empty. The `ddl.md` §3 definition record alone cannot rebuild what the catalog derived |
 | `state` | i8 | 0 ready; 1 building; 2 not validated; 3 failed (`ddl.md` §2) |
 | `owner_oid` | i64 | the owning role; 0 for system objects |
 
@@ -355,7 +370,18 @@ the table), `name` text, `type` bytes (a type descriptor, §4.3, of the non-null
 `query-tree.md` expression, or empty), `fill` bytes (the value a row of an older version reads for this column,
 in the `query-tree.md` §12.6 encoding of the column's type; empty means null), `generated` bytes (an encoded
 expression, or empty), `identity` i8 (0 none, 1 always, 2 by default), `state` i8 (0 ready, 1 filling,
-2 converting; `ddl.md` §2.3).
+2 converting; `ddl.md` §2.3), `sequence_oid` i64 (an identity column's sequence, or 0), `collation` text or null,
+`target` bytes (a converting column's target type, or empty), `using` bytes (its conversion expression, or empty),
+`completes` bool (this version completes the column's conversion). A table's current columns, when they differ
+from its newest version's (a rename or a new default changes them without a new version), are stored under
+`schema_version` 0; each retained version is stored under its number, versions starting at 1.
+
+`sys.sequence_state` is written outside versioning: a draw that reaches a sequence's stored `cached_to` rewrites
+its row in place with no undo record, keeping the row's existing header, with `cached_to` = value + `cache` ×
+`increment`; open resumes drawing at `cached_to`. A new sequence's row is a versioned insert at its creating
+commit and a dropped one's a versioned delete. Two reserved rows sit outside any sequence: oid 1011, whose
+`next` is the catalog's next oid, rewritten whenever a DDL statement hands out oids, whether or not it commits,
+and oid 1012, the catalog version counter.
 
 A column dropped in a version is absent from that version's list. Every column list (old versions included) stays
 in `sys.columns` while any stored row or undo record still carries that `schema_version` (§4.1), so a row is always
