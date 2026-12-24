@@ -345,6 +345,18 @@ transaction writes the rows of the bootstrap catalog. Open attaches the trees, r
 newest commit back into a catalog (objects in oid order), attaches each table's tree at its `root_pid`, and
 declares every retained schema version's layout.
 
+A secondary index's row (and a `unique` constraint's with no index object) names its tree's root too (Q510). The
+root is set when the row is first written, as a table's is: the tree the index already has, or an empty one made
+then, which its build fills (`ddl.md` §8.9). It never moves: a tree computed again later (after a conversion or a
+collation change, a failed build, or a rebuild at open) has its root moved onto it, as a root collapse moves a child
+into the root (§3.3). Each commit that changes the catalog brings the trees in line with it before it returns, so
+the root a row names holds what the catalog defines, and a dropped index's tree is freed with that commit. Open
+attaches each such tree at its `root_pid`, with the tree id its root page's `owner` holds (§3.1); a ready index
+whose every component is a column and which has no predicate is taken as it is. A `building` index's tree was not
+finished by a committed build, and the rows an index over expressions or with a predicate could not be evaluated
+over are kept in memory only, so each of those is computed again into the same root. A failed index's row names
+no root.
+
 `sys.names` keys tables, views, sequences, types, indexes and constraints by their namespace's oid (they share one
 name space per namespace); a namespace is under 0, a role under 1009 and a collation under 1010. An index backing a
 constraint has no entry of its own: its name is the constraint's.
@@ -357,7 +369,7 @@ constraint has no entry of its own: its name is the constraint's.
 | `namespace_oid` | i64 | 0 for a namespace or a role |
 | `name` | text | |
 | `parent_oid` | i64 | for an index or a constraint, its table; else 0 |
-| `root_pid` | i64 | the tree's root PID; 0 when there is no tree |
+| `root_pid` | i64 | the tree's root PID (a table's, an index's, or a `unique` constraint's with no index object); 0 when there is no tree |
 | `schema_version` | u16 | the current version of a table's columns |
 | `key_spec` | bytes | for a table or index: n × (`ordinal` u16, `flags` u8: bit 0 = descending, bit 1 = unique, bit 2 = collated, reserved: v1 writes 0, §4.6); an expression key component has `ordinal` 0xFFFF and its expression in `definition` |
 | `definition` | bytes | a catalog record: a format octet (1), then the object's state beyond the typed columns in `query-tree.md` §12.1 primitives (booleans, counts, oids and enum ordinals as `uvar`s, signed integers as `svar`s, an embedded expression or statement as its encoding behind a `uvar` length). Types are §12.3 encodings with named references kept; a view's query is `encode_statement(Query(…))`; a named type's structure and definition are `encode_statement(CreateType(…))`, its fills a self-describing tagged value encoding, and its attribute stamps and due checks follow; an index holds its keys, predicate, state and backing constraint; a constraint its kind, validation state and backing index; a sequence its type and options (its position lives only in `sys.sequence_state`); a role its flags and memberships; a collation its locale and determinism; a table its primary key by column id and its next column id; a namespace's is empty. The `ddl.md` §3 definition record alone cannot rebuild what the catalog derived |
