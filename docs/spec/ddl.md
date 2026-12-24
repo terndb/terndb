@@ -1408,8 +1408,13 @@ All three **rebuild** the table into a new clustered tree under a new oid.
   recorded conversion and ordered by its new collation (§8.5 rules 3 and 7). Two rows whose new keys are equal —
   values a nondeterministic collation makes equal included — fail the job with `unique_violation` (`T3001`), as
   do two equal values of a unique index; a conversion that fails, fails it with its own code (§8.5 rule 2),
-  naming the row's key. Once every row is copied, every foreign key of the table and every one referencing it
-  is checked over the shadow (`T3003`), since a `using` can change a referenced or referencing value. An engine
+  naming the row's key. Once every row is copied, every validated foreign key of the table and every one
+  referencing it is checked over the shadow (`T3003`), since a `using` can change a referenced or referencing
+  value. A not-validated foreign key (§8.7) is checked only on the rows whose referencing or referenced values the
+  rebuild changes: when a column of the key on the rebuilt table is a retyped key column, its conversion changes
+  that column in every row, so every row of the referencing table is checked; a row carried forward with the same
+  values, as in a `rewrite` or a `set_primary_key`, is not, so a row added before the key and violating it stays,
+  the key stays not validated, and a later `validate_constraint` still reports the row. An engine
   that runs a job before its starting commit returns (§7 rule 7) makes the shadow in the job itself and needs no
   dual writing, since no statement runs between the steps; it rolls back with `schema_changed` every live
   transaction holding a row lock in the table first, as §8.2 does. Until step 2 the table keeps the key its tree is
