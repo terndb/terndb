@@ -37,8 +37,8 @@ Abbreviations: [QT] `query-tree.md`, [DISK] `on-disk-format.md`, [ISO] `isolatio
    name), unique within the namespace across all those kinds (`Q6002`). Roles and namespaces have unqualified
    names, unique among their kind.
 2. A name is 1–255 octets of UTF-8 and compares byte-for-byte ([QT] §8.1); anything else is `Q6019`. The
-   namespaces `sys` and `catalog` are **reserved**: they hold the system objects, and every DDL statement that
-   would create, change or drop an object in them is `Q6014`.
+   namespaces `sys`, `catalog` and `pg_catalog` (`pg-wire.md` §12) are **reserved**: they hold the system objects,
+   and every DDL statement that would create, change or drop an object in them is `Q6014`.
 3. The **catalog version** is the commit sequence number ([ISO] §4.1) of the newest committed transaction that
    changed the catalog. It is what [WIRE] §3.6 `Prepared.catalog_version` reports and what a plan cache keys on
    ([QT] §10.2).
@@ -815,7 +815,7 @@ each phase in pre-order. They need nothing but the tree, so a client library MAY
      role, member, field, variant, attribute or domain check name, a `multirange_name`, a declared collation, a
      `grantee` — that is empty or longer than 255 octets. Names inside a
      `Type` or an `Expr` follow [QT].
-   - `Q6014`: a `CreateNamespace` or `DropNamespace` of `sys` or `catalog`, or a statement whose created, changed or
+   - `Q6014`: a `CreateNamespace` or `DropNamespace` of `sys`, `catalog` or `pg_catalog`, or a statement whose created, changed or
      dropped object (`table`, `def.table`, `index`, `type_name`, `sequence`, `view`) is in one. `Grant`, `Revoke`
      and a foreign key's `ref_table` name an object without changing it, and are not checked.
    - `Q6006`: §2.12 rule 2 in every definition expression (`default`, `generated`, a check, an index key or
