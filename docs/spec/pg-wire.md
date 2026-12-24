@@ -433,11 +433,45 @@ A text parameter value is read in TernDB's canonical form for the type, and in t
 - `bool`: `t`, `tr`, `tru`, `true`, `y`, `ye`, `yes`, `on`, `1` and `f`, `fa`, `fal`, `fals`, `false`, `n`, `no`,
   `of`, `off`, `0`, in any case, with blanks around;
 - floating point: `NaN`, `Infinity`, `inf`, each infinity with a sign, in any case, and `e+` in an exponent;
-- `timestamp` and `timestamptz`: a space between the date and the time;
-- `timestamptz`: an offset of hours only (`+00`, `-05`).
+- `interval` (and `interval_ym`, `interval_dt`), in any case, with blanks around (Q565):
+  - the `postgres` form: items separated by blanks, optionally led by `@` and ended by `ago`, which negates
+    the whole value (`@ 1 hour ago` is `-01:00:00`; `1 year -2 days ago` is `-1 years +2 days`). An item is a
+    signed number and a unit, with or without a blank (`1day`, `1 DAY`): `mil` (millennium), `c`, `dec`, `y`,
+    `mon`, `w`, `d`, `h`, `m`, `s`, `ms`, `us`, each also by its long and plural names (`millennia`,
+    `centuries`, `decades`, `years`, `months`, `weeks`, `days`, `hours`, `minutes`, `seconds`,
+    `milliseconds`, `microseconds`) and PostgreSQL's abbreviations (`yr`, `hr`, `min`, `sec`, `msec`,
+    `usec`, …); a time `h:mm`, `h:mm:ss[.f]` or `mm:ss.f`, a leading sign negating all of it
+    (`-02:03:04.5`); `years-months` (`1-2`); a bare number, which is days before a time (`1 2:03:04`) and
+    seconds otherwise (`10` is `00:00:10`);
+  - ISO 8601: `P`, then signed, possibly fractional numbers with `Y`, `M`, `W`, `D`, then `T` and `H`, `M`,
+    `S` (`P1Y2M3DT4H5M6.5S`, `P1W`, `PT-3S`, `P-1Y-2M`, `P1.5Y`); or the alternative form
+    `P0001-02-03T04:05:06`;
+  - a fraction spills down as PostgreSQL's does: of a year or larger unit to the nearest month, of a month
+    into days at 30 a month, of a week into days, of a day into µs (1.5 years is 1 year 6 mons, 1.5 months
+    1 mon 15 days, 1.5 weeks 10 days 12:00); below a day, rounded to a microsecond;
+  - a field given twice (`1 day 1 day`), an unknown unit (`1 fortnight`), `''` and `P` are `R0031` (22007); a
+    number whose whole part passes `int32` is `R0033` (22015); a result whose months or days pass `int32`
+    or whose µs pass `int64` is `R0032` (22008). A qualified interval takes the parts its fields hold
+    (`interval_ym` only months, `interval_dt` no months; any other is `R0031`), and a value past its leading
+    field's precision is `R0033`;
+- `money`, under `lc_monetary` `C` (Q566): blanks around; a `-` or `+` and a `$` in either order (`-$5`,
+  `$-5.00`) or parentheses (`($5.00)`) for a negative value; digits grouped by `,` anywhere (`1,234`,
+  `1,2,3` is `$123.00`); a fraction rounded half away from zero to a hundredth (`12.345` is `$12.35`); `$`
+  alone is zero. Any other text is `R0006` (22P02); a value outside money's range is `R0001` (22003);
+- `date`, `timestamp` and `timestamptz` (Q567, Q568): `Y-M-D` with a year of three or more digits, then in
+  any order and case, separated by blanks (or a `T` between date and time): a time `h:mm[:ss[.f]]` (`24:00:00`
+  is the end of the day, a second of 60 rolls over); a time zone, `Z`, `UTC`, `GMT` or a numeric offset
+  `±hh`, `±hhmm`, `±hh:mm[:ss]`, which may follow the time directly; the era `BC` or `AD`
+  (`0044-03-15 BC`, `2024-01-01 BC 03:04:05`). Year `Y` BC is TernDB's year 1 − `Y`. A `timestamptz`
+  without a zone is in UTC, the session's time zone (§4); a `timestamp` ignores a zone and a `date` a time
+  and a zone, as PostgreSQL does. `infinity` and `-infinity` are read as §8.3 gives them;
+  - year 0, a month or day that does not exist (`2024-02-30 BC`), an hour past 24, a date before 4714-11-24 BC
+    (PostgreSQL's lower limit, Q569), and a timestamp outside TernDB's range are `R0032` (22008); any other
+    text that is not TernDB's canonical form either (`abc`, `-0001-01-01`) is `R0031` (22007).
 
-PostgreSQL's input forms for `interval`, money and BC dates are not accepted yet; a client sends TernDB's
-canonical forms.
+A text that is not a PostgreSQL form is read in the canonical form, so TernDB's own spellings still work
+(`-00043-03-15`, `-P1Y` for an `interval_ym`); a PostgreSQL form refused as out of range is not, so
+`0000-01-01` is `R0032` as in PostgreSQL rather than TernDB's 1 BC.
 
 ## 9. Errors and notices
 
@@ -496,7 +530,8 @@ row for row. The `C` codes are never sent on the wire and are listed for complet
 | `R0012` | `2202F` | `R0013` | `2200M` | `R0014` | `2200N` | `R0015` | `22000` |
 | `R0016` | `22000` | `R0017` | `2201B` | `R0018` | `2200L` | `R0019` | `42601` |
 | `R0020` | `22000` | `R0024` | `22034` | `R0025` | `22035` | `R0026` | `2203F` |
-| `R0027` | `22030` | `R0029` | `10000` | `R0030` | `21000` | | |
+| `R0027` | `22030` | `R0029` | `10000` | `R0030` | `21000` | `R0031` | `22007` |
+| `R0032` | `22008` | `R0033` | `22015` | | | | |
 | `T1001` | `40001` | `T1002` | `40P01` | `T1003` | `55P03` | `T1004` | `40001` |
 | `T1005` | `57014` | `T1006` | `40001` | `T1007` | `57014` | `T1008` | `53000` |
 | `T2001` | `08007` | `T2002` | `01000` | `T2003` | `72000` | `T3001` | `23505` |
