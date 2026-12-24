@@ -1,0 +1,511 @@
+module sh.sysl.terndb
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sh.sysl.xml.{Tree, empty_tree, serialize_options}
+import sh.sysl.xml.xpath.{XPath, XPathError, XPathValue, XNode, XKind, compile as xpath_compile, string_value as xpath_string_value,
+                          number_to_string as xpath_number_text, string_to_number as xpath_text_number}
+
+// The `xml` query operators of `query-tree.md` §2.17 rule 4: PostgreSQL's `xpath` and `xpath_exists`,
+// and ISO/IEC 9075-14's `xmlexists`, `xmlquery` and `xmltable`. Each path is XPath 1.0, compiled and run
+// by the `xml` package's evaluator (`sh.sysl.xml.xpath`) over the value parsed as content, its root the
+// context node. A path that does not compile, or fails as it runs, is `R0029`.
+
+/** Whether `f` names one of §2.17's `xml` query operators. */
+private[terndb] is_xml_query_function(f: string) -> bool = f match
+    "xpath" | "xpath_exists" | "xmlexists" | "xmlquery" | "xmltable" -> true
+    else false
+
+/** The type of a call of the `xml` query operator `f` on arguments of types `args` (§2.17 rule 4), or
+ * `None` when `f` is not one. A refusal is `Q3002`. Whether an `xmltable` column's type is one text
+ * converts to is the caller's to check (`xmltable_column_types`), since a cast may need the catalog.
+ */
+private[terndb] xml_query_type(f: string, args: []const Type) -> Option[Result[Type, CodecError]] =
+    if is_xml_query_function(f) then Some(xq_type(f, args)) else None
+
+private xq_type(f: string, args: []const Type) -> Result[Type, CodecError]
+    val n = args.len
+    val bad = s"no overload of '$f' takes these arguments"
+
+    if n < 2 || !is_char_string(args[0].base()) || args[1].base() != Xml then return fail("Q3002", s"$f takes a path of text and an xml value")
+
+    var nulls = args[0].is_nullable() || args[1].is_nullable()
+
+    // `xpath(path, x[, namespaces])` and `xpath_exists(…)`: the namespaces an array of `[prefix, uri]`
+    // arrays of text.
+    if f == "xpath" || f == "xpath_exists"
+        if n > 3 then return fail("Q3002", bad)
+        if n == 3
+            if !is_namespace_array(args[2]) then return fail("Q3002", s"$f's namespaces are an array of [prefix, uri] arrays of text")
+            if args[2].is_nullable() then nulls = true
+
+        return Ok(xq_null_when(nulls, if f == "xpath" then ArrayOf(Xml, 0) else Bool))
+
+    // `xmlexists(path, x, variables)` and `xmlquery(path, x, variables[, null_on_empty])`.
+    if f == "xmlexists" || f == "xmlquery"
+        if n < 3 || (f == "xmlexists" && n != 3) || n > 4 then return fail("Q3002", bad)
+        if n == 4 && args[3] != Bool then return fail("Q3002", "xmlquery's empty handling is a bool, never null")
+
+        if xq_variables(f, args[2])? then nulls = true
+
+        return Ok(xq_null_when(nulls || n == 4, if f == "xmlexists" then Bool else Xml))
+
+    // `xmltable(row, x, variables, namespaces, columns)`: a list of one record per row node.
+    if n != 5 then return fail("Q3002", bad)
+    if xq_variables(f, args[2])? then nulls = true
+
+    val spaces = args[3] match
+        Record(fs) -> fs
+        _ -> return fail("Q3002", "xmltable's namespaces are a record of URIs, each named by its prefix")
+
+    for s in spaces
+        if !is_char_string(s.ty.base()) then return fail("Q3002", s"the namespace '${s.name}' is not text")
+
+    val cols = args[4] match
+        Record(fs) -> fs
+        _ -> return fail("Q3002", "xmltable's columns are a record")
+
+    if cols.len() == 0 then return fail("Q3002", "xmltable takes at least one column")
+
+    val out = buf[Field]()
+    var ordinality = false
+
+    for c in cols
+        val t = xmltable_column(c)?
+
+        if xq_is_ordinality(c.ty)
+            if ordinality then return fail("Q3002", "xmltable takes one FOR ORDINALITY column at most")
+            ordinality = true
+
+        out.push(Field(c.name, t))
+
+    Ok(xq_null_when(nulls, List(record(out.view()))))
+end xq_type
+
+/** The type of an `xmltable` column described by `c`: `Record()` is the ordinality, an `int64`; a
+ * `Record(path: text, default: T[, not_null: bool])` a column of type `T`, nullable unless `not_null`
+ * is there. `T` is `xml` or a scalar.
+ */
+private xmltable_column(c: Field) -> Result[Type, CodecError]
+    val fs = c.ty match
+        Record(fs) -> fs
+        _ -> return fail("Q3002", s"the xmltable column '${c.name}' is not described by a record")
+
+    if fs.len() == 0 then return Ok(Int64)
+
+    val third = fs.len() == 2 || (fs.len() == 3 && fs[2].name == "not_null" && fs[2].ty == Bool)
+    val shape = third && fs[0].name == "path" && fs[1].name == "default"
+
+    if !shape then return fail("Q3002", s"the xmltable column '${c.name}' is (path, default[, not_null])")
+    if !is_char_string(fs[0].ty.base()) then return fail("Q3002", s"the path of the xmltable column '${c.name}' is not text")
+    if !xq_scalar(fs[1].ty) then return fail("Q3002", s"the xmltable column '${c.name}' is not xml or a scalar")
+
+    Ok(if fs.len() == 3 then fs[1].ty.base() else nullable(fs[1].ty))
+
+/** Whether an `xmltable` column described by a record of type `t` is the ordinality column. */
+private xq_is_ordinality(t: Type) -> bool = t match
+    Record(fs) -> fs.len() == 0
+    _ -> false
+
+/** The `xmltable` columns of a call's columns argument `t` that read a value from text: each one's name
+ * and type, for the checker to see that text casts to it. The ordinality and `xml` columns are left out.
+ */
+private[terndb] xmltable_column_types(t: Type) -> Buf[Field]
+    val out = buf[Field]()
+
+    t match
+        Record(cols) ->
+            for c in cols
+                c.ty match
+                    Record(fs) -> if fs.len() >= 2 && fs[1].ty.base() != Xml then out.push(Field(c.name, fs[1].ty.base()))
+                    _ -> ()
+        _ -> ()
+
+    out
+
+/** Whether `t` is an array of `[prefix, uri]` arrays of text, nulls aside (`xpath`'s namespaces). */
+private is_namespace_array(t: Type) -> bool = t.base() match
+    ArrayOf(pair, _) -> pair.base() match
+        ArrayOf(e, _) -> is_char_string(e.base())
+        _ -> false
+    _ -> false
+
+/** Checks a `PASSING` record of variables of type `t`, each a scalar that is not `xml` (an XPath 1.0
+ * node-set holds nodes of the context's tree only); whether any is nullable.
+ */
+private xq_variables(f: string, t: Type) -> Result[bool, CodecError]
+    val fs = t match
+        Record(fs) -> fs
+        _ -> return fail("Q3002", s"$f's variables are a record")
+
+    var nulls = false
+
+    for v in fs
+        if !xq_scalar(v.ty) || v.ty.base() == Xml then return fail("Q3002", s"the variable '${v.name}' is not a scalar other than xml")
+        if v.ty.is_nullable() then nulls = true
+
+    Ok(nulls)
+
+private xq_null_when(is_null: bool, t: Type) -> Type = if is_null then nullable(t) else t
+
+/** Whether a value of `t` has a text form an XPath value converts from or to: `xml`, or a scalar. */
+private xq_scalar(t: Type) -> bool = t.base() match
+    Record(_) | Bag(_) | List(_) | ArrayOf(_, _) | RangeOf(_) | MultirangeOf(_) | StructuredRef(_, _) | Union(_) -> is_enum(t.base())
+    _ -> true
+
+// -- evaluation ---------------------------------------------------------------------------------------
+
+/** The `xml` query operator `f` of `args`, typed `result`, over `rows` rows; `xmltable` is
+ * `xmltable_vector`'s.
+ */
+private[terndb] xml_query_vector(f: string, args: []const ColumnVector, result: Type, rows: usize) -> Result[ColumnVector, CodecError]
+    val out = buf[Value]()
+    val vals = buf[Value]()
+    var cache = xq_cache()
+
+    for i in 0..<rows
+        vals.clear()
+
+        for a in args
+            vals.push(value_at(a, i))
+
+        out.push(xq_apply(f, vals.view(), args, &cache)?)
+
+    Ok(vector_of(result, out.view()))
+
+/** `xmltable(row, x, variables, namespaces, columns)` (typed `x`) over the rows of `env`. Its row path,
+ * context item, variables, namespaces and column paths are evaluated for every row of `env`; a
+ * column's default only for the cells that are empty, once for each such cell, after every row's
+ * nodes are read, over `env.take` of those cells' rows (as PostgreSQL does). `row` selects the row
+ * nodes from the root, in document order; each column's path is evaluated with its row node as the
+ * context. A value for a column of another type than `xml` is the string value of its one node, or
+ * the string of a number, string or boolean, cast from text to the column's type. A null context
+ * item or variable makes the row's result null, which has no rows; a null row path, column path or
+ * namespace URI is `R0006`, and every column path is compiled before the row nodes are read.
+ */
+private[terndb] xmltable_vector(x: TExpr, env: Env) -> Result[ColumnVector, CodecError]
+    val args = buf[ColumnVector]()
+
+    for k in x.kids.view()[0..<4]
+        args.push(eval(k, env)?)
+
+    val colx = x.kids[4]
+    val defs = xq_fields(colx.ty)
+    val width = defs.len()
+    val paths = buf[ColumnVector]()
+
+    for c in colx.kids
+        paths.push(if c.kids.len() == 0 then repeated(Text, Null, env.n) else eval(c.kids[0], env)?)
+
+    val elem = x.ty.base() match
+        List(e) -> *e
+        _ -> panic("xmltable's result is a list")
+    val types = xq_fields(elem)
+    val names = xq_fields(args[3].ty)
+
+    // Every row's cells, `width` to an output row; how many output rows each row of `env` has, or
+    // `None` where its result is null; and each empty cell: its column, its row of `env`, its index.
+    val cells = buf[Value]()
+    val counts = buf[Option[usize]]()
+    val empty_col = buf[usize]()
+    val empty_row = buf[usize]()
+    val empty_at = buf[usize]()
+    var row_cache = xq_cache()
+    var caches = buf[XqCache]()
+
+    for _ in 0..<width
+        caches.push(xq_cache())
+
+    for i in 0..<env.n
+        val row = value_at(args[0], i)
+        val doc = value_at(args[1], i)
+
+        if row.is_null() then return fail("R0006", "the row path of xmltable is null")
+
+        if doc.is_null()
+            counts.push(None)
+            continue
+
+        val tree = xml_parse_content(xq_text(doc))?
+        val vars = map[string, XPathValue]()
+
+        if !xq_bind(value_at(args[2], i), args[2].ty, vars)?
+            counts.push(None)
+            continue
+
+        val ns = map[string, string]()
+        val uris = xq_values(value_at(args[3], i))
+
+        for k in 0..<names.len()
+            if uris[k].is_null() then return fail("R0006", s"the namespace '${names[k].name}' has a null URI")
+            ns.put(names[k].name, xq_text(uris[k]))
+
+        val nodes = xq_compiled(&row_cache, xq_text(row), ns)?.select(tree, 0, vars).map_err(xq_refusal)?
+
+        // Every column path is checked before any is run, so a bad one is refused with no row node.
+        val compiled = buf[Option[XPath]]()
+
+        for k in 0..<width
+            if colx.kids[k].kids.len() == 0
+                compiled.push(None)
+                continue
+
+            val p = value_at(paths[k], i)
+
+            if p.is_null() then return fail("R0006", s"the path of the xmltable column '${defs[k].name}' is null")
+
+            compiled.push(Some(xq_compiled(&caches[k], xq_text(p), ns)?))
+
+        for r in 0..<nodes.len()
+            for k in 0..<width
+                if compiled[k].is_none()
+                    cells.push(Int(i128(r + 1)))
+                    continue
+
+                val got = xq_eval_at(compiled[k].unwrap(), tree, nodes[r], vars)?
+                val cell = xmltable_cell(defs[k].name, tree, got, types[k].ty)?
+
+                if cell.is_null()
+                    empty_col.push(k)
+                    empty_row.push(i)
+                    empty_at.push(cells.len())
+
+                cells.push(cell)
+
+        counts.push(Some(nodes.len()))
+
+    for k in 0..<width
+        val rows = buf[usize]()
+        val at = buf[usize]()
+
+        for j in 0..<empty_col.len()
+            if empty_col[j] == k
+                rows.push(empty_row[j])
+                at.push(empty_at[j])
+
+        if rows.len() == 0 then continue
+
+        val d = eval(colx.kids[k].kids[1], env.take(rows.view()))?
+        val not_null = colx.kids[k].kids.len() == 3
+
+        for j in 0..<rows.len()
+            val v = value_at(d, j)
+
+            if v.is_null() && not_null then return fail("R0004", s"the xmltable column '${defs[k].name}' is NOT NULL and has no value")
+
+            cells[at[j]] = v
+
+    val out = buf[Value]()
+    var c: usize = 0
+
+    for n in counts
+        n match
+            None -> out.push(Null)
+            Some(m) ->
+                val recs = buf[Value]()
+
+                for _ in 0..<m
+                    val fs = buf[Value]()
+
+                    for _ in 0..<width
+                        fs.push(cells[c])
+                        c += 1
+
+                    recs.push(Value.Record(fs))
+
+                out.push(Relation(recs))
+
+    Ok(vector_of(x.ty, out.view()))
+end xmltable_vector
+
+/** The last path compiled at one place in a call, with the namespaces it was compiled under, kept
+ * because a path is nearly always the same on every row.
+ */
+private struct XqCache
+    key: string
+    path: Option[XPath]
+
+private xq_cache() -> XqCache = XqCache("", None)
+
+private xq_apply(f: string, v: []const Value, args: []const ColumnVector, cache: *XqCache) -> Result[Value, CodecError]
+    if v[0].is_null() || v[1].is_null() then return Ok(Null)
+
+    val path = xq_text(v[0])
+    val tree = xml_parse_content(xq_text(v[1]))?
+
+    if f == "xpath" || f == "xpath_exists"
+        val ns = map[string, string]()
+
+        if v.len > 2
+            if v[2].is_null() then return Ok(Null)
+            xq_namespace_array(v[2], ns)?
+
+        val r = xq_eval(xq_compiled(cache, path, ns)?, tree, 0, map[string, XPathValue]())?
+
+        return if f == "xpath" then xq_items(tree, r).map(xs -> Value.Relation(xs)) else Ok(Bool(xq_nonempty(r)))
+
+    val vars = map[string, XPathValue]()
+
+    if !xq_bind(v[2], args[2].ty, vars)? then return Ok(Null)
+
+    f match
+        "xmlexists" -> Ok(Bool(xq_nonempty(xq_eval(xq_compiled(cache, path, map[string, string]())?, tree, 0, vars)?)))
+        "xmlquery" ->
+            val r = xq_eval(xq_compiled(cache, path, map[string, string]())?, tree, 0, vars)?
+            val null_on_empty = v.len > 3 && v[3] == Bool(true)
+
+            if null_on_empty && !xq_nonempty(r) then return Ok(Null)
+
+            Ok(Text(xq_join(xq_items(tree, r)?.view())))
+        _ -> panic(s"xq_apply: '$f' is xmltable_vector's")
+end xq_apply
+
+/** One `xmltable` cell of type `ty` from the column path's result `r`, null when `r` is empty. */
+private xmltable_cell(name: string, tree: Tree, r: XPathValue, ty: Type) -> Result[Value, CodecError]
+    if ty.base() == Xml
+        if !xq_nonempty(r) then return Ok(Null)
+
+        return Ok(Text(xq_join(xq_items(tree, r)?.view())))
+
+    val text = r match
+        NodeSet(ns) ->
+            if ns.len() == 0 then return Ok(Null)
+            if ns.len() > 1 then return fail("R0030", s"the path of the xmltable column '$name' gave ${ns.len()} nodes, where one was wanted")
+
+            xpath_string_value(tree, ns[0])
+        _ -> xq_scalar_text(r)
+
+    cast_value(Text(text), Text, ty)
+
+/** Binds the `PASSING` variables `vars` (a record of type `ty`) by name into `out`, each by its text
+ * form: a number as an XPath number, a boolean as a boolean, anything else as a string. `false` when
+ * one is null, which makes the call's result null.
+ */
+private xq_bind(vars: Value, ty: Type, out: Map[string, XPathValue]) -> Result[bool, CodecError]
+    val fs = xq_fields(ty)
+    val vs = xq_values(vars)
+
+    for k in 0..<fs.len()
+        val v = vs[k]
+
+        if v.is_null() then return Ok(false)
+
+        val t = fs[k].ty
+
+        if t.base() == Bool
+            out.put(fs[k].name, XPathValue.Bool(v == Bool(true)))
+            continue
+
+        val text = xq_text(cast_value(v, t, Text)?)
+
+        out.put(fs[k].name, if is_numeric(t) || is_numeric_family(t) then XPathValue.Num(xpath_text_number(text)) else XPathValue.Str(text))
+
+    Ok(true)
+
+/** `xpath`'s namespaces, an array of `[prefix, uri]` arrays, into `out`; any pair that is not two
+ * non-null texts is `R0006`.
+ */
+private xq_namespace_array(v: Value, out: Map[string, string]) -> Result[(), CodecError]
+    val pairs = v match
+        Relation(es) -> es
+        _ -> panic("xpath's namespaces are an array")
+
+    for p in pairs
+        val both = p match
+            Relation(es) -> es
+            _ -> return fail("R0006", "a namespace mapping is a [prefix, uri] array, and this one is null")
+
+        if both.len() != 2 then return fail("R0006", s"a namespace mapping is a [prefix, uri] array of two, and this one has ${both.len()}")
+        if both[0].is_null() || both[1].is_null() then return fail("R0006", "neither a namespace prefix nor its URI may be null")
+
+        out.put(xq_text(both[0]), xq_text(both[1]))
+
+    Ok(())
+
+/** The path `path` compiled under `ns`, from `cache` when it was the last one compiled there. */
+private xq_compiled(cache: *XqCache, path: string, ns: Map[string, string]) -> Result[XPath, CodecError]
+    var key = path
+
+    for (p, u) in ns
+        key = key + "\u{0}" + p + "\u{0}" + u
+
+    cache.path match
+        Some(x) -> if cache.key == key then return Ok(x)
+        None -> ()
+
+    val x = xpath_compile(path, ns).map_err(xq_refusal)?
+    cache.key = key
+    cache.path = Some(x)
+    Ok(x)
+
+private xq_eval(x: XPath, tree: Tree, context: usize, vars: Map[string, XPathValue]) -> Result[XPathValue, CodecError] =
+    x.eval(tree, context, vars).map_err(xq_refusal)
+
+private xq_eval_at(x: XPath, tree: Tree, context: XNode, vars: Map[string, XPathValue]) -> Result[XPathValue, CodecError] =
+    x.eval_at(tree, context, vars).map_err(xq_refusal)
+
+/** An XPath refusal as `R0029`, with its details `reason` (the package's word for it) and `offset`
+ * (the byte offset in the path).
+ */
+private xq_refusal(e: XPathError) -> CodecError =
+    refusal("R0029", e.message, [Detail("offset", s"${e.offset}"), Detail("reason", e.reason)])
+
+/** Whether a result is a non-empty sequence: a node-set with a node, or any number, string or boolean,
+ * each a sequence of one item (`xmlexists`, `xpath_exists`).
+ */
+private xq_nonempty(r: XPathValue) -> bool = r match
+    NodeSet(ns) -> ns.len() > 0
+    _ -> true
+
+/** A result as the `xml` items `xpath` returns: each node of a node-set written as XML (an attribute or
+ * a namespace node as its value, escaped), or a number, string or boolean as its string, escaped.
+ */
+private xq_items(tree: Tree, r: XPathValue) -> Result[Buf[Value], CodecError]
+    val out = buf[Value]()
+
+    r match
+        NodeSet(ns) ->
+            for n in ns
+                out.push(Text(xq_node_xml(tree, n)?))
+        _ -> out.push(Text(xq_escaped(xq_scalar_text(r))?))
+
+    Ok(out)
+
+private xq_node_xml(tree: Tree, n: XNode) -> Result[string, CodecError] = n.kind match
+    TreeNode -> xml_serialize(tree, n.node, serialize_options())
+    _ -> xq_escaped(xpath_string_value(tree, n))
+
+/** `s` as XML character data, escaped as the serializer escapes text. */
+private xq_escaped(s: string) -> Result[string, CodecError]
+    if s.is_empty() then return Ok("")
+
+    var t = empty_tree()
+    t.add_text(0, s)
+    xml_serialize(t, 0, serialize_options())
+
+/** A number, string or boolean as `string()` writes it. */
+private xq_scalar_text(r: XPathValue) -> string = r match
+    Str(s) -> s
+    Num(x) -> xpath_number_text(x)
+    Bool(b) -> if b then "true" else "false"
+    NodeSet(_) -> panic("xq_scalar_text: a node-set")
+
+private xq_join(items: []const Value) -> string
+    var s = ""
+
+    for x in items
+        s = s + xq_text(x)
+
+    s
+
+private xq_text(v: Value) -> string = v match
+    Text(s) -> s
+    _ -> panic("xq_text: text was expected")
+
+private xq_fields(t: Type) -> Buf[Field] = t.base() match
+    Record(fs) -> fs
+    _ -> panic("record_fields: a record type was expected")
+
+private xq_values(v: Value) -> Buf[Value] = v match
+    Record(vs) -> vs
+    _ -> panic("record_values: a record was expected")
