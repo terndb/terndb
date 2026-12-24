@@ -1,0 +1,208 @@
+module sh.sysl.terndb
+
+import sysl.buf.{Buf, buf}
+
+// The `rebuild_table` job (`ddl.md` §8.11) as the in-memory store runs it: a primary-key column left
+// `converting` by a retype that changes its key — a new type whose key encoding differs, a `using`,
+// or a new collation — or a `set_primary_key` that names other columns (Q256), has every row of
+// its table rewritten under the new key into a new clustered
+// tree under a new oid, the shadow, with its secondary indexes built anew. The store is
+// single-threaded and the job runs before the commit that started it returns (Q71), so no statement
+// runs between step 1 and step 2: the shadow is made by the job itself, nothing writes the old tree
+// meanwhile, and no dual writing is needed (Q250).
+
+impl MemCatalog
+    /** Table `old` moved to oid `new` (`ddl.md` §8.11 step 2): the shadow takes the table's name,
+     * columns, schema versions, indexes, constraints, grants, identity sequences and the foreign keys
+     * referencing it, each repointed to `new`. An index and a constraint keep their own oids (Q251).
+     */
+    moved_table(*self, old: u64, new: u64)
+        for i in 0..<self.tables.len()
+            if self.tables[i].oid == old then self.tables[i].oid = new
+
+        for i in 0..<self.indexes.len()
+            if self.indexes[i].table == old then self.indexes[i].table = new
+
+        for i in 0..<self.constraints.len()
+            if self.constraints[i].table == old then self.constraints[i].table = new
+
+            self.constraints[i].kind match
+                ConForeignKey(cols, ref_table, ref_cols, on_delete, on_update, deferred) ->
+                    if ref_table == old then self.constraints[i].kind = ConForeignKey(cols, new, ref_cols, on_delete, on_update, deferred)
+                _ -> ()
+
+        for i in 0..<self.grants.len()
+            if self.grants[i].object == Obj(KindTable, old) then self.grants[i].object = Obj(KindTable, new)
+
+        for i in 0..<self.sequences.len()
+            if self.sequences[i].owner_table == old then self.sequences[i].owner_table = new
+end MemCatalog
+
+impl Store
+    /** The `rebuild_table` job of table `oid` (`ddl.md` §8.11), for the primary-key columns left
+     * `converting` and the new key a `set_primary_key` left pending (`pending_key`, Q256), in an
+     * internal read committed transaction whose snapshot is the newest commit. Every live transaction holding a row lock in the table is first rolled back with
+     * `schema_changed`, as for a fill (§8.2): such a transaction wrote the table under the old
+     * definition, which step 2 replaces, so its commit would conflict (§6.3). Every row the snapshot
+     * sees is then converted — each key column by its recorded conversion, taking its new collation —
+     * and written into the shadow, a new oid, in the old key order. The shadow's writes check its
+     * primary key and unique keys under the new types and collations: two rows whose new keys are
+     * equal fail the job with `unique_violation` (`T3001`), as two equal values of a unique index do.
+     * A conversion that fails names the row's key, with its own code (`R0006`, `R0014`, ...). Each
+     * foreign key of the table, and each referencing it, is then checked over the rebuilt rows
+     * (`T3003`). In its final transaction the shadow takes the table's place (`moved_table`): from
+     * then on every reader planned against the newest catalog reads the new tree, while an older
+     * snapshot keeps reading the old one until no catalog it can see holds it, when its pages are
+     * freed (`on-disk-format.md` §5.6). On failure the shadow is dropped and its tree freed, and the
+     * final transaction instead returns each column to `ready` in its old type and collation. The
+     * job's object is the table's oid as the statement named it.
+     */
+    private[terndb] rebuild_table(*self, txid: u64, oid: u64)
+        val before = self.latest_catalog()
+
+        val ti = before.table_by_oid(oid) match
+            Some(i) -> i
+            None -> return
+
+        val ids = buf[u32]()
+
+        for c in before.tables[ti].columns
+            if c.state == ColumnConverting && contains_u32(before.tables[ti].primary_key, c.id) then ids.push(c.id)
+
+        val rekeyed = before.pending_key(oid).is_some()
+        if ids.len() == 0 && !rekeyed then return
+        self.install(before, false)
+        var j = self.begin(ReadCommitted)
+        // The catalog `before` stays as it committed: `after` is a copy, since a `Buf` is shared.
+        var after = before.clone()
+        val fresh = after.oid()
+        var end = JobSucceeded
+
+        val built = self.release_rows(oid) match
+            Ok(_) ->
+                self.install(before, false)
+                j.snapshot = self.horizon
+                self.rebuilt(j, after, ti, ids, rekeyed, oid, fresh)
+            Err(e) -> Err(e)
+
+        built match
+            Ok(m) -> after = m
+            Err(e) ->
+                end = JobFailed(e.code, e.message)
+                // The shadow's rows are taken back with the batch, then its tree is freed.
+                if self.holds(j) then self.rollback(j, e.code)
+                self.forget_table(fresh)
+                self.install(before, false)
+                j = self.begin(ReadCommitted)
+                after = before.clone()
+
+                for id in ids
+                    after.end_conversion(ti, id, false) match
+                        Ok(_) -> ()
+                        Err(_) -> ()
+
+                if rekeyed
+                    after.end_key_change(ti, false) match
+                        Ok(_) -> ()
+                        Err(_) -> ()
+
+        // The batch's writes are to a tree no statement could read before this commit, so they are
+        // not kept for validating serializable transactions (`history`).
+        val c = self.rows.commit(j.id).unwrap()
+        self.publish_job(before, after, c)
+        self.horizon = c
+        j.state = CommittedAt(c)
+        self.retire(j)
+        self.jobs.push(JobRecord(u64(self.jobs.len()) + 1, txid, "rebuild_table", oid, end))
+    end rebuild_table
+
+    // The batch of `rebuild_table`, in job `j`: the rows of table `oid` visible to `j`, converted
+    // through the catalog `base` with the conversions of columns `ids` of table `ti` completed, and
+    // the key a `set_primary_key` gave it taken when `rekeyed`, then written into the shadow `fresh`,
+    // and the foreign keys on either side checked. Answers `base`, which the caller handed over as
+    // its own copy, with the shadow in the table's place.
+    private rebuilt(*self, j: &Txn, base: MemCatalog, ti: usize, ids: Buf[u32], rekeyed: bool, oid: u64, fresh: u64) -> Result[MemCatalog, CodecError]
+        val d = self.table_data(oid)?
+        val keys = buf[Value]()
+        val rows = buf[StoredRow]()
+
+        for s in self.slots_of(d)?
+            self.visible(d, s, j.snapshot, j.id)? match
+                Some(r) ->
+                    keys.push(s.key)
+                    rows.push(r)
+                None -> ()
+
+        var after = base
+
+        for id in ids
+            after.end_conversion(ti, id, true)?
+
+        if rekeyed then after.end_key_change(ti, true)?
+
+        // The old oid is never installed with the new key: the store's place for it keeps the key
+        // its tree was written under, for the snapshots that still read it.
+        after.moved_table(oid, fresh)
+        val t = after.tables[ti]
+
+        val values = translated_rows(after, t, rows) match
+            Ok(vs) -> vs
+            Err(e) ->
+                for n in 0..<rows.len()
+                    val one = buf[StoredRow]()
+                    one.push(rows[n])
+
+                    translated_rows(after, t, one) match
+                        Ok(_) -> ()
+                        Err(x) -> return fail(x.code, s"the conversion fails on the row keyed ${key_text(d, keys[n])}: ${x.message}")
+
+                return Err(e)
+
+        // The rows are copied with the shadow's own foreign keys left out, so that a row referencing
+        // one of its own table not copied yet is not refused; every foreign key is checked after.
+        var copying = after.clone()
+        var k: usize = 0
+
+        while k < copying.constraints.len()
+            copying.constraints[k].kind match
+                ConForeignKey(_, _, _, _, _, _) -> if copying.constraints[k].table == fresh then copying.constraints.remove(k) else k += 1
+                _ -> k += 1
+
+        self.install(copying, false)
+        val nd = self.table_data(fresh)?
+        val version = t.schema_version()
+        val changes = buf[RowChange]()
+
+        for v in values
+            changes.push(Put(StoredRow(version, v)))
+
+        if changes.len() > 0
+            val wrote = self.write_rows(j, fresh, changes) match
+                Ok(w) -> w
+                Err(e) -> return fail(e.code, s"the rebuild of '${t.name}' under its new key: ${e.message}")
+
+            wrote match
+                Wait(_) -> return fail("T1004", "a row the rebuild must write is locked")
+                Done(_) -> ()
+
+        self.install(after, false)
+        self.sync_indexes(nd)?
+
+        for x in after.constraints
+            x.kind match
+                ConForeignKey(_, ref_table, _, _, _, _) -> if x.table == fresh || ref_table == fresh then self.violation(j, x)?
+                _ -> ()
+
+        Ok(after)
+    end rebuilt
+
+    // Forgets table `oid`'s place in the store and frees its tree: a shadow whose rebuild failed.
+    private forget_table(*self, oid: u64)
+        val kept = buf[&TableData]()
+
+        for d in self.tables
+            if d.oid != oid then kept.push(d)
+
+        self.tables = kept
+        self.rows.drop_table(oid)
+end Store

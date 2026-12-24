@@ -109,13 +109,27 @@ SIGTERM (`Server.signalled`) the listeners close and the socket file is removed,
 with the `--shutdown-grace` (default five seconds, decision Q180), a session with nothing in flight closes at
 once, a request arriving later is refused with `W4001`, and what is still in flight when the grace ends is
 cancelled with `details.reason = "shutdown"` (§3.4 rule 5); `serve` exits 0 once every connection is closed.
-A second signal ends the grace at once (Q181). The signal flags are read after every wait and before anything
-that arrived is served, so an idle server notices a signal within its one-second wait.
+A TCP connection still deciding or still in its TLS handshake is closed at once, as a session that has not
+reached `Ready` is, so no handshake finishes into a login after `Goodbye` (Q395). Closing over unread input
+resets a connection, and a reset throws away the last frames and the close-notify still on their way, so a
+TLS connection that has written everything shuts its sending side and lingers, discarding input, until the
+peer ends its side or two seconds pass; any other socket discards what has already arrived, up to 256 KiB,
+before it closes (Q395).
+A second signal ends the grace at once (Q181). `serve` listens for both signals (`sysl.signal.listen`) before
+the server starts and hands the listeners to `Server.stop_on`, whose poller watches their descriptors, so a
+signal ends the loop's wait the moment it arrives, idle or not (Q325). The signals are read after every wait
+and before anything that arrived is served.
 
-**Transports.** The Unix-domain socket serves the protocol in full (§1.1 rule 4). TCP must be direct TLS 1.3
-(§1.1 rule 2), which the server does not have yet, so a TCP listener only obeys §1.1 rule 3: a first octet of
-`T` is answered with `W3003` on stream 0, and any other first octet, a TLS record included, is closed without
-a response. The listener is opened only when asked for, on 127.0.0.1.
+**Transports.** The Unix-domain socket serves the protocol in full (§1.1 rule 4). TCP is direct TLS 1.3 with
+ALPN `terndb` (§1.1 rule 2), through the `openssl` package driven over memory buffers (`tls.sysl`), so the
+socket stays `server.sysl`'s. A TCP listener is a `TcpListen`, an address and a `TlsIdentity` together, so
+plaintext TCP cannot be configured. The first octet of a connection decides it (§1.1 rule 3): a TLS record
+starts the handshake, `T` is answered with `W3003` on stream 0, anything else is closed without a response.
+Until its handshake finishes the connection is a probe; a ClientHello without `terndb` in ALPN is refused with
+alert 120. Then it becomes a connection whose session runs `OverTls` with the 32-octet `tls-exporter` channel
+binding (RFC 9266), so `scram-sha-256-plus` works; its frames are sealed into records, and it ends with a
+close-notify. A probe is closed at the handshake deadline, which counts from accept, as the session's does
+(`decisions.md` Q315–Q324).
 
 **Credentials.** The server's `Authority` (`ServerCredentials`, narrowed by `CatalogAuthority`) holds one SCRAM
 verifier, the bootstrap role's (`terndb`), made at start from the configured password with a salt from the
@@ -127,26 +141,29 @@ which `sysl.net` does not report yet, so `peer` fails (`W3001`).
 **Configuration** is the command line, since the specs name no configuration file:
 
 ```
-TERNDB_PASSWORD=… terndb serve [--socket <path>] [--port <n>] [--database <name>] [--password-file <path>]
-    [--shutdown-grace <ms>]
+TERNDB_PASSWORD=… terndb serve [--socket <path>] [--listen <host:port>] [--tls-cert <path>] [--tls-key <path>]
+    [--database <name>] [--password-file <path>] [--shutdown-grace <ms>]
 ```
 
 `--socket` defaults to `terndb.sock` in the working directory (a file left there by an earlier run is
 replaced); `--database` is the one database's name, default `terndb`; the password comes from
-`--password-file` (its trailing whitespace dropped) or else `TERNDB_PASSWORD`, and there is no default; `--port`
-opens the TCP listener described above; `--shutdown-grace` is the grace at SIGINT or SIGTERM, a whole number of
-milliseconds, default 5000 (anything else exits 2). The connection limits it announces are `max_frame_size` 1 MiB,
+`--password-file` (its trailing whitespace dropped) or else `TERNDB_PASSWORD`, and there is no default. `--listen`
+opens the TCP listener described above at `host:port` (`host` alone takes port 7365; `[v6]:port` for IPv6; a
+name is resolved), and needs `--tls-cert` and `--tls-key`, the PEM certificate chain (leaf first) and its key;
+the two files without `--listen` listen on `127.0.0.1:7365`. `--shutdown-grace` is the grace at SIGINT or SIGTERM,
+a whole number of milliseconds, default 5000 (anything else exits 2). The connection limits it announces are
+`max_frame_size` 1 MiB,
 `max_in_flight` 64, `max_open_txns` 16 and `max_message_size` 16 MiB; wire 1.0 and the tree version of
 `qtree.sysl`; no compression; a 10-second handshake deadline and no idle limit.
 
 The program is `terndb serve`, in `cli/` (its own `sysl.hocon`, depending on the package by path), built with
-`sysl build cli`; the same binary is the shell (`docs/design/shell.md`). Tests: `server_tests.sysl`, which run wire clients over a real Unix socket and a real TCP
-connection against a server in the same process, turning its loop by hand on a `ManualClock`.
+`sysl build cli`; the same binary is the shell (`docs/design/shell.md`). Tests: `server_tests.sysl` and `server_tls_tests.sysl`, which run wire clients over a real Unix socket
+and real TLS connections on TCP against a server in the same process, turning its loop by hand on a
+`ManualClock`; and `tls_tests.sysl`, which drives `tls.sysl` against an OpenSSL client with no socket.
 
 ## What it does not do yet
 
-- **TLS and `peer`** (§ The server): TCP refuses every connection, and a `peer` login fails, until TLS 1.3 with
-  `tls-exporter` and a socket's peer credentials are reachable from sysl.
+- **`peer`** (§ The server): a `peer` login fails until a socket's peer credentials are passed to the session.
 
 - **Reconciliation** (`ddl.md` §6.4) covers added unique keys and the guards of completed conversions only. A writer that commits after a DDL it did not
   see which added a check, not-null or referencing foreign-key constraint, a column whose default is not its fill
