@@ -355,8 +355,18 @@ struct Store
      * set, its snapshot, at which it is serialized (§5.5). A serializable writer is validated first
      * (§4.3) and aborted with `serialization_failure` if a write committed during its lifetime
      * matches a read it logged. A transaction already aborted answers the code that aborted it.
+     *
+     * With a log (`on-disk-format.md` §6.7, `isolation.md` §6): a writer's `TXN_COMMIT` is appended
+     * before its commit is published, carrying the store's `now` as its time and `CommitCatalog`
+     * when it ran DDL. At `synchronous = on` (and, until replication, `remote` and `remote_apply`)
+     * the answer waits until the log is durable through that record, and a transaction that writes
+     * no commit record waits through the newest one, which its snapshot's commit precedes; at
+     * `off` it answers once published. A log that has failed before the commit begins takes none:
+     * the transaction is rolled back and answers the log's error (`D4004`). One that fails after
+     * the record is appended leaves the outcome unknown (`commit_unknown`, `T2001`); the commit
+     * stays published in memory, and recovery decides it.
      */
-    commit(*self, t: &Txn) -> Result[u64, CodecError]
+    commit(*self, t: &Txn, sync: Synchronous = On) -> Result[u64, CodecError]
         t.state match
             Live -> ()
             CommittedAt(_) -> return fail("W2001", "the transaction has already committed")
@@ -364,6 +374,13 @@ struct Store
                 if self.holds(t) then self.rollback(t, code)
                 if code.len == 0 then return fail("W2003", "the transaction was rolled back")
                 return fail(code, "the transaction was aborted")
+
+        // Nothing of a commit begun on a failed log can be made durable (D14).
+        self.rows.log_failure() match
+            Some(e) ->
+                self.rollback(t, e.code)
+                return Err(e)
+            None -> ()
 
         // The catalog read is validated and the transaction's DDL merged first, so that what follows
         // runs against the newest definitions (`ddl.md` §6.3, §6.4). The deferred foreign-key checks
@@ -392,9 +409,11 @@ struct Store
         // A transaction with an empty write set is serialized at its snapshot; its `LOCK_ONLY`
         // locks, which are no versions, end with it.
         if t.writes.len() == 0 && !self.has_ddl(t)
-            val _ = self.rows.commit_at(t.id, t.snapshot)
+            val logged = self.rows.wrote_any(t.id)
+            val _ = self.rows.commit_at(t.id, t.snapshot, self.now)
             t.state = CommittedAt(t.snapshot)
             self.retire(t)
+            self.acknowledge(sync, self.rows.commit_end, logged)?
             return Ok(t.snapshot)
 
         if t.level == Serializable && !self.faults.skip_validation && !self.valid(t)
@@ -404,17 +423,38 @@ struct Store
         // Commit changes no row: whether a snapshot sees `t`'s versions is read from its commit
         // number, and its row locks, which are its id in the rows' `txn`, lapse with it (§4.1).
         val ddl = self.has_ddl(t)
-        val c = self.rows.commit(t.id).unwrap()
+        val c = self.rows.commit(t.id, if ddl then CommitCatalog else 0, self.now).unwrap()
+        val end = self.rows.commit_end
         self.publish_catalog(t, c)
         self.horizon = c
         t.state = CommittedAt(c)
         self.history.push(CommittedWrites(c, t.writes))
         self.retire(t)
+        self.acknowledge(sync, end, true)?
 
         // The jobs its DDL started run now, after its commit (`ddl.md` §7 rule 1).
         if ddl then self.run_jobs(t.id)
         Ok(c)
     end commit
+
+    // Whether a commit may be answered (`commit`): `logged` when it appended a commit record, which
+    // a failed log may have lost at any level; at `synchronous = on` once the log is durable through
+    // `end`.
+    private acknowledge(*self, sync: Synchronous, end: u64, logged: bool) -> Result[unit, CodecError]
+        if logged
+            self.rows.log_failure() match
+                Some(e) -> return fail("T2001", s"the log failed during the commit, which may or may not survive a restart (${e.code}: ${e.message})")
+                None -> ()
+
+        val wait = sync match
+            Off -> false
+            _ -> true
+
+        if !wait then return Ok(())
+
+        self.rows.wait_durable(end) match
+            Ok(_) -> Ok(())
+            Err(e) -> fail("T2001", s"the log failed during the commit, which may or may not survive a restart (${e.code}: ${e.message})")
 
     /** Rolls `t` back at the client's request. Its writes are undone; none was ever visible. An
      * aborted transaction still holding its writes for a savepoint (`fail_txn`) lets them go now.
@@ -689,8 +729,8 @@ struct Store
     // Writes `after` as `t`'s newest version of the row keyed `key`, whose leaf image is `found`:
     // an insert where there is no live row (none, or a ghost), an update over a live row, a delete
     // for `None`. The undo log writes the record and the row (`UndoRows`); a row the leaf cannot
-    // hold is refused before either, with `entry_too_large` for one that would need an overflow
-    // chain (§4.7, §4.8).
+    // hold is refused before either, with `entry_too_large` for one that no move of columns into
+    // overflow chains brings within 4,000 bytes (§4.7, §4.8).
     private put_version(*self, t: &Txn, d: &TableData, key: Value, found: Option[Slot], after: Option[StoredRow]) -> Result[unit, CodecError]
         val kb = self.key_bytes(d, key)?
 
@@ -917,7 +957,7 @@ struct Store
         for j in 0..<fields.len()
             if !held(c.key_at, j)
                 val v = fields[j]
-                cols.push(if v.is_null() then ColumnImage(true, buf[u8]()) else ColumnImage(false, encode_value(c.types[k], v)?))
+                cols.push(if v.is_null() then null_column() else ColumnImage(false, encode_value(c.types[k], v)?, false))
                 k += 1
 
         // The copy of each primary-key column whose key can lose part of its value: null when the
@@ -925,15 +965,16 @@ struct Store
         for i in 0..<c.key_at.len()
             c.kept[i] match
                 Some(at) -> key_copy(c.types[at], fields[c.key_at[i]])? match
-                    Some(b) -> cols.push(ColumnImage(false, b))
-                    None -> cols.push(ColumnImage(true, buf[u8]()))
+                    Some(b) -> cols.push(ColumnImage(false, b, false))
+                    None -> cols.push(null_column())
                 None -> ()
 
         Ok((u16(r.schema), cols))
 
     /** The stored row of key `key` whose leaf or rebuilt image is `img`; none for a ghost. */
-    private[terndb] image_row(*self, d: &TableData, key: Value, img: RowImage) -> Result[Option[StoredRow], CodecError]
-        if img.header.flags & RowDeleted != 0 then return Ok(None)
+    private[terndb] image_row(*self, d: &TableData, key: Value, stored: RowImage) -> Result[Option[StoredRow], CodecError]
+        if stored.header.flags & RowDeleted != 0 then return Ok(None)
+        val img = self.rows.resolve(d.oid, stored)?
         val c = self.codec_of(d, u64(img.header.schema_version))?
 
         val parts = key match
@@ -1276,8 +1317,13 @@ private as_read[T](r: Result[T, CodecError]) -> Result[T, CodecError] = r match
 /** A store over `catalog`'s tables, empty: the system trees under it hold `catalog`'s rows, written by
  * a transaction committed at 0, so the store's own commits number from 1 (`catalog_pages.sysl`).
  */
-mem_store(catalog: MemCatalog) -> &Store
-    var s = Store(catalog, Faults(false, false, false, false), 1, 0, buf(), undo_rows(), buf(), buf(), catalog_versions(catalog), 0, buf(), 0, no_reads(), 0, 0, 0)
+mem_store(catalog: MemCatalog) -> &Store = mem_store_with(catalog, default_redo_sink())
+
+/** `mem_store` with its pages, undo and transactions' ends logged into `sink`, one log for the
+ * database (§8.1 `log` durability when `sink` is a WAL's).
+ */
+mem_store_with(catalog: MemCatalog, sink: &RedoSink) -> &Store
+    var s = Store(catalog, Faults(false, false, false, false), 1, 0, buf(), undo_rows_with(sink), buf(), buf(), catalog_versions(catalog), 0, buf(), 0, no_reads(), 0, 0, 0)
     s.bootstrap(false).expect("the catalog a store begins with fits its system trees")
     s
 

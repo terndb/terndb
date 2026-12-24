@@ -140,8 +140,14 @@ with the buffers gone.
 Memory mode with `log` durability (§8.1). Commit appends `TXN_COMMIT` (commit time, last undo, commit sequence,
 the `CATALOG` flag) and, at `synchronous = on`, waits for `durable_lsn` past it before answering (§6.7 rule 2,
 `isolation.md` §6, Q202); `off` answers once published. Rollback writes COMPENSATION records and `TXN_ABORT`
-(§6.10). Open runs §6.9: analysis from `redo_lsn`, redo onto the loaded generation's frames, undo of losers with
-COMPENSATION records, then the store's own state is rebuilt (transaction counter, horizon, `TableData` from the
+(§6.10).
+**Built:** the commit and rollback records. `Store.commit(t, sync)` appends `TXN_COMMIT` through `UndoRows.commit`
+(or `commit_at`, for a transaction with an empty write set, Q450) and waits through `RedoSink.wait_durable` at every
+level but `off`; a log that fails answers as Q452 says. `UndoRows.abort` and `rollback_to` set each step on the sink
+with `RedoSink.compensate` (a `Compensation`), and `abort` appends `TXN_ABORT` for a transaction that wrote undo
+records.
+**To build:** open, recovery and `serve --data`. Open runs §6.9: analysis from `redo_lsn`, redo onto the loaded
+generation's frames, undo of losers with COMPENSATION records, then the store's own state is rebuilt (transaction counter, horizon, `TableData` from the
 catalog; Q208). `terndb serve --data <dir>` opens the directory; without `--data` the server stays the anonymous
 in-memory one (Q200, Q201). **Tests:** a committed INSERT survives a restart; an uncommitted transaction is gone
 after one; a crash mid-commit simulated by truncating the WAL at every byte boundary of the last record (the
