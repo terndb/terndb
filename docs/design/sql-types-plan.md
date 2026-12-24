@@ -151,7 +151,7 @@ the shared-files note above.
 | F14 | `jsonb`: binary row form, text form, order and key, casts, PostgreSQL's operators and functions of §2.16 rule 5 | `json.sysl` | `jsonb_tests.sysl` | F5 |
 | F15 | ISO SQL/JSON functions over `json` and `jsonb` (`json_value`, `json_query`, `json_exists`, `json_table`, the constructors and aggregates, `IS JSON`) | `json.sysl`, `exec_agg.sysl` | `sql_json_tests.sysl` | F14, L8 |
 | F16 | `xml`: the type, its casts, `Q3018` on comparison and grouping, the ISO constructors and `xmlparse`/`xmlserialize`, `is_document` | — | `xml_type_tests.sysl` | A2, L6 |
-| F17 | `xpath`, `xpath_exists`, `xmlexists`, `xmlquery`, `xmltable` | `exec_agg.sysl` (`xmlagg`) | `xml_query_tests.sysl` | F16, L7 |
+| F17 | **Done** (decisions Q290–Q299): `xpath`, `xpath_exists`, `xmlexists`, `xmlquery`, `xmltable` (`XMLTABLE` an `Unnest`) | `xml_query.sysl`, `exec_agg.sysl` (`xmlagg`) | `xml_query_tests.sysl` | F16, L7 |
 | F18 | `range<T>`: canonical forms, codecs, the wire record node, order and key, constructors and operators of §2.19 rule 5 | — | `range_tests.sysl` | A2 |
 | F19 | `multirange<T>`, `range_agg`, `range_intersect_agg`, `Unnest` of a multirange | `plan_unnest.sysl` (**contended: `predpush`**), `exec_agg.sysl` | `multirange_tests.sysl` | F18 |
 | F20 | Regex and normalization functions: `regexp_*`, `similar_to`, `normalize`, `is_normalized` | — | `regex_functions_tests.sysl` | F1, L4, L5 |
