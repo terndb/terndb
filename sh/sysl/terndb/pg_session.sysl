@@ -653,8 +653,11 @@ struct PgSession
             _ -> self.send(PgNoData)
 
     /** `Execute` (§7 rule 4). A statement of TernDB's dialect runs once, by `ExecutePrepared` in the
-     * open transaction, an implicit one opened first when there is none; its rows are kept in the
-     * portal and sent `max_rows` at a time (Q471).
+     * open transaction, an implicit one opened first when there is none; its rows, and those of
+     * `SHOW`, are kept in the portal and sent `max_rows` at a time (Q471). A portal that has run
+     * again sends the rows it has left, if it returns rows, and is otherwise refused (Q560). The
+     * checks come in PostgreSQL's order: the portal exists, then the block has not failed, then the
+     * portal can run.
      */
     private execute(*self, name: string, max_rows: u32, now: u64)
         val p = self.find_portal(name) match
@@ -671,12 +674,31 @@ struct PgSession
             None -> self.send(PgEmptyQuery)
             Some(PgRun(s)) ->
                 self.current = Some(PgStmt(0, p.stmt.text.len, PgRun(s)))
-                if p.ran then return self.serve()
+                if p.ran
+                    if !returns_rows(s) then return self.ext_error(cannot_run(name))
+                    return self.serve()
                 if self.txn == 0 then return self.begin_native(WaitExtBegin, no_txn_options(), now)
                 return self.ext_run(now)
-            Some(PgControl(c)) -> return self.ext_control(c, now)
-            Some(k) -> self.session_kind(k)
+            Some(PgControl(c)) ->
+                if p.ran then return self.ext_error(cannot_run(name))
+                // A transaction's end drops the portal with it (§7 rule 9), so it is marked first.
+                self.mark_ran(name)
+                return self.ext_control(c, now)
+            Some(k) ->
+                if p.ran
+                    if !shows(k) then return self.ext_error(cannot_run(name))
+                    return self.serve()
+                self.ext_rows = buf()
+                self.session_kind(k)
+                if shows(k) && !self.failed then return self.keep(buf[u64]())
+                self.mark_ran(name)
         self.ext_settle(now)
+
+    /** The portal has run, though it keeps no rows. */
+    private mark_ran(*self, name: string)
+        val i = self.find_portal(name).unwrap()
+        val p = self.portals[i]
+        self.portals[i] = PgPortal(p.name, p.stmt, p.params, true, p.rows, p.next, p.counts)
 
     /** The portal's `ExecutePrepared`, in the open transaction. */
     private ext_run(*self, now: u64)
@@ -693,14 +715,20 @@ struct PgSession
         val counts = m match
             Complete(cs, _) -> cs
             _ -> buf[u64]()
+        self.keep(counts)
+
+    /** The rows gathered in `ext_rows` become the portal's, and the first of them are sent. */
+    private keep(*self, counts: Buf[u64])
         val i = self.find_portal(self.portal_at).unwrap()
         val p = self.portals[i]
         self.portals[i] = PgPortal(p.name, p.stmt, p.params, true, self.ext_rows, 0, counts)
         self.ext_rows = buf()
         self.serve()
 
-    /** Sends a portal's rows from where it stopped, at most `max_rows` (0: all), then `PortalSuspended`
-     * while rows are left, else `CommandComplete`, whose row count is this `Execute`'s, as PostgreSQL's is.
+    /** Sends a portal's rows from where it stopped, at most `max_rows` (0: all). An `Execute` that
+     * sent all `max_rows` it asked for ends with `PortalSuspended`, even when no row is left, as
+     * PostgreSQL's does (Q561); any other ends with `CommandComplete`, whose row count is the rows
+     * this `Execute` sent (Q562).
      */
     private serve(*self)
         val i = self.find_portal(self.portal_at).unwrap()
@@ -710,10 +738,18 @@ struct PgSession
         for k in 0..<n
             self.send(PgDataRow(p.rows[p.next + k]))
         self.portals[i] = PgPortal(p.name, p.stmt, p.params, true, p.rows, p.next + n, p.counts)
-        if p.next + n < p.rows.len() then self.send(PgPortalSuspended)
+        if self.max_rows > 0 && n == usize(self.max_rows) then self.send(PgPortalSuspended)
         else
             self.rows = u64(n)
-            self.send(PgCommandComplete(self.tag(p.counts)))
+            val tag = p.stmt.kind match
+                Some(PgRun(s)) ->
+                    if returns_rows(s)
+                        val sent = buf[u64]()
+                        sent.push(u64(n))
+                        pg_tag(s, sent, u64(n))
+                    else self.tag(p.counts)
+                _ -> "SHOW"
+            self.send(PgCommandComplete(tag))
         self.ext_finish()
 
     /** A transaction-control statement in a portal: in the run's implicit transaction as PostgreSQL
@@ -1230,8 +1266,8 @@ struct PgSession
         if !self.extended then self.send(PgRowDescription(show_fields(name)))
         val values = buf[Option[Buf[u8]]]()
         values.push(Some(text_octets(self.parameter(name))))
-        self.send(PgDataRow(values))
-        self.send(PgCommandComplete("SHOW"))
+        self.emit_row(values)
+        self.show_complete()
 
     private do_show_all(*self)
         if !self.extended then self.send(PgRowDescription(show_all_fields()))
@@ -1240,8 +1276,12 @@ struct PgSession
             values.push(Some(text_octets(display_name(name))))
             values.push(Some(text_octets(self.parameter(name))))
             values.push(Some(text_octets("")))
-            self.send(PgDataRow(values))
-        self.send(PgCommandComplete("SHOW"))
+            self.emit_row(values)
+        self.show_complete()
+
+    /** A `SHOW` in a `Query` is complete; in a portal its rows are kept and sent by `serve` (Q563). */
+    private show_complete(*self)
+        if !self.extended then self.send(PgCommandComplete("SHOW"))
 
     /** A parameter's value now (§4 rule 1), by its lower-case name. */
     private parameter(self, name: string) -> string = name.to_lower() match
@@ -1491,7 +1531,16 @@ private no_statement(name: string) -> Buf[PgErrorField] =
     pg_fields("ERROR", "26000", s"prepared statement \"$name\" does not exist", "terndb code W2005", None)
 
 private no_portal(name: string) -> Buf[PgErrorField] =
-    pg_fields("ERROR", "34000", s"portal \"$name\" does not exist", "terndb code W2005", None)
+    pg_error("ERROR", "W2020", s"portal \"$name\" does not exist")
+
+/** A portal that has run and returns no rows, run again (Q560). */
+private cannot_run(name: string) -> Buf[PgErrorField] =
+    pg_error("ERROR", "W2019", s"portal \"$name\" cannot be run")
+
+/** Whether a session statement returns rows. */
+private shows(k: PgKind) -> bool = k match
+    PgShow(_) | PgShowAll -> true
+    _ -> false
 
 /** A format code other than text (0): binary (1) waits for stage 3 (§8.4); any other is no format. */
 private format_refusal(f: u16, what: string) -> Buf[PgErrorField] =
