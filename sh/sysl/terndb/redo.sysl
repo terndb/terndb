@@ -1,0 +1,308 @@
+module sh.sysl.terndb
+
+import sysl.buf.{Buf, buf}
+import sysl.encoding.{get_u64_le, put_u16_le, put_u64_le}
+import sysl.slices.{copy, fill}
+
+// Applying page records (`on-disk-format.md` §6.4, §6.5 rule 4, §6.9 redo). Every change a
+// mini-transaction makes to a frame is one of the page primitives below, and `redo_apply` makes the
+// same change from the record by calling the same primitive, so applying a record gives the page the
+// mini-transaction made (D8). A record's effect depends only on the page's bytes and the record
+// (§6.4 last paragraph): child references travel as PIDs, never as frame addresses (§3.8 rule 1).
+
+// -- the page primitives ----------------------------------------------------------------------------
+
+/** Initializes `p` as a page of type `ty` (§3.1): a node with the given level and fences, each `None`
+ * when infinite, and the page flags `flags` exactly; any other page zeroed under its header. A bitmap
+ * page (§3.7) also gets its segment number, `allocated_count` 1 and bit 0 set (rules 1 and 2), all
+ * of which follow from its PID.
+ */
+private[terndb] page_init(p: *PageFrame, ty: u8, flags: u8, owner: u64, level: usize, lower: Option[Buf[u8]], upper: Option[Buf[u8]])
+    if ty == PageTypeLeaf || ty == PageTypeInner
+        write_image(p, owner, NodeImage(level, lower, upper, buf(), 0))
+        p.page[7] = flags
+        return
+
+    fill(p.page[..], 0)
+    write_page_header(p, ty, flags, owner)
+
+    if ty == PageTypeBitmap
+        wr32(p, 48, u32((p.pid & PidNumberMask) / SegmentPages))
+        wr32(p, 52, 1)
+        p.page[64] = 1
+
+/** Appends `entries` (whole keys) to node `p` and lays it out afresh (`NODE_BULK`). */
+private[terndb] node_bulk(p: *PageFrame, entries: []const BtEntry)
+    val img = read_image(p)
+
+    for e in entries
+        img.entries.push(e)
+
+    node_rewrite(p, img)
+
+/** Keeps slots `..<from` of node `p`, with `upper` as its upper fence and `extra` as its extra field,
+ * laid out afresh (`NODE_TRUNCATE`: the left half of a split).
+ */
+private[terndb] node_truncate(p: *PageFrame, from: usize, upper: Buf[u8], extra: u64)
+    val img = read_image(p)
+    val kept = buf[BtEntry]()
+
+    for i in 0..<from
+        kept.push(img.entries[i])
+
+    node_rewrite(p, NodeImage(img.level, img.lower, Some(upper), kept, extra))
+
+/** Overwrites `bytes.len` bytes of slot `slot`'s value at `offset` (`NODE_PATCH`). */
+private[terndb] node_patch(p: *PageFrame, slot: usize, offset: usize, bytes: []const u8)
+    val at = slot_offset(p, slot) + slot_key_len(p, slot) + offset
+    copy(p.page[at..<at + bytes.len], bytes)
+
+/** Sets the row header fields `txn`, `undo` and `flags` (§4.1) of leaf slot `slot` (`ROW_HEADER`). */
+private[terndb] node_row_header(p: *PageFrame, slot: usize, txn: u64, undo: u64, flags: u16)
+    val at = slot_offset(p, slot) + slot_key_len(p, slot)
+    put_u64_le(p.page[at..<at + 8], txn)
+    put_u64_le(p.page[at + 8..<at + 16], undo)
+    put_u16_le(p.page[at + 16..<at + 18], flags)
+
+/** Sets slot `slot`'s flags (§3.4; `NODE_SLOT_FLAGS`). */
+private[terndb] node_slot_flags(p: *PageFrame, slot: usize, flags: u16) = wr16(p, NodeHeaderSize + SlotSize * slot + 6, usize(flags))
+
+/** Marks page `index` of bitmap page `p` allocated (`PAGE_ALLOC`) or free (`PAGE_FREE`), keeping
+ * `allocated_count` its population count (§3.7 rule 2).
+ */
+private[terndb] bitmap_mark(p: *PageFrame, index: usize, allocated: bool)
+    val at = 64 + index / 8
+    val bit = u8(1) << u8(index % 8)
+
+    if allocated
+        p.page[at] = p.page[at] | bit
+        wr32(p, 52, rd32(p, 52) + 1)
+    else
+        p.page[at] = p.page[at] & ~bit
+        wr32(p, 52, rd32(p, 52) - 1)
+
+private bitmap_has(p: *PageFrame, index: usize) -> bool = p.page[64 + index / 8] & (u8(1) << u8(index % 8)) != 0
+
+/** A child reference as a record carries it: the PID, whether the reference is swizzled or not
+ * (§3.8 rule 1).
+ */
+private[terndb] ref_pid(r: u64) -> u64 = if r & SwizzleTag != 0 then unswizzle(r).pid else r
+
+/** An inner node's value as a record carries it: the child's PID. */
+private[terndb] ref_value(v: []const u8) -> Buf[u8]
+    var out = buf[u8]()
+    out.extend(v)
+    if v.len == 8 then put_u64_le(out.view_mut()[0..<8], ref_pid(get_u64_le(v).unwrap()))
+    out
+
+// -- applying a record ------------------------------------------------------------------------------
+
+/** The page a record changes, or `None` for a record of no page (§6.3 rule 1). */
+redo_pid(body: WalBody) -> Option[u64] = body match
+    WbPageInit(pid, _, _, _, _, _, _, _) -> Some(pid)
+    WbFpi(pid, _, _) -> Some(pid)
+    WbNodeInsert(pid, _) -> Some(pid)
+    WbNodeDelete(pid, _) -> Some(pid)
+    WbNodePatch(pid, _, _) -> Some(pid)
+    WbRowHeader(pid, _, _, _, _) -> Some(pid)
+    WbNodeSlotFlags(pid, _, _) -> Some(pid)
+    WbNodeTruncate(pid, _, _, _) -> Some(pid)
+    WbNodeBulk(pid, _) -> Some(pid)
+    WbNodeSetExtra(pid, _) -> Some(pid)
+    WbNodeCompact(pid) -> Some(pid)
+    WbOverflowWrite(pid, _, _) -> Some(pid)
+    WbUndoAppend(pid, _, _) -> Some(pid)
+    WbPageAlloc(pid, _) -> Some(pid)
+    WbPageFree(pid, _) -> Some(pid)
+    WbFormatPage(pid, _) -> Some(pid)
+    _ -> None
+
+private bad[T](rec: WalRecord, pid: u64, what: string) -> Result[T, CodecError] =
+    Err(refusal("D1001", s"the WAL record at LSN ${rec.lsn} cannot apply to page $pid: $what", [Detail("lsn", s"${rec.lsn}"), Detail("pid", s"$pid")]))
+
+private is_node(p: *PageFrame) -> bool = p.page[6] == PageTypeLeaf || p.page[6] == PageTypeInner
+
+/** Applies page record `rec` to `p`, the frame of the page it names, and sets `page_lsn` to the
+ * record's LSN (§6.5 rule 4). A record at or below the page's `page_lsn` is already in it and is
+ * skipped (§6.9 redo step 3), so applying a log twice changes nothing: answers whether it applied.
+ * A record naming another page, a record of no page, or one that cannot apply to the page as it
+ * is (a slot past the node, a node change on a page that is not a node, an entry that does not
+ * fit, a bit already in the state it sets, bytes past the page) is `data_corrupted` (`D1001`). An
+ * `OVERFLOW_WRITE` or an LZ4-compressed `FPI`, which this release never writes, is
+ * `format_unsupported` (`D3001`).
+ */
+redo_apply(p: *PageFrame, rec: WalRecord) -> Result[bool, CodecError]
+    val pid = redo_pid(rec.body) match
+        Some(x) -> x
+        None -> return bad(rec, p.pid, "it is not a page record")
+
+    if pid != p.pid then return bad(rec, p.pid, s"it names page $pid")
+    if rd64(p, 8) >= rec.lsn && rec.lsn != 0 then return Ok(false)
+
+    rec.body match
+        WbPageInit(_, ty, flags, owner, _, level, lower, upper) ->
+            if ty == PageTypeLeaf || ty == PageTypeInner
+                val lo: Option[Buf[u8]] = if flags & NodeLowerInfinite != 0 then None else Some(lower)
+                val hi: Option[Buf[u8]] = if flags & NodeUpperInfinite != 0 then None else Some(upper)
+                if (ty == PageTypeLeaf) != (level == 0) then return bad(rec, pid, "a leaf's level is 0 and only a leaf's")
+                if lower.len() > MaxKeyLen || upper.len() > MaxKeyLen then return bad(rec, pid, "a fence longer than a key may be")
+                page_init(p, ty, flags, owner, usize(level), lo, hi)
+            elif ty == PageTypeBitmap || ty == PageTypeUndo
+                if lower.len() > 0 || upper.len() > 0 then return bad(rec, pid, "a page that is not a node has no fences")
+                if ty == PageTypeBitmap && (pid & PidNumberMask) % SegmentPages != 0 then return bad(rec, pid, "a bitmap page is page 0 of its segment")
+                page_init(p, ty, flags, owner, 0, None, None)
+            else
+                return bad(rec, pid, s"page type $ty")
+        WbFpi(_, codec, image) ->
+            if codec != 0 then return Err(refusal("D3001", s"the WAL record at LSN ${rec.lsn} is a compressed full-page image, which this release does not read", [Detail("lsn", s"${rec.lsn}")]))
+            if image.len() != DbPageSize then return bad(rec, pid, "a full-page image is not a page long")
+            copy(p.page[..], image.view())
+        WbFormatPage(_, page) ->
+            if page.len() != DbPageSize then return bad(rec, pid, "a rewritten page is not a page long")
+            copy(p.page[..], page.view())
+        WbOverflowWrite(_, _, _) ->
+            return Err(refusal("D3001", s"the WAL record at LSN ${rec.lsn} writes an overflow page, which this release does not read", [Detail("lsn", s"${rec.lsn}")]))
+        WbNodeInsert(_, e) ->
+            if !is_node(p) then return bad(rec, pid, "it is not a node")
+            if usize(e.slot) > node_count(p) then return bad(rec, pid, s"slot ${e.slot} is past the node's ${node_count(p)}")
+            if !node_try_insert(p, usize(e.slot), e.key.view(), e.value.view()) then return bad(rec, pid, "the entry does not fit")
+            if e.slot_flags != 0 then node_slot_flags(p, usize(e.slot), e.slot_flags)
+        WbNodeDelete(_, slot) ->
+            if !is_node(p) then return bad(rec, pid, "it is not a node")
+            if usize(slot) >= node_count(p) then return bad(rec, pid, s"slot $slot is past the node's ${node_count(p)}")
+            node_remove(p, usize(slot))
+        WbNodePatch(_, slot, patches) ->
+            if !is_node(p) then return bad(rec, pid, "it is not a node")
+            if usize(slot) >= node_count(p) then return bad(rec, pid, s"slot $slot is past the node's ${node_count(p)}")
+
+            for x in patches
+                if usize(x.offset) + x.bytes.len() > slot_value_len(p, usize(slot)) then return bad(rec, pid, "a patch past the value")
+
+            for x in patches
+                node_patch(p, usize(slot), usize(x.offset), x.bytes.view())
+        WbRowHeader(_, slot, txn, undo, flags) ->
+            if p.page[6] != PageTypeLeaf then return bad(rec, pid, "it is not a leaf")
+            if usize(slot) >= node_count(p) then return bad(rec, pid, s"slot $slot is past the node's ${node_count(p)}")
+            if slot_value_len(p, usize(slot)) < RowHeaderSize then return bad(rec, pid, "the value is shorter than a row header")
+            node_row_header(p, usize(slot), txn, undo, flags)
+        WbNodeSlotFlags(_, slot, flags) ->
+            if !is_node(p) then return bad(rec, pid, "it is not a node")
+            if usize(slot) >= node_count(p) then return bad(rec, pid, s"slot $slot is past the node's ${node_count(p)}")
+            node_slot_flags(p, usize(slot), flags)
+        WbNodeTruncate(_, from, upper, extra) ->
+            if !is_node(p) then return bad(rec, pid, "it is not a node")
+            if usize(from) > node_count(p) then return bad(rec, pid, s"slot $from is past the node's ${node_count(p)}")
+            if upper.len() > MaxKeyLen then return bad(rec, pid, "a fence longer than a key may be")
+            val img = read_image(p)
+            val kept = buf[BtEntry]()
+
+            for i in 0..<usize(from)
+                kept.push(img.entries[i])
+
+            val plen = image_prefix(img.lower, Some(upper))
+
+            for e in kept
+                if e.key.len() < plen then return bad(rec, pid, "an entry outside the new fences")
+
+            if image_size(NodeImage(img.level, img.lower, Some(upper), kept, extra)) > DbPageSize then return bad(rec, pid, "the node does not fit")
+            node_truncate(p, usize(from), upper, extra)
+        WbNodeBulk(_, entries) ->
+            if !is_node(p) then return bad(rec, pid, "it is not a node")
+            val img = read_image(p)
+            val prefix = node_prefix(p)
+            val add = buf[BtEntry]()
+
+            for e in entries
+                if usize(e.slot) != node_count(p) + add.len() then return bad(rec, pid, s"bulk slot ${e.slot} is not the next one")
+                val k = buf[u8]()
+                k.extend(prefix)
+                k.extend(e.key.view())
+                if k.len() > MaxKeyLen then return bad(rec, pid, "a key longer than a key may be")
+                add.push(BtEntry(k, e.value))
+
+            for e in add
+                img.entries.push(e)
+
+            if image_size(img) > DbPageSize then return bad(rec, pid, "the entries do not fit")
+            node_bulk(p, add.view())
+
+            for e in entries
+                if e.slot_flags != 0 then node_slot_flags(p, usize(e.slot), e.slot_flags)
+        WbNodeSetExtra(_, extra) ->
+            if !is_node(p) then return bad(rec, pid, "it is not a node")
+            wr64(p, 56, extra)
+        WbNodeCompact(_) ->
+            if !is_node(p) then return bad(rec, pid, "it is not a node")
+            compact_node(p)
+        WbUndoAppend(_, offset, bytes) ->
+            if p.page[6] != PageTypeUndo then return bad(rec, pid, "it is not an undo page")
+            if usize(offset) < UndoPageStart || usize(offset) + bytes.len() > DbPageSize then return bad(rec, pid, "bytes outside the page's records")
+            copy(p.page[usize(offset)..<usize(offset) + bytes.len()], bytes.view())
+        WbPageAlloc(_, index) ->
+            if p.page[6] != PageTypeBitmap then return bad(rec, pid, "it is not a bitmap page")
+            if index == 0 || bitmap_has(p, usize(index)) then return bad(rec, pid, s"page $index is already allocated")
+            bitmap_mark(p, usize(index), true)
+        WbPageFree(_, index) ->
+            if p.page[6] != PageTypeBitmap then return bad(rec, pid, "it is not a bitmap page")
+            if index == 0 || !bitmap_has(p, usize(index)) then return bad(rec, pid, s"page $index is not allocated")
+            bitmap_mark(p, usize(index), false)
+        _ -> return bad(rec, pid, "it is not a page record")
+
+    if rec.lsn != 0 then wr64(p, 8, rec.lsn)
+    Ok(true)
+
+// -- pages replayed from a log ----------------------------------------------------------------------
+
+/** Pages rebuilt from records alone: each page starts as zeros the first time a record names it
+ * (§6.9 redo step 1) and takes every record applied to it.
+ */
+struct RedoPages
+    map: PageMap
+
+    /** Applies `rec` to the page it names, `redo_apply`'s answer; a record of no page is skipped. */
+    apply(*self, rec: WalRecord) -> Result[bool, CodecError]
+        val pid = redo_pid(rec.body) match
+            Some(x) -> x
+            None -> return Ok(false)
+
+        val f = self.map.get(pid) match
+            Some(f) -> f
+            None ->
+                val f: &PageFrame = PageFrame(pid, 0, [0; 16384])
+                self.map = self.map.set(pid, f)
+                f
+
+        redo_apply(&*f, rec)
+
+    /** The replayed frame of `pid`, if any record named it. */
+    frame(self, pid: u64) -> Option[&PageFrame] = self.map.get(pid)
+
+/** No pages yet. */
+redo_pages() -> &RedoPages = RedoPages(page_map())
+
+/** Page `p`'s bytes as they are written out (§3.8 rule 4): an inner node's child references are PIDs,
+ * whatever the frame holds.
+ */
+page_image(p: *PageFrame) -> Buf[u8]
+    var out = buf[u8]()
+    out.extend(p.page[..])
+
+    if p.page[6] == PageTypeInner
+        for i in 0..<node_count(p)
+            if slot_value_len(p, i) == 8
+                val at = slot_offset(p, i) + slot_key_len(p, i)
+                put_u64_le(out.view_mut()[at..<at + 8], ref_pid(rd64(p, at)))
+
+        put_u64_le(out.view_mut()[56..<64], ref_pid(node_extra(p)))
+
+    out
+
+/** Where pages `a` and `b` first differ as written out, or `None` when they are byte-identical. */
+page_difference(a: *PageFrame, b: *PageFrame) -> Option[string]
+    val x = page_image(a)
+    val y = page_image(b)
+
+    for i in 0..<DbPageSize
+        if x[i] != y[i] then return Some(s"page ${a.pid} differs at byte $i: ${x[i]} against ${y[i]}")
+
+    None
