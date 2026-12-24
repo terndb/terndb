@@ -1141,7 +1141,24 @@ Recovery runs on open whenever CONTROL `state` is not 0 (clean). It has three ph
 **Analysis** (one thread). Read `CHECKPOINT_END` at `checkpoint_lsn` (or start at LSN 4,096 when there is none).
 Load its transaction table. Scan forward from `redo_lsn`, maintaining for each transaction its `last_undo` (from
 `UNDO_APPEND`) and its `undo_next` (from COMPENSATION records), removing a transaction at its COMMIT or ABORT, and
-raising `next_txn_id`, `next_oid` and `undo_high` over every value seen. **The end of the log** is the first
+raising `next_txn_id`, `next_oid` and `undo_high` over every value seen. In detail:
+
+- A transaction enters the table at its first record. Its first COMMIT or ABORT ends it; a later record of
+  the same `txn` changes nothing about how it ended (Q532).
+- A loser's **resume point** is the `undo_next` of its newest COMPENSATION record when that record's `lsn` is
+  above its newest `UNDO_APPEND` of an undo record's start, and otherwise that `UNDO_APPEND`'s position (page
+  number × 16,384 + offset). A transaction loaded from the checkpoint's table resumes at its `undo_next` when
+  that is non-zero, else at its `last_undo`, until a scanned record of it says otherwise. A resume point of 0
+  leaves nothing to undo, only `TXN_ABORT` to write (Q530).
+- The checkpoint's counters are lower bounds, raised and never lowered: `next_txn_id` above every `txn` seen,
+  `undo_high` to the end of every `UNDO_APPEND`, and `next_oid` above every object id an `UNDO_APPEND` holds
+  — the table oid at bytes 40–47 of an undo record (§5.2), and a secondary record's index oid after its key.
+  The all-ones oid is no object and raises nothing (Q531).
+- `last_commit_seq` is the **largest** commit sequence among the checkpoint's and every COMMIT scanned, not the
+  last COMMIT's: a lock-only commit repeats an older sequence (Q450), so the newest record need not hold the
+  largest (Q533).
+
+**The end of the log** is the first
 position where any of these holds: the CRC fails; `lsn` ≠ the position; `len` is less than 32 (0 included), not
 a multiple of 8, or runs past the segment; the segment file is missing or too short to hold the record; or its
 header fails its CRC, or its `magic`, `db_uuid`, `timeline`, `term` or `first_lsn` is wrong. These are a torn or
@@ -1165,8 +1182,8 @@ the worker:
    corruption error that names the PID;
 3. otherwise applies the record only if `page_lsn` < the record's `lsn`.
 
-**Undo.** Every transaction still in the table is a loser. For each, follow its rollback chain from `undo_next`
-(when it has one) or `last_undo`, apply each record's inverse as in §5.4, and log that as ordinary page records
+**Undo.** Every transaction still in the table is a loser. For each, follow its rollback chain from its resume
+point (analysis above), apply each record's inverse as in §5.4, and log that as ordinary page records
 flagged COMPENSATION carrying the next `undo_next`. Then write `TXN_ABORT`. Losers' rows stay write-locked by
 their `txn` throughout, so the database MAY open for new transactions as soon as redo finishes, with undo running
 in the background (as InnoDB does). A crash during undo leaves COMPENSATION records whose `undo_next` keeps undo
