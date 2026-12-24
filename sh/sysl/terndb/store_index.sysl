@@ -1,7 +1,7 @@
 module sh.sysl.terndb
 
 import sysl.buf.{Buf, buf}
-import sysl.encoding.push_u64_le
+import sysl.encoding.{get_u64_le, push_u64_le}
 import sysl.slices.sort_by
 
 // The store's secondary indexes and its constraint machinery beyond the primary key (`ddl.md`
@@ -597,6 +597,36 @@ private fields_of(v: Value) -> Buf[Value] = v match
     Record(xs) -> xs
     _ -> buf[Value]()
 
+// An entry a D22 check expects (`Store.check_index`): its encoding `kb`, its value, its row's key,
+// and whether the row's newest version holds it.
+private struct IxWant
+    kb: Buf[u8]
+    value: Value
+    key: Value
+    newest: bool
+
+// An entry a D22 check finds in the tree: its encoding, its mark and the undo address it holds.
+private struct IxHave
+    kb: Buf[u8]
+    marked: bool
+    addr: u64
+
+// Value `v` as a D22 check's failure names it: a record's fields joined by ",", null as "null".
+private ix_show(v: Value) -> string = v match
+    Record(xs) ->
+        var out = ""
+
+        for i in 0..<xs.len()
+            if i > 0 then out = out + ","
+            out = out + ix_show(xs[i])
+
+        s"($out)"
+    Int(n) -> s"$n"
+    UInt(n) -> s"$n"
+    Bool(b) -> if b then "true" else "false"
+    Value.Text(x) -> s"'$x'"
+    _ -> if v.is_null() then "null" else "<value>"
+
 impl Store
     /** Enters the write by `t` of the row keyed `key`, from version `old` (none: absent or a ghost)
      * to `after` (none: a delete), in every secondary index of `d` (`on-disk-format.md` §4.9): in a
@@ -710,6 +740,99 @@ impl Store
 
         Ok(out)
     end ix_entries
+
+    /** Checks D22 (`on-disk-format.md` §9) over every secondary index of every table
+     * (`check_index`): the first index that fails it is the failure.
+     */
+    private[terndb] check_indexes(*self) -> Result[unit, CodecError]
+        for d in self.tables
+            for ix in d.indexes
+                self.check_index(d, ix)?
+
+        Ok(())
+
+    /** Checks D22 over index `ix` of `d`: every version of every row still reachable (`all_versions`)
+     * whose definition gives it an entry (`ix_values`) has that entry in the tree, and the row's
+     * newest version, unless it is a ghost, has it unmarked, as a writer leaves it (§4.9 rule 2);
+     * every entry not delete-marked is the entry of some such version; and a marked entry no version
+     * holds still names a SECONDARY record at or above `undo_low`, the one purge removes it by
+     * (Q383), so that none outlives every snapshot. A failure is a `D1001` naming the index, the
+     * entry's value and row key, and which side lacks it. Writes still waiting for their entries
+     * (`pending`) fail the check: every write call settles before it returns. An index computed
+     * before a conversion its table has since completed is left alone: its next `sync_indexes`
+     * computes it again.
+     */
+    private[terndb] check_index(*self, d: &TableData, ix: &SecIndex) -> Result[unit, CodecError]
+        if ix.converted != conversion_mark(self.catalog, d.oid) then return Ok(())
+        if ix.pending.len() > 0 then return corrupt(s"index ${ix.name}: ${ix.pending.len()} writes still wait for their entries")
+        val want = buf[IxWant]()
+
+        for s in self.slots_of(d)?
+            val vs = self.all_versions(d, s)?
+            if vs.len() == 0 then continue
+            val ghost = self.image_row(d, s.key, s.img)?.is_none()
+            val es = self.ix_values(d, ix, vs, false)?
+
+            for i in 0..<vs.len()
+                es[i] match
+                    Some(u) ->
+                        // A value whose entry does not encode was refused at its write, and never
+                        // entered.
+                        entry_bytes(ix, d.key_spec, u, s.key) match
+                            Ok(kb) -> want.push(IxWant(kb, u, s.key, i == 0 && !ghost))
+                            Err(_) -> ()
+                    None -> ()
+
+        val have = buf[IxHave]()
+        val low = self.rows.space.low
+
+        self.rows.index_tree(ix.tree) match
+            Some(t) ->
+                for e in t.scan(KeyAny, KeyAny, true)
+                    val a = if e.value.len() == 8 then get_u64_le(e.value.view()).unwrap() else 0
+                    have.push(IxHave(e.key, e.flags & SlotDeleteMarked != 0, a))
+            None -> ()
+
+        sort_by(want.view_mut(), (a, b) -> a.kb.view() < b.kb.view())
+        sort_by(have.view_mut(), (a, b) -> a.kb.view() < b.kb.view())
+        var i: usize = 0
+        var j: usize = 0
+
+        while i < want.len() || j < have.len()
+            if j == have.len() || (i < want.len() && want[i].kb.view() < have[j].kb.view())
+                val w = want[i]
+                val which = if w.newest then "newest" else "older"
+                return corrupt(s"index ${ix.name}: no entry ${ix_show(w.value)} for row ${ix_show(w.key)}, which its $which version holds")
+
+            if i == want.len() || have[j].kb.view() < want[i].kb.view()
+                val h = have[j]
+                j += 1
+                if !h.marked then return corrupt(s"index ${ix.name}: entry ${self.entry_show(d, ix, h.kb)} is not delete-marked, but no version of its row holds it")
+                if h.addr < low then return corrupt(s"index ${ix.name}: entry ${self.entry_show(d, ix, h.kb)} is delete-marked and no version of its row holds it, but purge has passed its record at ${h.addr}")
+                continue
+
+            val h = have[j]
+            j += 1
+            var newest = false
+
+            while i < want.len() && want[i].kb.view() == h.kb.view()
+                if want[i].newest then newest = true
+                i += 1
+
+            if newest && h.marked then return corrupt(s"index ${ix.name}: entry ${self.entry_show(d, ix, h.kb)} is delete-marked, but its row's newest version holds it")
+
+        Ok(())
+    end check_index
+
+    // Encoded entry `kb` of `ix` as "value/key" for a check's failure; its length in bytes when it
+    // does not decode.
+    private entry_show(self, d: &TableData, ix: &SecIndex, kb: Buf[u8]) -> string
+        decode_key_prefix(ix.spec.view(), kb.view()) match
+            Ok((vals, n)) ->
+                self.key_value(d, kb.view()[n..]) match
+                    Ok(k) -> s"${ix_show(Record(vals))} for row ${ix_show(k)}"
+                    Err(_) -> s"${ix_show(Record(vals))} for an undecodable row key"
+            Err(_) -> s"of ${kb.len()} undecodable bytes"
 
     /** The keys of the rows whose versions may hold `value` in columns `ids` of `d`: that key itself
      * when `ids` is the primary key, else those of the entries of a plain index over exactly `ids`,
