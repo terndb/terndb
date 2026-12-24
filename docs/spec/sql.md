@@ -424,6 +424,86 @@ statement>`) and PostgreSQL 17's `CREATE DOMAIN`, `ALTER DOMAIN` and `DROP DOMAI
 5. A domain a script creates, renames or drops is known to the statements after it as a type is (§3.8 rule 4).
 6. *Required by:* ISO/IEC 9075-2:2023 `<domain definition>` (feature F251); PostgreSQL 17 `CREATE DOMAIN`.
 
+### 3.10 Roles and privileges
+
+```
+create_role = CREATE ROLE [IF NOT EXISTS] role [[WITH] role_option {role_option}]
+alter_role  = ALTER ROLE role ( [WITH] role_option {role_option} | RENAME TO role )
+drop_role   = DROP ROLE [IF EXISTS] role
+role_option = LOGIN | NOLOGIN | SUPERUSER | NOSUPERUSER | INHERIT | IN ROLE ( role {"," role} | NONE )
+grant       = GRANT privileges ON object TO role [WITH GRANT OPTION]
+            | GRANT role {"," role} TO role
+revoke      = REVOKE privileges ON object FROM role
+            | REVOKE role {"," role} FROM role
+privileges  = ALL [PRIVILEGES] | privilege {"," privilege}
+privilege   = SELECT | INSERT | UPDATE | DELETE | REFERENCES | USAGE | CREATE
+object      = [TABLE] qname | SCHEMA name | SEQUENCE qname | TYPE qname | DOMAIN qname
+role        = name
+```
+
+The surface is PostgreSQL 17's `CREATE ROLE`, `ALTER ROLE`, `DROP ROLE`, `GRANT` and `REVOKE`, cut to what the
+tree has ([DDL] §2.10): a role is its name, `login`, `superuser` and the roles it is a member of, and a grant is a
+privilege on one object to one role, perhaps `grantable`.
+
+1. `CREATE ROLE r` with options is `CreateRole { r, { login, superuser, member_of } }`: `LOGIN` sets `login` and
+   `NOLOGIN` clears it, `SUPERUSER` and `NOSUPERUSER` the same for `superuser`, and `IN ROLE a, b` makes `member_of`
+   `[a, b]` in the order written, a role named twice kept once. An option not written is clear (`member_of` empty),
+   so `CREATE ROLE r` cannot log in, as in PostgreSQL. `INHERIT` changes nothing: a member always has its roles'
+   privileges. An option given twice, or with its opposite, is `Q8001` at the second.
+2. `IF NOT EXISTS` decides from the role as the resolver or an earlier statement of the script knows it (§1 rules
+   4, 5): a role that exists is `AlterRole { r, its definition, absent }`, which changes nothing; one that does not
+   is `CreateRole`; and when the front end cannot tell, `Q8010`. *Rationale: the tree's `CreateRole` has no flag
+   for it; §3.8 rule 2 settles `ADD VALUE IF NOT EXISTS` the same way.*
+3. `ALTER ROLE r` with options is `AlterRole { r, def, absent }`, where `def` is the role's definition with the
+   options written applied as in rule 1; `IN ROLE` replaces the whole membership, and `IN ROLE NONE` (`NONE`
+   unquoted, alone) empties it. The tree's `AlterRole` carries the whole definition, so an option not written keeps
+   the role's current value, from the resolver or the script; when a value it needs is not known, the statement is
+   `Q8010`, and a role known not to exist is taken as having the empty definition, which validation then refuses
+   (`Q6003`). `ALTER ROLE r RENAME TO n` is `AlterRole { r, its definition, n }`, needing the definition the same way.
+4. `DROP ROLE [IF EXISTS] r` is `DropRole { r, if_exists }`; a role that owns objects, holds or granted
+   privileges, or has members is refused by validation (`Q6007`).
+5. `GRANT p₁, … ON o TO r` is `Grant { [p₁, …], o, r, grantable }`, the privileges in the order written, one
+   written twice kept once; `WITH GRANT OPTION` sets `grantable`. `ON [TABLE] t` is `table { t }`, which names a
+   table or a view; `ON SCHEMA n` is `namespace { n }`; `ON SEQUENCE s` is `sequence { s }`; `ON TYPE t` and `ON
+   DOMAIN d` are `type { … }`. `ALL [PRIVILEGES]` is every privilege that applies to the object's kind ([DDL] §2.10
+   rule 3): on a table `select, insert, update, delete, references`, on a schema `usage, create`, on a sequence or
+   a type `usage`. A privilege that does not apply to its object is refused by validation (`Q6021`); granting what
+   the role holds already changes nothing but may add `grantable` ([DDL] §2.10 rule 8).
+6. `REVOKE p₁, … ON o FROM r` is `Revoke { [p₁, …], o, r }`, its privileges and object as in rule 5. Revoking a
+   privilege the role does not hold changes nothing. A grant the role made from the revoked privilege stays.
+7. `GRANT a, b TO m` is `AlterRole { m, def, absent }`, where `def` is `m`'s definition with `a` and `b` appended
+   to `member_of` where not already there; `REVOKE a, b FROM m` removes them, and a role `m` is not a member of
+   changes nothing. Both need `m`'s definition as rule 3 does (`Q8010`). A membership that would make a role a
+   member of itself is refused by validation (`Q6020`).
+8. **Names.** A role's name is a name (§2.2): a reserved word only quoted. Unquoted, `public`, `current_user`,
+   `current_role` and `session_user` are `Q8005` wherever a role is named: PostgreSQL gives them meanings (every
+   role; the connection's role) that the tree has no way to say, and a quoted one is an ordinary role.
+9. **What is refused.** Each with `Q8005` at its first word:
+   - the role options `PASSWORD` (also `ENCRYPTED PASSWORD`), `VALID UNTIL`, `CONNECTION LIMIT`, `CREATEDB`,
+     `CREATEROLE`, `REPLICATION` (membership of `terndb_replication` is the replication right, [DDL] §2.10 rule
+     6), `BYPASSRLS`, `NOINHERIT`, `ROLE`, `ADMIN`, `USER` and `SYSID`, and their `NO` forms. The database stores
+     no credential ([DDL] §2.10 rule 1): a role's password is provisioned with the server's authentication, not in
+     SQL. The error names the option and never the password's text;
+   - `ALTER ROLE … SET`, `RESET`, and `ALTER ROLE ALL`; `CREATE USER`, `CREATE GROUP` and their `ALTER` and `DROP`;
+   - `DROP ROLE` of several roles, and `GRANT` or `REVOKE` to or from several roles (each statement is one tree);
+   - column privileges (`SELECT (a, b)`, [DDL] §2.10 rule 5), the privileges `TRUNCATE`, `TRIGGER`, `EXECUTE`,
+     `CONNECT`, `TEMPORARY` (`TEMP`) and `MAINTAIN`, objects other than those of the grammar (`FUNCTION`,
+     `DATABASE`, `ALL TABLES IN SCHEMA`, …), and an `ON` clause naming several objects;
+   - `WITH ADMIN OPTION` and `GRANTED BY`; `REVOKE GRANT OPTION FOR` and `REVOKE ADMIN OPTION FOR` (the tree
+     revokes a privilege whole); and `CASCADE` or `RESTRICT` on `REVOKE`, since the tree neither revokes the grants
+     made from a revoked privilege nor refuses for them (rule 6).
+10. A role a script creates, alters, renames or drops, or whose membership a `GRANT` or `REVOKE` changes, is known
+    as it then is to the statements after it, as a table is (§1 rule 5).
+11. **Printing.** `sql_role_text` (`sql_print.sysl`) writes each of the five role trees as the statement of this
+    section that translates back to it: `CREATE ROLE r WITH NOLOGIN NOSUPERUSER [IN ROLE …]`, `ALTER ROLE r WITH …
+    IN ROLE … | NONE` (every option written, so no resolver is needed), `ALTER ROLE r RENAME TO n` (reading back
+    against a catalog holding `r` as the tree defines it), `DROP ROLE [IF EXISTS] r`, and `GRANT`/`REVOKE … ON
+    TABLE | SCHEMA | SEQUENCE | TYPE …`. A name is quoted where it would not read back as itself, and a role named
+    `public`, `current_user`, `current_role`, `session_user` or `none` always. Since no statement carries a
+    password, none is ever printed.
+12. *Required by:* ISO/IEC 9075-2:2023 `<grant statement>`, `<revoke statement>` and `<role definition>` (features
+    T331, T332); PostgreSQL 17 `CREATE ROLE`, `GRANT`, `REVOKE`.
+
 ## 4. Types
 
 ### 4.1 Type names
@@ -990,7 +1070,7 @@ where none may be), `Q5002` (a statement `EXPLAIN` may not describe, §3.7), `Q6
 | `Q8007` | The type of a `NULL`, parameter or `VALUES` column cannot be determined. |
 | `Q8008` | An unqualified column belongs to more than one source. |
 | `Q8009` | A column of a grouped query's input is read outside an aggregate and is not grouped by. |
-| `Q8010` | A construct needs a table's columns (§1 rule 4), or an enum's labels (§3.8 rule 2), and they are not known. |
+| `Q8010` | A construct needs a table's columns (§1 rule 4), an enum's labels (§3.8 rule 2) or a role's definition (§3.10), and they are not known. |
 | `Q8011` | An `ORDER BY` or `GROUP BY` position out of range, or an `ORDER BY` that must name an output column and does not. |
 | `Q8012` | A column list or `VALUES` row of the wrong length. |
 | `Q8013` | An invalid table definition: two primary keys, a column twice, `NULL` and `NOT NULL`, two defaults. |
@@ -1011,13 +1091,15 @@ Each of these is refused with `Q8005` (or `Q8006` for a type), so a script that 
   `POSITION`, `SUBSTRING` and `TRIM`;
 - `DEFAULT` as a `VALUES` or `SET` value, row assignments in `SET`, data-modifying CTEs, `RETURNING` with `old`;
 - `CREATE TABLE AS`, `LIKE`/`EXCLUDE` in `CREATE TABLE`, identity options, `CREATE INDEX CONCURRENTLY`, index
-  `NULLS`, view column lists, sequences, named types other than enums (§3.8), roles and privileges (`GRANT`,
-  `REVOKE`), `DROP` of several objects, `ALTER` of anything but a table or an enum, `IF [NOT] EXISTS` on columns;
+  `NULLS`, view column lists, sequences, named types other than enums (§3.8), `DROP` of several objects,
+  `ALTER` of anything but a table, an enum, a domain or a role, `IF [NOT] EXISTS` on columns;
 - `COMMIT AND CHAIN`, `DEFERRABLE` transactions, `SET`, `SHOW`, `COPY`, `PREPARE`, dollar-quoted
   strings, typed parameters other than by a cast or context, and source spans in envelopes (§1 rule 7).
 
 These are features the tree or engine has (or will have) that the dialect does not spell yet; none needs a change
-to the tree to add.
+to the tree to add. The forms of roles and privileges that §3.10 rule 9 refuses are not in this list: most of them
+would need the tree to grow (credentials, `PUBLIC`, column privileges, revoking a grant option or the grants made
+from a privilege).
 
 The types of §4.1, the constants of §2.5 and the ISO forms of §5.10 are specified, and arrive item by item as
 `docs/design/sql-types-plan.md` orders them; a type name whose item has not landed is `Q8006`, and an array or row

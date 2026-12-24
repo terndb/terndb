@@ -128,7 +128,7 @@ during the handshake.
 | `Q8007` | `sql_undetermined_type` | The type of a `NULL`, a parameter or a `VALUES` column cannot be determined, or a parameter is given two types (`sql.md` §2.7, §5.3, §5.9). |
 | `Q8008` | `sql_ambiguous_column` | An unqualified column belongs to more than one source (`sql.md` §5.2). |
 | `Q8009` | `sql_ungrouped_column` | A grouped query reads a column of its input outside an aggregate and does not group by it (`sql.md` §5.5). |
-| `Q8010` | `sql_columns_unknown` | A construct needs a table's column list and the front end does not have it (`sql.md` §1 rule 4). |
+| `Q8010` | `sql_columns_unknown` | A construct needs a table's column list, an enum's labels or a role's definition, and the front end does not have it (`sql.md` §1 rule 4, §3.8, §3.10). |
 | `Q8011` | `sql_order_not_in_select` | An `ORDER BY` or `GROUP BY` position out of range, or an `ORDER BY` that must name an output column and does not (`sql.md` §5.5, §5.6). |
 | `Q8012` | `sql_column_count_mismatch` | A column list or `VALUES` row of the wrong length (`sql.md` §3.2, §5.3, §5.4). |
 | `Q8013` | `sql_invalid_table_definition` | Two primary keys, a column given twice, `NULL` with `NOT NULL`, two defaults or two `COLLATE` clauses, of a table or a domain (`sql.md` §3.4, §3.9, §4.2). |
