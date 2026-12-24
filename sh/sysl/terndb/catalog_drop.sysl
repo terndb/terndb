@@ -7,7 +7,8 @@ import sysl.buf.{Buf, buf}
 // through each scan's binder, a constraint's and an index's columns, a foreign key's referenced key,
 // the named types a type, column, definition or view names, and the sequences a definition draws
 // from. A drop whose target has dependents is `Q6007` unless `cascade` drops them first; `cascade`
-// drops views, indexes and constraints, never a table or a column.
+// drops views, indexes, constraints, column defaults and the types over a dropped type, never a
+// table or a column.
 
 /** One row of `sys.depends` (§2.11): `dependent`'s definition refers to `referenced`. */
 struct Depend derives Eq
@@ -307,7 +308,11 @@ impl MemCatalog
         self.need_owner(who, self.view_target(vi))?
         self.drop_object(Obj(KindView, self.views[vi].oid), cascade)
 
-    drop_index(*self, name: QualName, if_exists: bool, who: u64) -> Result[(), CodecError]
+    /** An index backing a constraint is `Q6007` even with `cascade`, as in PostgreSQL: it goes only
+     * with its constraint (§2.13 rule 5). Nothing depends on any other index, so `cascade` drops
+     * nothing more.
+     */
+    drop_index(*self, name: QualName, if_exists: bool, cascade: bool, who: u64) -> Result[(), CodecError]
         val xi = self.index_at(name) match
             Some(i) -> i
             None -> return if if_exists then Ok(()) else fail("Q6003", s"no index '${name.schema}.${name.name}'")
@@ -315,16 +320,107 @@ impl MemCatalog
         val x = self.indexes[xi]
         self.need_owner(who, self.table_target(self.table_by_oid(x.table).unwrap()))?
         if x.constraint != 0 then return fail("Q6007", s"index '${x.name}' backs a constraint; drop the constraint")
-        self.indexes.remove(xi)
-        Ok(())
+        self.drop_object(Obj(KindIndex, x.oid), cascade)
 
-    drop_type(*self, name: QualName, if_exists: bool, who: u64) -> Result[(), CodecError]
+    drop_type(*self, name: QualName, if_exists: bool, cascade: bool, who: u64) -> Result[(), CodecError]
         val ti = self.type_at(name) match
             Some(i) -> i
             None -> return if if_exists then Ok(()) else fail("Q6004", s"type '${name.schema}.${name.name}' is not in the catalog")
 
         self.need_owner(who, self.type_target(ti))?
-        self.remove_type(ti)
+        if cascade then self.drop_type_dependents(self.types[ti].oid)?
+        self.remove_type(self.type_index(self.types[ti].oid).unwrap())
+
+    type_index(self, oid: u64) -> Option[usize]
+        for i in 0..<self.types.len()
+            if self.types[i].oid == oid then return Some(i)
+
+        None
+
+    /** `cascade` on `DropType` (§2.11): drops, before type `oid`, the views that name it (and the
+     * views over those), the checks, indexes and defaults whose expressions name it, and the
+     * domains, distinct types and range types over it and the structured types under it, each with
+     * its own dependents. A column, an attribute of a composite or structured type, a generated
+     * column, or a conversion that uses the type is never dropped, so it is left for `remove_type`
+     * to refuse (`Q6007`).
+     */
+    drop_type_dependents(*self, oid: u64) -> Result[(), CodecError]
+        val q = self.type_name(self.type_index(oid).unwrap())
+        var i = 0
+
+        while i < self.views.len()
+            if rel_refs(self.views[i].query).names_type(q)
+                self.drop_object(Obj(KindView, self.views[i].oid), true)?
+                i = 0
+            else
+                i += 1
+
+        i = 0
+
+        while i < self.constraints.len()
+            val names = self.constraints[i].kind match
+                ConCheck(e) -> expr_refs(e).names_type(q)
+                _ -> false
+
+            if names
+                self.drop_object(Obj(KindConstraint, self.constraints[i].oid), true)?
+                i = 0
+            else
+                i += 1
+
+        i = 0
+
+        while i < self.indexes.len()
+            val x = self.indexes[i]
+            var names = false
+
+            for k in x.keys
+                k.key match
+                    KeyOver(e) -> if expr_refs(e).names_type(q) then names = true
+                    _ -> ()
+
+            x.predicate match
+                Some(p) -> if expr_refs(p).names_type(q) then names = true
+                None -> ()
+
+            if names
+                val o = if x.constraint != 0 then Obj(KindConstraint, x.constraint) else Obj(KindIndex, x.oid)
+                self.drop_object(o, true)?
+                i = 0
+            else
+                i += 1
+
+        for ti in 0..<self.tables.len()
+            var dropped = false
+
+            for ci in 0..<self.tables[ti].columns.len()
+                self.tables[ti].columns[ci].default match
+                    Some(e) ->
+                        if expr_refs(e).names_type(q)
+                            self.tables[ti].columns[ci].default = None
+                            dropped = true
+                    None -> ()
+
+            if dropped then self.new_version(ti)?
+
+        i = 0
+
+        while i < self.types.len()
+            val u = self.types[i]
+            val over = u.oid != oid && (u.def match
+                DomainType(_, _, _) | RangeType(_) | DistinctType -> type_refs(u.ty).names_type(q)
+                StructuredType(Some(sup), _, _) -> sup == q
+                _ -> false)
+
+            if over
+                self.drop_type_dependents(u.oid)?
+                self.remove_type(self.type_index(u.oid).unwrap())?
+                i = 0
+            else
+                i += 1
+
+        Ok(())
+    end drop_type_dependents
 
     /** Removes type `ti`, which nothing may use (`Q6007`). */
     remove_type(*self, ti: usize) -> Result[(), CodecError]
@@ -366,12 +462,31 @@ impl MemCatalog
 
         true
 
-    drop_sequence(*self, name: QualName, if_exists: bool, who: u64) -> Result[(), CodecError]
+    /** With `cascade`, the column defaults that draw from the sequence are dropped first, the columns
+     * kept, as in PostgreSQL (§2.13 rule 4); an identity's sequence and any other definition that
+     * draws from it still refuse the drop (`Q6007`).
+     */
+    drop_sequence(*self, name: QualName, if_exists: bool, cascade: bool, who: u64) -> Result[(), CodecError]
         val si = self.sequence_at(name) match
             Some(i) -> i
             None -> return if if_exists then Ok(()) else fail("Q6003", s"no sequence '${name.schema}.${name.name}'")
 
         self.need_owner(who, self.sequence_target(si))?
+
+        if cascade && self.sequences[si].owner_table == 0
+            for ti in 0..<self.tables.len()
+                var dropped = false
+
+                for ci in 0..<self.tables[ti].columns.len()
+                    self.tables[ti].columns[ci].default match
+                        Some(e) ->
+                            if contains_name(expr_refs(e).sequences, self.sequence_name(si))
+                                self.tables[ti].columns[ci].default = None
+                                dropped = true
+                        None -> ()
+
+                if dropped then self.new_version(ti)?
+
         self.remove_sequence(si)
 
     /** Drops namespace `name`; with `cascade`, every object in it first, in dependency order (§2.1):
