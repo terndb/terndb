@@ -169,6 +169,8 @@ Raised during evaluation. None is retryable or fatal.
 | `R0027` | `duplicate_json_object_key_value` | `json_object` or `json_objectagg` names a key twice `WITH UNIQUE KEYS`, or for a `json` result, which holds a name once (`query-tree.md` §2.16 rule 5.5). SQLSTATE 22030. |
 | `R0029` | `invalid_xpath` | A text read as an XPath 1.0 expression by `xpath`, `xpath_exists`, `xmlexists`, `xmlquery` or `xmltable` (`query-tree.md` §2.17 rule 4) does not compile, uses a prefix its namespaces do not bind, or fails as it runs (an unbound variable, or a value that is not a node-set where one is needed, such as `xmltable`'s row path); the `offset` detail is the byte offset of the fault in the path and the `reason` detail names it. SQLSTATE 10000 (ISO's XQuery error class). |
 | `R0030` | `more_than_one_xml_item` | An `xmltable` column of a type other than `xml` whose path gives more than one node for a row (`query-tree.md` §2.17 rule 4). SQLSTATE 21000 (PostgreSQL's). |
+| `R0031` | `sequence_value_undefined` | `current_value` of a sequence the session has taken no value from, or `last_drawn_value` in a session that has drawn from no sequence or whose last one no longer exists (`query-tree.md` §7.12). The messages are PostgreSQL's: `currval of sequence "s" is not yet defined in this session`, `lastval is not yet defined in this session`. SQLSTATE 55000. |
+| `R0032` | `sequence_value_out_of_bounds` | `set_value` of a value outside the sequence's `min` to `max` (`query-tree.md` §7.12); the message is PostgreSQL's, `setval: value v is out of bounds for sequence "s" (min..max)`. SQLSTATE 22003. |
 
 ## 4. Transactions and isolation (`T`)
 

@@ -361,7 +361,7 @@ Every constraint has a name unique in the table's namespace, and is one of:
    superuser may alter or drop the object and grant privileges on it.
 3. The privileges are: on a table or view, `select`, `insert`, `update`, `delete`, `references` (needed to create a
    foreign key to it); on a namespace, `usage` (to name objects in it) and `create`; on a sequence, `usage` (to call
-   `next_value`); on a named type, `usage`. `Grant` and `Revoke` change them; `grantable` lets the grantee grant on.
+   `next_value`, `current_value` and `last_drawn_value`) and `update` (to call `set_value`; [QT] §7.12); on a named type, `usage`. `Grant` and `Revoke` change them; `grantable` lets the grantee grant on.
 4. Privileges are checked at validation, against the statement's catalog snapshot: a missing one is `Q6015`. A
    `Revoke` does not abort a running transaction.
 5. Every role may read every `catalog` relation (§4). Not in v1: column privileges, row-level security, default
@@ -411,7 +411,8 @@ index component or a partial-index predicate.
 2. It MUST NOT contain `Param`, `Relation`, `Scalar`, `Exists`, `In` over a relation, `Action`, an aggregate or a
    window call (`Q6006`). Literals and named type references are allowed.
 3. **Deterministic** means calling only functions that the function catalog does not mark volatile; in [QT] §7.12,
-   `statement_timestamp`, the statement-time functions of [QT] §2.11 rule 7 and `next_value` are the volatile ones,
+   `statement_timestamp`, the statement-time functions of [QT] §2.11 rule 7 and the sequence functions
+   (`next_value`, `current_value`, `set_value`, `last_drawn_value`) are the volatile ones,
    and so is `at_zone` of a `timetz`, which takes the zone's offset at the statement's timestamp ([QT] §2.11 rule 4;
    `at_zone` of a `timestamptz` and `from_zone` are deterministic). Volatility is decided on the typed expression,
    so a call whose volatility depends on its argument's type is judged by that type. Checks, generated columns,
@@ -419,8 +420,9 @@ index component or a partial-index predicate.
    is evaluated per row (§8.2).
 4. It is stored in the canonical encoding ([QT] §12) of the expression, with `row` as its binder, and reported in
    `catalog.*` in the text form ([QT] §15).
-5. A stored `next_value` names its sequence by two text `Literal`s, so that the dependency can be recorded
-   (§2.11); any other argument is `Q6006`, and a sequence that does not exist is `Q6003`.
+5. A stored `next_value`, `current_value` or `set_value` names its sequence by two text `Literal`s, so that the
+   dependency can be recorded (§2.11); any other argument is `Q6006`, and a sequence that does not exist is
+   `Q6003`. Its owner needs `usage` on each such sequence, and `update` on each a `set_value` moves.
 6. It is typed as [QT] types an expression: a default against its column's type, which its type must reach by
    coercion or by store assignment ([QT] §4.1 rule 15, the value checked at each write; `Q3001`), a generated column or a `using`
    coercing to its column's type (`Q3001`), a check or predicate as a condition (`Q3004`), naming only the ready

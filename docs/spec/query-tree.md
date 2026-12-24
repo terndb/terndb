@@ -2133,7 +2133,29 @@ the core operators' names and typing:
 - the operators and functions of §2.8–§2.21, as each section's **Operators** rule names them, with
   the typing of §4.4 rules 5–9 (§2.7 rule 3 for those given no rule yet);
 - sequences: `next_value(schema: text, name: text) → int64`, which draws the next value of a sequence
-  (`ddl.md` §2.7). It is **volatile**: each call draws a new value, and it is never folded.
+  (`ddl.md` §2.7). It is **volatile**: each call draws a new value, and it is never folded. The other
+  sequence functions are PostgreSQL 17's `currval`, `setval` and `lastval` (§9.17), equally volatile, all
+  strict (null, doing nothing, where an argument is), and all naming a sequence that does not exist `Q6003`:
+  - `current_value(schema: text, name: text) → int64`: the value this **session** (connection) last took
+    from the sequence, by a draw or by a `set_value` with `is_called`, whatever other sessions have drawn
+    since; `R0031` (`currval of sequence "s" is not yet defined in this session`) if it has taken none. A
+    sequence dropped and created again under the same name is a new sequence. Needs `usage`.
+  - `set_value(schema: text, name: text, v: int64 [, is_called: bool]) → int64` is `v`, and moves the
+    sequence: with `is_called` (the default) `v` counts as handed out, so the next draw takes the value one
+    `increment` past it — wrapping a cycling sequence, and exhausting a non-cycling one at its bound
+    (`ddl.md` §2.7 rule 6) — and `v` becomes the session's `current_value` of it (not its
+    `last_drawn_value`); without, the next draw takes `v` itself. `v` outside the sequence's committed `min`
+    to `max` is `R0032` (`setval: value v is out of bounds for sequence "s" (min..max)`). Needs `update`
+    on the sequence (`ddl.md` §2.10 rule 3).
+  - `last_drawn_value() → int64`: the value of this session's last draw from any sequence (a `next_value`,
+    a default's or an identity column's); `R0031` (`lastval is not yet defined in this session`) if it has
+    drawn none, or the sequence it last drew from no longer exists in the statement's catalog. Needs
+    `usage` on that sequence. (The name is not `last_value`, which is the window function of §6.8.)
+
+  **They are not transactional**, as PostgreSQL's are not: a `set_value` moves the shared position at once,
+  seen by every transaction, and a rollback does not take it back; the session's values belong to the
+  connection, not to a transaction, so a rollback leaves them too. A `set_value` reads the sequence's
+  committed options, as a draw does (`ddl.md` §2.7 rule 8).
 
 The operands of the comparisons, `same` and `coalesce` meet at their common type (§4.2, `Q3001`);
 `eq`/`ne` then refuse a relation type anywhere in it (`Q3006`) and the orderings an unorderable one

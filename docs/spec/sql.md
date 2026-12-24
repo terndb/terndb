@@ -526,7 +526,12 @@ SEQUENCE`, `ALTER SEQUENCE`, `DROP SEQUENCE` and `nextval`, as far as the tree's
    SQL writes one (`[schema.]name`, folded unless quoted, §2.2), read when translated: a string that is not a
    name has the code reading that name would give (`Q8001`, `Q8002`, `Q8003`, `Q8005`), at the string; any
    other argument is `Q8005` (`next_value(schema, name)` itself takes any text); none, or more than one, is
-   `Q8001`. `currval`, `setval` and `lastval` are `Q8005`: the tree has no call for what they do.
+   `Q8001`. PostgreSQL's other sequence functions are the other calls of [QT] §7.12, their name argument read
+   the same way: `currval('q')` is `current_value(s, n)` (one argument, `Q8001` otherwise); `setval('q', v)`
+   and `setval('q', v, b)` are `set_value(s, n, v)` and `set_value(s, n, v, b)`, `v` and `b` any expressions
+   (fewer than two arguments, or more than three, `Q8001`); `lastval()` is `last_drawn_value()` (an argument
+   is `Q8001`). The printer writes `current_value` and `set_value` named by two text constants as `currval`
+   and `setval`, the schema left out when it is the default, and `last_drawn_value()` as `lastval()`.
 7. `DROP SEQUENCE [IF EXISTS] q [RESTRICT]` is `DropSequence { q, if_exists }`. A sequence a definition draws
    from is never dropped ([DDL] §2.13 rule 4, `Q6007`), so `CASCADE` is `Q8005`, as are a list of names.
 8. `OWNED BY`, `TEMPORARY`, `UNLOGGED`, `ALTER SEQUENCE IF EXISTS`, and `ALTER SEQUENCE`'s `RENAME`, `OWNER
