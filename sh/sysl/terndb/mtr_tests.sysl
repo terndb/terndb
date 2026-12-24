@@ -1,0 +1,654 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.encoding.push_u64_le
+
+// Mini-transactions and redo (`mtr.sysl`, `redo.sysl`; `on-disk-format.md` §3.7 rule 3, §6.3–§6.5):
+// for each page record kind, the record applied to the page as it was gives the page the
+// mini-transaction made (D8); the null sink records nothing; `commit` stamps `page_lsn`; a freed page
+// waits for the log; a failed log is kept; and every way a record can fail to apply is refused. The
+// randomized workload replayed from the log is `redo_property_tests.sysl`.
+
+/** A sink keeping every mini-transaction's records in memory, at LSNs 4096, 4160, … */
+struct MxCapture
+    recs: Buf[WalRecord]
+    next: u64
+    durable: u64
+end MxCapture
+
+impl RedoSink for MxCapture
+    logging(self) -> bool = true
+
+    append(*self, recs: []const WalRecord) -> Result[WalAppended, CodecError]
+        val lsns = buf[u64]()
+
+        for r in recs
+            lsns.push(self.next)
+            self.recs.push(WalRecord(self.next, r.txn, r.flags, r.undo_next, r.body))
+            self.next += 64
+
+        Ok(WalAppended(lsns, self.next))
+
+    committed(*self, pages: []const *PageFrame) = ()
+    durable_lsn(*self) -> u64 = self.durable
+    failure(*self) -> Option[CodecError] = None
+
+mx_capture() -> &MxCapture = MxCapture(buf(), 4096, 0)
+
+mx_bytes(s: string) -> Buf[u8]
+    val b = buf[u8]()
+    b.extend(s.bytes)
+    b
+
+mx_fill(c: u8, n: usize) -> Buf[u8]
+    val b = buf[u8]()
+
+    for _ in 0..<n
+        b.push(c)
+
+    b
+
+mx_ref(pid: u64) -> Buf[u8]
+    val b = buf[u8]()
+    push_u64_le(b, pid)
+    b
+
+/** A frame of page `pid` holding leaf `entries` (key, value pairs) between infinite fences. */
+mx_leaf(pid: u64, keys: []const string) -> &PageFrame
+    val f: &PageFrame = PageFrame(pid, 0, [0; 16384])
+    val es = buf[BtEntry]()
+
+    for k in keys
+        es.push(BtEntry(mx_bytes(k), mx_bytes(s"value of $k and a row header's room")))
+
+    write_image(&*f, 7, NodeImage(0, None, None, es, 0))
+    f
+
+/** A copy of `f`, page and PID. */
+mx_copy(f: &PageFrame) -> &PageFrame
+    val g: &PageFrame = PageFrame(f.pid, 0, f.page)
+    g
+
+/** Runs `change` through a mini-transaction into a capturing sink on `f`, applies the records it made
+ * to a copy of `f` as it was, and checks the two pages are the same as written out; answers the
+ * records.
+ */
+mx_same(f: &PageFrame, change: (*Mtr) -> unit, file: string = __FILE__, line: long = __LINE__) -> Buf[WalRecord]
+    val before = mx_copy(f)
+    val cap = mx_capture()
+    // The records come after every change already on the page, so none is skipped as applied.
+    if rd64(&*f, 8) >= cap.next then cap.next = rd64(&*f, 8) + 64
+    val sink: &RedoSink = cap
+    var m = mtr(sink, 0)
+    change(&m)
+    m.commit()
+
+    for r in cap.recs
+        assert_eq(redo_apply(&*before, r), Ok(true), "the record applies", file, line)
+
+    assert_eq(page_difference(&*f, &*before), None, "the record rebuilds the page", file, line)
+    cap.recs
+
+mx_kinds(recs: Buf[WalRecord]) -> Buf[u8]
+    val out = buf[u8]()
+
+    for r in recs
+        out.push(wal_kind(r.body))
+
+    out
+
+/** `kinds` as a buffer, to compare with `mx_kinds`. */
+mx_ks(kinds: []const u8) -> Buf[u8]
+    val out = buf[u8]()
+    out.extend(kinds)
+    out
+
+mx_code(r: Result[bool, CodecError]) -> string = r match
+    Ok(_) -> "ok"
+    Err(e) -> e.code
+
+mx_rec(lsn: u64, body: WalBody) -> WalRecord = WalRecord(lsn, 0, 0, 0, body)
+
+// -- each kind: applying the record equals making the change ------------------------------------------
+
+@test
+page_init_of_a_leaf_an_inner_node_a_bitmap_and_an_undo_page_rebuilds_each()
+    val f = mx_leaf(5, ["a", "b"])
+    val img = NodeImage(0, Some(mx_bytes("apple")), Some(mx_bytes("apricot")), buf(), 0)
+    assert_eq(mx_kinds(mx_same(f, (m) -> m.write_node(&*f, 9, img))), mx_ks([WkPageInit]))
+    assert_eq(node_prefix_len(&*f), 2)
+    val bm: &PageFrame = PageFrame(SegmentPages * 3, 0, [0; 16384])
+    assert_eq(mx_kinds(mx_same(bm, (m) -> m.init_page(&*bm, PageTypeBitmap, 0))), mx_ks([WkPageInit]))
+    assert_eq(rd32(&*bm, 48), 3)
+    assert_eq(rd32(&*bm, 52), 1)
+    val u: &PageFrame = PageFrame(UndoSpaceTag | 4, 0, [0; 16384])
+    assert_eq(mx_kinds(mx_same(u, (m) -> m.init_page(&*u, PageTypeUndo, 0))), mx_ks([WkPageInit]))
+    assert_eq(u.page[6], PageTypeUndo)
+
+@test
+a_secondary_node_keeps_its_flag_through_init_bulk_and_compaction()
+    val f = mx_leaf(5, [])
+    val es = buf[BtEntry]()
+    es.push(BtEntry(mx_bytes("k1"), mx_bytes("v1")))
+    val img = NodeImage(0, None, None, es, 0)
+    assert_eq(mx_kinds(mx_same(f, (m) -> m.write_node(&*f, 9, img, true))), mx_ks([WkPageInit, WkNodeBulk]))
+    assert(f.page[7] & NodeSecondary != 0)
+    val _ = mx_same(f, (m) -> m.compact(&*f))
+    assert(f.page[7] & NodeSecondary != 0)
+
+@test
+write_node_of_an_inner_node_logs_pids_where_the_frame_holds_swizzled_references()
+    val c1 = mx_leaf(11, ["a"])
+    val c2 = mx_leaf(12, ["m"])
+    val f = mx_leaf(5, [])
+    val es = buf[BtEntry]()
+    val v = buf[u8]()
+    push_u64_le(v, swizzle(&*c1))
+    es.push(BtEntry(mx_bytes("m"), v))
+    val img = NodeImage(1, None, None, es, swizzle(&*c2))
+    val recs = mx_same(f, (m) -> m.write_node(&*f, 9, img))
+    assert_eq(mx_kinds(recs), mx_ks([WkPageInit, WkNodeBulk, WkNodeSetExtra]))
+
+    recs[1].body match
+        WbNodeBulk(_, xs) -> assert_eq(xs[0].value, mx_ref(11))
+        _ -> assert(false, "a bulk record")
+
+    recs[2].body match
+        WbNodeSetExtra(_, x) -> assert_eq(x, 12)
+        _ -> assert(false, "a set-extra record")
+
+@test
+node_insert_rebuilds_the_page_at_the_front_middle_and_end()
+    val f = mx_leaf(5, ["b", "d"])
+    assert_eq(mx_kinds(mx_same(f, (m) -> assert(m.insert(&*f, 0, mx_bytes("a").view(), mx_bytes("1").view())))), mx_ks([WkNodeInsert]))
+    val _ = mx_same(f, (m) -> assert(m.insert(&*f, 2, mx_bytes("c").view(), mx_bytes("2").view())))
+    val _ = mx_same(f, (m) -> assert(m.insert(&*f, 4, mx_bytes("e").view(), mx_bytes("3").view())))
+    assert_eq(node_count(&*f), 5)
+
+@test
+node_insert_that_compacts_first_rebuilds_the_page()
+    val keys = buf[string]()
+
+    for i in 0..<30
+        keys.push(s"k${i + 100}")
+
+    val f = mx_leaf(5, keys.view())
+    val big = mx_fill(0x41, 400)
+    var i: usize = 0
+
+    while node_free(&*f) > 450
+        val k = s"z${i + 100}"
+        val _ = mx_same(f, (m) -> assert(m.insert(&*f, node_count(&*f), mx_bytes(k).view(), big.view())))
+        i += 1
+
+    // Deleting entries leaves fragmented space that only a compaction makes usable.
+    val _ = mx_same(f, (m) -> m.remove(&*f, 0))
+    val _ = mx_same(f, (m) -> m.remove(&*f, 0))
+    assert(node_frag(&*f) > 0)
+    val fill = mx_fill(0x45, node_free(&*f) + 1 - SlotSize - 4)
+    val _ = mx_same(f, (m) -> assert(m.insert(&*f, node_count(&*f), mx_bytes("zzzz").view(), fill.view())))
+    assert_eq(node_frag(&*f), 0)
+
+@test
+an_insert_that_does_not_fit_changes_and_logs_nothing()
+    val f = mx_leaf(5, [])
+    val big = mx_fill(0x42, 3990)
+
+    for k in ["a", "b", "c", "d"]
+        val _ = mx_same(f, (m) -> assert(m.insert(&*f, node_count(&*f), mx_bytes(k).view(), big.view())))
+
+    val recs = mx_same(f, (m) -> assert(!m.insert(&*f, 4, mx_bytes("e").view(), big.view())))
+    assert_eq(recs.len(), 0)
+
+@test
+node_delete_of_the_first_middle_last_and_only_slot_rebuilds_the_page()
+    val f = mx_leaf(5, ["a", "b", "c", "d"])
+    assert_eq(mx_kinds(mx_same(f, (m) -> m.remove(&*f, 0))), mx_ks([WkNodeDelete]))
+    val _ = mx_same(f, (m) -> m.remove(&*f, 1))
+    val _ = mx_same(f, (m) -> m.remove(&*f, 1))
+    val _ = mx_same(f, (m) -> m.remove(&*f, 0))
+    assert_eq(node_count(&*f), 0)
+    assert_eq(f.page[7] & NodeHintsValid, 0)
+
+@test
+patch_value_logs_only_the_runs_that_change()
+    val f = mx_leaf(5, ["a"])
+    val old = slot_value(&*f, 0)
+    val v = buf[u8]()
+    v.extend(old)
+    v[0] = 0x7a
+    v[1] = 0x7a
+    v[v.len() - 1] = 0x7a
+    val recs = mx_same(f, (m) -> m.patch_value(&*f, 0, v.view()))
+    assert_eq(mx_kinds(recs), mx_ks([WkNodePatch]))
+
+    recs[0].body match
+        WbNodePatch(_, _, ps) ->
+            assert_eq(ps.len(), 2)
+            assert_eq(ps[0].offset, 0)
+            assert_eq(ps[0].bytes.len(), 2)
+            assert_eq(usize(ps[1].offset), v.len() - 1)
+        _ -> assert(false, "a patch record")
+
+@test
+patch_value_joins_runs_closer_than_eight_bytes_and_logs_nothing_for_no_change()
+    val f = mx_leaf(5, ["a"])
+    val v = buf[u8]()
+    v.extend(slot_value(&*f, 0))
+    v[0] = 0x7a
+    v[7] = 0x7a
+    val recs = mx_same(f, (m) -> m.patch_value(&*f, 0, v.view()))
+
+    recs[0].body match
+        WbNodePatch(_, _, ps) -> assert_eq(ps.len(), 1)
+        _ -> assert(false, "a patch record")
+
+    assert_eq(mx_same(f, (m) -> m.patch_value(&*f, 0, v.view())).len(), 0)
+
+@test
+set_child_patches_a_slot_or_sets_the_upper_child_with_pids()
+    val c1 = mx_leaf(11, ["a"])
+    val c2 = mx_leaf(12, ["m"])
+    val c3 = mx_leaf(13, ["q"])
+    val f = mx_leaf(5, [])
+    val es = buf[BtEntry]()
+    val v = buf[u8]()
+    push_u64_le(v, swizzle(&*c1))
+    es.push(BtEntry(mx_bytes("m"), v))
+    write_image(&*f, 9, NodeImage(1, None, None, es, swizzle(&*c2)))
+    assert_eq(mx_kinds(mx_same(f, (m) -> m.set_child(&*f, 0, swizzle(&*c3)))), mx_ks([WkNodePatch]))
+    assert_eq(mx_kinds(mx_same(f, (m) -> m.set_child(&*f, 1, swizzle(&*c1)))), mx_ks([WkNodeSetExtra]))
+    assert_eq(unswizzle(node_child(&*f, 0)).pid, 13)
+    assert_eq(unswizzle(node_child(&*f, 1)).pid, 11)
+
+@test
+node_delete_of_an_inner_slot_zeroes_its_swizzled_reference_and_rebuilds_the_page()
+    val c1 = mx_leaf(11, ["a"])
+    val c2 = mx_leaf(12, ["m"])
+    val c3 = mx_leaf(13, ["q"])
+    val f = mx_leaf(5, [])
+    val es = buf[BtEntry]()
+    val v1 = buf[u8]()
+    push_u64_le(v1, swizzle(&*c1))
+    es.push(BtEntry(mx_bytes("m"), v1))
+    val v2 = buf[u8]()
+    push_u64_le(v2, swizzle(&*c2))
+    es.push(BtEntry(mx_bytes("q"), v2))
+    write_image(&*f, 9, NodeImage(1, None, None, es, swizzle(&*c3)))
+    val at = slot_offset(&*f, 0)
+    // The frame holds a swizzled reference, the record a PID: the dead cell must not keep either.
+    assert_eq(mx_kinds(mx_same(f, (m) -> m.remove(&*f, 0))), mx_ks([WkNodeDelete]))
+
+    for i in at..<at + 9
+        assert_eq(f.page[i], 0)
+
+    assert_eq(node_frag(&*f), 9)
+    // The last slot, and then a leaf's, whose dead bytes stay as they were.
+    val _ = mx_same(f, (m) -> m.remove(&*f, 0))
+    assert_eq(node_count(&*f), 0)
+    val g = mx_leaf(6, ["a", "b"])
+    val gat = slot_offset(&*g, 0)
+    val _ = mx_same(g, (m) -> m.remove(&*g, 0))
+    assert_eq(g.page[gat], 0x61)
+
+@test
+row_header_and_slot_flags_rebuild_the_page()
+    val f = mx_leaf(5, ["a", "b"])
+    assert_eq(mx_kinds(mx_same(f, (m) -> m.set_row_header(&*f, 1, 77, 16416, 3))), mx_ks([WkRowHeader]))
+    assert_eq(rd64(&*f, slot_offset(&*f, 1) + 1), 77)
+    assert_eq(mx_kinds(mx_same(f, (m) -> m.set_slot_flags(&*f, 0, 1))), mx_ks([WkNodeSlotFlags]))
+    assert_eq(rd16(&*f, NodeHeaderSize + 6), 1)
+
+@test
+node_truncate_of_a_leaf_and_of_an_inner_node_rebuilds_the_page()
+    val f = mx_leaf(5, ["aa", "ab", "ac", "ad"])
+    assert_eq(mx_kinds(mx_same(f, (m) -> m.truncate(&*f, 2, mx_bytes("ac"), 0))), mx_ks([WkNodeTruncate]))
+    assert_eq(node_count(&*f), 2)
+    assert(!upper_infinite(&*f))
+    val c1 = mx_leaf(11, ["a"])
+    val c2 = mx_leaf(12, ["m"])
+    val g = mx_leaf(6, [])
+    val es = buf[BtEntry]()
+
+    for k in ["c", "m", "t"]
+        val v = buf[u8]()
+        push_u64_le(v, swizzle(&*c1))
+        es.push(BtEntry(mx_bytes(k), v))
+
+    write_image(&*g, 9, NodeImage(1, None, None, es, swizzle(&*c1)))
+    val recs = mx_same(g, (m) -> m.truncate(&*g, 1, mx_bytes("m"), swizzle(&*c2)))
+
+    recs[0].body match
+        WbNodeTruncate(_, _, _, x) -> assert_eq(x, 12)
+        _ -> assert(false, "a truncate record")
+
+@test
+node_truncate_to_no_slots_and_to_every_slot_rebuilds_the_page()
+    val f = mx_leaf(5, ["a", "b"])
+    val _ = mx_same(f, (m) -> m.truncate(&*f, 2, mx_bytes("c"), 0))
+    val _ = mx_same(f, (m) -> m.truncate(&*f, 0, mx_bytes("a"), 0))
+    assert_eq(node_count(&*f), 0)
+
+@test
+node_bulk_onto_an_empty_and_onto_a_holding_node_rebuilds_the_page()
+    val f = mx_leaf(5, [])
+    val es = buf[BtEntry]()
+    es.push(BtEntry(mx_bytes("a"), mx_bytes("1")))
+    es.push(BtEntry(mx_bytes("b"), mx_bytes("2")))
+    assert_eq(mx_kinds(mx_same(f, (m) -> m.bulk(&*f, es.view()))), mx_ks([WkNodeBulk]))
+    val more = buf[BtEntry]()
+    more.push(BtEntry(mx_bytes("c"), mx_bytes("3")))
+    val _ = mx_same(f, (m) -> m.bulk(&*f, more.view()))
+    assert_eq(node_count(&*f), 3)
+    assert_eq(mx_kinds(mx_same(f, (m) -> m.bulk(&*f, buf[BtEntry]().view()))), mx_ks([WkNodeBulk]))
+
+@test
+node_set_extra_and_node_compact_rebuild_the_page()
+    val f = mx_leaf(5, ["a", "b", "c"])
+    assert_eq(mx_kinds(mx_same(f, (m) -> m.set_extra(&*f, 0x1234))), mx_ks([WkNodeSetExtra]))
+    assert_eq(node_extra(&*f), 0x1234)
+    val _ = mx_same(f, (m) -> m.remove(&*f, 1))
+    assert(node_frag(&*f) > 0)
+    assert_eq(mx_kinds(mx_same(f, (m) -> m.compact(&*f))), mx_ks([WkNodeCompact]))
+    assert_eq(node_frag(&*f), 0)
+
+@test
+undo_append_at_the_first_offset_and_ending_the_page_rebuilds_it()
+    val u: &PageFrame = PageFrame(UndoSpaceTag | 2, 0, [0; 16384])
+    val _ = mx_same(u, (m) -> m.init_page(&*u, PageTypeUndo, 0))
+    assert_eq(mx_kinds(mx_same(u, (m) -> m.undo_append(&*u, UndoPageStart, mx_fill(9, 40).view()))), mx_ks([WkUndoAppend]))
+    val _ = mx_same(u, (m) -> m.undo_append(&*u, DbPageSize - 3, mx_fill(8, 3).view()))
+    assert_eq(u.page[DbPageSize - 1], 8)
+
+@test
+page_alloc_and_page_free_rebuild_the_bitmap_and_its_count()
+    val cap = mx_capture()
+    val sink: &RedoSink = cap
+    val s = page_space_with(sink)
+    val a = s.allocate()
+    val b = s.allocate()
+    s.release(a)
+    val replay = redo_pages()
+
+    for r in cap.recs
+        assert_eq(replay.apply(r), Ok(true))
+
+    assert_eq(mx_kinds(cap.recs), mx_ks([WkPageInit, WkPageAlloc, WkPageAlloc, WkPageFree]))
+    assert_eq(page_difference(&*s.frame(0).unwrap(), &*replay.frame(0).unwrap()), None)
+    assert_eq(b, 2)
+
+@test
+a_bitmap_page_of_a_second_segment_is_logged_when_the_segment_opens()
+    val cap = mx_capture()
+    val sink: &RedoSink = cap
+    val s = page_space_with(sink)
+    cap.durable = 0xFFFFFFFFFFFFFFFF
+
+    for _ in 1..<SegmentPages
+        val _ = s.allocate()
+
+    val n = cap.recs.len()
+    assert_eq(s.allocate(), SegmentPages + 1)
+    assert_eq(mx_kinds(cap.recs)[n], WkPageInit)
+    assert_eq(mx_kinds(cap.recs)[n + 1], WkPageAlloc)
+
+// -- the null sink, commit, held pages, a failed log --------------------------------------------------
+
+@test
+the_null_sink_builds_no_record_and_stamps_no_lsn()
+    val f = mx_leaf(5, ["a"])
+    var m = mtr(null_sink(), 0)
+    assert(m.insert(&*f, 1, mx_bytes("b").view(), mx_bytes("2").view()))
+    m.remove(&*f, 0)
+    assert_eq(m.recs.len(), 0)
+    m.commit()
+    assert_eq(rd64(&*f, 8), 0)
+    assert_eq(node_count(&*f), 1)
+
+@test
+commit_stamps_each_page_with_the_lsn_of_the_last_record_that_changed_it()
+    val f = mx_leaf(5, ["a"])
+    val g = mx_leaf(6, ["a"])
+    val cap = mx_capture()
+    val sink: &RedoSink = cap
+    var m = mtr(sink, 42)
+    assert(m.insert(&*f, 1, mx_bytes("b").view(), mx_bytes("2").view()))
+    m.remove(&*g, 0)
+    assert(m.insert(&*f, 2, mx_bytes("c").view(), mx_bytes("3").view()))
+    assert_eq(rd64(&*f, 8), 0)
+    m.commit()
+    assert_eq(rd64(&*f, 8), 4096 + 128)
+    assert_eq(rd64(&*g, 8), 4096 + 64)
+    assert_eq(cap.recs[0].txn, 42)
+    assert_eq(m.recs.len(), 0)
+
+@test
+an_empty_mini_transaction_appends_nothing()
+    val cap = mx_capture()
+    val sink: &RedoSink = cap
+    var m = mtr(sink, 0)
+    m.commit()
+    assert_eq(cap.next, 4096)
+
+@test
+a_freed_page_is_not_reused_until_the_log_is_durable_past_its_free()
+    val cap = mx_capture()
+    val sink: &RedoSink = cap
+    val s = page_space_with(sink)
+    val a = s.allocate()
+    val b = s.allocate()
+    s.release(a)
+    val freed_end = cap.next
+    assert(s.is_held(a))
+    assert(s.allocate() != a)
+    cap.durable = freed_end - 1
+    assert(s.allocate() != a)
+    cap.durable = freed_end
+    assert_eq(s.allocate(), a)
+    assert(!s.is_held(a))
+    assert_eq(b, 2)
+
+@test
+a_page_freed_and_wanted_in_one_mini_transaction_is_not_reused_in_it()
+    val cap = mx_capture()
+    val sink: &RedoSink = cap
+    cap.durable = 0xFFFFFFFFFFFFFFFE
+    val s = page_space_with(sink)
+    val a = s.allocate()
+    var m = mtr(sink, 0)
+    m.free(&*s, a)
+    assert(m.allocate(&*s) != a)
+    m.commit()
+
+@test
+with_no_log_a_freed_page_is_reused_at_once()
+    val s = page_space_with(null_sink())
+    val a = s.allocate()
+    s.release(a)
+    assert(!s.is_held(a))
+    assert_eq(s.allocate(), a)
+
+@test
+a_page_changed_then_freed_in_one_mini_transaction_gets_no_stamp()
+    val cap = mx_capture()
+    val sink: &RedoSink = cap
+    val s = page_space_with(sink)
+    val t = btree(s, 3)
+    var m = mtr(sink, 0)
+    val pid = m.allocate(&*s)
+    val f = &*s.new_frame(pid)
+    m.write_node(f, 3, NodeImage(0, None, None, buf(), 0))
+    m.free(&*s, pid)
+    m.commit()
+    assert(s.frame(pid).is_none())
+    assert(t.root_frame().pid != pid)
+
+@test
+a_log_that_fails_keeps_the_failure_and_refuses_what_follows()
+    val uuid: [16]u8 = [0; 16]
+    val dir: &WalDir = sim_wal_dir(5)
+    val wal = wal_create(dir, wal_config_sized(uuid[..], 1, 16)).unwrap()
+    val sink = wal_sink(wal)
+    val frames = buf[&PageFrame]()
+    var m = mtr(sink, 0)
+
+    // Five full pages are more than a 64 KiB segment holds, so the append is refused (D2003).
+    for i in 0..<5
+        val f = mx_leaf(u64(20 + i), [])
+        frames.push(f)
+        val es = buf[BtEntry]()
+
+        for j in 0..<4
+            es.push(BtEntry(mx_bytes(s"k$j"), mx_fill(0x43, 3900)))
+
+        m.write_node(&*f, 1, NodeImage(0, None, None, es, 0))
+
+    m.commit()
+    assert_eq(sink.failure().unwrap().code, "D2003")
+    assert_eq(rd64(&*frames[0], 8), 0)
+    val g = mx_leaf(30, ["a"])
+    var m2 = mtr(sink, 0)
+    m2.remove(&*g, 0)
+    m2.commit()
+    assert_eq(rd64(&*g, 8), 0)
+    assert_eq(wal.end_lsn(), WalFirstLsn)
+
+// -- applying a record: idempotence and every refusal ---------------------------------------------------
+
+@test
+a_record_at_or_below_page_lsn_is_skipped_so_a_log_applies_twice_the_same()
+    val f = mx_leaf(5, ["a", "b"])
+    val r = mx_rec(5000, WbNodeDelete(5, 0))
+    assert_eq(redo_apply(&*f, r), Ok(true))
+    assert_eq(rd64(&*f, 8), 5000)
+    val g = mx_copy(f)
+    assert_eq(redo_apply(&*f, r), Ok(false))
+    assert_eq(redo_apply(&*f, mx_rec(4999, WbNodeDelete(5, 0))), Ok(false))
+    assert_eq(page_difference(&*f, &*g), None)
+
+@test
+a_record_naming_another_page_or_no_page_is_corruption()
+    val f = mx_leaf(5, ["a"])
+    assert_eq(mx_code(redo_apply(&*f, mx_rec(5000, WbNodeDelete(6, 0)))), "D1001")
+    assert_eq(mx_code(redo_apply(&*f, mx_rec(5000, WbTxnAbort))), "D1001")
+    val p = redo_pages()
+    assert_eq(p.apply(mx_rec(5000, WbTxnAbort)), Ok(false))
+
+@test
+a_slot_past_the_node_is_corruption_for_every_slot_kind()
+    val f = mx_leaf(5, ["a"])
+    val e = WalEntry(2, 0, mx_bytes("z"), mx_bytes("1"))
+    assert_eq(mx_code(redo_apply(&*f, mx_rec(5000, WbNodeInsert(5, e)))), "D1001")
+    assert_eq(mx_code(redo_apply(&*f, mx_rec(5000, WbNodeDelete(5, 1)))), "D1001")
+    assert_eq(mx_code(redo_apply(&*f, mx_rec(5000, WbNodePatch(5, 1, buf())))), "D1001")
+    assert_eq(mx_code(redo_apply(&*f, mx_rec(5000, WbRowHeader(5, 1, 1, 0, 0)))), "D1001")
+    assert_eq(mx_code(redo_apply(&*f, mx_rec(5000, WbNodeSlotFlags(5, 1, 1)))), "D1001")
+    assert_eq(mx_code(redo_apply(&*f, mx_rec(5000, WbNodeTruncate(5, 2, mx_bytes("b"), 0)))), "D1001")
+    val empty = mx_leaf(6, [])
+    assert_eq(mx_code(redo_apply(&*empty, mx_rec(5000, WbNodeDelete(6, 0)))), "D1001")
+    assert_eq(rd64(&*f, 8), 0)
+
+@test
+an_entry_that_does_not_fit_or_a_patch_past_the_value_is_corruption()
+    val f = mx_leaf(5, [])
+    val big = mx_fill(0x44, 3990)
+
+    for k in ["a", "b", "c", "d"]
+        assert(node_try_insert(&*f, node_count(&*f), mx_bytes(k).view(), big.view()))
+
+    assert_eq(mx_code(redo_apply(&*f, mx_rec(5000, WbNodeInsert(5, WalEntry(4, 0, mx_bytes("e"), big))))), "D1001")
+    val ps = buf[WalPatch]()
+    ps.push(WalPatch(3989, mx_bytes("xy")))
+    assert_eq(mx_code(redo_apply(&*f, mx_rec(5000, WbNodePatch(5, 0, ps)))), "D1001")
+    assert_eq(slot_value(&*f, 0)[3989], 0x44)
+
+@test
+a_row_header_on_an_inner_node_or_a_short_value_is_corruption()
+    val f = mx_leaf(5, [])
+    write_image(&*f, 9, NodeImage(0, None, None, buf(), 0))
+    assert(node_try_insert(&*f, 0, mx_bytes("a").view(), mx_bytes("short").view()))
+    assert_eq(mx_code(redo_apply(&*f, mx_rec(5000, WbRowHeader(5, 0, 1, 0, 0)))), "D1001")
+    val g = mx_leaf(6, [])
+    write_image(&*g, 9, NodeImage(1, None, None, buf(), 11))
+    assert(node_try_insert(&*g, 0, mx_bytes("a").view(), mx_ref(10).view()))
+    assert_eq(mx_code(redo_apply(&*g, mx_rec(5000, WbRowHeader(6, 0, 1, 0, 0)))), "D1001")
+
+@test
+a_node_record_on_a_page_that_is_not_a_node_is_corruption()
+    val u: &PageFrame = PageFrame(UndoSpaceTag | 1, 0, [0; 16384])
+    page_init(&*u, PageTypeUndo, 0, 0, 0, None, None)
+    val pid = UndoSpaceTag | 1
+    assert_eq(mx_code(redo_apply(&*u, mx_rec(5000, WbNodeDelete(pid, 0)))), "D1001")
+    assert_eq(mx_code(redo_apply(&*u, mx_rec(5000, WbNodeCompact(pid)))), "D1001")
+    assert_eq(mx_code(redo_apply(&*u, mx_rec(5000, WbNodeSetExtra(pid, 1)))), "D1001")
+    assert_eq(mx_code(redo_apply(&*u, mx_rec(5000, WbNodeBulk(pid, buf())))), "D1001")
+    assert_eq(mx_code(redo_apply(&*u, mx_rec(5000, WbPageAlloc(pid, 1)))), "D1001")
+    val f = mx_leaf(5, [])
+    assert_eq(mx_code(redo_apply(&*f, mx_rec(5000, WbUndoAppend(5, 32, mx_bytes("x"))))), "D1001")
+
+@test
+undo_bytes_over_the_header_or_past_the_page_are_corruption()
+    val pid = UndoSpaceTag | 1
+    val u: &PageFrame = PageFrame(pid, 0, [0; 16384])
+    page_init(&*u, PageTypeUndo, 0, 0, 0, None, None)
+    assert_eq(mx_code(redo_apply(&*u, mx_rec(5000, WbUndoAppend(pid, 31, mx_bytes("x"))))), "D1001")
+    assert_eq(mx_code(redo_apply(&*u, mx_rec(5000, WbUndoAppend(pid, 16383, mx_bytes("xy"))))), "D1001")
+    assert_eq(redo_apply(&*u, mx_rec(5000, WbUndoAppend(pid, 16383, mx_bytes("x")))), Ok(true))
+
+@test
+a_bit_already_in_the_state_a_record_sets_and_bit_0_are_corruption()
+    val bm: &PageFrame = PageFrame(0, 0, [0; 16384])
+    page_init(&*bm, PageTypeBitmap, 0, 0, 0, None, None)
+    assert_eq(mx_code(redo_apply(&*bm, mx_rec(5000, WbPageFree(0, 3)))), "D1001")
+    assert_eq(mx_code(redo_apply(&*bm, mx_rec(5000, WbPageAlloc(0, 0)))), "D1001")
+    assert_eq(mx_code(redo_apply(&*bm, mx_rec(5000, WbPageFree(0, 0)))), "D1001")
+    assert_eq(redo_apply(&*bm, mx_rec(5000, WbPageAlloc(0, 65535))), Ok(true))
+    assert_eq(mx_code(redo_apply(&*bm, mx_rec(5100, WbPageAlloc(0, 65535)))), "D1001")
+    assert_eq(rd32(&*bm, 52), 2)
+
+@test
+a_bulk_slot_out_of_order_or_entries_that_do_not_fit_are_corruption()
+    val f = mx_leaf(5, ["a"])
+    val es = buf[WalEntry]()
+    es.push(WalEntry(0, 0, mx_bytes("b"), mx_bytes("1")))
+    assert_eq(mx_code(redo_apply(&*f, mx_rec(5000, WbNodeBulk(5, es)))), "D1001")
+    val big = buf[WalEntry]()
+
+    for i in 0..<5
+        big.push(WalEntry(u16(1 + i), 0, mx_bytes(s"b$i"), mx_fill(1, 3900)))
+
+    assert_eq(mx_code(redo_apply(&*f, mx_rec(5000, WbNodeBulk(5, big)))), "D1001")
+    assert_eq(node_count(&*f), 1)
+
+@test
+page_init_refuses_a_bitmap_off_a_segment_start_a_leaf_above_level_0_and_an_unknown_type()
+    val f = mx_leaf(5, [])
+    assert_eq(mx_code(redo_apply(&*f, mx_rec(5000, WbPageInit(5, PageTypeBitmap, 0, 0, 1, 0, buf(), buf())))), "D1001")
+    assert_eq(mx_code(redo_apply(&*f, mx_rec(5000, WbPageInit(5, PageTypeLeaf, 3, 0, 1, 1, buf(), buf())))), "D1001")
+    assert_eq(mx_code(redo_apply(&*f, mx_rec(5000, WbPageInit(5, PageTypeInner, 3, 0, 1, 0, buf(), buf())))), "D1001")
+    assert_eq(mx_code(redo_apply(&*f, mx_rec(5000, WbPageInit(5, 0x09, 0, 0, 1, 0, buf(), buf())))), "D1001")
+    assert_eq(mx_code(redo_apply(&*f, mx_rec(5000, WbPageInit(5, PageTypeUndo, 0, 0, 1, 0, mx_bytes("a"), buf())))), "D1001")
+
+@test
+a_full_page_image_and_a_format_rewrite_replace_the_page()
+    val f = mx_leaf(5, ["a", "b"])
+    val g = mx_leaf(5, ["x"])
+    val image = buf[u8]()
+    image.extend(g.page[..])
+    assert_eq(redo_apply(&*f, mx_rec(5000, WbFpi(5, 0, image))), Ok(true))
+    assert_eq(node_count(&*f), 1)
+    assert_eq(rd64(&*f, 8), 5000)
+    val h = mx_leaf(5, ["p", "q", "r"])
+    val page = buf[u8]()
+    page.extend(h.page[..])
+    assert_eq(redo_apply(&*f, mx_rec(5100, WbFormatPage(5, page))), Ok(true))
+    assert_eq(node_count(&*f), 3)
+    assert_eq(mx_code(redo_apply(&*f, mx_rec(5200, WbFpi(5, 0, mx_bytes("short"))))), "D1001")
+
+@test
+a_compressed_image_and_an_overflow_write_are_unsupported()
+    val f = mx_leaf(5, ["a"])
+    assert_eq(mx_code(redo_apply(&*f, mx_rec(5000, WbFpi(5, 1, mx_bytes("x"))))), "D3001")
+    assert_eq(mx_code(redo_apply(&*f, mx_rec(5000, WbOverflowWrite(5, 0, mx_bytes("x"))))), "D3001")
+    assert_eq(node_count(&*f), 1)

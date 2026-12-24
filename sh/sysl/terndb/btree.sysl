@@ -63,12 +63,15 @@ struct BTree
         val leaf = self.descend(key, false, path)
         val (pos, found) = node_search(leaf, key)
         if found then return Ok(false)
-        self.put_entry(path, leaf, pos, key, value)
+        var m = mtr(self.space.sink, 0)
+        self.put_entry(&m, path, leaf, pos, key, value)
+        m.commit()
         Ok(true)
 
     /** Replaces `key`'s value: true when replaced, false when the tree does not hold `key`. A value
-     * of the same length is overwritten in place, a shorter one shrinks in place, and a longer one
-     * is reinserted, splitting the leaf when it no longer fits. The limits are `insert`'s.
+     * of the same length is patched in place (`NODE_PATCH`); any other is removed and inserted
+     * again, which a shorter one always fits and a longer one may split the leaf for. The limits
+     * are `insert`'s.
      */
     update(self, key: []const u8, value: []const u8) -> Result[bool, CodecError]
         check_entry(key, value)?
@@ -77,14 +80,16 @@ struct BTree
         val (pos, found) = node_search(leaf, key)
         if !found then return Ok(false)
         val old = slot_value_len(leaf, pos)
+        var m = mtr(self.space.sink, 0)
 
-        if value.len <= old
-            node_shrink_value(leaf, pos, value)
-            if value.len < old then self.rebalance(path, leaf)
+        if value.len == old
+            m.patch_value(leaf, pos, value)
         else
-            node_remove(leaf, pos)
-            self.put_entry(path, leaf, pos, key, value)
+            m.remove(leaf, pos)
+            self.put_entry(&m, path, leaf, pos, key, value)
+            if value.len < old then self.rebalance(&m, path, leaf)
 
+        m.commit()
         Ok(true)
 
     /** Removes `key`: true when it was there. A node left under a quarter full merges with a
@@ -95,8 +100,10 @@ struct BTree
         val leaf = self.descend(key, false, path)
         val (pos, found) = node_search(leaf, key)
         if !found then return false
-        node_remove(leaf, pos)
-        self.rebalance(path, leaf)
+        var m = mtr(self.space.sink, 0)
+        m.remove(leaf, pos)
+        self.rebalance(&m, path, leaf)
+        m.commit()
         true
 
     /** The entry of `key`, its slot flags included, if the tree holds it. */
@@ -120,9 +127,11 @@ struct BTree
         val leaf = self.descend(key, false, path)
         val (pos, found) = node_search(leaf, key)
         if !found || slot_value_len(leaf, pos) != value.len then return false
-        set_slot_flags(leaf, pos, flags)
-        node_shrink_value(leaf, pos, value)
-        if node_extra(leaf) < txn then set_node_extra(leaf, txn)
+        var m = mtr(self.space.sink, 0)
+        m.set_slot_flags(leaf, pos, u16(flags))
+        m.patch_value(leaf, pos, value)
+        if node_extra(leaf) < txn then m.set_extra(leaf, txn)
+        m.commit()
         true
 
     /** Adds `key` with `value` and slot flags 0 as `insert` does, then raises the `max_txn` of the
@@ -132,7 +141,12 @@ struct BTree
         if !self.insert(key, value)? then return Ok(false)
         val path = buf[BtStep]()
         val leaf = self.descend(key, false, path)
-        if node_extra(leaf) < txn then set_node_extra(leaf, txn)
+
+        if node_extra(leaf) < txn
+            var m = mtr(self.space.sink, 0)
+            m.set_extra(leaf, txn)
+            m.commit()
+
         Ok(true)
 
     /** The entries with keys between `lo` and `hi`, in ascending key order when `forward`, else in
@@ -212,8 +226,8 @@ struct BTree
     /** Inserts the entry `key` + `value` as slot `pos` of `node`, the last node of `path` or below
      * it, splitting the node when it does not fit and carrying the split up the path.
      */
-    private put_entry(self, path: Buf[BtStep], node: *PageFrame, pos: usize, key: []const u8, value: []const u8)
-        if node_try_insert(node, pos, key[node_prefix_len(node)..], value) then return
+    private put_entry(self, m: *Mtr, path: Buf[BtStep], node: *PageFrame, pos: usize, key: []const u8, value: []const u8)
+        if m.insert(node, pos, key[node_prefix_len(node)..], value) then return
 
         val img = read_image(node)
         val k = buf[u8]()
@@ -221,41 +235,52 @@ struct BTree
         val v = buf[u8]()
         v.extend(value)
         img.entries.insert(pos, BtEntry(k, v))
-        self.split(path, node, img)
+        self.split(m, path, node, img, pos)
 
-    /** Splits `node`, whose contents `img` no longer fit a page, carrying a separator up `path`
-     * (§3.3, §3.5 rule 3). The node keeps the left half and its PID, as `NODE_TRUNCATE` describes
-     * (§6.4), and a new page takes the right half. The root instead moves both halves into new
+    /** Splits `node`, whose contents `img` (with the new entry at `pos`) no longer fit a page,
+     * carrying a separator up `path` (§3.3, §3.5 rule 3). The node keeps the left half and its PID
+     * by `NODE_TRUNCATE` (§6.4), followed by the new entry's `NODE_INSERT` when it falls in that
+     * half, and a new page takes the right half. The root instead moves both halves into new
      * children and stays in place, one level higher.
      */
-    private split(self, path: Buf[BtStep], node: *PageFrame, img: NodeImage)
+    private split(self, m: *Mtr, path: Buf[BtStep], node: *PageFrame, img: NodeImage, pos: usize)
         val (left, sep, right) = split_image(img)
 
         if path.len() == 0
             self.events.root_splits += 1
-            val l = self.new_node(left)
-            val r = self.new_node(right)
+            val l = self.new_node(m, left)
+            val r = self.new_node(m, right)
             val v = buf[u8]()
             push_u64_le(v, swizzle(l))
             val entries = buf[BtEntry]()
             entries.push(BtEntry(sep, v))
-            write_image(node, self.owner, NodeImage(img.level + 1, None, None, entries, swizzle(r), img.secondary))
+            m.write_node(node, self.owner, NodeImage(img.level + 1, None, None, entries, swizzle(r), img.secondary))
             return
 
         if img.level == 0 then self.events.leaf_splits += 1 else self.events.inner_splits += 1
-        write_image(node, self.owner, left)
-        val r = self.new_node(right)
+        val nl = left.entries.len()
+
+        if pos < nl
+            // The node holds every entry of the left half but the new one, which goes in after.
+            m.truncate(node, nl - 1, sep, left.extra)
+            val e = left.entries[pos]
+            val fits = m.insert(node, pos, e.key.view()[node_prefix_len(node)..], e.value.view())
+            if !fits then panic("the left half of a split fits its page")
+        else
+            m.truncate(node, nl, sep, left.extra)
+
+        val r = self.new_node(m, right)
         val step = path.pop().unwrap()
-        set_node_child(step.node, step.child, swizzle(r))
+        m.set_child(step.node, step.child, swizzle(r))
         val v = buf[u8]()
         push_u64_le(v, swizzle(node))
-        self.put_entry(path, step.node, step.child, sep.view(), v.view())
+        self.put_entry(m, path, step.node, step.child, sep.view(), v.view())
 
     /** A new page holding `img`. */
-    private new_node(self, img: NodeImage) -> *PageFrame
-        val pid = self.space.allocate()
+    private new_node(self, m: *Mtr, img: NodeImage) -> *PageFrame
+        val pid = m.allocate(&*self.space)
         val f = &*self.space.new_frame(pid)
-        write_image(f, self.owner, img)
+        m.write_node(f, self.owner, img)
         f
 
     /** Restores the fill of `node`, the node below the last of `path`, after it lost bytes: a node
@@ -264,7 +289,7 @@ struct BTree
      * the separator between them. A merge takes a separator from the parent, so the parent is
      * checked in turn; a root left with no separator absorbs its one child.
      */
-    private rebalance(self, path: Buf[BtStep], node: *PageFrame)
+    private rebalance(self, m: *Mtr, path: Buf[BtStep], node: *PageFrame)
         var p = node
 
         while path.len() > 0
@@ -282,35 +307,35 @@ struct BTree
 
                 if image_size(merged) <= DbPageSize
                     // The right node keeps its PID and its place in the parent; the left one goes.
-                    write_image(right, self.owner, merged)
-                    node_remove(parent, j)
-                    self.space.release(left.pid)
+                    m.write_node(right, self.owner, merged)
+                    m.remove(parent, j)
+                    m.free(&*self.space, left.pid)
                     if node_level(right) == 0 then self.events.leaf_merges += 1 else self.events.inner_merges += 1
                 else
                     val (l, sep, r) = split_image(merged)
                     if merged.level == 0 then self.events.leaf_shares += 1 else self.events.inner_shares += 1
-                    write_image(left, self.owner, l)
-                    write_image(right, self.owner, r)
-                    node_remove(parent, j)
+                    m.write_node(left, self.owner, l)
+                    m.write_node(right, self.owner, r)
+                    m.remove(parent, j)
                     val v = buf[u8]()
                     push_u64_le(v, swizzle(left))
-                    self.put_entry(path, parent, j, sep.view(), v.view())
+                    self.put_entry(m, path, parent, j, sep.view(), v.view())
                     return
 
             p = parent
 
-        self.collapse_root()
+        self.collapse_root(m)
 
     /** While the root is an inner node with no separator, moves its one child's contents into it and
      * frees the child, so the root drops a level and keeps its PID (§3.3).
      */
-    private collapse_root(self)
+    private collapse_root(self, m: *Mtr)
         val root = self.root_frame()
 
         while !node_is_leaf(root) && node_count(root) == 0
             val child = unswizzle(node_extra(root))
-            write_image(root, self.owner, read_image(child))
-            self.space.release(child.pid)
+            m.write_node(root, self.owner, read_image(child))
+            m.free(&*self.space, child.pid)
             self.events.root_collapses += 1
 
 /** A cursor over a range of a tree (`BTree.cursor`): the leaf it reads, and the slot it reads next
@@ -394,18 +419,22 @@ private above_lo(k: []const u8, lo: KeyBound) -> bool = lo match
 
 /** An empty tree owned by object `owner`: a root leaf with infinite fences, on a page of its own. */
 btree(space: &PageSpace, owner: u64) -> BTree
-    val pid = space.allocate()
+    var m = mtr(space.sink, 0)
+    val pid = m.allocate(&*space)
     val f = &*space.new_frame(pid)
-    write_image(f, owner, NodeImage(0, None, None, buf(), 0))
+    m.write_node(f, owner, NodeImage(0, None, None, buf(), 0))
+    m.commit()
     BTree(space, pid, owner, BtEvents(0, 0, 0, 0, 0, 0, 0, 0))
 
 /** An empty secondary-index tree owned by index `owner` (§4.9): `btree`'s, every node carrying node
  * `flags` bit 3 and every leaf its `max_txn` in `extra`, 0 while no transaction has changed it.
  */
 secondary_btree(space: &PageSpace, owner: u64) -> BTree
-    val pid = space.allocate()
+    var m = mtr(space.sink, 0)
+    val pid = m.allocate(&*space)
     val f = &*space.new_frame(pid)
-    write_image(f, owner, NodeImage(0, None, None, buf(), 0, true))
+    m.write_node(f, owner, NodeImage(0, None, None, buf(), 0, true))
+    m.commit()
     BTree(space, pid, owner, BtEvents(0, 0, 0, 0, 0, 0, 0, 0))
 
 /** Refuses an entry over the limits of §3.6. */

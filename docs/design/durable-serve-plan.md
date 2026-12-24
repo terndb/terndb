@@ -82,6 +82,40 @@ updates, deletes, splits, merges, rollbacks, savepoints) whose log replayed onto
 pages to the live ones (D8, D9), and replayed twice gives the same again. **Acceptance:** the property test over
 80 seeds, every existing store/btree/undo suite still green with the null sink and with the WAL sink.
 
+**The API as built** (`mtr.sysl`, `redo.sysl`), for the stages that log through it:
+
+- `trait RedoSink`: `logging(self) -> bool` (false: no record is built, `append` is never called);
+  `append(*self, recs: []const WalRecord) -> Result[WalAppended, CodecError]` (one mini-transaction, contiguous;
+  the first failure is kept and every later append refused); `committed(*self, pages: []const *PageFrame)` (after a
+  successful append, the stamped frames); `durable_lsn(*self) -> u64`; `failure(*self) -> Option[CodecError]`.
+- Sinks: `null_sink()` (keeps nothing; `durable_lsn` is the maximum, so freed pages are reusable at once);
+  `wal_sink(wal: &Wal)` (appends through `Wal.append_mtr`); `checked_sink()` (a log of its own in a simulated
+  directory, flushed and recycled per mini-transaction, each record encoded, decoded and applied to a shadow page that
+  must equal the live frame byte for byte, else it panics); `default_redo_sink()` (`checked_sink()` under
+  `--option redo_wal=true`, else `null_sink()`), which page and undo spaces built without a sink use
+  (`page_space()`; `page_space_with(sink)`, `undo_space_with(sink)` and `undo_rows_with(sink)` take one).
+- `mtr(sink: &RedoSink, txn: u64) -> Mtr` (`txn` 0 for page records; undo appends carry their transaction). Every
+  frame change goes through a `*self` method of `Mtr`: `init_page(p, ty, owner)` (`PAGE_INIT`, undo and bitmap
+  pages); `write_node(p, owner, img: NodeImage, secondary = false)` (`PAGE_INIT`, then `NODE_BULK` when it has
+  entries and `NODE_SET_EXTRA` when it has an upper child);
+  `insert(p, slot, suffix, value) -> bool` (false: does not fit, nothing changed or logged); `remove(p, slot)`;
+  `patch_value(p, slot, value)` (same length only; `NODE_PATCH` of the changed runs); `set_child(p, c, r)`;
+  `set_row_header(p, slot, txn, undo, flags)`; `set_slot_flags(p, slot, flags)`;
+  `truncate(p, from, upper: Buf[u8], extra)`; `bulk(p, entries: []const BtEntry)`; `set_extra(p, extra)`;
+  `compact(p)`; `undo_append(p, offset, bytes)`; `allocate(space: *PageSpace) -> u64` and
+  `free(space: *PageSpace, pid)` (`PAGE_ALLOC`/`PAGE_FREE` on the bitmap, `PAGE_INIT` of a new segment's bitmap);
+  `commit()` (appends the records as one mini-transaction, stamps each surviving page's `page_lsn` with its last
+  record's LSN, and holds the pages it freed as `FreedPage(pid, lsn)` until `durable_lsn` passes them; a failed
+  append leaves the frames changed and unstamped, the failure kept in the sink).
+- `redo.sysl`: `redo_apply(p: *PageFrame, rec: WalRecord) -> Result[bool, CodecError]` (`Ok(false)` when
+  `page_lsn >= rec.lsn` already, otherwise applies and stamps); `redo_pages() -> &RedoPages` (zero frames on demand;
+  `apply(rec)`, `frame(pid)`); `page_image(p) -> Buf[u8]` (the page as written out, child references as PIDs);
+  `page_difference(a, b) -> Option[string]`.
+
+**The WAL-sink acceptance run:** `sysl test . --option redo_wal=true --file btree_tests --file btree_model_tests
+--file btree_fuzz_tests --file undo_tests --file undo_leaf_tests --file undo_lock_tests --file undo_model_tests
+--file store_tests` and every other `store_*_tests` file.
+
 ### Stage 3 — the catalog on pages (`catalog_pages.sysl`)
 
 The catalog as §3.9's `sys.*` trees at PIDs 1–8, rows in the §4 row format versioned by undo like any table, so

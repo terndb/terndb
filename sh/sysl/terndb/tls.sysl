@@ -1,0 +1,187 @@
+module sh.sysl.terndb
+
+import sh.sysl.openssl.{Error as TlsError, Received as TlsReceived, Sent as TlsSent, Server as TlsContext, Step as TlsStep, Stream as TlsStream,
+    Version as TlsVersion, accept_paused, server as tls_context}
+import sysl.buf.{Buf, buf}
+
+// TLS on TCP (`wire-protocol.md` §1.1 rule 2): direct TLS 1.3 with ALPN `terndb`, and nothing older.
+//
+// The `openssl` package's `Stream` is a transformation over two memory buffers, never a socket: the
+// server reads ciphertext from its socket and hands it to `TlsLink.feed`, which answers the plaintext
+// that arrived and the ciphertext to write back; `TlsLink.seal` turns the session's frames into
+// ciphertext the same way. So the socket stays `server.sysl`'s, as every socket does, and this file
+// can be driven with no socket at all.
+
+/** The ALPN protocol id of the native protocol (§1.1 rule 2). */
+const TlsAlpn: string = "terndb"
+
+/** The exporter label of RFC 9266 `tls-exporter` channel binding, with no context. */
+const TlsExporterLabel: string = "EXPORTER-Channel-Binding"
+
+/** How many octets the `tls-exporter` channel binding is (RFC 9266 §2). */
+const TlsExporterLength: usize = 32
+
+/** The first octet of a TLS connection: a record of content type `handshake` (RFC 8446 §5.1), which a
+ * ClientHello is.
+ */
+const TlsHandshakeRecord: u8 = 0x16
+
+/** The TLS alert `no_application_protocol` (RFC 7301 §3.2). */
+const TlsNoApplicationProtocol: u8 = 120
+
+/** A server's TLS identity: its certificate chain and private key, as a TLS 1.3-only context that
+ * offers the one ALPN protocol `terndb`. One identity serves every connection.
+ */
+struct TlsIdentity
+    private ctx: &sync TlsContext
+
+/** Why a certificate and key could not become a `TlsIdentity`, in OpenSSL's words. */
+struct TlsSetupError derives Eq
+    message: string
+
+/** The identity of `certificate_pem` (a chain, leaf first) and `key_pem`, both PEM octets. Refused when
+ * either does not parse or the key does not go with the certificate: a mismatched pair is caught here,
+ * where it is configured, and not at a client's failed handshake.
+ */
+tls_identity(certificate_pem: []const u8, key_pem: []const u8) -> Result[TlsIdentity, TlsSetupError]
+    if certificate_pem.len == 0 then return Err(TlsSetupError("the TLS certificate is empty"))
+    if key_pem.len == 0 then return Err(TlsSetupError("the TLS private key is empty"))
+    val ctx = tls_context(certificate_pem, key_pem) match
+        Ok(c) -> c
+        Err(e) -> return Err(TlsSetupError(s"the TLS certificate and key were refused: ${e.message}"))
+    tls_configure(ctx) match
+        Ok(_) -> Ok(TlsIdentity(ctx))
+        Err(e) -> Err(TlsSetupError(s"the TLS context could not be configured: ${e.message}"))
+
+/** TLS 1.3 only, ALPN `terndb` only, and no server-side session cache: TLS 1.3 resumes from tickets,
+ * which cost the server no memory, while a cache would grow with the connections.
+ */
+private tls_configure(ctx: &sync TlsContext) -> Result[unit, TlsError]
+    ctx.versions(TlsVersion.Tls13, TlsVersion.Tls13)?
+    ctx.offer([TlsAlpn])?
+    ctx.no_session_cache()?
+    Ok(())
+
+/** Where a `TlsLink` is. */
+enum TlsState
+    /** The handshake has not finished. */
+    Handshaking
+    /** The handshake has finished: TLS 1.3, ALPN `terndb`, and the exporter readable. */
+    Established
+    /** The peer sent its close-notify; nothing more will arrive. */
+    PeerClosed
+
+/** The server end of one TLS session, over bytes its caller moves. */
+struct TlsLink
+    private stream: &TlsStream
+    private identity: TlsIdentity
+    private established: bool
+    private said_goodbye: bool
+
+    /** Takes `ciphertext` from the peer, advancing the handshake or decrypting: the plaintext that
+     * arrived is appended to `plain`, and whatever must be sent back (handshake messages, a session
+     * ticket, an alert) to `wire`. An `Err` is a failed session, whose alert, if any, is in `wire`.
+     */
+    feed(&self, ciphertext: []const u8, plain: Buf[u8], wire: Buf[u8]) -> Result[TlsState, string]
+        val r = self.fed(ciphertext, plain)
+        self.drain(wire)
+        r
+
+    /** Encrypts all of `plaintext`, appending the records to `wire`. */
+    seal(&self, plaintext: []const u8, wire: Buf[u8]) -> Result[unit, string]
+        var at: usize = 0
+        while at < plaintext.len
+            self.stream.send(plaintext[at..<plaintext.len]) match
+                Ok(TlsSent.Took(n)) -> at += n
+                Ok(TlsSent.Wants) ->
+                    self.drain(wire)
+                    return Err("the TLS session cannot send before its handshake has finished")
+                Err(e) ->
+                    self.drain(wire)
+                    return Err(e.message)
+        self.drain(wire)
+        Ok(())
+
+    /** Appends the close-notify to `wire`, once; later calls append nothing. */
+    goodbye(&self, wire: Buf[u8])
+        if self.said_goodbye then return
+        self.said_goodbye = true
+        val _ = self.stream.close()
+        self.drain(wire)
+
+    /** The `tls-exporter` channel binding of this session (RFC 9266): 32 octets, the same at both ends
+     * and different on every connection. `None` until the handshake has finished.
+     */
+    exporter(&self) -> Option[Buf[u8]]
+        if !self.established then return None
+        self.stream.export_keying_material(TlsExporterLabel, None, TlsExporterLength).ok()
+
+    /** Whether the handshake has finished. */
+    is_established(self) -> bool = self.established
+
+    private fed(&self, ciphertext: []const u8, plain: Buf[u8]) -> Result[TlsState, string]
+        if ciphertext.len > 0
+            self.stream.incoming(ciphertext) match
+                Ok(_) -> ()
+                Err(e) -> return Err(e.message)
+
+        if !self.established
+            loop
+                val step = self.stream.handshake() match
+                    Ok(s) -> s
+                    Err(e) -> return Err(e.message)
+                // The handshake pauses once the whole ClientHello is in, so that a client offering no
+                // `terndb` -- including one offering no ALPN at all -- is refused with the alert RFC 7301
+                // names, rather than let in and closed without a word.
+                self.stream.client_hello() match
+                    Some(hello) ->
+                        val chosen = if offers_terndb(hello.protocols) then self.stream.proceed(self.identity.ctx)
+                            else self.stream.refuse(TlsNoApplicationProtocol)
+                        chosen match
+                            Ok(_) -> ()
+                            Err(e) -> return Err(e.message)
+                        continue
+                    None -> ()
+                step match
+                    TlsStep.Wants -> return Ok(TlsState.Handshaking)
+                    TlsStep.Done -> break
+            // The context allows TLS 1.3 alone and selects `terndb` alone, so these hold; they are
+            // checked because the channel binding and the protocol's framing both rest on them.
+            val is13 = self.stream.version() match
+                Some(TlsVersion.Tls13) -> true
+                _ -> false
+            if !is13 then return Err("the TLS session is not TLS 1.3")
+            val alpn = self.stream.protocol() match
+                Some(p) -> p == TlsAlpn
+                None -> false
+            if !alpn then return Err("the TLS session did not select ALPN terndb")
+            self.established = true
+
+        var into = [0u8; 16384]
+        loop
+            self.stream.receive(into[..]) match
+                Ok(TlsReceived.Data(n)) -> plain.extend(into[0..<n])
+                Ok(TlsReceived.Wants) -> return Ok(TlsState.Established)
+                Ok(TlsReceived.Closed) -> return Ok(TlsState.PeerClosed)
+                Err(e) -> return Err(e.message)
+
+    private drain(&self, wire: Buf[u8])
+        var out = [0u8; 16384]
+        loop
+            val n = self.stream.outgoing(out[..])
+            if n == 0 then return
+            wire.extend(out[0..<n])
+
+/** A new server session under `identity`, waiting for the client's first flight. */
+tls_link(identity: TlsIdentity) -> Result[&TlsLink, string]
+    accept_paused(identity.ctx) match
+        Ok(s) ->
+            val link: &TlsLink = TlsLink(s, identity, false, false)
+            Ok(link)
+        Err(e) -> Err(e.message)
+
+/** Whether a ClientHello's ALPN list names `terndb`. */
+private offers_terndb(protocols: Buf[Buf[u8]]) -> bool
+    for p in protocols
+        if p.view() == TlsAlpn.bytes then return true
+    false

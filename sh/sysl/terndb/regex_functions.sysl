@@ -1,0 +1,297 @@
+module sh.sysl.terndb
+
+import sysl.buf.{Buf, buf}
+import sysl.text.str_builder
+import sh.sysl.regex.{Regex, RegexMatch, RegexSubject, Captures, regex_subject}
+import sh.sysl.regex.similar.{SimilarTo, SimilarSubstring}
+import sh.sysl.unicode.normalization.{NormForm, normalize as unicode_normalize, is_normalized as unicode_is_normalized}
+
+// The regular-expression and normalization functions of `query-tree.md` §2.8 rule 6: PostgreSQL
+// 17's `regexp_*` family (§9.7.3) over the `regex` package's advanced regular expressions
+// (`regex.sysl`), ISO's `similar_to` (ISO/IEC 9075-2 §8.6) and `substring_similar` (§6.32), and `normalize`/`is_normalized` over
+// the `unicode` package. Positions count code points from 1; a search from `start` sees the whole
+// text, so `^` matches only where the text or (under `n`) a line begins.
+
+/** Whether `f` is one of the functions `regex_function` runs. */
+private[terndb] is_regex_function(f: string) -> bool = f match
+    "regexp_like" | "regexp_count" | "regexp_instr" | "regexp_substr" | "regexp_replace" -> true
+    "regexp_match" | "regexp_matches" | "regexp_split_to_array" | "similar_to" | "substring_similar" -> true
+    "normalize" | "is_normalized" -> true
+    _ -> false
+
+/** Regex or normalization function `f` over the argument vectors `args`, typed `result`. Every one is
+ * strict: a row is null where an argument is. A pattern is compiled once for a run of rows that share
+ * it and its flags.
+ */
+private[terndb] regex_function(f: string, args: []const ColumnVector, result: Type) -> Result[ColumnVector, CodecError]
+    val n = args[0].len
+    val out = buf[Value]()
+    val row = buf[Value]()
+    var cache = RfCache(false, "", "", None, None, None)
+
+    for i in 0..<n
+        row.clear()
+        var any_null = false
+
+        for a in args
+            val v = value_at(a, i)
+            if v.is_null() then any_null = true
+            row.push(v)
+
+        if any_null
+            out.push(Null)
+            continue
+
+        out.push(rf_row(f, row, &cache)?)
+
+    Ok(vector_of(result, out.view()))
+
+/** The pattern compiled last in one call, and the pattern and flags (or escape) it came from. One call
+ * runs one function, so only the field that function compiles into is ever set.
+ */
+private struct RfCache
+    set: bool
+    pattern: string
+    flags: string
+    re: Option[Regex]
+    similar: Option[SimilarTo]
+    substring: Option[SimilarSubstring]
+
+/** Whether the cache holds what `pattern` and `flags` (or escape) compiled to. */
+private rf_cached(cache: *RfCache, pattern: string, flags: string) -> bool = cache.set && cache.pattern == pattern && cache.flags == flags
+
+private rf_remember(cache: *RfCache, pattern: string, flags: string)
+    cache.set = true
+    cache.pattern = pattern
+    cache.flags = flags
+
+/** `pattern` under the flags string `flags`; the cached one when the previous row had the same. */
+private rf_compiled(cache: *RfCache, pattern: string, flags: string) -> Result[Regex, CodecError]
+    if rf_cached(cache, pattern, flags)
+        cache.re match
+            Some(re) -> return Ok(re)
+            None -> ()
+
+    val re = regex_compile(pattern, flags)?
+    rf_remember(cache, pattern, flags)
+    cache.re = Some(re)
+    Ok(re)
+
+/** `pattern` as a `SIMILAR TO` pattern with escape `escape`; the cached one when the previous row had the same. */
+private rf_similar(cache: *RfCache, pattern: string, escape: string) -> Result[SimilarTo, CodecError]
+    if rf_cached(cache, pattern, escape)
+        cache.similar match
+            Some(s) -> return Ok(s)
+            None -> ()
+
+    val s = similar_to_compile(pattern, escape)?
+    rf_remember(cache, pattern, escape)
+    cache.similar = Some(s)
+    Ok(s)
+
+/** `pattern` as a `SUBSTRING … SIMILAR` pattern with escape `escape`; the cached one when the previous row had the same. */
+private rf_substring(cache: *RfCache, pattern: string, escape: string) -> Result[SimilarSubstring, CodecError]
+    if rf_cached(cache, pattern, escape)
+        cache.substring match
+            Some(s) -> return Ok(s)
+            None -> ()
+
+    val s = similar_substring_compile(pattern, escape)?
+    rf_remember(cache, pattern, escape)
+    cache.substring = Some(s)
+    Ok(s)
+
+/** One row of `f` on non-null arguments `vals`. */
+private rf_row(f: string, vals: Buf[Value], cache: *RfCache) -> Result[Value, CodecError]
+    val count = vals.len()
+
+    f match
+        "normalize" | "is_normalized" ->
+            val form = rf_form(if count == 2 then rf_text(vals[1]) else "NFC")?
+            val s = rf_text(vals[0])
+            return Ok(if f == "normalize" then Value.Text(unicode_normalize(s, form)) else Bool(unicode_is_normalized(s, form)))
+        "similar_to" ->
+            val sim = rf_similar(cache, rf_text(vals[1]), rf_text(vals[2]))?
+            return Ok(Bool(sim.is_match(rf_text(vals[0]))))
+        "substring_similar" ->
+            val sub = rf_substring(cache, rf_text(vals[1]), rf_text(vals[2]))?
+            return sub.find(rf_text(vals[0])) match
+                Some(t) -> Ok(Value.Text(t))
+                None -> Ok(Null)
+        _ -> ()
+
+    // The flags argument's place, and whether the function reads every match (`g`) itself.
+    val flags_at: usize = f match
+        "regexp_count" -> 3
+        "regexp_instr" -> 5
+        "regexp_substr" -> 4
+        "regexp_replace" -> if count == 4 && rf_is_text(vals[3]) then 3 else 5
+        _ -> 2
+    val flags = if flags_at < count then rf_text(vals[flags_at]) else ""
+    val re = rf_compiled(cache, rf_text(vals[1]), flags)?
+
+    if re.flags.global && f != "regexp_replace" && f != "regexp_matches"
+        return Err(refusal("R0006", s"$f does not take the global flag 'g'", [Detail("flag", "g")]))
+
+    val s = rf_text(vals[0])
+    val sub = regex_subject(s)
+
+    f match
+        "regexp_like" -> Ok(Bool(re.is_match(sub)))
+        "regexp_count" ->
+            val start = if count >= 3 then rf_start(vals[2])? else 0
+            Ok(Int(i128(rf_matches(re, sub, start, true).len())))
+        "regexp_instr" ->
+            val start = if count >= 3 then rf_start(vals[2])? else 0
+            val nth = if count >= 4 then rf_positive(vals[3], "N")? else 1
+            val end_option = if count >= 5 then rf_int(vals[4]) else 0
+            if end_option != 0 && end_option != 1 then return Err(rf_param("endoption", "regexp_instr's endoption is 0 or 1"))
+            val k = if count >= 7 then rf_subexpr(vals[6])? else 0
+            val ms = rf_matches(re, sub, start, true)
+            if nth > i128(ms.len()) then return Ok(Int(0))
+            val m = ms[usize(nth - 1)]
+            if !m.took_part(k) then return Ok(Int(0))
+            val at = if end_option == 1 then m.slots[2 * k + 1] else m.slots[2 * k]
+            Ok(Int(i128(at) + 1))
+        "regexp_substr" ->
+            val start = if count >= 3 then rf_start(vals[2])? else 0
+            val nth = if count >= 4 then rf_positive(vals[3], "N")? else 1
+            val k = if count >= 6 then rf_subexpr(vals[5])? else 0
+            val ms = rf_matches(re, sub, start, true)
+            if nth > i128(ms.len()) then return Ok(Null)
+            ms[usize(nth - 1)].group(sub, k) match
+                Some(t) -> Ok(Value.Text(t))
+                None -> Ok(Null)
+        "regexp_replace" ->
+            // `(s, p, r, flags)` replaces every match under `g` and the first without; a start and an
+            // `N` replace from the start the `N`th match, or every one for `N` = 0, whatever the flags.
+            val positional = count >= 4 && !rf_is_text(vals[3])
+            val start = if positional then rf_start(vals[3])? else 0
+            var nth: i128 = if re.flags.global then 0 else 1
+            if positional then nth = 1
+            if count >= 5
+                nth = rf_int(vals[4])
+                if nth < 0 then return Err(rf_param("N", "regexp_replace's N is not negative"))
+            Ok(Value.Text(rf_replace(re, sub, rf_text(vals[2]), start, nth)))
+        "regexp_match" ->
+            val ms = rf_matches(re, sub, 0, false)
+            if ms.len() == 0 then Ok(Null) else Ok(rf_groups(sub, ms[0]))
+        "regexp_matches" ->
+            val out = buf[Value]()
+            for m in rf_matches(re, sub, 0, re.flags.global)
+                out.push(rf_groups(sub, m))
+            Ok(Relation(out))
+        _ ->
+            val out = buf[Value]()
+            for piece in re.split(s)
+                out.push(Value.Text(piece))
+            Ok(Relation(out))
+end rf_row
+
+/** The matches of `re` in `sub` from code point `from` on, every one when `all` is set, else the
+ * first: after a match the next search starts where it ended, one code point further after an empty
+ * one, as PostgreSQL's `regexp_matches` walks.
+ */
+private rf_matches(re: Regex, sub: RegexSubject, from: usize, all: bool) -> Buf[RegexMatch]
+    val out = buf[RegexMatch]()
+    val n = sub.chars.len()
+    var at = from
+
+    loop
+        if at > n then break
+
+        val m = re.find(sub, at) match
+            Some(m) -> m
+            None -> break
+
+        out.push(m)
+
+        if !all then break
+
+        at = if m.end == m.start then m.end + 1 else m.end
+
+    out
+
+/** `sub` with the `nth` match from code point `from` on (every one when `nth` is 0) replaced by
+ * `replacement`, expanded with `\1`…`\9` and `\&`.
+ */
+private rf_replace(re: Regex, sub: RegexSubject, replacement: string, from: usize, nth: i128) -> string
+    val ms = rf_matches(re, sub, from, true)
+    var sb = str_builder()
+    var copied: usize = 0
+
+    for k in 0..<ms.len()
+        if nth != 0 && i128(k + 1) != nth then continue
+
+        val m = ms[k]
+        sb.push(sub.slice(copied, m.start))
+        sb.push(Captures(sub, m, re.group_names(), re.flags.syntax).expand(replacement))
+        copied = m.end
+
+    sb.push(sub.slice(copied, sub.chars.len()))
+    sb.finish()
+
+/** A match as `regexp_match` gives it: its parenthesised subexpressions' texts, null for one that took
+ * no part, or the whole match where the pattern has none.
+ */
+private rf_groups(sub: RegexSubject, m: RegexMatch) -> Value
+    val out = buf[Value]()
+
+    if m.groups() == 0
+        out.push(Value.Text(sub.slice(m.start, m.end)))
+    else
+        for k in 1..<m.groups() + 1
+            out.push(m.group(sub, k) match
+                Some(t) -> Value.Text(t)
+                None -> Null)
+
+    Relation(out)
+
+/** A `start` argument as a code-point index from 0; below 1 is `R0006`. */
+private rf_start(v: Value) -> Result[usize, CodecError]
+    val k = rf_int(v)
+
+    if k < 1 then return Err(rf_param("start", s"the start position $k is below 1"))
+
+    Ok(if k > i128(MaxStringLength) + 1 then usize(MaxStringLength) + 1 else usize(k - 1))
+
+/** An `N` argument, 1 or more; below 1 is `R0006`. */
+private rf_positive(v: Value, name: string) -> Result[i128, CodecError]
+    val k = rf_int(v)
+
+    if k < 1 then return Err(rf_param(name, s"$name is $k, not 1 or more"))
+
+    Ok(k)
+
+/** A `subexpr` argument, 0 for the whole match; below 0 is `R0006`, and one past the pattern's
+ * subexpressions finds nothing.
+ */
+private rf_subexpr(v: Value) -> Result[usize, CodecError]
+    val k = rf_int(v)
+
+    if k < 0 then return Err(rf_param("subexpr", s"subexpr is $k, below 0"))
+
+    Ok(if k > 1000000 then 1000000 else usize(k))
+
+/** A normalization form's name, in any case: `NFC`, `NFD`, `NFKC` or `NFKD`; any other is `R0006`. */
+private rf_form(name: string) -> Result[NormForm, CodecError] = name.to_upper() match
+    "NFC" -> Ok(NormForm.Nfc)
+    "NFD" -> Ok(NormForm.Nfd)
+    "NFKC" -> Ok(NormForm.Nfkc)
+    "NFKD" -> Ok(NormForm.Nfkd)
+    _ -> Err(refusal("R0006", s"'$name' is not a normalization form: NFC, NFD, NFKC or NFKD", [Detail("form", name)]))
+
+private rf_param(name: string, message: string) -> CodecError = refusal("R0006", message, [Detail("parameter", name)])
+
+private rf_text(v: Value) -> string = v match
+    Text(x) -> x
+    _ -> panic("rf_text: a text was expected")
+
+private rf_is_text(v: Value) -> bool = v match
+    Text(_) -> true
+    _ -> false
+
+private rf_int(v: Value) -> i128 = v match
+    Int(x) -> x
+    UInt(x) -> i128(x)
+    _ -> panic("rf_int: an integer was expected")
