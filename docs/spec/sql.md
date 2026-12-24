@@ -427,6 +427,61 @@ statement>`) and PostgreSQL 17's `CREATE DOMAIN`, `ALTER DOMAIN` and `DROP DOMAI
 5. A domain a script creates, renames or drops is known to the statements after it as a type is (§3.8 rule 4).
 6. *Required by:* ISO/IEC 9075-2:2023 `<domain definition>` (feature F251); PostgreSQL 17 `CREATE DOMAIN`.
 
+### 3.10 CREATE SEQUENCE, ALTER SEQUENCE and DROP SEQUENCE
+
+```
+create_sequence = CREATE SEQUENCE [IF NOT EXISTS] qname { seq_option }
+alter_sequence  = ALTER SEQUENCE qname alter_option { alter_option }
+drop            = DROP SEQUENCE [IF EXISTS] qname [RESTRICT]
+seq_option      = AS type | INCREMENT [BY] signed | MINVALUE signed | NO MINVALUE | MAXVALUE signed
+                | NO MAXVALUE | START [WITH] signed | CACHE signed | CYCLE | NO CYCLE
+alter_option    = seq_option | RESTART [[WITH] signed]
+signed          = ["+" | "-"] digits
+draw            = NEXT VALUE FOR qname | nextval "(" string ")"
+```
+
+The surface is ISO/IEC 9075-2 §11.72–§11.74 (`<sequence generator definition>`, `<alter sequence generator
+statement>`, `<drop sequence generator statement>`) and `<next value expression>`, and PostgreSQL 17's `CREATE
+SEQUENCE`, `ALTER SEQUENCE`, `DROP SEQUENCE` and `nextval`, as far as the tree's sequences ([DDL] §2.7) reach.
+
+1. `CREATE SEQUENCE q …` is `CreateSequence { q, def, if_not_exists }` ([DDL] §3.2), `if_not_exists` set by `IF
+   NOT EXISTS`. The options come in any order, each at most once: an option twice, or with its `NO` form too, is
+   `Q8013`. `AS T` is `def.type` (`int64` when not written); `INCREMENT [BY] n`, `MINVALUE n`, `MAXVALUE n`,
+   `START [WITH] n` and `CACHE n` are `increment`, `min`, `max`, `start` and `cache`; `CYCLE` sets `cycle`.
+   `NO MINVALUE`, `NO MAXVALUE` and `NO CYCLE` leave theirs absent (or clear), which is the default. An option
+   not written is absent, so it takes [DDL] §3.3 rule 1's default: `start` 1, `increment` 1, `min` 1 (the
+   type's minimum when `increment` < 0), `max` the type's maximum, `cache` 32, no `cycle`.
+2. Each `n` is an integer constant with an optional sign: a number with a point or an exponent, or one outside
+   `int64`, is `Q8004`; anything but a number (a parameter, a string, an expression) is `Q8001`. A negative
+   `CACHE` is `Q6017`, the code validation gives `CACHE 0`, since the tree's `cache` is unsigned. Everything
+   else about the options — a zero `increment`, a value outside `T`, `min` above `max`, `start` outside them,
+   a `T` that is not `int16`, `int32` or `int64` — is validation's ([DDL] §3.5, `Q6017` and `Q6005`).
+3. `ALTER SEQUENCE q …` is `AlterSequence { q, def, restart }`, the options read as in rules 1 and 2, `def`
+   holding those written ([DDL] §3.2 rule 3). The tree's `def.type` is never absent, so without `AS` it is the
+   type the sequence has, known from an earlier statement of the script (rule 5) or the resolver (§1 rule 4);
+   when neither knows it the statement is `Q8010`, at the sequence's name. `NO MINVALUE`, `NO MAXVALUE` and `NO
+   CYCLE` are `Q8005`: an alter keeps every option it does not give, and the tree has no way to set one back to
+   its default.
+4. `RESTART WITH n` (or `RESTART n`) is `restart: n`. `RESTART` alone restarts at the sequence's start: the
+   `START` the statement gives, else the start the script or the resolver knows, else `Q8010` at `RESTART`.
+   `RESTART` appears only in `ALTER` (`Q8001` in `CREATE`).
+5. A sequence a script creates, alters or drops is known as it then is to the statements after it, as a table is
+   (§1 rule 5): its type and start after `CREATE` and `ALTER`, and nothing after `DROP`, or after a `CREATE …
+   IF NOT EXISTS` of one not already known (it may exist with other options).
+6. **Drawing.** `NEXT VALUE FOR q` and `nextval('q')` are `next_value(s, n)` ([QT] §7.12), `s` and `n` text
+   constants naming `q`, `s` the default schema when `q` has none, so a column default that draws records its
+   sequence as a dependency ([DDL] §2.11, §2.12 rule 5). `nextval`'s argument is one string constant holding the name as
+   SQL writes one (`[schema.]name`, folded unless quoted, §2.2), read when translated: a string that is not a
+   name has the code reading that name would give (`Q8001`, `Q8002`, `Q8003`, `Q8005`), at the string; any
+   other argument is `Q8005` (`next_value(schema, name)` itself takes any text); none, or more than one, is
+   `Q8001`. `currval`, `setval` and `lastval` are `Q8005`: the tree has no call for what they do.
+7. `DROP SEQUENCE [IF EXISTS] q [RESTRICT]` is `DropSequence { q, if_exists }`. A sequence a definition draws
+   from is never dropped ([DDL] §2.13 rule 4, `Q6007`), so `CASCADE` is `Q8005`, as are a list of names.
+8. `OWNED BY`, `TEMPORARY`, `UNLOGGED`, `ALTER SEQUENCE IF EXISTS`, and `ALTER SEQUENCE`'s `RENAME`, `OWNER
+   TO` and `SET …` are `Q8005`. An `ALTER SEQUENCE` with no option is `Q8001`.
+9. *Required by:* ISO/IEC 9075-2:2023 `<sequence generator definition>` (feature T176) and `<next value
+   expression>`; PostgreSQL 17 `CREATE SEQUENCE` and `nextval`.
+
 ## 4. Types
 
 ### 4.1 Type names
@@ -1073,7 +1128,7 @@ The front end's own codes are the `Q8…` group of `errors.md` §2. It also repo
 validation codes `Q2002` (no such table or alias in scope), `Q2003` (a known table has no such column), `Q2004`
 (a name twice in one `FROM` or `WITH`), `Q3001` (a `VALUES` column without a common type) and `Q3013` (an aggregate
 where none may be), `Q5002` (a statement `EXPLAIN` may not describe, §3.7), `Q6018` (`ADD VALUE … BEFORE` or
-`AFTER`, §3.8), and the tree's `Q1006` (nesting past the limit, §1 rule 8). Everything else is found by validation, with [QT] §11's codes.
+`AFTER`, §3.8), `Q6017` (a negative `CACHE`, §3.10 rule 2), and the tree's `Q1006` (nesting past the limit, §1 rule 8). Everything else is found by validation, with [QT] §11's codes.
 
 | Code | When |
 |---|---|
@@ -1086,10 +1141,10 @@ where none may be), `Q5002` (a statement `EXPLAIN` may not describe, §3.7), `Q6
 | `Q8007` | The type of a `NULL`, parameter or `VALUES` column cannot be determined. |
 | `Q8008` | An unqualified column belongs to more than one source. |
 | `Q8009` | A column of a grouped query's input is read outside an aggregate and is not grouped by. |
-| `Q8010` | A construct needs a table's columns (§1 rule 4), or an enum's labels (§3.8 rule 2), and they are not known. |
+| `Q8010` | A construct needs a table's columns (§1 rule 4), an enum's labels (§3.8 rule 2), or a sequence's type or start (§3.10 rules 3–4), and they are not known. |
 | `Q8011` | An `ORDER BY` or `GROUP BY` position out of range, or an `ORDER BY` that must name an output column and does not. |
 | `Q8012` | A column list or `VALUES` row of the wrong length. |
-| `Q8013` | An invalid table definition: two primary keys, a column twice, `NULL` and `NOT NULL`, two defaults. |
+| `Q8013` | An invalid table definition: two primary keys, a column twice, `NULL` and `NOT NULL`, two defaults; a sequence option given twice (§3.10 rule 1). |
 
 ## 8. Out of scope for 0.0.1
 
@@ -1106,8 +1161,9 @@ Each of these is refused with `Q8005` (or `Q8006` for a type), so a script that 
   `POSITION`, `SUBSTRING` and `TRIM`;
 - `DEFAULT` as a `VALUES` or `SET` value, row assignments in `SET`, data-modifying CTEs, `RETURNING` with `old`;
 - `CREATE TABLE AS`, `LIKE`/`EXCLUDE` in `CREATE TABLE`, identity options, `CREATE INDEX CONCURRENTLY`, index
-  `NULLS`, view column lists, sequences, named types other than enums (§3.8), roles and privileges (`GRANT`,
-  `REVOKE`), `DROP` of several objects, `ALTER` of anything but a table or an enum, `IF [NOT] EXISTS` on columns;
+  `NULLS`, view column lists, named types other than enums (§3.8), roles and privileges (`GRANT`,
+  `REVOKE`), `DROP` of several objects, `ALTER` of anything but a table, an enum, a domain or a sequence, `IF
+  [NOT] EXISTS` on columns;
 - `COMMIT AND CHAIN`, `DEFERRABLE` transactions, `SET`, `SHOW`, `COPY`, `PREPARE`, dollar-quoted
   strings, typed parameters other than by a cast or context, and source spans in envelopes (§1 rule 7).
 

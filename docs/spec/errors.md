@@ -128,10 +128,10 @@ during the handshake.
 | `Q8007` | `sql_undetermined_type` | The type of a `NULL`, a parameter or a `VALUES` column cannot be determined, or a parameter is given two types (`sql.md` §2.7, §5.3, §5.9). |
 | `Q8008` | `sql_ambiguous_column` | An unqualified column belongs to more than one source (`sql.md` §5.2). |
 | `Q8009` | `sql_ungrouped_column` | A grouped query reads a column of its input outside an aggregate and does not group by it (`sql.md` §5.5). |
-| `Q8010` | `sql_columns_unknown` | A construct needs a table's column list and the front end does not have it (`sql.md` §1 rule 4). |
+| `Q8010` | `sql_columns_unknown` | A construct needs a table's column list, or a sequence's type or start, and the front end does not have it (`sql.md` §1 rule 4, §3.10 rules 3–4). |
 | `Q8011` | `sql_order_not_in_select` | An `ORDER BY` or `GROUP BY` position out of range, or an `ORDER BY` that must name an output column and does not (`sql.md` §5.5, §5.6). |
 | `Q8012` | `sql_column_count_mismatch` | A column list or `VALUES` row of the wrong length (`sql.md` §3.2, §5.3, §5.4). |
-| `Q8013` | `sql_invalid_table_definition` | Two primary keys, a column given twice, `NULL` with `NOT NULL`, two defaults or two `COLLATE` clauses, of a table or a domain (`sql.md` §3.4, §3.9, §4.2). |
+| `Q8013` | `sql_invalid_table_definition` | Two primary keys, a column given twice, `NULL` with `NOT NULL`, two defaults or two `COLLATE` clauses, of a table or a domain; a sequence option given twice (`sql.md` §3.4, §3.9, §3.10, §4.2). |
 | `Q8014` | `sql_collation_conflict` | A collation conflict (`sql.md` §4.2): two different explicit `COLLATE`s in one expression, or a comparison, `LIKE`, `ORDER BY` or `GROUP BY` key, `DISTINCT`, set operation, `USING` or `IN` whose operands have different implicit collations and no `COLLATE` decides. SQLSTATE 42P21 (42P22 for an indeterminate collation). |
 | `Q8015` | `sql_no_statement` | The SQL text of an `ExecuteSql` or `PrepareSql` holds no statement: it is empty, or only white space, comments and `;` (`wire-protocol.md` §4.7 rule 2). SQLSTATE 42601. |
 | `Q8016` | `sql_multiple_statements` | The SQL text of an `ExecuteSql` or `PrepareSql` holds more than one statement (`wire-protocol.md` §4.7 rule 2). SQLSTATE 42601. |
