@@ -1,0 +1,767 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.encoding.push_u64_le
+import sysl.rand.{Rng, rng}
+import sysl.slices.copy
+
+// Recovery's analysis and redo (`recovery.sysl`, `on-disk-format.md` §6.9, §9 D9, D19): winners,
+// aborted transactions and losers with where their undo resumes, over logs of committed, aborted,
+// savepoint-rolled-back and in-flight transactions; the largest commit sequence when a lock-only
+// commit comes last; a torn last record at every byte; a crash in the middle of a rollback; empty
+// logs, a log of only a checkpoint, and a checkpoint's table and counters; redo onto zero pages giving
+// every live page, twice or after a redo cut short; and random transactions crashed at random
+// mini-transaction boundaries, checked against a model of how each ended. Logs use
+// `redo_property_tests.sysl`'s configuration (4 MiB segments, so every log here is one segment).
+
+/** A log in a simulated directory, and rows with undo logging into it. */
+struct RcDb
+    dir: &SimWalDir
+    wal: &Wal
+    u: &UndoRows
+
+private rc_db(seed: u64) -> RcDb
+    val d = sim_wal_dir(seed)
+    val w = wal_create(d, rp_cfg()).unwrap()
+    RcDb(d, w, undo_rows_with(wal_sink(w)))
+
+/** Analysis of `db`'s whole log, flushed first, with no checkpoint. */
+private rc_analyze(db: RcDb) -> RecoveryAnalysis
+    db.wal.flush().unwrap()
+    recovery_analyze(db.dir, rp_cfg(), WalFirstLsn, 0, None).unwrap()
+
+/** Every record of `db`'s log, flushed first. */
+private rc_records(db: RcDb) -> Buf[WalRecord]
+    db.wal.flush().unwrap()
+    wal_reader(db.dir, rp_cfg(), WalFirstLsn, 0).rest().unwrap()
+
+private rc_key(t: u64, i: u64) -> Buf[u8] = undo_bytes(s"t$t-k$i".bytes)
+
+private rc_cols(n: usize) -> Buf[ColumnImage]
+    val b = buf[u8]()
+
+    for i in 0..<n
+        b.push(u8(0x61 + i % 26))
+
+    val cols = buf[ColumnImage]()
+    cols.push(ColumnImage(false, b, false))
+    cols
+
+private rc_insert(u: &UndoRows, t: u64, i: u64)
+    assert(u.insert(t, 100, rc_key(t, i).view(), 1, rc_cols(20).view()).is_ok(), "an insert")
+
+/** Writes `bytes` over the log's media at `lsn`, durably: segment 0 of the 4 MiB log. */
+private rc_put(d: &SimWalDir, lsn: u64, bytes: Buf[u8])
+    val disk = d.disk(wal_segment_name(1, 0)).unwrap()
+    var done: u64 = 0
+
+    while done < u64(bytes.len())
+        val pos = lsn + done
+        val pg = pos / u64(DbPageSize)
+        val at = pos % u64(DbPageSize)
+        var n = u64(DbPageSize) - at
+        if n > u64(bytes.len()) - done then n = u64(bytes.len()) - done
+        val p = disk.durable_page(pg)
+        copy(p.view_mut()[usize(at)..<usize(at + n)], bytes.view()[usize(done)..<usize(done + n)])
+        disk.write_page(pg, p.view()).unwrap()
+        done += n
+
+    disk.sync().unwrap()
+
+/** `n` bytes of the log's media at `lsn`. */
+private rc_get(d: &SimWalDir, lsn: u64, n: usize) -> Buf[u8]
+    val disk = d.disk(wal_segment_name(1, 0)).unwrap()
+    val out = buf[u8]()
+
+    for i in 0..<u64(n)
+        val pos = lsn + i
+        out.push(disk.durable_page(pos / u64(DbPageSize))[usize(pos % u64(DbPageSize))])
+
+    out
+
+private rc_zeros(n: usize) -> Buf[u8]
+    val out = buf[u8]()
+
+    for _ in 0..<n
+        out.push(0)
+
+    out
+
+/** The log ends at `lsn`, a record's start, as a crash before its write leaves it: its header reads
+ * as zeros. The records after it stay, valid, and must not be read.
+ */
+private rc_cut(d: &SimWalDir, lsn: u64) = rc_put(d, lsn, rc_zeros(32))
+
+/** The record of kind `kind` of `txn` in `recs`, if any. */
+private rc_find(recs: Buf[WalRecord], txn: u64, kind: u8) -> Option[WalRecord]
+    for r in recs
+        if r.txn == txn && wal_kind(r.body) == kind then return Some(r)
+
+    None
+
+/** The positions where a crash may end the log: each record's start that ends no mini-transaction
+ * before it in part, and the end of the log.
+ */
+private rc_boundaries(recs: Buf[WalRecord], end: u64) -> Buf[u64]
+    val out = buf[u64]()
+
+    for i in 0..<recs.len()
+        if i == 0 || recs[i - 1].flags & WalMtrCont == 0 then out.push(recs[i].lsn)
+
+    out.push(end)
+    out
+
+/** An undo record of 48 bytes for the analysis' tests: kind INSERT, `oid`. */
+private rc_undo_bytes(oid: u64) -> Buf[u8]
+    val b = buf[u8]()
+    b.push(48)
+    b.push(0)
+    b.push(1)
+    b.extend(rc_zeros(37).view())
+    push_u64_le(b, oid)
+    b
+
+private rc_ids(xs: []const u64) -> Buf[u64]
+    val out = buf[u64]()
+    out.extend(xs)
+    out
+
+private rc_rec(lsn: u64, txn: u64, body: WalBody) -> WalRecord = WalRecord(lsn, txn, 0, 0, body)
+
+private rc_comp(lsn: u64, txn: u64, undo_next: u64) -> WalRecord =
+    WalRecord(lsn, txn, WalCompensation, undo_next, WbRowHeader(7, 0, txn, 0, 0))
+
+private rc_append(lsn: u64, txn: u64, page: u64, offset: u16, oid: u64) -> WalRecord =
+    rc_rec(lsn, txn, WbUndoAppend(UndoSpaceTag | page, offset, rc_undo_bytes(oid)))
+
+private rc_commit(lsn: u64, txn: u64, c: u64) -> WalRecord = rc_rec(lsn, txn, WbTxnCommit(0, 0, c, 0))
+
+private rc_cp(txns: Buf[WalActiveTxn]) -> WalCheckpoint = WalCheckpoint(4096, 4096, 40, 900, 0, 70000, 12, txns)
+
+// -- classification -------------------------------------------------------------------------------
+
+@test
+analysis_sorts_committed_aborted_savepoint_rolled_back_and_in_flight_transactions()
+    val db = rc_db(1)
+    val u = db.u
+    val t1 = u.begin()
+    rc_insert(u, t1, 1)
+    val c1 = u.commit(t1).unwrap()
+    val t2 = u.begin()
+    rc_insert(u, t2, 1)
+    rc_insert(u, t2, 2)
+    assert_eq(u.abort(t2), Ok(true))
+    val t3 = u.begin()
+    rc_insert(u, t3, 1)
+    val sp3 = u.last_record(t3)
+    rc_insert(u, t3, 2)
+    assert_eq(u.rollback_to(t3, sp3), Ok(true))
+    val c3 = u.commit(t3).unwrap()
+    val t4 = u.begin()
+    val t5 = u.begin()
+    rc_insert(u, t4, 1)
+    rc_insert(u, t5, 1)
+    val sp4 = u.last_record(t4)
+    rc_insert(u, t4, 2)
+    rc_insert(u, t5, 2)
+    assert_eq(u.rollback_to(t4, sp4), Ok(true))
+    val t6 = u.begin()
+    val a = rc_analyze(db)
+
+    assert_eq(a.winners, rc_ids([t1, t3]))
+    assert_eq(a.aborted, rc_ids([t2]))
+    assert_eq(a.losers.len(), usize(2))
+    assert_eq(a.loser(t4), Some(RecoveryLoser(t4, a.loser(t4).unwrap().last_undo, true, sp4)))
+    assert_eq(a.loser(t4).unwrap().resume(), sp4)
+    assert_eq(a.loser(t5), Some(RecoveryLoser(t5, u.last_record(t5), false, 0)))
+    assert_eq(a.loser(t6), None)
+    assert_eq(a.last_commit_seq, c3)
+    assert(c1 < c3)
+    assert_eq(a.end_lsn, db.wal.end_lsn())
+    assert_eq(a.redo_lsn, WalFirstLsn)
+    assert(a.next_txn_id > t5, "next_txn_id passes every transaction seen")
+    assert_eq(a.next_oid, u64(101))
+    assert(a.undo_high > 0)
+    assert_eq(a.catalog_commits.len(), usize(0))
+
+@test
+a_loser_s_last_undo_is_the_head_of_its_rollback_chain()
+    val db = rc_db(2)
+    val u = db.u
+    val t = u.begin()
+
+    for i in 0..<5
+        rc_insert(u, t, u64(i))
+
+    val a = rc_analyze(db)
+    assert_eq(a.loser(t), Some(RecoveryLoser(t, u.last_record(t), false, 0)))
+
+@test
+the_largest_commit_sequence_is_the_last_when_a_lock_only_commit_comes_last()
+    val db = rc_db(3)
+    val u = db.u
+    val t1 = u.begin()
+    rc_insert(u, t1, 1)
+    val c1 = u.commit(t1).unwrap()
+    val l = u.begin()
+    val t3 = u.begin()
+    rc_insert(u, t3, 1)
+    val c3 = u.commit(t3).unwrap()
+    assert(u.lock(l, 100, rc_key(t1, 1).view()).is_ok())
+    assert(u.commit_at(l, c1))
+    val a = rc_analyze(db)
+
+    assert_eq(a.commits.len(), usize(3))
+    assert_eq(a.commits[2].txn, l)
+    assert_eq(a.commits[2].commit_seq, c1)
+    assert_eq(a.last_commit_seq, c3)
+    assert_eq(a.winners, rc_ids([t1, t3, l]))
+    assert_eq(a.losers.len(), usize(0))
+
+@test
+the_catalog_flag_marks_exactly_the_commits_that_carry_it()
+    val db = rc_db(4)
+    val u = db.u
+    val t1 = u.begin()
+    rc_insert(u, t1, 1)
+    val _ = u.commit(t1, CommitCatalog).unwrap()
+    val t2 = u.begin()
+    rc_insert(u, t2, 1)
+    val _ = u.commit(t2).unwrap()
+    val a = rc_analyze(db)
+    assert_eq(a.catalog_commits, rc_ids([t1]))
+    assert_eq(a.commits[0].commit_flags, CommitCatalog)
+    assert_eq(a.commits[1].commit_flags, u64(0))
+
+// -- the end of the log ---------------------------------------------------------------------------
+
+/** Two committed transactions; the second's commit is the last record. */
+private rc_two_commits(seed: u64) -> (RcDb, WalRecord)
+    val db = rc_db(seed)
+    val u = db.u
+    val t1 = u.begin()
+    rc_insert(u, t1, 1)
+    val _ = u.commit(t1).unwrap()
+    val t2 = u.begin()
+    rc_insert(u, t2, 1)
+    val _ = u.commit(t2, CommitCatalog).unwrap()
+    val recs = rc_records(db)
+    (db, recs[recs.len() - 1])
+
+@test
+a_torn_last_commit_counts_only_when_its_record_is_whole_at_every_byte()
+    val (db0, last0) = rc_two_commits(5)
+    val len = usize(db0.wal.end_lsn() - last0.lsn)
+    assert_eq(len, usize(64))
+    val orig = rc_get(db0.dir, last0.lsn, len)
+
+    for k in 0..<(len + 1)
+        val (db, last) = rc_two_commits(5)
+        rc_put(db.dir, last.lsn + u64(k), rc_zeros(len - k))
+        var whole = true
+
+        for i in k..<len
+            if orig[i] != 0 then whole = false
+
+        val a = recovery_analyze(db.dir, rp_cfg(), WalFirstLsn, 0, None).unwrap()
+        assert_eq(a.is_winner(last.txn), whole, s"torn at byte $k")
+        assert_eq(a.end_lsn, if whole then last.lsn + u64(len) else last.lsn, s"torn at byte $k")
+        assert_eq(a.winners.len(), if whole then usize(2) else usize(1), s"torn at byte $k")
+        assert_eq(a.loser(last.txn).is_some(), !whole, s"torn at byte $k")
+        assert_eq(a.catalog_commits.len(), if whole then usize(1) else usize(0), s"torn at byte $k")
+        assert_eq(a.last_commit_seq, if whole then u64(2) else u64(1), s"torn at byte $k")
+
+@test
+records_past_the_end_are_not_read_even_when_valid()
+    val (db, last) = rc_two_commits(6)
+    var first = last
+
+    for r in rc_records(db)
+        if wal_kind(r.body) == WkTxnCommit && r.lsn < first.lsn then first = r
+
+    assert(first.txn != last.txn)
+    rc_cut(db.dir, first.lsn)
+    val a = recovery_analyze(db.dir, rp_cfg(), WalFirstLsn, 0, None).unwrap()
+    assert_eq(a.end_lsn, first.lsn)
+    assert_eq(a.winners.len(), usize(0))
+    assert(!a.is_winner(last.txn))
+    assert(a.loser(first.txn).is_some())
+    assert_eq(a.loser(last.txn), None)
+
+@test
+an_end_before_a_position_known_durable_is_corruption()
+    val (db, last) = rc_two_commits(7)
+    rc_cut(db.dir, last.lsn)
+    val r = recovery_analyze(db.dir, rp_cfg(), WalFirstLsn, last.lsn + 64, None)
+    assert(r.is_err(), "the log was known durable past its end")
+    assert_eq(r.unwrap_err().code, "D1001")
+
+@test
+a_mini_transaction_cut_short_is_dropped_whole_with_its_transaction()
+    val db = rc_db(8)
+    val _ = db.wal.append_mtr([wal_record(9, WbOverflowWrite(11, 0, rc_zeros(40))), wal_record(9, WbOverflowWrite(12, 0, rc_zeros(40)))]).unwrap()
+    val recs = rc_records(db)
+    assert_eq(recs.len(), usize(2))
+    assert(recs[0].flags & WalMtrCont != 0)
+    rc_cut(db.dir, recs[1].lsn)
+    val a = recovery_analyze(db.dir, rp_cfg(), WalFirstLsn, 0, None).unwrap()
+    assert_eq(a.end_lsn, recs[0].lsn)
+    assert_eq(a.records, u64(0))
+    assert_eq(a.loser(9), None)
+    assert_eq(a.next_txn_id, u64(1))
+
+// -- empty logs and checkpoints -------------------------------------------------------------------
+
+@test
+an_empty_log_has_no_transactions_and_ends_where_it_starts()
+    val db = rc_db(9)
+    val a = rc_analyze(db)
+    assert_eq(a.end_lsn, WalFirstLsn)
+    assert_eq(a.records, u64(0))
+    assert_eq(a.winners.len() + a.aborted.len() + a.losers.len() + a.commits.len(), usize(0))
+    assert_eq(a.last_commit_seq, u64(0))
+    assert_eq(a.next_txn_id, u64(1))
+    assert_eq(a.next_oid, u64(1))
+    assert_eq(a.undo_high, u64(0))
+    val pages = redo_pages()
+    assert_eq(recovery_redo(db.dir, rp_cfg(), a, pages), Ok(RedoCount(0, 0)))
+
+@test
+redo_lsn_at_the_end_of_the_log_reads_nothing()
+    val (db, _) = rc_two_commits(10)
+    val end = db.wal.end_lsn()
+    val a = recovery_analyze(db.dir, rp_cfg(), end, 0, None).unwrap()
+    assert_eq(a.end_lsn, end)
+    assert_eq(a.records, u64(0))
+    assert_eq(a.winners.len() + a.losers.len(), usize(0))
+    assert_eq(recovery_redo(db.dir, rp_cfg(), a, redo_pages()), Ok(RedoCount(0, 0)))
+
+@test
+a_log_of_only_a_checkpoint_gives_the_checkpoint_s_table_and_counters()
+    val db = rc_db(11)
+    val txns = buf[WalActiveTxn]()
+    txns.push(WalActiveTxn(30, 20000, 0))
+    txns.push(WalActiveTxn(31, 30000, 16420))
+    val cp = rc_cp(txns)
+    db.wal.append(wal_record(0, WbCheckpointBegin)).unwrap()
+    db.wal.append(wal_record(0, WbCheckpointEnd(cp))).unwrap()
+    db.wal.flush().unwrap()
+    val end = db.wal.end_lsn()
+    val a = recovery_analyze(db.dir, rp_cfg(), WalFirstLsn, end, Some(cp)).unwrap()
+    assert_eq(a.end_lsn, end)
+    assert_eq(a.records, u64(2))
+    assert_eq(a.losers.len(), usize(2))
+    assert_eq(a.loser(30), Some(RecoveryLoser(30, 20000, false, 0)))
+    assert_eq(a.loser(31), Some(RecoveryLoser(31, 30000, true, 16420)))
+    assert_eq(a.loser(31).unwrap().resume(), u64(16420))
+    assert_eq(a.last_commit_seq, u64(12))
+    assert_eq(a.next_txn_id, u64(40))
+    assert_eq(a.next_oid, u64(900))
+    assert_eq(a.undo_high, u64(70000))
+
+@test
+a_checkpoint_loser_whose_commit_the_scan_meets_is_a_winner()
+    val txns = buf[WalActiveTxn]()
+    txns.push(WalActiveTxn(30, 20000, 0))
+    txns.push(WalActiveTxn(31, 30000, 0))
+    val s = recovery_scan(4096, Some(rc_cp(txns)))
+    s.observe(rc_commit(4096, 30, 13))
+    s.observe(WalRecord(4160, 31, 0, 0, WbTxnAbort))
+    val a = s.finish(4200)
+    assert_eq(a.winners, rc_ids([30]))
+    assert_eq(a.aborted, rc_ids([31]))
+    assert_eq(a.losers.len(), usize(0))
+    assert_eq(a.last_commit_seq, u64(13))
+
+@test
+a_checkpoint_s_counters_are_lower_bounds_raised_by_what_the_scan_sees()
+    val s = recovery_scan(4096, Some(rc_cp(buf[WalActiveTxn]())))
+    s.observe(rc_append(4096, 41, 4, 32, 950))
+    s.observe(rc_commit(4200, 41, 11))
+    val a = s.finish(4300)
+    assert_eq(a.next_txn_id, u64(42))
+    assert_eq(a.next_oid, u64(951))
+    assert_eq(a.undo_high, u64(4 * 16384 + 32 + 48))
+    assert_eq(a.last_commit_seq, u64(12))
+
+@test
+values_below_the_checkpoint_s_counters_do_not_lower_them()
+    val s = recovery_scan(4096, Some(rc_cp(buf[WalActiveTxn]())))
+    s.observe(rc_append(4096, 5, 0, 32, 7))
+    val a = s.finish(4200)
+    assert_eq(a.next_txn_id, u64(40))
+    assert_eq(a.next_oid, u64(900))
+    assert_eq(a.undo_high, u64(70000))
+    assert_eq(a.loser(5), Some(RecoveryLoser(5, 32, false, 0)))
+
+// -- a crash in the middle of a rollback ----------------------------------------------------------
+
+/** A transaction of six rows aborted: its compensation records, then `TXN_ABORT`. */
+private rc_aborted(seed: u64) -> (RcDb, u64, Buf[WalRecord])
+    val db = rc_db(seed)
+    val u = db.u
+    val t = u.begin()
+
+    for i in 0..<6
+        rc_insert(u, t, u64(i))
+
+    assert_eq(u.abort(t), Ok(true))
+    (db, t, rc_records(db))
+
+@test
+a_crash_at_each_step_of_a_rollback_resumes_undo_where_the_last_compensation_left_it()
+    val (db0, t, recs) = rc_aborted(12)
+    val abort = rc_find(recs, t, WkTxnAbort).unwrap()
+    var first_comp: u64 = 0
+    var last_undo: u64 = 0
+    var cuts = 0
+
+    for r in recs
+        if r.flags & WalCompensation != 0 && first_comp == 0 then first_comp = r.lsn
+
+    for i in 0..<recs.len()
+        val r = recs[i]
+        if r.lsn < first_comp || r.lsn > abort.lsn then continue
+        if i > 0 && recs[i - 1].flags & WalMtrCont != 0 then continue
+        var expect = RecoveryLoser(t, 0, false, 0)
+
+        for q in recs
+            if q.lsn < r.lsn && q.flags & WalCompensation != 0 then expect = RecoveryLoser(t, 0, true, q.undo_next)
+
+        val (db, _, _) = rc_aborted(12)
+        rc_cut(db.dir, r.lsn)
+        val a = recovery_analyze(db.dir, rp_cfg(), WalFirstLsn, 0, None).unwrap()
+        val l = a.loser(t).unwrap()
+        if last_undo == 0 then last_undo = l.last_undo
+        assert_eq(l.last_undo, last_undo, s"cut at ${r.lsn}")
+        assert_eq(l.compensated, expect.compensated, s"cut at ${r.lsn}")
+        assert_eq(l.undo_next, expect.undo_next, s"cut at ${r.lsn}")
+        assert_eq(a.aborted.len(), usize(0))
+        cuts += 1
+
+    assert(cuts >= 7, "a cut before the rollback, between each of its six steps, and before TXN_ABORT")
+    val whole = rc_analyze(db0)
+    assert_eq(whole.aborted, rc_ids([t]))
+    assert_eq(whole.losers.len(), usize(0))
+
+@test
+a_crash_before_txn_abort_leaves_nothing_to_undo()
+    val (db, t, recs) = rc_aborted(13)
+    val abort = rc_find(recs, t, WkTxnAbort).unwrap()
+    rc_cut(db.dir, abort.lsn)
+    val a = recovery_analyze(db.dir, rp_cfg(), WalFirstLsn, 0, None).unwrap()
+    assert_eq(a.loser(t).unwrap().resume(), u64(0))
+    assert(a.loser(t).unwrap().compensated)
+
+@test
+writes_after_a_rollback_to_a_savepoint_resume_undo_from_the_newest_write()
+    val db = rc_db(14)
+    val u = db.u
+    val t = u.begin()
+    rc_insert(u, t, 1)
+    val sp = u.last_record(t)
+    rc_insert(u, t, 2)
+    assert_eq(u.rollback_to(t, sp), Ok(true))
+    rc_insert(u, t, 3)
+    val a = rc_analyze(db)
+    assert_eq(a.loser(t), Some(RecoveryLoser(t, u.last_record(t), false, 0)))
+    assert(u.last_record(t) != sp)
+
+@test
+compensations_of_an_earlier_recovery_s_undo_after_a_checkpoint_resume_from_the_last()
+    val txns = buf[WalActiveTxn]()
+    txns.push(WalActiveTxn(30, 50000, 0))
+    val s = recovery_scan(4096, Some(rc_cp(txns)))
+    s.observe(rc_comp(4096, 30, 40000))
+    s.observe(rc_comp(4160, 30, 40000))
+    s.observe(rc_comp(4224, 30, 33000))
+    val a = s.finish(4300)
+    assert_eq(a.loser(30), Some(RecoveryLoser(30, 50000, true, 33000)))
+    assert_eq(a.loser(30).unwrap().resume(), u64(33000))
+
+@test
+a_compensation_ending_the_chain_resumes_at_zero()
+    val s = recovery_scan(4096, None)
+    s.observe(rc_append(4096, 3, 1, 32, 100))
+    s.observe(rc_comp(4200, 3, 0))
+    val a = s.finish(4300)
+    assert_eq(a.loser(3), Some(RecoveryLoser(3, 16384 + 32, true, 0)))
+    assert_eq(a.loser(3).unwrap().resume(), u64(0))
+
+@test
+a_lane_s_closing_pad_is_not_an_undo_record()
+    val s = recovery_scan(4096, None)
+    s.observe(rc_append(4096, 3, 1, 32, 100))
+    s.observe(rc_rec(4200, 3, WbUndoAppend(UndoSpaceTag | 1, 80, rc_zeros(2))))
+    val a = s.finish(4300)
+    assert_eq(a.loser(3).unwrap().last_undo, u64(16384 + 32))
+    assert_eq(a.undo_high, u64(16384 + 82))
+
+@test
+records_of_no_transaction_begin_none()
+    val s = recovery_scan(4096, None)
+    s.observe(rc_append(4096, 0, 2, 32, 100))
+    val a = s.finish(4200)
+    assert_eq(a.losers.len(), usize(0))
+    assert_eq(a.next_txn_id, u64(1))
+    assert_eq(a.undo_high, u64(2 * 16384 + 80))
+    assert_eq(a.next_oid, u64(101))
+
+@test
+records_of_a_transaction_after_its_end_do_not_make_it_a_loser()
+    val s = recovery_scan(4096, None)
+    s.observe(rc_commit(4096, 3, 1))
+    s.observe(rc_append(4160, 3, 1, 32, 100))
+    s.observe(WalRecord(4240, 4, 0, 0, WbTxnAbort))
+    s.observe(rc_comp(4300, 4, 0))
+    val a = s.finish(4400)
+    assert_eq(a.losers.len(), usize(0))
+    assert_eq(a.winners, rc_ids([3]))
+    assert_eq(a.aborted, rc_ids([4]))
+
+@test
+an_index_entry_s_index_raises_next_oid()
+    val db = rc_db(15)
+    val u = db.u
+    val t = u.begin()
+    assert(u.sec_insert(t, 100, rc_key(t, 1).view(), 500, undo_bytes("e".bytes).view()).unwrap())
+    val a = rc_analyze(db)
+    assert_eq(a.next_oid, u64(501))
+
+// -- redo ------------------------------------------------------------------------------------------
+
+/** A workload of inserts, updates, deletes, large columns in overflow chains, index entries inserted
+ * and delete-marked, splits and merges, commits, aborts, savepoint rollbacks, and one transaction
+ * still in flight.
+ */
+private rc_workload(seed: u64) -> RcDb
+    val db = rc_db(seed)
+    val u = db.u
+    var g = rng(seed, 0x52435652)
+
+    for round in 0..<8
+        val t = u.begin()
+        var sp: u64 = 0
+
+        for _ in 0..<(20 + g.below(30))
+            val k = g.below(200)
+            val key = rp_key(k)
+            val pick = g.below(100)
+            val r = if pick < 40 then u.insert(t, 100, key.view(), 1, rp_cols(&g).view())
+                elif pick < 65 then u.update(t, 100, key.view(), 1, rp_cols(&g).view())
+                elif pick < 80 then u.delete(t, 100, key.view())
+                else u.insert(t, 101, rp_deep(k).view(), 1, rp_cols(&g).view())
+            assert(r.is_ok(), "a write is not refused")
+            if g.below(4) == 0 then assert(u.sec_insert(t, 100, key.view(), 50, undo_bytes(s"e$k-$round".bytes).view()).is_ok())
+            if g.below(12) == 0 then sp = u.last_record(t)
+            if g.below(25) == 0 && sp != 0 then assert(u.rollback_to(t, sp).is_ok(), "a rollback to a savepoint")
+
+        if round == 7 then break
+        if g.below(4) == 0 then assert_eq(u.abort(t), Ok(true)) else assert(u.commit(t).is_some())
+
+    db.wal.flush().unwrap()
+    db
+
+@test
+redo_onto_zero_pages_rebuilds_every_live_page()
+    for seed in 1..<9
+        val db = rc_workload(u64(seed))
+        val a = rc_analyze(db)
+        assert_eq(a.losers.len(), usize(1), "the last transaction is in flight")
+        val pages = redo_pages()
+        val n = recovery_redo(db.dir, rp_cfg(), a, pages).unwrap()
+        assert_eq(n.seen, n.applied, "every record applies to zero pages")
+        assert(n.seen > 0)
+        rp_same(db.u, pages, s"seed $seed")
+
+@test
+redo_twice_gives_the_same_pages_and_applies_nothing_the_second_time()
+    val db = rc_workload(21)
+    val a = rc_analyze(db)
+    val pages = redo_pages()
+    val n = recovery_redo(db.dir, rp_cfg(), a, pages).unwrap()
+    assert_eq(recovery_redo(db.dir, rp_cfg(), a, pages), Ok(RedoCount(n.seen, 0)))
+    rp_same(db.u, pages, "redone twice")
+
+@test
+a_redo_cut_short_and_run_again_gives_the_same_pages()
+    val db = rc_workload(22)
+    val a = rc_analyze(db)
+    val recs = rc_records(db)
+
+    for cut in [usize(1), recs.len() / 3, recs.len() / 2, recs.len() - 1]
+        val pages = redo_pages()
+        val _ = recovery_redo_records(recs.view()[0..<cut], pages).unwrap()
+        val n = recovery_redo(db.dir, rp_cfg(), a, pages).unwrap()
+        assert(n.applied < n.seen || cut == 0)
+        rp_same(db.u, pages, s"redo cut after $cut records")
+
+@test
+the_workload_reaches_splits_and_overflow_chains()
+    val db = rc_workload(23)
+    val ev = db.u.tree_of(101).unwrap().events
+    assert(ev.leaf_splits > 0, "leaf splits")
+    var overflow = false
+
+    for r in rc_records(db)
+        if wal_kind(r.body) == WkOverflowWrite then overflow = true
+
+    assert(overflow, "an overflow chain")
+
+@test
+redo_stops_at_the_end_analysis_found()
+    val db = rc_workload(24)
+    val a = rc_analyze(db)
+    val recs = rc_records(db)
+    val cut = recs[recs.len() / 2].lsn
+    val short = RecoveryAnalysis(a.redo_lsn, cut, a.winners, a.aborted, a.losers, a.commits, a.last_commit_seq,
+        a.catalog_commits, a.next_txn_id, a.next_oid, a.undo_high, a.records)
+    val pages = redo_pages()
+    val n = recovery_redo(db.dir, rp_cfg(), short, pages).unwrap()
+    var below: u64 = 0
+
+    for r in recs
+        if r.lsn < cut && wal_is_page_kind(wal_kind(r.body)) then below += 1
+
+    assert_eq(n.seen, below)
+
+@test
+redo_from_a_later_redo_lsn_skips_the_records_before_it()
+    val db = rc_workload(25)
+    val recs = rc_records(db)
+    val from = recs[recs.len() / 2].lsn
+    val a = recovery_analyze(db.dir, rp_cfg(), from, 0, None).unwrap()
+    val n = recovery_redo(db.dir, rp_cfg(), a, redo_pages())
+    var after: u64 = 0
+
+    for r in recs
+        if r.lsn >= from && wal_is_page_kind(wal_kind(r.body)) then after += 1
+
+    // Zero pages cannot take a record whose page began before `redo_lsn`: such a log is replayed
+    // onto the pages the checkpoint flushed, which these tests do not have.
+    n match
+        Ok(c) -> assert_eq(c.seen, after)
+        Err(e) -> assert_eq(e.code, "D1001")
+
+// -- random transactions crashed at random boundaries ----------------------------------------------
+
+const RcLive: u8 = 0
+const RcCommit: u8 = 1
+const RcAbort: u8 = 2
+
+/** How the driver ended each transaction: its fate and, for a commit, its sequence. */
+struct RcFate
+    txn: u64
+    fate: u8
+    seq: u64
+
+private rc_random(seed: u64)
+    val db = rc_db(seed)
+    val u = db.u
+    var g = rng(seed, 0x52414e44)
+    val fates = buf[RcFate]()
+    val active = buf[u64]()
+    val sps = buf[u64]()
+    val kept = buf[u64]()
+    val lockable = buf[u64]()
+    var next: u64 = 0
+
+    for _ in 0..<120
+        if active.len() < 3 && g.below(3) == 0
+            val t = u.begin()
+            fates.push(RcFate(t, RcLive, 0))
+
+            if lockable.len() > 0 && g.below(4) == 0
+                val k = lockable[lockable.len() - 1]
+                val _ = lockable.remove(lockable.len() - 1)
+                assert(u.lock(t, 100, rc_key(0, k).view()).is_ok(), "a lock")
+                val snap = u.last_commit
+                assert(u.commit_at(t, snap))
+                fates[fates.len() - 1] = RcFate(t, RcCommit, snap)
+            else
+                active.push(t)
+                sps.push(0)
+                kept.push(0)
+
+            continue
+
+        if active.len() == 0 then continue
+        val i = usize(g.below(u64(active.len())))
+        val t = active[i]
+        val pick = g.below(100)
+
+        if pick < 55
+            next += 1
+            rc_insert(u, 0, next)
+            // A row inserted before any savepoint survives every rollback to one.
+            if sps[i] == 0 then kept[i] = next
+        elif pick < 65
+            assert(u.sec_insert(t, 100, rc_key(t, g.below(1000)).view(), 60, undo_bytes(s"x$next".bytes).view()).is_ok())
+        elif pick < 72
+            sps[i] = u.last_record(t)
+        elif pick < 78
+            if sps[i] != 0 then assert_eq(u.rollback_to(t, sps[i]), Ok(true))
+        else
+            var at = 0
+
+            for j in 0..<fates.len()
+                if fates[j].txn == t then at = j
+
+            if pick < 90
+                val c = u.commit(t).unwrap()
+                fates[at] = RcFate(t, RcCommit, c)
+                if kept[i] != 0 then lockable.push(kept[i])
+            else
+                assert_eq(u.abort(t), Ok(true))
+                fates[at] = RcFate(t, RcAbort, 0)
+
+            val _ = active.remove(i)
+            val _ = sps.remove(i)
+            val _ = kept.remove(i)
+
+    val recs = rc_records(db)
+    val end = db.wal.end_lsn()
+    val whole = rc_analyze(db)
+
+    for t in active
+        assert_eq(whole.loser(t).map(l -> l.resume()), Some(u.last_record(t)), s"seed $seed: in-flight $t resumes at its chain's head")
+
+    val cuts = rc_boundaries(recs, end)
+
+    for _ in 0..<6
+        val cut = cuts[usize(g.below(u64(cuts.len())))]
+        val saved = rc_get(db.dir, cut, 32)
+        if cut < end then rc_cut(db.dir, cut)
+        val a = recovery_analyze(db.dir, rp_cfg(), WalFirstLsn, 0, None).unwrap()
+        assert_eq(a.end_lsn, cut, s"seed $seed: the log ends at the cut")
+        var max: u64 = 0
+        var losers: usize = 0
+
+        for f in fates
+            var first: u64 = 0xFFFFFFFFFFFFFFFF
+
+            for r in recs
+                if r.txn == f.txn && r.lsn < first then first = r.lsn
+
+            val commit = rc_find(recs, f.txn, WkTxnCommit)
+            val abort = rc_find(recs, f.txn, WkTxnAbort)
+            val won = f.fate == RcCommit && commit.is_some() && commit.unwrap().lsn < cut
+            val lost = f.fate == RcAbort && abort.is_some() && abort.unwrap().lsn < cut
+            val what = s"seed $seed, cut $cut, txn ${f.txn}"
+            assert_eq(a.is_winner(f.txn), won, what)
+            assert_eq(a.is_aborted(f.txn), lost, what)
+            assert_eq(a.loser(f.txn).is_some(), first < cut && !won && !lost, what)
+            if first < cut && !won && !lost then losers += 1
+            if won && f.seq > max then max = f.seq
+
+        assert_eq(a.losers.len(), losers, s"seed $seed, cut $cut")
+        assert_eq(a.last_commit_seq, max, s"seed $seed, cut $cut")
+        if cut < end then rc_put(db.dir, cut, saved)
+
+    assert_eq(rc_analyze(db), whole, s"seed $seed: the restored log reads as before")
+
+@test
+random_transactions_crashed_at_random_boundaries_match_a_model_of_how_each_ended()
+    for seed in 1..<31
+        rc_random(u64(seed))

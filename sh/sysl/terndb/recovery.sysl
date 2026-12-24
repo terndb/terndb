@@ -1,0 +1,271 @@
+module sh.sysl.terndb
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.encoding.{get_u16_le, get_u64_le}
+import sysl.slices.contains
+
+// Crash recovery's analysis and redo passes (`on-disk-format.md` §6.9). Analysis scans the log from
+// `redo_lsn` to its end, seeded by the transaction table of the `CHECKPOINT_END` it starts from, and
+// sorts every transaction it meets into winners (a `TXN_COMMIT`), aborted ones (a `TXN_ABORT`) and
+// losers (neither), each loser with where its undo resumes; it finds the last commit sequence, the
+// end of the log, the commits that wrote the catalog, and lower bounds for the counters (D19).
+// Redo applies every page record from `redo_lsn` to the end, winners', losers' and compensation
+// records alike, onto a page space; a page already at or past a record's LSN skips it, so redo
+// repeated gives the same pages (D9). Undoing the losers is a separate pass over this analysis.
+
+/** A transaction recovery must roll back: it began and wrote neither a commit nor an abort record.
+ *
+ * `last_undo` is the newest undo record it appended (0 when it appended none). `compensated` says a
+ * COMPENSATION record of it came after its newest undo record, and `undo_next` is the last such
+ * record's rollback position: an earlier rollback, a rollback to a savepoint or a recovery's undo,
+ * already undid everything above it.
+ */
+struct RecoveryLoser derives Eq
+    txn: u64
+    last_undo: u64
+    compensated: bool
+    undo_next: u64
+
+    /** Where undo starts on this transaction's rollback chain: `undo_next` once compensated, else
+     * `last_undo` (§6.9 undo). 0 means nothing is left to undo, only `TXN_ABORT` to write.
+     */
+    resume(self) -> u64 = if self.compensated then self.undo_next else self.last_undo
+
+/** A `TXN_COMMIT` that analysis met: its transaction, LSN, commit sequence and flags. */
+struct RecoveryCommit derives Eq
+    txn: u64
+    lsn: u64
+    commit_seq: u64
+    commit_flags: u64
+
+/** What analysis found (§6.9). Transactions are listed in the order analysis first met them, the
+ * checkpoint's table first.
+ *
+ * - `end_lsn` is the end of the log: where redo stops and the log is reopened.
+ * - `commits` holds every `TXN_COMMIT` from `redo_lsn` in log order; `winners` their transactions.
+ * - `last_commit_seq` is the **largest** commit sequence among them and the checkpoint's
+ *   `last_commit_seq`: a lock-only commit repeats an older sequence (Q450), so the last record's is
+ *   not the last sequence.
+ * - `catalog_commits` are the winners whose commit carries `CommitCatalog`.
+ * - `next_txn_id`, `next_oid` and `undo_high` are above every transaction id, object id (undo
+ *   records' `oid` and `index_oid`) and undo byte seen, and never below the checkpoint's (D19).
+ */
+struct RecoveryAnalysis derives Eq
+    redo_lsn: u64
+    end_lsn: u64
+    winners: Buf[u64]
+    aborted: Buf[u64]
+    losers: Buf[RecoveryLoser]
+    commits: Buf[RecoveryCommit]
+    last_commit_seq: u64
+    catalog_commits: Buf[u64]
+    next_txn_id: u64
+    next_oid: u64
+    undo_high: u64
+    records: u64
+
+    /** Whether `txn` is a winner. */
+    is_winner(self, txn: u64) -> bool = contains(self.winners.view(), txn)
+
+    /** Whether `txn` was aborted. */
+    is_aborted(self, txn: u64) -> bool = contains(self.aborted.view(), txn)
+
+    /** The loser `txn`, if it is one. */
+    loser(self, txn: u64) -> Option[RecoveryLoser]
+        for l in self.losers
+            if l.txn == txn then return Some(l)
+
+        None
+
+const RcActive: u8 = 0
+const RcCommitted: u8 = 1
+const RcAborted: u8 = 2
+
+/** One transaction's state during the scan. `undo_lsn` and `comp_lsn` are the LSNs of its newest
+ * undo record and newest COMPENSATION record, which decide which of the two undo resumes from.
+ */
+struct RcTxn
+    txn: u64
+    state: u8
+    last_undo: u64
+    undo_lsn: u64
+    compensated: bool
+    undo_next: u64
+    comp_lsn: u64
+
+/** Analysis in progress: feed it the records from `redo_lsn` in log order with `observe`, then
+ * `finish` it at the end of the log. Build one with `recovery_scan`.
+ */
+struct RecoveryScan
+    redo_lsn: u64
+    txns: Buf[RcTxn]
+    index: Map[u64, usize]
+    commits: Buf[RecoveryCommit]
+    aborted: Buf[u64]
+    last_commit_seq: u64
+    next_txn_id: u64
+    next_oid: u64
+    undo_high: u64
+    records: u64
+
+    // The slot of `txn`, made active when first met.
+    private slot(*self, txn: u64) -> usize = self.index.get(txn) match
+        Some(i) -> i
+        None ->
+            val i = self.txns.len()
+            self.txns.push(RcTxn(txn, RcActive, 0, 0, false, 0, 0))
+            self.index.put(txn, i)
+            if txn >= self.next_txn_id then self.next_txn_id = txn + 1
+            i
+
+    /** Takes record `rec`, the next of the log. */
+    observe(*self, rec: WalRecord)
+        self.records += 1
+        if rec.txn == 0 then return self.raise_undo(rec)
+        val i = self.slot(rec.txn)
+        var t = self.txns[i]
+
+        rec.body match
+            WbTxnCommit(_, _, c, flags) ->
+                if t.state == RcActive
+                    t.state = RcCommitted
+                    self.commits.push(RecoveryCommit(rec.txn, rec.lsn, c, flags))
+                    if c > self.last_commit_seq then self.last_commit_seq = c
+            WbTxnAbort ->
+                if t.state == RcActive
+                    t.state = RcAborted
+                    self.aborted.push(rec.txn)
+            WbUndoAppend(pid, offset, bytes) ->
+                if rc_is_undo_record(bytes)
+                    t.last_undo = (pid & PidNumberMask) * 16384 + u64(offset)
+                    t.undo_lsn = rec.lsn
+            _ -> ()
+
+        if rec.flags & WalCompensation != 0
+            t.compensated = true
+            t.undo_next = rec.undo_next
+            t.comp_lsn = rec.lsn
+
+        self.txns[i] = t
+        self.raise_undo(rec)
+
+    // Raises `undo_high` and `next_oid` over an `UNDO_APPEND`'s bytes and the record they hold.
+    private raise_undo(*self, rec: WalRecord)
+        rec.body match
+            WbUndoAppend(pid, offset, bytes) ->
+                val end = (pid & PidNumberMask) * 16384 + u64(offset) + u64(bytes.len())
+                if end > self.undo_high then self.undo_high = end
+
+                if rc_is_undo_record(bytes)
+                    self.raise_oid(get_u64_le(bytes.view()[40..<48]).unwrap())
+                    val key_len = usize(get_u16_le(bytes.view()[6..<8]).unwrap())
+
+                    if bytes[2] == UndoSecondary &&bytes.len() >= 56 + key_len
+                        self.raise_oid(get_u64_le(bytes.view()[48 + key_len..<56 + key_len]).unwrap())
+            _ -> ()
+
+    private raise_oid(*self, oid: u64)
+        if oid != 0xFFFFFFFFFFFFFFFF && oid >= self.next_oid then self.next_oid = oid + 1
+
+    /** The analysis, the log having ended at `end_lsn`. */
+    finish(self, end_lsn: u64) -> RecoveryAnalysis
+        val winners = buf[u64]()
+        val catalog = buf[u64]()
+
+        for c in self.commits
+            winners.push(c.txn)
+            if c.commit_flags & CommitCatalog != 0 then catalog.push(c.txn)
+
+        val losers = buf[RecoveryLoser]()
+
+        for t in self.txns
+            if t.state == RcActive
+                val comp = t.compensated && t.comp_lsn >= t.undo_lsn
+                losers.push(RecoveryLoser(t.txn, t.last_undo, comp, if comp then t.undo_next else 0))
+
+        RecoveryAnalysis(self.redo_lsn, end_lsn, winners, self.aborted.copy(), losers, self.commits.copy(),
+            self.last_commit_seq, catalog, self.next_txn_id, self.next_oid, self.undo_high, self.records)
+end RecoveryScan
+
+/** Whether the bytes of an `UNDO_APPEND` are an undo record (§5.2) rather than the 2-byte PAD that
+ * closes a lane's page (§5.1 rule 2).
+ */
+private rc_is_undo_record(bytes: Buf[u8]) -> bool = bytes.len() >= 48 && bytes[2] != 0
+
+/** An analysis starting at `redo_lsn` from the checkpoint `cp` (None when there is none): its active
+ * transactions are losers until the scan meets their end, resuming as its table says, and its
+ * counters are the lower bounds.
+ */
+recovery_scan(redo_lsn: u64, cp: Option[WalCheckpoint]) -> &RecoveryScan
+    val s = RecoveryScan(redo_lsn, buf[RcTxn](), map(), buf[RecoveryCommit](), buf[u64](), 0, 1, 1, 0, 0)
+
+    cp match
+        Some(c) ->
+            s.last_commit_seq = c.last_commit_seq
+            s.next_txn_id = c.next_txn_id
+            s.next_oid = c.next_oid
+            s.undo_high = c.undo_high
+
+            for a in c.txns
+                val i = s.slot(a.txn)
+                s.txns[i] = RcTxn(a.txn, RcActive, a.last_undo, 0, a.undo_next != 0, a.undo_next, 0)
+        None -> ()
+
+    s
+
+/** Analysis over the log of `cfg` in `dir` (§6.9): every record from `redo_lsn` to the end of the
+ * log, seeded by checkpoint `cp`. `must_reach` is a position known durable (the end of `cp`'s
+ * record); a log ending before it, or a record that does not parse, is `data_corrupted` (`D1001`),
+ * and a read that fails is `io_error` (`D4004`), as the WAL reader answers.
+ */
+recovery_analyze(dir: &WalDir, cfg: WalConfig, redo_lsn: u64, must_reach: u64, cp: Option[WalCheckpoint]) -> Result[RecoveryAnalysis, CodecError]
+    val r = wal_reader(dir, cfg, redo_lsn, must_reach)
+    val s = recovery_scan(redo_lsn, cp)
+
+    while true
+        r.next()? match
+            Some(rec) -> s.observe(rec)
+            None -> break
+
+    Ok(s.finish(r.end()))
+
+/** What a redo pass did: page records read and the ones applied, the rest being already in their
+ * pages.
+ */
+struct RedoCount derives Eq
+    seen: u64
+    applied: u64
+
+/** Redo onto `pages` of every page record from `a.redo_lsn` to `a.end_lsn` (§6.9 redo), whoever
+ * wrote it and compensation or not: history is repeated, and undo follows. A record at or below its
+ * page's `page_lsn` is skipped (step 3), so a second pass applies nothing. A record that cannot apply
+ * is `data_corrupted` (`D1001`), as `redo_apply` answers; the log is read as `recovery_analyze`
+ * reads it, and a log that now ends before `a.end_lsn` is `data_corrupted` too.
+ */
+recovery_redo(dir: &WalDir, cfg: WalConfig, a: RecoveryAnalysis, pages: &RedoPages) -> Result[RedoCount, CodecError]
+    val r = wal_reader(dir, cfg, a.redo_lsn, a.end_lsn)
+    var n = RedoCount(0, 0)
+
+    while true
+        r.next()? match
+            Some(rec) ->
+                if rec.lsn >= a.end_lsn then break
+                n = recovery_redo_one(pages, rec, n)?
+            None -> break
+
+    Ok(n)
+
+/** Redo of the records `recs`, in log order, onto `pages`: `recovery_redo`'s step for each. */
+recovery_redo_records(recs: []const WalRecord, pages: &RedoPages) -> Result[RedoCount, CodecError]
+    var n = RedoCount(0, 0)
+
+    for rec in recs
+        n = recovery_redo_one(pages, rec, n)?
+
+    Ok(n)
+
+private recovery_redo_one(pages: &RedoPages, rec: WalRecord, n: RedoCount) -> Result[RedoCount, CodecError]
+    if !wal_is_page_kind(wal_kind(rec.body)) then return Ok(n)
+    val applied = pages.apply(rec)?
+    Ok(RedoCount(n.seen + 1, n.applied + if applied then 1 else 0))
