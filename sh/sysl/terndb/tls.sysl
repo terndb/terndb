@@ -3,6 +3,9 @@ module sh.sysl.terndb
 import sh.sysl.openssl.{Error as TlsError, Received as TlsReceived, Sent as TlsSent, Server as TlsContext, Step as TlsStep, Stream as TlsStream,
     Version as TlsVersion, accept_paused, server as tls_context}
 import sysl.buf.{Buf, buf}
+import sysl.crypto.{sha224, sha256, sha384, sha512}
+import sysl.encoding.{base64_decode, base64_decoded_len}
+import sysl.text.from_utf8
 
 // TLS on TCP (`wire-protocol.md` §1.1 rule 2): direct TLS 1.3 with ALPN `terndb`, and nothing older.
 //
@@ -29,38 +32,169 @@ const TlsHandshakeRecord: u8 = 0x16
 /** The TLS alert `no_application_protocol` (RFC 7301 §3.2). */
 const TlsNoApplicationProtocol: u8 = 120
 
+/** The ALPN protocol id of the PostgreSQL listener (`pg-wire.md` §1 rules 2–3), as PostgreSQL 17 names it. */
+const PgTlsAlpn: string = "postgresql"
+
 /** A server's TLS identity: its certificate chain and private key, as a TLS 1.3-only context that
- * offers the one ALPN protocol `terndb`. One identity serves every connection.
+ * offers one ALPN protocol, `terndb` for the native listener or `postgresql` for the PostgreSQL one.
+ * One identity serves every connection of its listener.
  */
 struct TlsIdentity
     private ctx: &sync TlsContext
+    /** The one ALPN protocol the context selects. */
+    alpn: string
+    /** The leaf certificate's `tls-server-end-point` channel binding (RFC 5929 §4.1); `None` when its
+     * signature algorithm names no hash this server knows (Ed25519, RSASSA-PSS).
+     */
+    end_point: Option[Buf[u8]]
 
 /** Why a certificate and key could not become a `TlsIdentity`, in OpenSSL's words. */
 struct TlsSetupError derives Eq
     message: string
 
-/** The identity of `certificate_pem` (a chain, leaf first) and `key_pem`, both PEM octets. Refused when
- * either does not parse or the key does not go with the certificate: a mismatched pair is caught here,
- * where it is configured, and not at a client's failed handshake.
+/** The native listener's identity of `certificate_pem` (a chain, leaf first) and `key_pem`, both PEM
+ * octets, with ALPN `terndb`. Refused when either does not parse or the key does not go with the
+ * certificate: a mismatched pair is caught here, where it is configured, and not at a client's failed
+ * handshake.
  */
-tls_identity(certificate_pem: []const u8, key_pem: []const u8) -> Result[TlsIdentity, TlsSetupError]
+tls_identity(certificate_pem: []const u8, key_pem: []const u8) -> Result[TlsIdentity, TlsSetupError] =
+    identity_of(certificate_pem, key_pem, TlsAlpn)
+
+/** The PostgreSQL listener's identity of the same certificate and key: a second context, with ALPN
+ * `postgresql` (`pg-wire.md` §1 rule 2).
+ */
+pg_tls_identity(certificate_pem: []const u8, key_pem: []const u8) -> Result[TlsIdentity, TlsSetupError] =
+    identity_of(certificate_pem, key_pem, PgTlsAlpn)
+
+private identity_of(certificate_pem: []const u8, key_pem: []const u8, alpn: string) -> Result[TlsIdentity, TlsSetupError]
     if certificate_pem.len == 0 then return Err(TlsSetupError("the TLS certificate is empty"))
     if key_pem.len == 0 then return Err(TlsSetupError("the TLS private key is empty"))
     val ctx = tls_context(certificate_pem, key_pem) match
         Ok(c) -> c
         Err(e) -> return Err(TlsSetupError(s"the TLS certificate and key were refused: ${e.message}"))
-    tls_configure(ctx) match
-        Ok(_) -> Ok(TlsIdentity(ctx))
+    tls_configure(ctx, alpn) match
+        Ok(_) -> Ok(TlsIdentity(ctx, alpn, tls_server_end_point(certificate_pem)))
         Err(e) -> Err(TlsSetupError(s"the TLS context could not be configured: ${e.message}"))
 
-/** TLS 1.3 only, ALPN `terndb` only, and no server-side session cache: TLS 1.3 resumes from tickets,
- * which cost the server no memory, while a cache would grow with the connections.
+/** TLS 1.3 only, the one ALPN protocol `alpn`, and no server-side session cache: TLS 1.3 resumes from
+ * tickets, which cost the server no memory, while a cache would grow with the connections.
  */
-private tls_configure(ctx: &sync TlsContext) -> Result[unit, TlsError]
+private tls_configure(ctx: &sync TlsContext, alpn: string) -> Result[unit, TlsError]
     ctx.versions(TlsVersion.Tls13, TlsVersion.Tls13)?
-    ctx.offer([TlsAlpn])?
+    ctx.offer([alpn])?
     ctx.no_session_cache()?
     Ok(())
+
+/** RFC 5929 §4.1's `tls-server-end-point` of a PEM chain's first certificate: the hash of its DER
+ * octets under its signature algorithm's hash, SHA-256 in place of MD5 and SHA-1. `None` when the
+ * certificate does not decode or its algorithm names no hash this server knows.
+ */
+tls_server_end_point(certificate_pem: []const u8) -> Option[Buf[u8]]
+    val der = pem_leaf_der(certificate_pem) match
+        Some(d) -> d
+        None -> return None
+    val d = der.view()
+    // Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue } (RFC 5280 §4.1).
+    val cert = der_at(d, 0) match
+        Some(e) -> e
+        None -> return None
+    if cert.tag != 0x30 then return None
+    val tbs = der_at(d, cert.start) match
+        Some(e) -> e
+        None -> return None
+    val alg = der_at(d, tbs.end) match
+        Some(e) -> e
+        None -> return None
+    if alg.tag != 0x30 then return None
+    val oid = der_at(d, alg.start) match
+        Some(e) -> e
+        None -> return None
+    if oid.tag != 0x06 then return None
+    val bits = signature_hash_bits(d[oid.start..<oid.end])
+    val out = buf[u8]()
+    if bits == 256 then out.extend(sha256(d)[..])
+    elif bits == 384 then out.extend(sha384(d)[..])
+    elif bits == 512 then out.extend(sha512(d)[..])
+    elif bits == 224 then out.extend(sha224(d)[..])
+    else return None
+    Some(out)
+
+/** The size of the hash a signature algorithm OID (its DER content octets) names, with MD5 and SHA-1
+ * raised to SHA-256 as RFC 5929 §4.1 says; 0 for an algorithm with no such hash.
+ */
+private signature_hash_bits(oid: []const u8) -> u32
+    // 1.2.840.113549.1.1.n: md5WithRSA (4), sha1WithRSA (5), sha256/384/512WithRSA (11–13), sha224WithRSA (14).
+    if oid_under(oid, [u8(0x2a), 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01])
+        return oid[oid.len - 1] match
+            0x04 | 0x05 | 0x0b -> 256
+            0x0c -> 384
+            0x0d -> 512
+            0x0e -> 224
+            _ -> 0
+    // 1.2.840.10045.4.3.n: ecdsa-with-SHA224/256/384/512 (1–4).
+    if oid_under(oid, [u8(0x2a), 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03])
+        return oid[oid.len - 1] match
+            0x01 -> 224
+            0x02 -> 256
+            0x03 -> 384
+            0x04 -> 512
+            _ -> 0
+    // 1.2.840.10045.4.1: ecdsa-with-SHA1.
+    if oid.len == 7 && oid_under(oid, [u8(0x2a), 0x86, 0x48, 0xce, 0x3d, 0x04]) && oid[6] == 0x01 then return 256
+    0
+
+/** Whether `oid` is `prefix` and one octet more. */
+private oid_under(oid: []const u8, prefix: []const u8) -> bool
+    if oid.len != prefix.len + 1 then return false
+    for i in 0..<prefix.len
+        if oid[i] != prefix[i] then return false
+    true
+
+/** One DER element: its tag, and where its contents start and end. */
+private struct DerElement
+    tag: u8
+    start: usize
+    end: usize
+
+/** The DER element whose header is at `at` of `d`; `None` when it runs past the end. */
+private der_at(d: []const u8, at: usize) -> Option[DerElement]
+    if at + 2 > d.len then return None
+    val tag = d[at]
+    var len = usize(d[at + 1])
+    var start = at + 2
+    if len >= 0x80
+        val n = len - 0x80
+        if n == 0 || n > 4 || start + n > d.len then return None
+        len = 0
+        for i in 0..<n
+            len = (len << 8) | usize(d[start + i])
+        start += n
+    if len > d.len - start then return None
+    Some(DerElement(tag, start, start + len))
+
+/** The DER octets of the first certificate of a PEM chain. */
+private pem_leaf_der(pem: []const u8) -> Option[Buf[u8]]
+    val text = from_utf8(pem) match
+        Ok(s) -> s
+        Err(_) -> return None
+    val begin = "-----BEGIN CERTIFICATE-----"
+    val start = text.index_of(begin) match
+        Some(i) -> i + begin.len
+        None -> return None
+    val end = text.index_of_from("-----END CERTIFICATE-----", start) match
+        Some(i) -> i
+        None -> return None
+    val b64 = buf[u8]()
+    for c in text[start..<end].bytes
+        if c != u8(' ') && c != u8('\n') && c != u8('\r') && c != u8('\t') then b64.push(c)
+    var out = buf[u8]()
+    for _ in 0..<base64_decoded_len(b64.view())
+        out.push(0)
+    base64_decode(b64.view(), out.view_mut()) match
+        Ok(n) ->
+            out.truncate(n)
+            Some(out)
+        Err(_) -> None
 
 /** Where a `TlsLink` is. */
 enum TlsState
@@ -75,6 +209,10 @@ enum TlsState
 struct TlsLink
     private stream: &TlsStream
     private identity: TlsIdentity
+    /** A client offering no ALPN is refused; otherwise it is served with no protocol selected, as a
+     * PostgreSQL client before version 17 is after an `SSLRequest` (`pg-wire.md` §1 rule 2).
+     */
+    private alpn_required: bool
     private established: bool
     private said_goodbye: bool
 
@@ -130,12 +268,15 @@ struct TlsLink
                 val step = self.stream.handshake() match
                     Ok(s) -> s
                     Err(e) -> return Err(e.message)
-                // The handshake pauses once the whole ClientHello is in, so that a client offering no
-                // `terndb` -- including one offering no ALPN at all -- is refused with the alert RFC 7301
-                // names, rather than let in and closed without a word.
+                // The handshake pauses once the whole ClientHello is in, so that a client not offering
+                // the identity's protocol -- including one offering no ALPN at all, where ALPN is
+                // required -- is refused with the alert RFC 7301 names, rather than let in and closed
+                // without a word.
                 self.stream.client_hello() match
                     Some(hello) ->
-                        val chosen = if offers_terndb(hello.protocols) then self.stream.proceed(self.identity.ctx)
+                        val ok = if hello.protocols.len() == 0 then !self.alpn_required
+                            else offers(hello.protocols, self.identity.alpn)
+                        val chosen = if ok then self.stream.proceed(self.identity.ctx)
                             else self.stream.refuse(TlsNoApplicationProtocol)
                         chosen match
                             Ok(_) -> ()
@@ -145,16 +286,16 @@ struct TlsLink
                 step match
                     TlsStep.Wants -> return Ok(TlsState.Handshaking)
                     TlsStep.Done -> break
-            // The context allows TLS 1.3 alone and selects `terndb` alone, so these hold; they are
-            // checked because the channel binding and the protocol's framing both rest on them.
+            // The context allows TLS 1.3 alone and selects its one protocol alone, so these hold; they
+            // are checked because the channel binding and the protocol's framing both rest on them.
             val is13 = self.stream.version() match
                 Some(TlsVersion.Tls13) -> true
                 _ -> false
             if !is13 then return Err("the TLS session is not TLS 1.3")
             val alpn = self.stream.protocol() match
-                Some(p) -> p == TlsAlpn
-                None -> false
-            if !alpn then return Err("the TLS session did not select ALPN terndb")
+                Some(p) -> p == self.identity.alpn
+                None -> !self.alpn_required
+            if !alpn then return Err(s"the TLS session did not select ALPN ${self.identity.alpn}")
             self.established = true
 
         var into = [0u8; 16384]
@@ -172,16 +313,25 @@ struct TlsLink
             if n == 0 then return
             wire.extend(out[0..<n])
 
-/** A new server session under `identity`, waiting for the client's first flight. */
-tls_link(identity: TlsIdentity) -> Result[&TlsLink, string]
+/** A new server session under `identity`, waiting for the client's first flight, which must offer
+ * the identity's ALPN protocol.
+ */
+tls_link(identity: TlsIdentity) -> Result[&TlsLink, string] = link_of(identity, true)
+
+/** A new server session under `identity` that also serves a client offering no ALPN at all: the
+ * handshake after a PostgreSQL `SSLRequest` (`pg-wire.md` §1 rule 2).
+ */
+tls_link_negotiated(identity: TlsIdentity) -> Result[&TlsLink, string] = link_of(identity, false)
+
+private link_of(identity: TlsIdentity, alpn_required: bool) -> Result[&TlsLink, string]
     accept_paused(identity.ctx) match
         Ok(s) ->
-            val link: &TlsLink = TlsLink(s, identity, false, false)
+            val link: &TlsLink = TlsLink(s, identity, alpn_required, false, false)
             Ok(link)
         Err(e) -> Err(e.message)
 
-/** Whether a ClientHello's ALPN list names `terndb`. */
-private offers_terndb(protocols: Buf[Buf[u8]]) -> bool
+/** Whether a ClientHello's ALPN list names `alpn`. */
+private offers(protocols: Buf[Buf[u8]], alpn: string) -> bool
     for p in protocols
-        if p.view() == TlsAlpn.bytes then return true
+        if p.view() == alpn.bytes then return true
     false

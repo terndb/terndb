@@ -41,20 +41,38 @@ them. The cost is an in-process message translation per request, which is small 
      `host=<dir> port=<port>` (`terndb serve --pg-socket-dir <dir>`, port 5432 unless `--pg-port` names another);
    - **TCP** on `127.0.0.1:<port>` (`terndb serve --pg-port <port>`).
    Sockets are opened only by `server.sysl`; the session machine of `pg_session.sysl` opens none (§14).
-2. **TLS hook.** A connection may open with an `SSLRequest` ([PG] §55.2.10). The server answers one octet:
-   `S` when it can serve TLS on that transport, then a TLS 1.3 handshake follows and the startup continues inside
-   it; `N` otherwise, and the startup continues in plaintext on the same connection. Until the server has TLS
-   (branch `tcptls`) it always answers `N`. TLS is never offered on the Unix socket.
-3. A first octet `0x16` (a TLS record: PostgreSQL 17's `sslnegotiation=direct`) is closed without a response
-   until the server has TLS; then it starts the TLS handshake directly and requires ALPN `postgresql`.
-4. A `GSSENCRequest` is answered `N`; GSSAPI is not served.
+2. **TLS.** TLS is configured by the native listener's own `--tls-cert` and `--tls-key` (`wire-protocol.md`
+   §1.1): the same certificate and key make a second TLS context for this listener, TLS 1.3 only, whose one ALPN
+   protocol is `postgresql`. A connection may open with an `SSLRequest` ([PG] §55.2.10). The server answers one
+   octet: `S` when TLS is configured and the connection is TCP, and a TLS 1.3 handshake follows, the startup
+   continuing inside it; `N` otherwise, and the startup continues in plaintext on the same connection. TLS is
+   never offered on the Unix socket. In the handshake after `S`, a client offering ALPN MUST offer `postgresql`
+   (refused with the alert `no_application_protocol` otherwise); a client offering no ALPN at all, as every
+   libpq before version 17 does, is served.
+   - Any octet that arrived after the `SSLRequest` and before the server answered it is refused with `FATAL`
+     `W1004` (`08P01`, `received unencrypted data after SSL request`), in plaintext and without the `S`, and
+     the connection is closed: such octets cannot be told apart from ones a man in the middle injected
+     (CVE-2021-23214). Octets arriving after the `S` are the TLS handshake's and nothing else.
+   - A second `SSLRequest`, whatever the first was answered and whether inside TLS or not, is `FATAL` `W1004`.
+   - A TLS handshake that fails closes the connection after the TLS alert, if any; no PostgreSQL message is
+     sent. A connection inside TLS that closes is ended by the server's close-notify, after its last message;
+     a client's close-notify is a `Terminate` (§2 rule 4) once what came before it has been served.
+3. A first octet `0x16` (a TLS record: PostgreSQL 17's `sslnegotiation=direct`) starts the TLS handshake
+   directly when TLS is configured, the connection is TCP and it is the very first octet (no `SSLRequest` or
+   `GSSENCRequest` before it); the client MUST offer ALPN `postgresql`, and one offering another protocol or
+   none is refused with `no_application_protocol`, as PostgreSQL 17 refuses it. Anywhere else, and without TLS,
+   it is closed without a response.
+4. A `GSSENCRequest` is answered `N`; GSSAPI is not served. An `SSLRequest` may follow it, as libpq sends one
+   when `gssencmode=prefer` is refused.
 5. **Plaintext TCP.** A plaintext startup on TCP is accepted only when the listener is bound to a loopback address
    (`127.0.0.0/8`, `::1`); on any other address it is refused with `FATAL` `W3003` (`28000`) before authentication.
-   Once TLS exists, a non-loopback listener requires it.
+   A non-loopback listener so requires TLS. A loopback listener with TLS configured still accepts a plaintext
+   startup (and answers `S` to a client that asks).
 
 *Rationale (5): the native protocol refuses plaintext TCP outright (`wire-protocol.md` §1.1). PostgreSQL clients
-default to `sslmode=prefer`, which falls back to plaintext on `N`; refusing that on loopback would break every
-local tool for no gain, while SCRAM still keeps the password off the wire.*
+default to `sslmode=prefer`, which asks with `SSLRequest` and so gets TLS whenever it is configured, and falls back
+to plaintext on `N`; refusing plaintext on loopback would break every local tool run with `sslmode=disable` for no
+gain, while SCRAM still keeps the password off the wire.*
 
 ## 2. Framing and limits
 
@@ -99,10 +117,18 @@ local tool for no gain, while SCRAM still keeps the password off the wire.*
 ### 3.2 Methods
 
 1. **SCRAM-SHA-256** ([PG] §55.3.1, RFC 5802, RFC 7677) is served on every transport. The server sends
-   `AuthenticationSASL` listing `SCRAM-SHA-256` (and, once TLS is served and the connection uses it,
-   `SCRAM-SHA-256-PLUS` first, with channel binding `tls-server-end-point`, which is what libpq implements). The
-   client answers `SASLInitialResponse`; the server `AuthenticationSASLContinue` with the server-first-message;
-   the client `SASLResponse`; the server `AuthenticationSASLFinal` then `AuthenticationOk`.
+   `AuthenticationSASL` listing `SCRAM-SHA-256`, and on a connection inside TLS `SCRAM-SHA-256-PLUS` first, with
+   channel binding `tls-server-end-point` (RFC 5929 §4.1), which is what libpq implements. The client answers
+   `SASLInitialResponse`; the server `AuthenticationSASLContinue` with the server-first-message; the client
+   `SASLResponse`; the server `AuthenticationSASLFinal` then `AuthenticationOk`.
+   - The binding is the hash of the server certificate's DER octets (the first of its chain) under the hash of
+     its signature algorithm, SHA-256 in place of MD5 and SHA-1. A certificate whose algorithm names no such hash
+     (Ed25519, RSASSA-PSS) gets no `SCRAM-SHA-256-PLUS` offer; `SCRAM-SHA-256` is still served.
+   - Under `SCRAM-SHA-256-PLUS` the GS2 header MUST be `p=tls-server-end-point` and the final message's binding
+     MUST be this connection's; anything else fails authentication (§3.3).
+   - Under `SCRAM-SHA-256` the GS2 flag is `n`, or `y` (the client can bind but believes the server cannot).
+     When `SCRAM-SHA-256-PLUS` was offered, `y` means the offer was removed on the way, and fails authentication
+     (RFC 5802 §6), as PostgreSQL fails it. `SCRAM-SHA-256-PLUS` named when it was not offered is `W3002`.
 2. The user name is the startup message's `user`; the SCRAM `n=` attribute is ignored, as PostgreSQL ignores it
    (libpq sends it empty). The nonce, salt and iteration count are the native protocol's (`session_auth.sysl`), and
    the role's verifier is the one the native protocol uses: one role directory serves both listeners.
@@ -542,7 +568,8 @@ Three rows of the table, each following `errors.md` and PostgreSQL:
 
 1. `BackendKeyData` carries a process id, the native connection id taken modulo 2³¹, and a secret key of four
    octets from the operating system's cryptographic generator.
-2. A `CancelRequest` arrives on a new connection, before any startup. The server looks for a PostgreSQL
+2. A `CancelRequest` arrives on a new connection, before any startup, in plaintext or inside TLS (after `S` or
+   direct TLS, as libpq 17 sends it when its own connection used TLS); either may cancel either. The server looks for a PostgreSQL
    connection whose process id and secret match, comparing the secret in constant time; if one is running a
    statement, that statement is cancelled through the native `Cancel` of its stream (`wire-protocol.md` §7.3),
    which ends it with `T1007` (`57014`, `canceling statement due to user request`). Then, match or not, the
@@ -772,7 +799,8 @@ One difference runs rather than fails, because it changes no value:
 | `pg_codec.sysl` | The message codec: the client-message framer and decoder (§2), the server-message encoder |
 | `pg_types.sysl` | §8: OIDs, `typlen`, `typmod`, the text forms |
 | `pg_errors.sysl` | §9: SQLSTATEs and the `ErrorResponse` fields |
-| `pg_session.sysl` | The session machine: startup, authentication, simple and extended query, transaction status, `SET`/`SHOW`; pure, no sockets |
+| `pg_session.sysl` | The session machine: startup, `SSLRequest` and its TLS session, authentication, simple and extended query, transaction status, `SET`/`SHOW`; pure, no sockets |
+| `tls.sysl` | The TLS contexts of both listeners (ALPN `terndb`, `postgresql`), `TlsLink`, the `tls-server-end-point` binding |
 | `server.sysl` | The listeners and connections, beside the native ones; cancel routing |
 | `pg_catalog.sysl` | §12.4: the `pg_catalog` relations and their rows |
 
@@ -788,7 +816,8 @@ One difference runs rather than fails, because it changes no value:
 4. **Stage 4.** `COPY FROM STDIN` and `COPY TO STDOUT`, `text` and `csv` (§11).
 5. **Stage 5.** `pg_catalog` and `information_schema` (§12.2), so psql's `\d` family and JDBC's `DatabaseMetaData`
    work; enum OIDs. Built: the relations of §12.4.
-6. **Stage 6.** TLS once the server has it: `SSLRequest` answered `S`, direct TLS with ALPN, `SCRAM-SHA-256-PLUS`
-   with `tls-server-end-point` (§1 rules 2–3, §3.2 rule 1).
+6. **Stage 6 (built).** TLS: `SSLRequest` answered `S` when TLS is configured, the CVE-2021-23214 refusal,
+   direct TLS with ALPN `postgresql`, `SCRAM-SHA-256-PLUS` with `tls-server-end-point` (§1 rules 2–5, §3.2
+   rule 1).
 7. **Stage 7.** Protocol 3.2 (PostgreSQL 18: variable-length cancel keys), and the remaining session parameters
    clients ask for.
