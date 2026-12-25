@@ -1,0 +1,495 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf}
+
+// Opening a log after a crash (`recovery_open.sysl`, `on-disk-format.md` §6.9, Q536, Q537): committed
+// rows visible after a reopen, a loser's rows gone, the counters at least their values before the
+// crash, two reopens in a row giving the same state, and a clean shutdown's reopen undoing nothing.
+// Edge cases: an empty log, a log whose checkpoint raises the counters, a checkpoint begun and never
+// ended, a commit lost because its record never reached the media, and a loser that created a table.
+// A loser's DDL (Q538): a table it created and wrote, an index it created on a committed table, a
+// table and an index together, a committed table written beside a new one, a committed table written
+// and dropped, two losers of which one made a table, two reopens in a row, and the freed pages
+// handed out again.
+// Logs use `redo_property_tests.sysl`'s configuration in a simulated directory.
+
+/** A database in a simulated directory: its log and an SQL session over its store. */
+struct RoDb
+    dir: &SimWalDir
+    wal: &Wal
+    store: &Store
+    s: SqSession
+
+private ro_session(st: &Store) -> SqSession
+    val e = engine_over(st, 1700000000000000, ManualClock(0))
+    SqSession(e, ew_duo(e), 0)
+
+/** A new database: an empty log, opened, which bootstraps it. */
+private ro_new(seed: u64) -> RoDb
+    val d = sim_wal_dir(seed)
+    val w = wal_create(d, rp_cfg()).unwrap()
+    val r = recover_store(d, rp_cfg(), w, 0, 0).unwrap()
+    assert(r.fresh, "an empty log opens as a new database")
+    RoDb(d, w, r.store, ro_session(r.store))
+
+/** A restart: the log flushed first when `flush`, as a crash after its last flush leaves it
+ * otherwise; then a new log handle over the same media, and recovery.
+ */
+private ro_recover_on(db: RoDb, flush: bool = true, checkpoint_lsn: u64 = 0) -> (Recovered, &Wal)
+    if flush
+        db.wal.flush().unwrap()
+    else
+        // The process dies: what the log wrote since its last sync never reaches the media.
+        db.dir.crash(KeepNone)
+        db.dir.restart()
+
+    val w = wal_open(db.dir, rp_cfg(), WalFirstLsn, checkpoint_lsn).unwrap()
+    (recover_store(db.dir, rp_cfg(), w, 0, checkpoint_lsn).unwrap(), w)
+
+private ro_recover(db: RoDb, flush: bool = true, checkpoint_lsn: u64 = 0) -> Recovered
+    val (r, _) = ro_recover_on(db, flush, checkpoint_lsn)
+    r
+
+private ro_reopen(db: RoDb, flush: bool = true) -> RoDb
+    val (r, w) = ro_recover_on(db, flush)
+    assert(!r.fresh, "a reopened database is not new")
+    RoDb(db.dir, w, r.store, ro_session(r.store))
+
+private ro_first(v: Value) -> i128 = v match
+    Value.Record(fs) -> st_int(fs[0])
+    _ -> -1
+
+/** The ids in `t`, in order, as one string. */
+private ro_ids(db: *RoDb, t: string) -> string = ro_query(db, s"SELECT id FROM $t ORDER BY id")
+
+/** The first column of each row `sql` answers, an integer, as one string. The database is taken by
+ * reference: a copy's session would advance a copy of the wire client and server, and the original's
+ * next statement would read stale replies.
+ */
+private ro_query(db: *RoDb, sql: string) -> string
+    val rows = db.s.rows(sql)
+    var out = ""
+
+    for r in rows
+        out = s"$out ${ro_first(r)}"
+
+    out
+
+/** The oid of table `name` of the SQL default schema, where every table of these tests is. */
+private ro_oid(st: &Store, name: string) -> u64 =
+    st.catalog.tables[st.catalog.table_at(QualName(SqlDefaultSchema, name)).unwrap()].oid
+
+/** `create table <name> (id int64 primary key)` in the SQL default schema. */
+private ro_create(name: string) -> Statement =
+    CreateTable(QualName(SqlDefaultSchema, name), items_of([cat_col("id", Int64)]), items_of(["id"]), buf[ConstraintDef](), false)
+
+/** Whether the store's catalog holds a table named `name`. */
+private ro_has_table(st: &Store, name: string) -> bool
+    for t in st.latest_catalog().tables
+        if t.name == name then return true
+
+    false
+
+/** The allocated data pages of `st` whose owner is `low` or above: the pages of every relation
+ * made since the catalog's next oid was `low` (oids are never reused).
+ */
+private ro_pages_from(st: &Store, low: u64) -> Buf[u64]
+    val out = buf[u64]()
+    var c = st.rows.data.map.iter()
+
+    loop
+        c.next() match
+            None -> break
+            Some((pid, f)) -> if st.rows.data.is_allocated(pid) && page_owner(&*f) >= low then out.push(pid)
+
+    out
+
+/** Whether the store's newest catalog holds an index named `name`. */
+private ro_has_index(st: &Store, name: string) -> bool
+    for x in st.latest_catalog().indexes
+        if x.name == name then return true
+
+    false
+
+/** A loser runs `script` over `ro_with_rows(seed)`, and the database is reopened: the relations it
+ * created are gone with every page they had, and the allocation count is back where it was before
+ * the loser began.
+ */
+private ro_ddl_loser(seed: u64, script: string) -> RoDb
+    var db = ro_with_rows(seed)
+    val low = db.store.catalog.next_oid
+    val before = db.store.rows.data.allocated()
+    ro_loser(db, script)
+    var o = ro_reopen(db)
+    assert_eq(ro_pages_from(o.store, low).len(), usize(0), "no page of a relation the loser created survives")
+    assert_eq(o.store.rows.data.allocated(), before, "the loser's pages are free again")
+    assert_eq(ro_ids(&o, "a"), " 1 2 3")
+    o
+
+private ro_with_rows(seed: u64) -> RoDb
+    var db = ro_new(seed)
+    db.s.ok("CREATE TABLE a (id int64 PRIMARY KEY, v text)")
+    db.s.ok("INSERT INTO a VALUES (1, 'one'), (2, 'two')")
+    db.s.ok("INSERT INTO a VALUES (3, 'three')")
+    db
+
+/** Begins a transaction in a second session of `db` and runs `script` in it, never committing. */
+private ro_loser(db: RoDb, script: string)
+    var other = SqSession(db.s.e, ew_duo(db.s.e), 0)
+    other.ok(s"BEGIN; $script")
+
+@test
+committed_rows_are_visible_after_a_reopen()
+    var db = ro_with_rows(1)
+    var o = ro_reopen(db)
+    assert_eq(ro_ids(&o, "a"), ro_ids(&db, "a"))
+    assert_eq(ro_ids(&o, "a"), " 1 2 3")
+
+@test
+a_key_lookup_finds_one_row_before_and_after_a_reopen()
+    var db = ro_with_rows(7)
+    assert_eq(ro_query(&db, "SELECT id FROM a WHERE id = 2"), " 2")
+    var o = ro_reopen(db)
+    assert_eq(ro_query(&o, "SELECT id FROM a WHERE id = 2"), " 2")
+    assert_eq(ro_query(&o, "SELECT id FROM a WHERE v = 'two'"), " 2")
+
+@test
+a_loser_s_rows_are_gone_after_a_reopen()
+    var db = ro_with_rows(2)
+    ro_loser(db, "INSERT INTO a VALUES (4, 'four'); DELETE FROM a WHERE id = 1; UPDATE a SET v = 'x' WHERE id = 2")
+    val r = ro_recover(db)
+    assert_eq(r.analysis.losers.len(), usize(1))
+    assert(r.undo.steps >= 3, "each of the loser's writes is undone")
+    assert_eq(r.undo.aborted, u64(1))
+    var o = RoDb(db.dir, db.wal, r.store, ro_session(r.store))
+    assert_eq(ro_ids(&o, "a"), " 1 2 3")
+    assert_eq(o.s.count("UPDATE a SET v = 'y' WHERE id = 2"), u64(1), "the loser's row lock is gone")
+
+@test
+counters_are_at_least_their_values_before_the_crash()
+    var db = ro_with_rows(3)
+    ro_loser(db, "INSERT INTO a VALUES (9, 'nine')")
+    val next_txid = db.store.next_txid
+    val horizon = db.store.horizon
+    val next_oid = db.store.catalog.next_oid
+    val r = ro_recover(db)
+    assert(r.store.next_txid >= next_txid, "the transaction counter")
+    assert(r.store.horizon >= horizon, "the horizon")
+    assert_eq(r.store.horizon, r.analysis.last_commit_seq)
+    assert(r.store.catalog.next_oid >= next_oid, "the next oid")
+    assert(r.store.catalog.next_oid >= r.analysis.next_oid, "at least every oid the log holds")
+    var o = RoDb(db.dir, db.wal, r.store, ro_session(r.store))
+    o.s.ok("CREATE TABLE c (id int64 PRIMARY KEY)")
+    o.s.ok("INSERT INTO c VALUES (1)")
+    assert(ro_oid(r.store, "c") >= next_oid, "a fresh oid collides with none handed out before")
+    val t = r.store.begin(Snapshot)
+    assert(t.id >= next_txid, "a fresh transaction id")
+
+@test
+two_reopens_in_a_row_give_the_same_state()
+    var db = ro_with_rows(4)
+    ro_loser(db, "INSERT INTO a VALUES (5, 'five')")
+    var o1 = ro_reopen(db)
+    var o2 = ro_reopen(o1)
+    assert_eq(ro_ids(&o2, "a"), ro_ids(&o1, "a"))
+    assert_eq(o2.store.horizon, o1.store.horizon)
+    assert_eq(o2.store.next_txid, o1.store.next_txid)
+    assert_eq(o2.store.catalog.next_oid, o1.store.catalog.next_oid)
+    val r = ro_recover(o2)
+    assert_eq(r.undo, UndoCount(0, 0), "the first reopen's undo left no loser")
+
+@test
+a_clean_shutdown_reopens_with_no_undo()
+    var db = ro_with_rows(5)
+    val r = ro_recover(db)
+    assert_eq(r.analysis.losers.len(), usize(0))
+    assert_eq(r.undo, UndoCount(0, 0))
+
+@test
+writes_after_a_reopen_survive_the_next_one()
+    var db = ro_with_rows(6)
+    var o = ro_reopen(db)
+    o.s.ok("INSERT INTO a VALUES (7, 'seven'); DELETE FROM a WHERE id = 1")
+    var o2 = ro_reopen(o)
+    assert_eq(ro_ids(&o2, "a"), " 2 3 7")
+
+// -- edge cases ------------------------------------------------------------------------------------
+
+@test
+an_empty_log_opens_as_a_new_database_and_reopens_as_it()
+    var db = ro_new(10)
+    assert_eq(db.s.rows("SELECT 1").len(), usize(1))
+    var o = ro_reopen(db)
+    assert_eq(o.store.latest_catalog().tables.len(), db.store.latest_catalog().tables.len())
+    o.s.ok("CREATE TABLE z (id int64 PRIMARY KEY); INSERT INTO z VALUES (1)")
+    var o2 = ro_reopen(o)
+    assert_eq(ro_ids(&o2, "z"), " 1")
+
+@test
+a_checkpoint_s_counters_raise_what_the_open_finds()
+    var db = ro_with_rows(11)
+    db.wal.append(WalRecord(0, 0, 0, 0, WbCheckpointBegin)).unwrap()
+    val cp = WalCheckpoint(WalFirstLsn, WalFirstLsn, 500, 90000, 0, 0, 7000, buf[WalActiveTxn]())
+    val at = db.wal.append(WalRecord(0, 0, 0, 0, WbCheckpointEnd(cp))).unwrap().lsns[0]
+    val r = ro_recover(db, true, at)
+    assert(r.store.next_txid >= 500, "the checkpoint's next_txn_id")
+    assert(r.store.catalog.next_oid >= 90000, "the checkpoint's next_oid")
+    assert_eq(r.store.horizon, u64(7000))
+    var o = RoDb(db.dir, db.wal, r.store, ro_session(r.store))
+    assert_eq(ro_ids(&o, "a"), " 1 2 3")
+
+@test
+a_checkpoint_begun_and_never_ended_changes_nothing()
+    var db = ro_with_rows(12)
+    db.wal.append(WalRecord(0, 0, 0, 0, WbCheckpointBegin)).unwrap()
+    var o = ro_reopen(db)
+    assert_eq(ro_ids(&o, "a"), " 1 2 3")
+
+@test
+a_commit_whose_record_never_reached_the_media_is_lost()
+    var db = ro_with_rows(13)
+    db.wal.flush().unwrap()
+    val t = db.store.begin(Snapshot)
+    db.store.enter(t).unwrap()
+    st_insert(db.store, t, ro_oid(db.store, "a"),[Int(8), Value.Text("eight")])
+    val _ = db.store.commit(t, Off).unwrap()
+    // A query here would wait for the commit to be durable before answering, so none is run.
+    assert(db.wal.durable_lsn() < db.wal.end_lsn(), "the commit's record has not reached the media")
+    var o = ro_reopen(db, false)
+    assert_eq(ro_ids(&o, "a"), " 1 2 3")
+
+/** The creating transaction is cut after `write_catalog` logged its catalog rows and before its
+ * `TXN_COMMIT`, as `commit_before_jobs` would run it up to there.
+ */
+@test
+a_loser_that_created_a_table_leaves_no_table()
+    var db = ro_with_rows(14)
+    val t = db.store.begin(Snapshot)
+    db.store.enter(t).unwrap()
+    assert_eq(st_done(db.store.ddl(t, envelope([], ro_create("b")), BootstrapRole)), 0)
+    db.store.commit_catalog(t).unwrap()
+    db.store.write_catalog(t).unwrap()
+    var o = ro_reopen(db)
+    assert(!ro_has_table(o.store, "b"), "the loser's table is gone")
+    o.s.ok("CREATE TABLE b (id int64 PRIMARY KEY)")
+    o.s.ok("INSERT INTO b VALUES (1)")
+    assert_eq(ro_ids(&o, "b"), " 1")
+
+// -- a loser's DDL (Q538) ---------------------------------------------------------------------------
+
+@test
+a_loser_that_created_a_table_and_inserted_into_it_leaves_no_table_and_no_page()
+    var o = ro_ddl_loser(30, "CREATE TABLE b (id int64 PRIMARY KEY); INSERT INTO b VALUES (1), (2), (3)")
+    assert(!ro_has_table(o.store, "b"), "the loser's table is gone")
+    assert_eq(o.s.code("CREATE TABLE b (id int64 PRIMARY KEY)"), "ok")
+    assert(ro_has_table(o.store, "b"), "the CREATE that answered ok is in the newest committed catalog")
+    o.s.ok("INSERT INTO b VALUES (9)")
+    assert_eq(ro_ids(&o, "b"), " 9")
+
+/** The store side of the session test above: after the reopen, a serializable transaction's
+ * CREATE TABLE of the loser's name commits and is in the newest committed catalog.
+ */
+@test
+a_ddl_loser_s_table_name_can_be_created_again_through_the_store_after_a_reopen()
+    var o = ro_ddl_loser(60, "CREATE TABLE b (id int64 PRIMARY KEY); INSERT INTO b VALUES (1), (2), (3)")
+    val t = o.store.begin(Serializable)
+    o.store.enter(t).unwrap()
+    assert_eq(st_done(o.store.ddl(t, envelope([], ro_create("b")), BootstrapRole)), 0)
+    assert(o.store.commit(t).is_ok(), "the CREATE commits")
+    assert(ro_has_table(o.store, "b"), "the new table is in the newest committed catalog")
+
+@test
+a_loser_that_created_an_index_on_a_committed_table_and_inserted_leaves_no_index()
+    var o = ro_ddl_loser(31, "CREATE INDEX av ON a (v); INSERT INTO a VALUES (4, 'four')")
+    assert(!ro_has_index(o.store, "av"), "the loser's index is gone")
+    o.s.ok("CREATE INDEX av ON a (v)")
+    assert_eq(ro_ids(&o, "a"), " 1 2 3")
+
+@test
+a_loser_that_created_a_table_and_an_index_on_it_leaves_neither()
+    var o = ro_ddl_loser(32, "CREATE TABLE b (id int64 PRIMARY KEY, v text); CREATE INDEX bv ON b (v); INSERT INTO b VALUES (1, 'x'), (2, 'y')")
+    assert(!ro_has_table(o.store, "b"), "the loser's table is gone")
+    assert(!ro_has_index(o.store, "bv"), "the loser's index is gone")
+    o.s.ok("CREATE TABLE b (id int64 PRIMARY KEY, v text); CREATE INDEX bv ON b (v); INSERT INTO b VALUES (5, 'z')")
+    assert_eq(ro_ids(&o, "b"), " 5")
+
+@test
+a_loser_that_wrote_a_committed_table_and_created_one_undoes_both()
+    var o = ro_ddl_loser(33, "INSERT INTO a VALUES (4, 'four'); CREATE TABLE b (id int64 PRIMARY KEY); INSERT INTO b VALUES (1); DELETE FROM a WHERE id = 1; UPDATE a SET v = 'x' WHERE id = 3")
+    assert(!ro_has_table(o.store, "b"), "the loser's table is gone")
+
+@test
+a_ddl_loser_s_row_locks_on_a_committed_table_are_gone_after_a_reopen()
+    var o = ro_ddl_loser(39, "CREATE INDEX av ON a (v); INSERT INTO a VALUES (4, 'four'); CREATE TABLE b (id int64 PRIMARY KEY); INSERT INTO b VALUES (1); UPDATE a SET v = 'x' WHERE id = 3")
+    assert_eq(o.s.count("UPDATE a SET v = 'y' WHERE id = 2"), u64(1), "the loser's row lock is gone")
+    assert_eq(o.s.count("UPDATE a SET v = 'y' WHERE id = 3"), u64(1), "the loser's row lock is gone")
+
+/** The index-tree check: an index a loser creates on a committed table has a tree, with pages,
+ * before the crash, so `ro_ddl_loser`'s "no page survives" is about real pages.
+ */
+@test
+a_loser_s_index_on_a_committed_table_has_pages_before_the_crash_and_none_after()
+    var db = ro_with_rows(38)
+    val low = db.store.catalog.next_oid
+    ro_loser(db, "CREATE INDEX av ON a (v); INSERT INTO a VALUES (4, 'four')")
+    val gone = ro_pages_from(db.store, low)
+    assert(gone.len() > 0, "the loser's index has pages before the crash")
+    var o = ro_reopen(db)
+
+    for pid in gone
+        assert(!o.store.rows.data.is_allocated(pid), "each of the loser's index pages is free")
+
+@test
+a_loser_that_wrote_a_committed_table_and_dropped_it_leaves_it_as_committed()
+    var db = ro_with_rows(34)
+    ro_loser(db, "INSERT INTO a VALUES (4, 'four'); DELETE FROM a WHERE id = 2; DROP TABLE a")
+    var o = ro_reopen(db)
+    assert(ro_has_table(o.store, "a"), "the drop never committed")
+    assert_eq(ro_ids(&o, "a"), " 1 2 3")
+
+@test
+two_losers_one_of_them_ddl_are_both_undone()
+    var db = ro_with_rows(35)
+    val low = db.store.catalog.next_oid
+    val before = db.store.rows.data.allocated()
+    ro_loser(db, "INSERT INTO a VALUES (4, 'four'); DELETE FROM a WHERE id = 1")
+    ro_loser(db, "CREATE TABLE b (id int64 PRIMARY KEY); INSERT INTO b VALUES (1), (2)")
+    val r = ro_recover(db)
+    assert_eq(r.analysis.losers.len(), usize(2))
+    assert_eq(r.undo.aborted, u64(2))
+    var o = RoDb(db.dir, db.wal, r.store, ro_session(r.store))
+    assert_eq(ro_ids(&o, "a"), " 1 2 3")
+    assert(!ro_has_table(o.store, "b"), "the DDL loser's table is gone")
+    assert_eq(ro_pages_from(o.store, low).len(), usize(0))
+    assert_eq(o.store.rows.data.allocated(), before)
+
+@test
+a_ddl_loser_s_recovery_is_idempotent_across_two_reopens()
+    val o1 = ro_ddl_loser(36, "CREATE TABLE b (id int64 PRIMARY KEY, v text); CREATE INDEX bv ON b (v); INSERT INTO b VALUES (1, 'x'); INSERT INTO a VALUES (4, 'four')")
+    var o2 = ro_reopen(o1)
+    assert_eq(ro_ids(&o2, "a"), " 1 2 3")
+    assert(!ro_has_table(o2.store, "b"), "the loser's table stays gone")
+    assert_eq(o2.store.rows.data.allocated(), o1.store.rows.data.allocated())
+    assert_eq(o2.store.catalog.next_oid, o1.store.catalog.next_oid)
+    val r = ro_recover(o2)
+    assert_eq(r.undo, UndoCount(0, 0), "the first reopen's undo left no loser")
+
+@test
+a_ddl_loser_s_pages_are_free_and_reused_after_recovery()
+    var db = ro_with_rows(37)
+    val low = db.store.catalog.next_oid
+    ro_loser(db, "CREATE TABLE b (id int64 PRIMARY KEY); INSERT INTO b VALUES (1), (2), (3)")
+    val gone = ro_pages_from(db.store, low)
+    assert(gone.len() > 0, "the loser's table has pages before the crash")
+    var o = ro_reopen(db)
+
+    for pid in gone
+        assert(!o.store.rows.data.is_allocated(pid), "each of the loser's pages is free")
+
+    // Once the frees are durable, a new table's pages come from them.
+    o.wal.flush().unwrap()
+    o.s.ok("CREATE TABLE c (id int64 PRIMARY KEY); INSERT INTO c VALUES (1)")
+    val now = ro_pages_from(o.store, low)
+    assert(now.len() > 0, "the new table has pages")
+    var reused = false
+
+    for pid in now
+        for g in gone
+            if pid == g then reused = true
+
+    assert(reused, "a freed page is handed out again")
+
+// -- DDL through a session after a reopen ------------------------------------------------------------
+
+/** `sql` run in `db`'s session, which must answer ok. */
+private ro_ok(db: *RoDb, sql: string, file: string = __FILE__, line: long = __LINE__)
+    assert_eq(db.s.code(sql), "ok", sql, file, line)
+
+/** CREATE, ALTER and DROP through `db`'s session, each checked in the newest committed catalog as
+ * soon as it answers ok, and the rows it leaves read back: `a` gains a column `n`, defaulting to 5,
+ * and a table `c` is made, altered, written and dropped.
+ */
+private ro_ddl_round(db: *RoDb)
+    ro_ok(db, "CREATE TABLE c (id int64 PRIMARY KEY)")
+    assert(ro_has_table(db.store, "c"), "the CREATE is published when it answers ok")
+    ro_ok(db, "INSERT INTO c VALUES (1)")
+    ro_ok(db, "ALTER TABLE c ADD COLUMN w int64")
+    ro_ok(db, "INSERT INTO c VALUES (2, 7)")
+    assert_eq(ro_ids(db, "c"), " 1 2")
+    assert_eq(ro_query(db, "SELECT w FROM c WHERE id = 2"), " 7")
+    ro_ok(db, "ALTER TABLE a ADD COLUMN n int64 DEFAULT 5")
+    assert_eq(ro_query(db, "SELECT n FROM a ORDER BY id"), " 5 5 5")
+    ro_ok(db, "DROP TABLE c")
+    assert(!ro_has_table(db.store, "c"), "the DROP is published when it answers ok")
+    assert(db.s.code("SELECT id FROM c") != "ok", "the dropped table is not there to read")
+
+/** What `ro_ddl_round` left, read after a further reopen: `a`'s column and no `c`. */
+private ro_ddl_round_survives(db: *RoDb)
+    assert(!ro_has_table(db.store, "c"), "the dropped table stays dropped")
+    assert_eq(ro_query(db, "SELECT n FROM a ORDER BY id"), " 5 5 5")
+    ro_ok(db, "INSERT INTO a (id, v) VALUES (8, 'eight')")
+    assert_eq(ro_query(db, "SELECT n FROM a WHERE id = 8"), " 5")
+
+@test
+ddl_after_a_reopen_with_no_loser_is_published()
+    var db = ro_with_rows(40)
+    var o = ro_reopen(db)
+    ro_ddl_round(&o)
+    var o2 = ro_reopen(o)
+    ro_ddl_round_survives(&o2)
+
+@test
+ddl_after_a_reopen_with_one_ddl_loser_is_published()
+    var o = ro_ddl_loser(41, "CREATE TABLE b (id int64 PRIMARY KEY); INSERT INTO b VALUES (1)")
+    ro_ddl_round(&o)
+    ro_ok(&o, "CREATE TABLE b (id int64 PRIMARY KEY)")
+    assert(ro_has_table(o.store, "b"), "the loser's table name is created again")
+    var o2 = ro_reopen(o)
+    ro_ddl_round_survives(&o2)
+    assert(ro_has_table(o2.store, "b"), "the new b survives the next reopen")
+    assert_eq(ro_ids(&o2, "b"), "")
+
+@test
+ddl_after_a_reopen_with_several_losers_is_published()
+    var db = ro_with_rows(42)
+    val low = db.store.catalog.next_oid
+    val before = db.store.rows.data.allocated()
+    ro_loser(db, "INSERT INTO a VALUES (4, 'four')")
+    ro_loser(db, "INSERT INTO a VALUES (5, 'five'); DELETE FROM a WHERE id = 2")
+    ro_loser(db, "CREATE TABLE b (id int64 PRIMARY KEY); INSERT INTO b VALUES (1), (2)")
+    val r = ro_recover(db)
+    assert_eq(r.undo.aborted, u64(3))
+    var o = RoDb(db.dir, db.wal, r.store, ro_session(r.store))
+    assert_eq(ro_ids(&o, "a"), " 1 2 3")
+    assert_eq(ro_pages_from(o.store, low).len(), usize(0))
+    assert_eq(o.store.rows.data.allocated(), before)
+    ro_ddl_round(&o)
+    ro_ok(&o, "CREATE TABLE b (id int64 PRIMARY KEY); INSERT INTO b VALUES (3)")
+    assert_eq(ro_ids(&o, "b"), " 3")
+
+@test
+ddl_after_a_reopen_whose_loser_created_and_dropped_a_table_is_published()
+    var db = ro_with_rows(43)
+    val low = db.store.catalog.next_oid
+    val before = db.store.rows.data.allocated()
+    ro_loser(db, "CREATE TABLE b (id int64 PRIMARY KEY); INSERT INTO b VALUES (1); DROP TABLE b")
+    var o = ro_reopen(db)
+    assert(!ro_has_table(o.store, "b"), "the loser's table is gone")
+    assert_eq(ro_pages_from(o.store, low).len(), usize(0))
+    assert_eq(o.store.rows.data.allocated(), before)
+    ro_ddl_round(&o)
+    ro_ok(&o, "CREATE TABLE b (id int64 PRIMARY KEY); INSERT INTO b VALUES (4)")
+    assert_eq(ro_ids(&o, "b"), " 4")
+
+@test
+ddl_after_two_reopens_in_a_row_over_a_ddl_loser_is_published()
+    val o1 = ro_ddl_loser(44, "CREATE TABLE b (id int64 PRIMARY KEY, v text); CREATE INDEX bv ON b (v); INSERT INTO b VALUES (1, 'x')")
+    var o2 = ro_reopen(o1)
+    assert_eq(ro_ids(&o2, "a"), " 1 2 3")
+    ro_ddl_round(&o2)
+    ro_ok(&o2, "CREATE TABLE b (id int64 PRIMARY KEY, v text); CREATE INDEX bv ON b (v); INSERT INTO b VALUES (6, 'y')")
+    assert(ro_has_index(o2.store, "bv"), "the index is published")
+    var o3 = ro_reopen(o2)
+    ro_ddl_round_survives(&o3)
+    assert_eq(ro_ids(&o3, "b"), " 6")

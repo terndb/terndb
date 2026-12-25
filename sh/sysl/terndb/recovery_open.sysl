@@ -1,0 +1,173 @@
+module sh.sysl.terndb
+
+import sysl.buf.{Buf, buf}
+
+// Opening a database's log after a crash or a clean shutdown alike (`on-disk-format.md` §6.9,
+// `durable-serve-plan.md` stage 5): analysis from `redo_lsn`, redo onto zero pages (the in-memory
+// mode has no generation to load yet, so every page comes from the log), the data and undo spaces
+// and the transaction table rebuilt from the redone pages and analysis' counters, undo of the
+// losers through the store's own rollback step, and then the store opened over those rows: its
+// catalog read back, the transaction counter, `last_commit_seq`, the horizon, `next_oid` and every
+// table's `TableData` from what recovery found, the indexes reattached, and every `build_index` job
+// a crash cut short resumed (Q536, Q537). A log a clean shutdown closed has no loser, and the same
+// path undoes nothing.
+
+/** What an open found and did: analysis, the redo and undo counts, and whether it made a new
+ * database because the log held none (`fresh`).
+ */
+struct Recovered
+    store: &Store
+    analysis: RecoveryAnalysis
+    redo: RedoCount
+    undo: UndoCount
+    fresh: bool
+
+/** The checkpoint record at `lsn` (0: none). One that is not a `CHECKPOINT_END` is `data_corrupted`. */
+private recovery_checkpoint(dir: &WalDir, cfg: WalConfig, lsn: u64) -> Result[Option[WalCheckpoint], CodecError]
+    if lsn == 0 then return Ok(None)
+
+    wal_reader(dir, cfg, lsn, 0).next()? match
+        Some(rec) -> rec.body match
+            WbCheckpointEnd(cp) -> Ok(Some(cp))
+            _ -> fail("D1001", s"the checkpoint at LSN $lsn is not a CHECKPOINT_END")
+        None -> fail("D1001", s"the checkpoint at LSN $lsn is past the end of the log")
+
+/** Opens the store over the log of `cfg` in `dir`, whose open `Wal` is `wal` (Q536):
+ *
+ * 1. analysis from `redo_lsn` (`WalFirstLsn` when 0), seeded by the `CHECKPOINT_END` at
+ *    `checkpoint_lsn` when that is not 0;
+ * 2. redo of every page record onto zero pages;
+ * 3. a log that redid no system tree (PID 1) and has no transaction holds no database yet: a new
+ *    one is made over `wal`, as a creation would (`fresh`);
+ * 4. otherwise the rows are rebuilt over the redone pages (`rows_from_pages`), the store opened
+ *    over them with its next oid at least analysis' and its trees attached
+ *    (`open_store_attached`), every loser undone with COMPENSATION records and ended with
+ *    `TXN_ABORT` (`recovery_undo`), and then the indexes synced and any `build_index` job left
+ *    `building` resumed.
+ */
+recover_store(dir: &WalDir, cfg: WalConfig, wal: &Wal, redo_lsn: u64, checkpoint_lsn: u64) -> Result[Recovered, CodecError]
+    val cp = recovery_checkpoint(dir, cfg, checkpoint_lsn)?
+    val from = if redo_lsn == 0 then WalFirstLsn else redo_lsn
+    val a = recovery_analyze(dir, cfg, from, checkpoint_lsn, cp)?
+    val pages = redo_pages()
+    val redo = recovery_redo(dir, cfg, a, pages)?
+    val sink = wal_sink(wal)
+
+    if pages.frame(1).is_none() && a.winners.len() == 0 && a.losers.len() == 0
+        val s = durable_store_with(sink)?
+        return Ok(Recovered(s, a, redo, UndoCount(0, 0), true))
+
+    // A rollback step reaches a row only through its table's tree, so the trees are attached at
+    // their committed roots before the undo, and the indexes synced and the jobs resumed after it.
+    val rows = rows_from_pages(pages, a, sink)?
+    val s = open_store_attached(rows, a.next_oid)?
+    val undo = recovery_undo(a, rows)?
+    s.sync_all_indexes()
+    s.resume_jobs()
+    Ok(Recovered(s, a, redo, undo, false))
+
+/** The rows over redone `pages` as analysis `a` left them, logging into `sink` (Q537):
+ *
+ * - the data space: each segment's bitmap (page 0 of the segment), and the frame of every data page
+ *   its bitmap marks allocated, an inner node's child references swizzled to the frames they name
+ *   (§3.8, §8.1 rule 1); a freed page's frame is not kept;
+ * - the undo space: every undo page redo met, from the lowest to the highest, with `undo_low` at the
+ *   first of them and the lane at `undo_high` unless that ends a page;
+ * - the transaction table up to `next_txn_id`: each winner committed at its commit sequence, each
+ *   aborted transaction rolled back, each loser active with its rollback chain at its resume point,
+ *   and every transaction the log does not name committed at sequence 0 — one that ended before
+ *   `redo_lsn`, or wrote nothing, so no snapshot taken now can tell the difference;
+ * - `last_commit`, the horizon, at `last_commit_seq`; no snapshot; purge's horizon 0.
+ *
+ * Trees, layouts and indexes are attached by `open_store`.
+ */
+rows_from_pages(pages: &RedoPages, a: RecoveryAnalysis, sink: &RedoSink) -> Result[&UndoRows, CodecError]
+    val bitmaps = buf[&PageFrame]()
+
+    loop
+        pages.frame(u64(bitmaps.len()) * SegmentPages) match
+            Some(f) -> bitmaps.push(f)
+            None -> break
+
+    if bitmaps.len() == 0 then return fail("D1001", "the log redid no allocation bitmap of segment 0")
+    val data: &PageSpace = PageSpace(bitmaps, page_map(), 0, sink, buf())
+    val undo_frames = buf[&PageFrame]()
+    var low_page: u64 = 0
+    var high_page: u64 = 0
+    var c = pages.map.iter()
+
+    loop
+        c.next() match
+            None -> break
+            Some((pid, f)) ->
+                if pid & UndoSpaceTag != 0
+                    val n = pid & ~UndoSpaceTag
+                    if undo_frames.len() == 0 || n < low_page then low_page = n
+                    if undo_frames.len() == 0 || n > high_page then high_page = n
+                    undo_frames.push(f)
+                elif data.is_allocated(pid)
+                    data.map = data.map.set(pid, f)
+
+    // Child references are PIDs as the log carries them; in memory each names its frame.
+    var d = data.map.iter()
+
+    loop
+        d.next() match
+            None -> break
+            Some((_, f)) ->
+                if f.page[6] == PageTypeInner then swizzle_children(data, &*f)?
+
+    val space = undo_space_with(sink)
+
+    if undo_frames.len() > 0
+        for n in low_page..high_page
+            pages.frame(UndoSpaceTag | n) match
+                Some(f) -> space.pages.push(f)
+                None -> return fail("D1001", s"undo page $n between redone ones was never logged")
+
+        space.base = low_page
+        space.next_page = high_page + 1
+        space.low = undo_page_first(low_page)
+        space.lane = if a.undo_high / 16384 == high_page && a.undo_high % 16384 != 0 then a.undo_high else 0
+
+    val txns = buf[UndoTxn]()
+    val wrote = buf[bool]()
+
+    for _ in 1..<a.next_txn_id
+        txns.push(UndoTxn(UndoTxnCommitted, 0, 0))
+        wrote.push(false)
+
+    // A transaction's first commit or abort ends it (Q532).
+    for i in 0..<a.commits.len()
+        val k = a.commits.len() - 1 - i
+        val r = a.commits[k]
+        if r.txn >= 1 && r.txn < a.next_txn_id then txns[usize(r.txn - 1)] = UndoTxn(UndoTxnCommitted, r.commit_seq, 0)
+
+    for t in a.aborted
+        if t >= 1 && t < a.next_txn_id && !a.is_winner(t) then txns[usize(t - 1)] = UndoTxn(UndoTxnAborted, 0, 0)
+
+    for l in a.losers
+        if l.txn >= 1 && l.txn < a.next_txn_id
+            txns[usize(l.txn - 1)] = UndoTxn(UndoTxnActive, 0, l.resume())
+            wrote[usize(l.txn - 1)] = true
+
+    Ok(UndoRows(space, data, buf[LeafTree](), buf[RowLayout](), txns, a.last_commit_seq, buf[u64](), 0, buf[u64](), buf[LeafTree](), wrote, 0))
+
+/** Swizzles every child reference of inner node `p` (§3.8 rule 2): each slot's 8-byte value and the
+ * leftmost child at bytes 56–63. A reference to a page with no frame is `data_corrupted`.
+ */
+private swizzle_children(data: &PageSpace, p: *PageFrame) -> Result[unit, CodecError]
+    for i in 0..<node_count(p)
+        if slot_value_len(p, i) == 8
+            val at = slot_offset(p, i) + slot_key_len(p, i)
+            wr64(p, at, swizzled(data, p.pid, rd64(p, at))?)
+
+    if node_extra(p) != 0 then wr64(p, 56, swizzled(data, p.pid, node_extra(p))?)
+    Ok(())
+
+private swizzled(data: &PageSpace, parent: u64, r: u64) -> Result[u64, CodecError]
+    if r & SwizzleTag != 0 then return Ok(r)
+
+    data.frame(r) match
+        Some(f) -> Ok(swizzle(&*f))
+        None -> fail("D1001", s"inner node $parent names page $r, which has no frame")

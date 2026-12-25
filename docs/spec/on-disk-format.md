@@ -1190,10 +1190,25 @@ losers' records are undone in the reverse of the order they were appended (undo 
 ARIES undoes in reverse LSN order; a loser whose position is 0 is ended with `TXN_ABORT` at once, those at 0
 when undo starts first, in the order analysis met them. The order depends on the positions alone, so a
 recovery after a crash during undo takes the remaining steps in the order the interrupted one would have (Q534).
-Each step is the run-time rollback's own step (§6.10, Q207). Losers' rows stay write-locked by
+Each step is the run-time rollback's own step (§6.10, Q207). A table or secondary index a loser wrote that the
+committed catalog does not name is one a loser created and no reader ever saw: before any step or `TXN_ABORT`,
+recovery reads each loser's whole rollback chain for such relations and frees every allocated data page whose
+`owner` is one of them, with `PAGE_FREE`, one mini-transaction per page, non-inner pages first and then inner nodes
+from the lowest level up; the steps on those relations' rows then change nothing (Q538). Losers' rows stay write-locked by
 their `txn` throughout, so the database MAY open for new transactions as soon as redo finishes, with undo running
 in the background (as InnoDB does). A crash during undo leaves COMPENSATION records whose `undo_next` keeps undo
 from being repeated (ARIES's CLRs).
+
+**Opening in memory mode** (§8.1) redoes onto zero pages, every page coming from the log. A log that redid no
+system tree (PID 1) and names no transaction holds no database, and a new one is made over it. Otherwise the store
+is rebuilt from the redone pages: the data space from each segment's bitmap and the pages it marks allocated; the
+undo space from every undo page redo met, `undo_low` at the lowest; the transaction table up to `next_txn_id`, each
+winner committed at its sequence, each aborted transaction rolled back, each loser active at its resume point, and
+every transaction the log does not name committed at sequence 0 (it ended before `redo_lsn` or wrote nothing); the
+horizon at `last_commit_seq`, with purge's horizon 0 (Q537). The catalog is read back, `next_oid` at least
+analysis', and every tree attached at its committed root before undo, since a rollback step finds a row only
+through its table's tree; after undo every secondary index is synced and every `build_index` job left `building`
+resumed under the transaction whose commit created its index (`ddl.md` §8.9, Q536).
 
 After recovery the engine MUST delete every later segment, and then MUST write a PAD from the end of the log to
 the end of its segment and make it durable before it appends, and MUST take a checkpoint before CONTROL's `state`
