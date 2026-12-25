@@ -586,9 +586,13 @@ privilege on one object to one role, perhaps `grantable`.
    to `member_of` where not already there; `REVOKE a, b FROM m` removes them, and a role `m` is not a member of
    changes nothing. Both need `m`'s definition as rule 3 does (`Q8010`). A membership that would make a role a
    member of itself is refused by validation (`Q6020`).
-8. **Names.** A role's name is a name (§2.2): a reserved word only quoted. Unquoted, `public`, `current_user`,
-   `current_role` and `session_user` are `Q8005` wherever a role is named: PostgreSQL gives them meanings (every
-   role; the connection's role) that the tree has no way to say, and a quoted one is an ordinary role.
+8. **Names.** A role's name is a name (§2.2): a reserved word only quoted. As the grantee of rules 5 and 6,
+   `PUBLIC` (in any case, or quoted as `"public"`, as in PostgreSQL) is the tree's grantee `public`, and
+   unquoted `CURRENT_USER`, `CURRENT_ROLE` and `SESSION_USER` are the grantees of those names ([DDL] §2.10
+   rule 10); quoted, those three are `Q8005`, since no role may take their names. Elsewhere, unquoted
+   `current_user`, `current_role` and `session_user` are `Q8005`, and `public` is the name `public`, which no
+   role holds: `CREATE ROLE public` (or `"public"`) is refused by validation (`Q6025`, SQLSTATE `42939`), while
+   `"PUBLIC"` is an ordinary name.
 9. **What is refused.** Each with `Q8005` at its first word:
    - the role options `PASSWORD` (also `ENCRYPTED PASSWORD`), `VALID UNTIL`, `CONNECTION LIMIT`, `CREATEDB`,
      `CREATEROLE`, `REPLICATION` (membership of `terndb_replication` is the replication right, [DDL] §2.10 rule
@@ -610,7 +614,8 @@ privilege on one object to one role, perhaps `grantable`.
     IN ROLE … | NONE` (every option written, so no resolver is needed), `ALTER ROLE r RENAME TO n` (reading back
     against a catalog holding `r` as the tree defines it), `DROP ROLE [IF EXISTS] r`, and `GRANT`/`REVOKE … ON
     TABLE | SCHEMA | SEQUENCE | TYPE …`. A name is quoted where it would not read back as itself, and a role named
-    `public`, `current_user`, `current_role`, `session_user` or `none` always. Since no statement carries a
+    `public`, `current_user`, `current_role`, `session_user` or `none` always, except a grantee of rule 8, written
+    `PUBLIC`, `CURRENT_USER`, `CURRENT_ROLE` or `SESSION_USER`. Since no statement carries a
     password, none is ever printed.
 12. *Required by:* ISO/IEC 9075-2:2023 `<grant statement>`, `<revoke statement>` and `<role definition>` (features
     T331, T332); PostgreSQL 17 `CREATE ROLE`, `GRANT`, `REVOKE`.
