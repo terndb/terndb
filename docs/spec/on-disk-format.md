@@ -1190,7 +1190,11 @@ losers' records are undone in the reverse of the order they were appended (undo 
 ARIES undoes in reverse LSN order; a loser whose position is 0 is ended with `TXN_ABORT` at once, those at 0
 when undo starts first, in the order analysis met them. The order depends on the positions alone, so a
 recovery after a crash during undo takes the remaining steps in the order the interrupted one would have (Q534).
-Each step is the run-time rollback's own step (§6.10, Q207). Losers' rows stay write-locked by
+Each step is the run-time rollback's own step (§6.10, Q207). A table or secondary index a loser wrote that the
+committed catalog does not name is one a loser created and no reader ever saw: before any step or `TXN_ABORT`,
+recovery reads each loser's whole rollback chain for such relations and frees every allocated data page whose
+`owner` is one of them, with `PAGE_FREE`, one mini-transaction per page, non-inner pages first and then inner nodes
+from the lowest level up; the steps on those relations' rows then change nothing (Q538). Losers' rows stay write-locked by
 their `txn` throughout, so the database MAY open for new transactions as soon as redo finishes, with undo running
 in the background (as InnoDB does). A crash during undo leaves COMPENSATION records whose `undo_next` keeps undo
 from being repeated (ARIES's CLRs).
