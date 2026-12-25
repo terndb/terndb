@@ -1370,8 +1370,10 @@ sync, and reorder writes issued before one sync. "Recover" means run §6.9 (or �
 - **D7.** For every page modified after a checkpoint's `redo_lsn`, the first record touching it at or after
   `redo_lsn` is an `FPI` or a `PAGE_INIT`.
 - **D8.** Every page record touches exactly one page and depends on no other page's contents.
-- **D9.** Redo is idempotent: recovering the same persisted state twice, or crashing during recovery and
-  recovering again, gives byte-identical pages.
+- **D9.** Redo is idempotent: recovering the same persisted state twice, or crashing during redo and
+  recovering again, gives byte-identical pages. Crashing during undo and recovering again gives the pages of
+  the undo that was not interrupted, byte-identical but for `page_lsn` and `crc`: the crash leaves the log
+  durable to a block boundary (§6.7 rule 3), so the records the next recovery writes have later LSNs.
 - **D10.** Parallel redo with any worker count N ≥ 1 gives byte-identical pages to N = 1.
 
 **Torn writes and I/O errors**
