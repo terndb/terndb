@@ -1187,9 +1187,9 @@ These are named in the catalog (`ddl.md` §2.8).
 
 ### 2.21 Collations
 
-1. **Now.** Every text comparison is binary: unsigned octets of UTF-8, which is code point order, ISO's `UCS_BASIC`
-   and PostgreSQL's `C`. §3.1 rule 4 reserves the hook: a collation is a property of the **comparison**, never of
-   the type.
+1. **Default.** A text comparison that names no collation is binary: unsigned octets of UTF-8, which is code point
+   order, ISO's `UCS_BASIC` and PostgreSQL's `C`. A collation is a property of the **comparison**, never of the
+   type (§3.1 rule 4).
 2. **Required.** ISO/IEC 9075-2:2023 requires a `<collate clause>` on expressions, columns and `ORDER BY` items,
    collation derivation, and named collations (features F690, F692); PostgreSQL clients expect ICU locale
    collations, case-insensitive (nondeterministic) ones among them (PostgreSQL 17 §24.2). TernDB provides:
