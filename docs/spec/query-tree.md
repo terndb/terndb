@@ -1,6 +1,6 @@
 # TernDB query tree
 
-**Status:** normative, draft. **Tree schema version:** 1.0.
+**Status:** normative, draft. **Tree schema version:** 1.1.
 
 This document defines TernDB's native query input: the **typed query tree**. It fixes the type system,
 every node kind, how names resolve, how parameters work, what validation reports, the canonical binary
@@ -1187,9 +1187,9 @@ These are named in the catalog (`ddl.md` §2.8).
 
 ### 2.21 Collations
 
-1. **Now.** Every text comparison is binary: unsigned octets of UTF-8, which is code point order, ISO's `UCS_BASIC`
-   and PostgreSQL's `C`. §3.1 rule 4 reserves the hook: a collation is a property of the **comparison**, never of
-   the type.
+1. **Default.** A text comparison that names no collation is binary: unsigned octets of UTF-8, which is code point
+   order, ISO's `UCS_BASIC` and PostgreSQL's `C`. A collation is a property of the **comparison**, never of the
+   type (§3.1 rule 4).
 2. **Required.** ISO/IEC 9075-2:2023 requires a `<collate clause>` on expressions, columns and `ORDER BY` items,
    collation derivation, and named collations (features F690, F692); PostgreSQL clients expect ICU locale
    collations, case-insensitive (nondeterministic) ones among them (PostgreSQL 17 §24.2). TernDB provides:
@@ -1301,11 +1301,12 @@ constraints and hash indexes.
 2. Integers and decimals compare by numeric value after coercion to a common type (§4.2).
 3. Floats: `same(NaN, NaN)` is `true` for every NaN payload; `same(-0.0, +0.0)` is `true`; otherwise
    IEEE equality.
-4. `text`, `bytes` and `json` (in canonical form, §3.5) compare as octet sequences. No collation
-   applies in version 1.0: `text` orders by binary UTF-8. *Reserved hook:* collations, when added, are a
-   property of the **comparison**, never of the type: a later minor (§13.2) appends an optional
-   `collation` field to `SortKey` and to the comparison calls, whose absence means binary order, and an
-   index on a collated key stores UCA sort keys (§2.21 rule 6, `on-disk-format.md` §4.6).
+4. `bytes` and `json` (in canonical form, §3.5) compare as octet sequences, and so does `text` where no
+   collation is named: binary UTF-8 order. A collation is a property of the **comparison**, never of the
+   type (§2.21). The optional `collation` argument of `same` and the other comparison calls, and the
+   `collation` field of `SortKey`, both of tree 1.1, name it. Under a deterministic collation `same` is
+   that of binary order; under a nondeterministic one (§2.21 rule 7), strings the collation makes equal
+   are `same`. An index on a collated key stores UCA sort keys (§2.21 rule 6, `on-disk-format.md` §4.6).
 5. `interval` compares **componentwise**: `same('1 month', '30 days')` is `false`.
    *Rationale: Postgres's normalisation makes equal intervals produce different dates.*
 6. Records: fieldwise `same`, all fields.

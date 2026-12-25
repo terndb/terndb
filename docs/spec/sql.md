@@ -1,6 +1,6 @@
 # TernDB SQL
 
-**Status:** normative, draft. **Dialect version:** 0.0.1. **Produces:** tree schema 1.0.
+**Status:** normative, draft. **Dialect version:** 0.0.1. **Produces:** tree schema 1.1.
 
 This document defines TernDB's own SQL dialect: its lexical structure, the grammar of the statements it has, and for
 each construct the query tree (`query-tree.md`, [QT]) or DDL tree (`ddl.md`, [DDL]) it produces. SQL is a **front

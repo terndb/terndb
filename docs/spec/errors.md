@@ -171,6 +171,9 @@ Raised during evaluation. None is retryable or fatal.
 | `R0030` | `more_than_one_xml_item` | An `xmltable` column of a type other than `xml` whose path gives more than one node for a row (`query-tree.md` §2.17 rule 4). SQLSTATE 21000 (PostgreSQL's). |
 | `R0031` | `sequence_value_undefined` | `current_value` of a sequence the session has taken no value from, or `last_drawn_value` in a session that has drawn from no sequence or whose last one no longer exists (`query-tree.md` §7.12). The messages are PostgreSQL's: `currval of sequence "s" is not yet defined in this session`, `lastval is not yet defined in this session`. SQLSTATE 55000. |
 | `R0032` | `sequence_value_out_of_bounds` | `set_value` of a value outside the sequence's `min` to `max` (`query-tree.md` §7.12); the message is PostgreSQL's, `setval: value v is out of bounds for sequence "s" (min..max)`. SQLSTATE 22003. |
+| `R0033` | `invalid_datetime_format` | A PostgreSQL-wire text parameter of a `date`, `timestamp`, `timestamptz` or interval type is neither one of PostgreSQL's input forms nor TernDB's canonical form (`pg-wire.md` §8.5). SQLSTATE 22007. |
+| `R0034` | `datetime_field_overflow` | A PostgreSQL-wire text parameter of a `date`, `timestamp`, `timestamptz` or interval type is well-formed but a field or the value is out of range: year 0, a month or day that does not exist, an hour past 24, a date before 4714-11-24 BC, an interval whose months or days pass `int32` or whose microseconds pass `int64` (`pg-wire.md` §8.5). SQLSTATE 22008. |
+| `R0035` | `interval_field_overflow` | A PostgreSQL-wire text parameter of an interval type has a number whose whole part passes `int32`, or a qualified interval's value passes its leading field's precision (`pg-wire.md` §8.5). SQLSTATE 22015. |
 
 ## 4. Transactions and isolation (`T`)
 
