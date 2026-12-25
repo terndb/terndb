@@ -115,6 +115,7 @@ during the handshake.
 | `Q6022` | `row_cannot_fit` | A table whose smallest row (header, key, null bitmap, fixed-width columns, one offset per variable-width column) exceeds the 4,000-octet inline limit, so no row of it could ever be stored; raised by `CreateTable` and by `AlterTable` adding columns (`ddl.md` §2.2 rule 4, §2.13 rule 10). |
 | `Q6023` | `column_retyping` | A `retype_column` of a column whose earlier retype is still `converting`: the conversion must finish first (`ddl.md` §2.13 rule 9, §8.5 rule 4). |
 | `Q6024` | `column_filling` | A `retype_column` of a column that is still `filling`: its `fill_column` job must finish first (`ddl.md` §2.13 rule 11, §8.5 rule 5). |
+| `Q6025` | `reserved_role_name` | A `CreateRole` or `AlterRole` renaming to `public`, `current_user`, `current_role` or `session_user`, the names a privilege's grantee gives meaning to (`ddl.md` §2.10 rule 10). |
 | `Q7001` | `substrait_relation_unsupported` | Substrait relation not supported. |
 | `Q7002` | `substrait_type_unsupported` | Substrait type not supported. |
 | `Q7003` | `substrait_function_unmapped` | Substrait function not in the mapping. |

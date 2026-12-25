@@ -403,6 +403,14 @@ Every constraint has a name unique in the table's namespace, and is one of:
 9. A privilege that does not apply to its object's kind (rule 3) is `Q6021`. A `member_of` naming no role is
    `Q6003`, and a membership that would make a role a member of itself, directly or through others, is `Q6020`. A
    role that owns an object, holds or granted a privilege, or has members cannot be dropped (`Q6007`).
+10. **Grantees.** A `Grant` or `Revoke` grantee is a role's name or one of four names no role may take
+    (`CreateRole`, or `AlterRole` renaming to one, is `Q6025`): `public` is **PUBLIC**, the group every role
+    belongs to, so a privilege granted to it is held by every role, present and future, and every check of
+    rule 8 consults it; `current_user`, `current_role` and `session_user` are the statement's role, resolved
+    when the statement is applied (no statement changes a connection's role, rule 1, so the three are one).
+    A grant to PUBLIC is stored with grantee oid 0, which no role has (PostgreSQL's aclitem grantee 0), and
+    `catalog.grants` shows its grantee as `public`. Revoking from PUBLIC removes PUBLIC's grant only: a role's
+    own grant of the same privilege stays.
 
 ### 2.11 Dependencies
 
