@@ -1176,8 +1176,10 @@ updates with `UPDATE` undo records), so a crash before `T`'s commit record undoe
    interleavings of §8 then reduce to writers that did not see the DDL, which reconcile at their commit (§6.4).
    Such a job cannot wait, so where a job of §8 would wait for a row's lock, it first rolls back with
    `schema_changed` (`T1004`) every live transaction holding a row lock in its table. It has no `resume_key`: a
-   job ends at the commit that started it, so a crash before that commit returns loses the job with the commit's
-   publication, and there is nothing to restart or recover (rule 4 does not apply).
+   job ends before the commit that started it returns, in one batch. Its row is still written `queued` by that
+   commit (rule 1) and rewritten with its end by the job's final transaction, so a crash between the two leaves the
+   row `queued` and the object as the commit left it (an index `building`, §8.9 "Crash"); a later commit that drops
+   the object rewrites the row `cancelled` (rule 6, Q565).
 8. On a replica, jobs do not run: their effects arrive by WAL replay, like all writes.
 
 ## 8. Online operations
