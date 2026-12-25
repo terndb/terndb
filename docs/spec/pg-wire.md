@@ -402,7 +402,7 @@ TernDB's canonical text form (`query-tree.md` §3.5) the listener sends that; it
 | `float32`, `float64` | shortest round-trip digits; exponent form `1e+21`, `1e-05` (sign, at least two digits) when the decimal exponent is below −4 or at least 15 (`float64`) / 6 (`float32`); `NaN`, `Infinity`, `-Infinity` | `1e21`, `nan`, `inf` |
 | `timestamp` | `2024-01-02 03:04:05.5`; a year ≤ 0 as `<1 − year> BC` | `2024-01-02T03:04:05.5` |
 | `timestamptz` | `2024-01-02 03:04:05.5+00` (the session time zone is UTC) | `…T…Z` |
-| `date` | a year ≤ 0 as `0044-03-15 BC` | `-0043-03-15` |
+| `date` | a year ≤ 0 as `0044-03-15 BC` | `-00043-03-15` |
 | `timetz` | `03:04:05+00`, `03:04:05+05:30` (minutes and seconds of the offset only when not zero) | `03:04:05+00:00` |
 | `interval`, `interval_ym`, `interval_dt` | `postgres` style: `1 year 2 mons 3 days 04:05:06.5`, `-1 years`, `00:00:00` | ISO 8601 `P1Y2M3DT4H5M6.5S` |
 | `decfloat`, `numeric` specials | `NaN`, `Infinity`, `-Infinity` | as TernDB prints them |
@@ -449,11 +449,11 @@ A text parameter value is read in TernDB's canonical form for the type, and in t
   - a fraction spills down as PostgreSQL's does: of a year or larger unit to the nearest month, of a month
     into days at 30 a month, of a week into days, of a day into µs (1.5 years is 1 year 6 mons, 1.5 months
     1 mon 15 days, 1.5 weeks 10 days 12:00); below a day, rounded to a microsecond;
-  - a field given twice (`1 day 1 day`), an unknown unit (`1 fortnight`), `''` and `P` are `R0031` (22007); a
-    number whose whole part passes `int32` is `R0033` (22015); a result whose months or days pass `int32`
-    or whose µs pass `int64` is `R0032` (22008). A qualified interval takes the parts its fields hold
-    (`interval_ym` only months, `interval_dt` no months; any other is `R0031`), and a value past its leading
-    field's precision is `R0033`;
+  - a field given twice (`1 day 1 day`), an unknown unit (`1 fortnight`), `''` and `P` are `R0033` (22007); a
+    number whose whole part passes `int32` is `R0035` (22015); a result whose months or days pass `int32`
+    or whose µs pass `int64` is `R0034` (22008). A qualified interval takes the parts its fields hold
+    (`interval_ym` only months, `interval_dt` no months; any other is `R0033`), and a value past its leading
+    field's precision is `R0035`;
 - `money`, under `lc_monetary` `C` (Q566): blanks around; a `-` or `+` and a `$` in either order (`-$5`,
   `$-5.00`) or parentheses (`($5.00)`) for a negative value; digits grouped by `,` anywhere (`1,234`,
   `1,2,3` is `$123.00`); a fraction rounded half away from zero to a hundredth (`12.345` is `$12.35`); `$`
@@ -466,12 +466,12 @@ A text parameter value is read in TernDB's canonical form for the type, and in t
   without a zone is in UTC, the session's time zone (§4); a `timestamp` ignores a zone and a `date` a time
   and a zone, as PostgreSQL does. `infinity` and `-infinity` are read as §8.3 gives them;
   - year 0, a month or day that does not exist (`2024-02-30 BC`), an hour past 24, a date before 4714-11-24 BC
-    (PostgreSQL's lower limit, Q569), and a timestamp outside TernDB's range are `R0032` (22008); any other
-    text that is not TernDB's canonical form either (`abc`, `-0001-01-01`) is `R0031` (22007).
+    (PostgreSQL's lower limit, Q569), and a timestamp outside TernDB's range are `R0034` (22008); any other
+    text that is not TernDB's canonical form either (`abc`, `-0001-01-01`) is `R0033` (22007).
 
 A text that is not a PostgreSQL form is read in the canonical form, so TernDB's own spellings still work
 (`-00043-03-15`, `-P1Y` for an `interval_ym`); a PostgreSQL form refused as out of range is not, so
-`0000-01-01` is `R0032` as in PostgreSQL rather than TernDB's 1 BC.
+`0000-01-01` is `R0034` as in PostgreSQL rather than TernDB's 1 BC.
 
 ## 9. Errors and notices
 
@@ -530,8 +530,8 @@ row for row. The `C` codes are never sent on the wire and are listed for complet
 | `R0012` | `2202F` | `R0013` | `2200M` | `R0014` | `2200N` | `R0015` | `22000` |
 | `R0016` | `22000` | `R0017` | `2201B` | `R0018` | `2200L` | `R0019` | `42601` |
 | `R0020` | `22000` | `R0024` | `22034` | `R0025` | `22035` | `R0026` | `2203F` |
-| `R0027` | `22030` | `R0029` | `10000` | `R0030` | `21000` | `R0031` | `22007` |
-| `R0032` | `22008` | `R0033` | `22015` | | | | |
+| `R0027` | `22030` | `R0029` | `10000` | `R0030` | `21000` | `R0033` | `22007` |
+| `R0034` | `22008` | `R0035` | `22015` | | | | |
 | `T1001` | `40001` | `T1002` | `40P01` | `T1003` | `55P03` | `T1004` | `40001` |
 | `T1005` | `57014` | `T1006` | `40001` | `T1007` | `57014` | `T1008` | `53000` |
 | `T2001` | `08007` | `T2002` | `01000` | `T2003` | `72000` | `T3001` | `23505` |
