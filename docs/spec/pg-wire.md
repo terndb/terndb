@@ -634,8 +634,8 @@ row for row. The `C` codes are never sent on the wire and are listed for complet
 | `W2002` | `25001` | `W2003` | `25P02` | `W2004` | `26000` | `W2005` | `26000` |
 | `W2006` | `42P05` | `W2007` | `0A000` | `W2008` | `54000` | `W2010` | `55000` |
 | `W2011` | `22023` | `W2012` | `3B001` | `W2014` | `54000` | `W2016` | `54000` |
-| `W2018` | `0A000` | `W2019` | `55000` | `W2020` | `34000` | `W2021` | `0A000` |
-| `W2022` | `22P04` | `W2023` | `57014` | `W2024` | `42601` | `W2025` | `22023` |
+| `W2018` | `0A000` | `W2019` | `55000` | `W2020` | `34000` | `W2022` | `0A000` |
+| `W2023` | `22P04` | `W2024` | `57014` | `W2025` | `42601` | `W2026` | `22023` |
 | `W3001` | `28P01` | | | | | | |
 | `W3002` | `28000` | `W3003` | `28000` | `W3004` | `3D000` | `W4001` | `57P01` |
 | `W4002` | `57P05` | `D1001` | `XX001` | | | | |
@@ -683,20 +683,20 @@ Three rows of the table, each following `errors.md` and PostgreSQL:
 
 1. **Statements.** A statement whose first word is `COPY` is one of
    `COPY table [(column, …)] FROM STDIN [options]`, `COPY table [(column, …)] TO STDOUT [options]` and
-   `COPY (query) TO STDOUT [options]`; the table may be schema-qualified. Anything else is `W2024` (`42601`); a
-   file name or `PROGRAM` in place of `STDIN`/`STDOUT` is `W2021` (`0A000`). `TO STDOUT` of a table runs
-   `SELECT columns FROM table` (`*` with no list); the query must be one statement returning rows (`W2024`).
+   `COPY (query) TO STDOUT [options]`; the table may be schema-qualified. Anything else is `W2025` (`42601`); a
+   file name or `PROGRAM` in place of `STDIN`/`STDOUT` is `W2022` (`0A000`). `TO STDOUT` of a table runs
+   `SELECT columns FROM table` (`*` with no list); the query must be one statement returning rows (`W2025`).
 2. **Options**, PostgreSQL's `[WITH] (name [value], …)` or its older bare words (`BINARY`, `CSV`, `HEADER`,
    `DELIMITER [AS] 's'`, `NULL [AS] 's'`, `QUOTE [AS] 's'`, `ESCAPE [AS] 's'`): `FORMAT text | csv` (default
    `text`), `DELIMITER` (tab in `text`, `,` in `csv`), `NULL` (`\N` in `text`, the empty string in `csv`),
-   `HEADER [boolean | match]`, and in `csv` only `QUOTE` (`"`) and `ESCAPE` (the quote). `FORMAT binary` is `W2021`
-   (`0A000`); an unknown option is `W2024`; a bad value is `W2025` (`22023`): an unknown format, a delimiter,
+   `HEADER [boolean | match]`, and in `csv` only `QUOTE` (`"`) and `ESCAPE` (the quote). `FORMAT binary` is `W2022`
+   (`0A000`); an unknown option is `W2025`; a bad value is `W2026` (`22023`): an unknown format, a delimiter,
    quote or escape that is not one one-byte character, a newline or carriage-return delimiter, a backslash
    delimiter in `text`, `QUOTE` or `ESCAPE` in `text`, a `csv` delimiter equal to the quote, and a `NULL` string
    holding the delimiter or a line end.
 3. **`FROM STDIN`'s sub-protocol.** The listener sends `CopyInResponse` (overall format 0, then one format 0 for each
    column of the list, none with no list) and gathers `CopyData` until `CopyDone`. `Flush` and `Sync` meanwhile are
-   ignored; `CopyFail` is `W2023` (`57014`, `COPY from stdin failed: <message>`); any other message is `W1001`
+   ignored; `CopyFail` is `W2024` (`57014`, `COPY from stdin failed: <message>`); any other message is `W1001`
    (`08P01`). Either error fails the statement like any other (§5.1 rule 5, §6), and nothing is inserted.
    `CopyData`, `CopyDone` and `CopyFail` that follow are stray (§5.4).
 4. **Rows.** At `CopyDone` the data is read whole. `text`: one row a line (`\n`, a `\r\n` taken as one), fields
@@ -705,7 +705,7 @@ Three rows of the table, each following `errors.md` and PostgreSQL:
    any other character stands for it. `csv`: fields may be quoted, holding delimiters and line ends, the escape
    before the quote (or before itself, when it differs from the quote) standing for it; an unquoted field equal
    to the `NULL` string is NULL, a quoted one never is. In both, a line `\.` ends the data, and `HEADER` skips the
-   first row. Unreadable data is `W2022` (`22P04`): a backslash ending a line, an unterminated quoted field, a zero
+   first row. Unreadable data is `W2023` (`22P04`): a backslash ending a line, an unterminated quoted field, a zero
    byte, invalid UTF-8, or a row wider or narrower than the column list (than the first row, with no list). No
    rows answer `COPY 0`. Otherwise the rows become one `INSERT INTO table [(columns)] VALUES (…), …` of string
    constants and `NULL`, run in the open transaction, so each field is read from its column's text form
