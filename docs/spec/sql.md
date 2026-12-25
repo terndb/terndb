@@ -1,6 +1,6 @@
 # TernDB SQL
 
-**Status:** normative, draft. **Dialect version:** 0.0.1. **Produces:** tree schema 1.0.
+**Status:** normative, draft. **Dialect version:** 0.0.1. **Produces:** tree schema 1.1.
 
 This document defines TernDB's own SQL dialect: its lexical structure, the grammar of the statements it has, and for
 each construct the query tree (`query-tree.md`, [QT]) or DDL tree (`ddl.md`, [DDL]) it produces. SQL is a **front
@@ -294,8 +294,7 @@ action       = NO ACTION | RESTRICT | CASCADE | SET NULL | SET DEFAULT
 ### 3.5 DROP, CREATE INDEX, CREATE SCHEMA, CREATE VIEW
 
 ```
-drop          = DROP ( TABLE | VIEW | SCHEMA ) [IF EXISTS] qname [CASCADE | RESTRICT]
-              | DROP ( INDEX | TYPE | DOMAIN ) [IF EXISTS] qname [RESTRICT]
+drop          = DROP ( TABLE | VIEW | SCHEMA | INDEX | TYPE | DOMAIN ) [IF EXISTS] qname [CASCADE | RESTRICT]
 create_index  = CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON qname "(" key {"," key} ")" [WHERE expr]
 key           = ( name | "(" expr ")" ) [ASC | DESC]
 create_schema = CREATE SCHEMA [IF NOT EXISTS] name
@@ -303,10 +302,12 @@ create_view   = CREATE [OR REPLACE] VIEW qname AS query
 ```
 
 1. `DropTable { table, if_exists, cascade }`, `DropView`, `DropNamespace { name, … }`, `DropIndex { index,
-   if_exists }` and `DropType { type_name, if_exists }` ([DDL] §3.2), which `DROP DOMAIN` is too (§3.9 rule 4). A
-   list of names is `Q8005`; `DROP INDEX … CASCADE`, `DROP TYPE … CASCADE` (Q437) and `DROP DOMAIN …
-   CASCADE` are `Q8005`. `DROP TYPE` drops an enum and a composite type alike; one still in use is the
-   catalog's `Q6007` ([DDL] §2.8 rule 6).
+   if_exists, cascade }` and `DropType { type_name, if_exists, cascade }` ([DDL] §3.2), which `DROP DOMAIN` is too
+   (§3.9 rule 4). `CASCADE` sets `cascade`; `RESTRICT`, the default, leaves it false. A list of names is `Q8005`.
+   `DROP TYPE` drops an enum and a composite type alike; one still in use is the catalog's `Q6007`, and `CASCADE`
+   drops the uses that can be dropped without dropping a column ([DDL] §2.8 rule 6). `DROP INDEX … CASCADE` drops
+   nothing more than `RESTRICT` does, and an index backing a constraint is `Q6007` with either ([DDL] §2.13
+   rule 5).
 2. `CreateIndex { name, def: { table, unique, keys, predicate }, if_not_exists }`: a column key is `column`, a
    parenthesised one `expr` (§3.4 rule 7); `NULLS FIRST`/`LAST` is `Q8005` (an index orders nulls itself, [DDL]
    §2.5 rule 1), and so is `CONCURRENTLY`. An index needs a name.
@@ -418,9 +419,16 @@ attr_action   = ADD ATTRIBUTE name type [CASCADE | RESTRICT]
 6. A composite type a script creates or changes is known as it then is to the statements after it (§1 rule 5),
    as an enum is (§3.8 rule 4): after `ADD ATTRIBUTE` a row cast to it takes the new field, after `RENAME
    ATTRIBUTE` the new name. `CREATE TYPE IF NOT EXISTS` of a type the script already has keeps the type as
-   it was. `DROP TYPE` is §3.5's, and `DROP TYPE … CASCADE` stays `Q8005` (Q437).
+   it was. `DROP TYPE`, with `CASCADE` or `RESTRICT`, is §3.5's.
 7. **Composite values** are §5.8 rule 11's rows, with field access `(x).f`; `c.f` stays table `c`'s column `f`,
-   as in PostgreSQL (Q430), and `(x).*` is `Q8005` (Q436). A string beside a composite value, or cast to a
+   as in PostgreSQL (Q430). **`(x).*`**, as a select-list or `RETURNING` item, stands for `(x).f₁, …, (x).fₙ`, one
+   column per field of `x`'s composite type in field order, each named by its field (Q585): one level, so a
+   composite field is one column, a null `x` gives null in every column, and the names are derived names, suffixed
+   as §5.4 says when another item has one already (Q588). It takes no alias. A value of a known type that is no
+   record is `Q3001` at the `*`, one whose type or structure is not known to the translation `Q8010`, and one of a
+   structured type `Q8005` (Q587); a type of no fields stands for no columns, and a list left with none is `Q8001`
+   (Q588). Anywhere else — `WHERE`, `ORDER BY`, an operand, a function's argument, and inside `ROW(…)` — `(x).*` is
+   `Q8005` (Q586). A string beside a composite value, or cast to a
    composite type, is its text form ([QT] §2.15 rule 3), and `IS [NOT] NULL` on one tests every field (§5.8 rule
    12).
 8. **`SET c.f₁…fₙ = v`** in `UPDATE` (and `ON CONFLICT … DO UPDATE SET`) assigns to `c` the record of its
@@ -440,7 +448,7 @@ domain_check  = [CONSTRAINT name] CHECK "(" expr ")"
 alter_domain  = ALTER DOMAIN qname ( SET DEFAULT bexpr | DROP DEFAULT | SET NOT NULL | DROP NOT NULL
                                    | ADD domain_check | DROP CONSTRAINT name [RESTRICT]
                                    | RENAME TO name | RENAME CONSTRAINT name TO name )
-drop          = DROP DOMAIN [IF EXISTS] qname [RESTRICT]
+drop          = DROP DOMAIN [IF EXISTS] qname [CASCADE | RESTRICT]
 ```
 
 The surface is ISO/IEC 9075-2 §11.24–§11.30 (`<domain definition>`, `<alter domain statement>`, `<drop domain
@@ -473,7 +481,7 @@ statement>`) and PostgreSQL 17's `CREATE DOMAIN`, `ALTER DOMAIN` and `DROP DOMAI
    name. `ADD … NOT VALID` (the job validates every added check, [DDL] §8.7), `VALIDATE CONSTRAINT`, `DROP
    CONSTRAINT IF EXISTS` (the tree has no flag for it), `DROP CONSTRAINT … CASCADE`, `OWNER TO` and `SET SCHEMA`
    are `Q8005`.
-4. `DROP DOMAIN [IF EXISTS] d` is `DropType { d, if_exists }`, as `DROP TYPE` is; `CASCADE` is `Q8005`. The tree
+4. `DROP DOMAIN [IF EXISTS] d` is `DropType { d, if_exists, cascade }`, as `DROP TYPE` is. The tree
    does not say what kind of type it drops, so `DROP DOMAIN` of a named type that is not a domain drops it, as
    `DROP TYPE` of a domain does.
 5. A domain a script creates, renames or drops is known to the statements after it as a type is (§3.8 rule 4).
@@ -484,7 +492,7 @@ statement>`) and PostgreSQL 17's `CREATE DOMAIN`, `ALTER DOMAIN` and `DROP DOMAI
 ```
 create_sequence = CREATE SEQUENCE [IF NOT EXISTS] qname { seq_option }
 alter_sequence  = ALTER SEQUENCE qname alter_option { alter_option }
-drop            = DROP SEQUENCE [IF EXISTS] qname [RESTRICT]
+drop            = DROP SEQUENCE [IF EXISTS] qname [CASCADE | RESTRICT]
 seq_option      = AS type | INCREMENT [BY] signed | MINVALUE signed | NO MINVALUE | MAXVALUE signed
                 | NO MAXVALUE | START [WITH] signed | CACHE signed | CYCLE | NO CYCLE
 alter_option    = seq_option | RESTART [[WITH] signed]
@@ -501,8 +509,9 @@ SEQUENCE`, `ALTER SEQUENCE`, `DROP SEQUENCE` and `nextval`, as far as the tree's
    `Q8013`. `AS T` is `def.type` (`int64` when not written); `INCREMENT [BY] n`, `MINVALUE n`, `MAXVALUE n`,
    `START [WITH] n` and `CACHE n` are `increment`, `min`, `max`, `start` and `cache`; `CYCLE` sets `cycle`.
    `NO MINVALUE`, `NO MAXVALUE` and `NO CYCLE` leave theirs absent (or clear), which is the default. An option
-   not written is absent, so it takes [DDL] §3.3 rule 1's default: `start` 1, `increment` 1, `min` 1 (the
-   type's minimum when `increment` < 0), `max` the type's maximum, `cache` 32, no `cycle`.
+   not written is absent, so it takes [DDL] §3.3 rule 1's default, PostgreSQL's: `increment` 1; `min` 1 and
+   `max` the type's maximum ascending, the type's minimum and -1 descending; `start` the `min` ascending and
+   the `max` descending; `cache` 32, no `cycle`.
 2. Each `n` is an integer constant with an optional sign: a number with a point or an exponent, or one outside
    `int64`, is `Q8004`; anything but a number (a parameter, a string, an expression) is `Q8001`. A negative
    `CACHE` is `Q6017`, the code validation gives `CACHE 0`, since the tree's `cache` is unsigned. Everything
@@ -511,9 +520,11 @@ SEQUENCE`, `ALTER SEQUENCE`, `DROP SEQUENCE` and `nextval`, as far as the tree's
 3. `ALTER SEQUENCE q …` is `AlterSequence { q, def, restart }`, the options read as in rules 1 and 2, `def`
    holding those written ([DDL] §3.2 rule 3). The tree's `def.type` is never absent, so without `AS` it is the
    type the sequence has, known from an earlier statement of the script (rule 5) or the resolver (§1 rule 4);
-   when neither knows it the statement is `Q8010`, at the sequence's name. `NO MINVALUE`, `NO MAXVALUE` and `NO
-   CYCLE` are `Q8005`: an alter keeps every option it does not give, and the tree has no way to set one back to
-   its default.
+   when neither knows it the statement is `Q8010`, at the sequence's name. An alter keeps every option it does
+   not give; `NO MINVALUE`, `NO MAXVALUE` and `NO CYCLE` set `no_min`, `no_max` and `no_cycle`, which set theirs
+   back to the default as PostgreSQL 17 does: `min` and `max` to rule 1's defaults for the type and increment the
+   sequence has after the statement, `cycle` to clear. The start is kept, so a `NO MINVALUE` or `NO MAXVALUE`
+   that leaves it, or the current value, outside the new range is `Q6017` ([DDL] §2.13 rule 8).
 4. `RESTART WITH n` (or `RESTART n`) is `restart: n`. `RESTART` alone restarts at the sequence's start: the
    `START` the statement gives, else the start the script or the resolver knows, else `Q8010` at `RESTART`.
    `RESTART` appears only in `ALTER` (`Q8001` in `CREATE`).
@@ -526,9 +537,15 @@ SEQUENCE`, `ALTER SEQUENCE`, `DROP SEQUENCE` and `nextval`, as far as the tree's
    SQL writes one (`[schema.]name`, folded unless quoted, §2.2), read when translated: a string that is not a
    name has the code reading that name would give (`Q8001`, `Q8002`, `Q8003`, `Q8005`), at the string; any
    other argument is `Q8005` (`next_value(schema, name)` itself takes any text); none, or more than one, is
-   `Q8001`. `currval`, `setval` and `lastval` are `Q8005`: the tree has no call for what they do.
-7. `DROP SEQUENCE [IF EXISTS] q [RESTRICT]` is `DropSequence { q, if_exists }`. A sequence a definition draws
-   from is never dropped ([DDL] §2.13 rule 4, `Q6007`), so `CASCADE` is `Q8005`, as are a list of names.
+   `Q8001`. PostgreSQL's other sequence functions are the other calls of [QT] §7.12, their name argument read
+   the same way: `currval('q')` is `current_value(s, n)` (one argument, `Q8001` otherwise); `setval('q', v)`
+   and `setval('q', v, b)` are `set_value(s, n, v)` and `set_value(s, n, v, b)`, `v` and `b` any expressions
+   (fewer than two arguments, or more than three, `Q8001`); `lastval()` is `last_drawn_value()` (an argument
+   is `Q8001`). The printer writes `current_value` and `set_value` named by two text constants as `currval`
+   and `setval`, the schema left out when it is the default, and `last_drawn_value()` as `lastval()`.
+7. `DROP SEQUENCE [IF EXISTS] q [CASCADE | RESTRICT]` is `DropSequence { q, if_exists, cascade }`. A sequence a
+   definition draws from is `Q6007`; `CASCADE` drops the column defaults that call it and keeps the columns
+   ([DDL] §2.13 rule 4). A list of names is `Q8005`.
 8. `OWNED BY`, `TEMPORARY`, `UNLOGGED`, `ALTER SEQUENCE IF EXISTS`, and `ALTER SEQUENCE`'s `RENAME`, `OWNER
    TO` and `SET …` are `Q8005`. An `ALTER SEQUENCE` with no option is `Q8001`.
 9. *Required by:* ISO/IEC 9075-2:2023 `<sequence generator definition>` (feature T176) and `<next value
@@ -571,22 +588,29 @@ privilege on one object to one role, perhaps `grantable`.
    (`Q6003`). `ALTER ROLE r RENAME TO n` is `AlterRole { r, its definition, n }`, needing the definition the same way.
 4. `DROP ROLE [IF EXISTS] r` is `DropRole { r, if_exists }`; a role that owns objects, holds or granted
    privileges, or has members is refused by validation (`Q6007`).
-5. `GRANT p₁, … ON o TO r` is `Grant { [p₁, …], o, r, grantable }`, the privileges in the order written, one
+5. `GRANT p₁, … ON o TO r₁, r₂, …` is `Grant { [p₁, …], o, r₁, grantable, [r₂, …] }` (`more_grantees`, the
+   grantees after the first in the order written, a name written twice kept: [DDL] §2.10 rule 10 counts it
+   once), the privileges in the order written, one
    written twice kept once; `WITH GRANT OPTION` sets `grantable`. `ON [TABLE] t` is `table { t }`, which names a
    table or a view; `ON SCHEMA n` is `namespace { n }`; `ON SEQUENCE s` is `sequence { s }`; `ON TYPE t` and `ON
    DOMAIN d` are `type { … }`. `ALL [PRIVILEGES]` is every privilege that applies to the object's kind ([DDL] §2.10
    rule 3): on a table `select, insert, update, delete, references`, on a schema `usage, create`, on a sequence or
    a type `usage`. A privilege that does not apply to its object is refused by validation (`Q6021`); granting what
    the role holds already changes nothing but may add `grantable` ([DDL] §2.10 rule 8).
-6. `REVOKE p₁, … ON o FROM r` is `Revoke { [p₁, …], o, r }`, its privileges and object as in rule 5. Revoking a
+6. `REVOKE p₁, … ON o FROM r₁, r₂, …` is `Revoke { [p₁, …], o, r₁, [r₂, …] }`, its privileges, object and
+   grantees as in rule 5. Revoking a
    privilege the role does not hold changes nothing. A grant the role made from the revoked privilege stays.
 7. `GRANT a, b TO m` is `AlterRole { m, def, absent }`, where `def` is `m`'s definition with `a` and `b` appended
    to `member_of` where not already there; `REVOKE a, b FROM m` removes them, and a role `m` is not a member of
    changes nothing. Both need `m`'s definition as rule 3 does (`Q8010`). A membership that would make a role a
    member of itself is refused by validation (`Q6020`).
-8. **Names.** A role's name is a name (§2.2): a reserved word only quoted. Unquoted, `public`, `current_user`,
-   `current_role` and `session_user` are `Q8005` wherever a role is named: PostgreSQL gives them meanings (every
-   role; the connection's role) that the tree has no way to say, and a quoted one is an ordinary role.
+8. **Names.** A role's name is a name (§2.2): a reserved word only quoted. As a grantee of rules 5 and 6,
+   `PUBLIC` (in any case, or quoted as `"public"`, as in PostgreSQL) is the tree's grantee `public`, and
+   unquoted `CURRENT_USER`, `CURRENT_ROLE` and `SESSION_USER` are the grantees of those names ([DDL] §2.10
+   rule 10); quoted, those three are `Q8005`, since no role may take their names. Elsewhere, unquoted
+   `current_user`, `current_role` and `session_user` are `Q8005`, and `public` is the name `public`, which no
+   role holds: `CREATE ROLE public` (or `"public"`) is refused by validation (`Q6025`, SQLSTATE `42939`), while
+   `"PUBLIC"` is an ordinary name.
 9. **What is refused.** Each with `Q8005` at its first word:
    - the role options `PASSWORD` (also `ENCRYPTED PASSWORD`), `VALID UNTIL`, `CONNECTION LIMIT`, `CREATEDB`,
      `CREATEROLE`, `REPLICATION` (membership of `terndb_replication` is the replication right, [DDL] §2.10 rule
@@ -594,7 +618,8 @@ privilege on one object to one role, perhaps `grantable`.
      no credential ([DDL] §2.10 rule 1): a role's password is provisioned with the server's authentication, not in
      SQL. The error names the option and never the password's text;
    - `ALTER ROLE … SET`, `RESET`, and `ALTER ROLE ALL`; `CREATE USER`, `CREATE GROUP` and their `ALTER` and `DROP`;
-   - `DROP ROLE` of several roles, and `GRANT` or `REVOKE` to or from several roles (each statement is one tree);
+   - `DROP ROLE` of several roles, and a membership `GRANT` or `REVOKE` (rule 7) to or from several members (each
+     statement is one tree, and rule 7's tree changes one role);
    - column privileges (`SELECT (a, b)`, [DDL] §2.10 rule 5), the privileges `TRUNCATE`, `TRIGGER`, `EXECUTE`,
      `CONNECT`, `TEMPORARY` (`TEMP`) and `MAINTAIN`, objects other than those of the grammar (`FUNCTION`,
      `DATABASE`, `ALL TABLES IN SCHEMA`, …), and an `ON` clause naming several objects;
@@ -608,7 +633,8 @@ privilege on one object to one role, perhaps `grantable`.
     IN ROLE … | NONE` (every option written, so no resolver is needed), `ALTER ROLE r RENAME TO n` (reading back
     against a catalog holding `r` as the tree defines it), `DROP ROLE [IF EXISTS] r`, and `GRANT`/`REVOKE … ON
     TABLE | SCHEMA | SEQUENCE | TYPE …`. A name is quoted where it would not read back as itself, and a role named
-    `public`, `current_user`, `current_role`, `session_user` or `none` always. Since no statement carries a
+    `public`, `current_user`, `current_role`, `session_user` or `none` always, except a grantee of rule 8, written
+    `PUBLIC`, `CURRENT_USER`, `CURRENT_ROLE` or `SESSION_USER`. Since no statement carries a
     password, none is ever printed.
 12. *Required by:* ISO/IEC 9075-2:2023 `<grant statement>`, `<revoke statement>` and `<role definition>` (features
     T331, T332); PostgreSQL 17 `CREATE ROLE`, `GRANT`, `REVOKE`.
@@ -1061,7 +1087,7 @@ From lowest to highest; all binary operators are left-associative except the com
     `row(…)` or a catalog record type, an assignment's target — a row of as many items takes that type's field
     names, and each item is typed as its field is (§5.9); two row constructors of one length compare field by field,
     each pair typed as two operands are. Rows of different lengths are refused by validation. `(x).f` is
-    `Field(x, f)`, and `(x).f.g` reads on; `t.c` stays a column reference, as in PostgreSQL, and `(x).*` is `Q8005`.
+    `Field(x, f)`, and `(x).f.g` reads on; `t.c` stays a column reference, as in PostgreSQL, and `(x).*` is a select-list or `RETURNING` item's every field, `Q8005` elsewhere (§3.8a rule 7).
 12. **`IS [NOT] NULL` on a row** is ISO's: `ROW(a, b) IS NULL` is `and(is_null(a), is_null(b))`, and a value `x` of
     a known record type `{f, g}` is `and(is_null(Field(x, f)), is_null(Field(x, g)))`, a field of a null record
     being null; `IS NOT NULL` is the same with `is_not_null`. So a row of nulls is null, and a row with some nulls

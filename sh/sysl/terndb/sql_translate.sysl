@@ -64,6 +64,12 @@ trait SqlTables
      */
     sql_is_domain(self, name: QualName) -> bool = false
 
+    /** The catalog types directly over type `name` that `DROP TYPE name CASCADE` drops with it: the
+     * domains, distinct types and range types over it and the structured types under it (`ddl.md`
+     * §2.11), each named; empty when none is known.
+     */
+    sql_types_over(self, name: QualName) -> Buf[QualName] = buf[QualName]()
+
     /** Whether the database defines collation `name` with `CREATE COLLATION` (`ddl.md` §2.14), or
      * `None` when that is not known (`sql.md` §4.2).
      */
@@ -138,6 +144,17 @@ impl SqlTables for MemCatalog
             DomainType(_, _, _) -> true
             _ -> false
         None -> false
+
+    override sql_types_over(self, name: QualName) -> Buf[QualName]
+        val out = buf[QualName]()
+        for i in 0..<self.types.len()
+            val u = self.types[i]
+            val over = u.def match
+                DomainType(_, _, _) | RangeType(_) | DistinctType -> type_refs(u.ty).names_type(name)
+                StructuredType(Some(sup), _, _) -> sup == name
+                _ -> false
+            if over then out.push(self.type_name(i))
+        out
 
 /** What a statement asks of the database: a tree to execute, or a transaction request. */
 enum SqlAction derives Eq
@@ -546,7 +563,7 @@ private sql_has_agg(e: SqlExpr) -> bool = e match
         other match
             Some(o) -> sql_has_agg(*o)
             None -> false
-    SqCast(a, _, _) | SqField(a, _, _) | SqCollate(a, _, _, _) -> sql_has_agg(*a)
+    SqCast(a, _, _) | SqField(a, _, _) | SqCollate(a, _, _, _) | SqFieldStar(a, _) -> sql_has_agg(*a)
     SqRow(items, _) | SqArray(items, _) | SqMultiset(items, _) ->
         for i in items
             if sql_has_agg(i) then return true
@@ -596,7 +613,7 @@ private sql_has_query(e: SqlExpr) -> bool = e match
         false
     SqLike(a, p, _, _, _) -> sql_has_query(*a) || sql_has_query(*p)
     SqCase(_, _, _, _) -> true
-    SqCast(a, _, _) | SqField(a, _, _) | SqCollate(a, _, _, _) -> sql_has_query(*a)
+    SqCast(a, _, _) | SqField(a, _, _) | SqCollate(a, _, _, _) | SqFieldStar(a, _) -> sql_has_query(*a)
     _ -> false
 
 /** Whether `e` is a constant that takes its type from its context (`sql.md` §5.9). */
@@ -810,6 +827,39 @@ struct SqlTr
             k -= 1
             if self.type_overlay[k].name == name then return self.type_overlay[k].ty.is_some() && self.type_overlay[k].domain
         self.tables.sql_is_domain(name)
+
+    /** The index of the last type-overlay entry for `name`, or the overlay's length when it has none. */
+    type_overlay_last(self, name: QualName) -> usize
+        var k = self.type_overlay.len()
+        while k > 0
+            k -= 1
+            if self.type_overlay[k].name == name then return k
+        self.type_overlay.len()
+
+    /** After `DROP TYPE q CASCADE` (`ddl.md` §2.11): marks dropped every type the script or the
+     * resolver knows over `q`, and those over them, as the catalog drops them, so a later statement
+     * naming one finds no such type.
+     */
+    forget_types_over(*self, q: QualName)
+        val gone = buf[QualName]()
+        gone.push(q)
+        var w = 0
+        while w < gone.len()
+            val x = gone[w]
+            w += 1
+            val found = buf[QualName]()
+            for c in self.tables.sql_types_over(x)
+                if self.type_overlay_last(c) == self.type_overlay.len() then found.push(c)
+            for k in 0..<self.type_overlay.len()
+                val e = self.type_overlay[k]
+                if e.domain && self.type_overlay_last(e.name) == k
+                    e.ty match
+                        Some(t) -> if type_refs(t).names_type(x) then found.push(e.name)
+                        None -> ()
+            for c in found
+                if !contains_name(gone, c) && self.type_of(c).is_some()
+                    gone.push(c)
+                    self.type_overlay.push(SqlTypeOverlay(c, None))
 
     /** Whether `ty`, its nullability aside, names a domain. */
     names_a_domain(self, ty: Type) -> bool = ty.base() match
@@ -1602,6 +1652,8 @@ struct SqlTr
                 val (x, _) = self.column(q, name, at)?
                 Ok(x)
             SqStar(_, at) -> sql_fail("Q8001", "* is allowed only as a select-list item or in count(*)", at)
+            // `(x).*` is expanded only as a select-list or `RETURNING` item (`sql.md` §3.8a rule 7).
+            SqFieldStar(_, at) -> sql_fail("Q8005", "(x).* is allowed only as a select-list or RETURNING item: name the fields", at)
             SqNumber(text, at) -> sql_number(text, false, at)
             SqString(s, _) -> Ok(sql_lit_text(s))
             SqTyped(ty, text, at) ->
@@ -2650,7 +2702,7 @@ struct SqlTr
             if lone then return Ok(outs)
 
         var position = 0
-        for item in items
+        for item in self.field_stars(items)?
             position += 1
             item.expr match
                 SqStar(q, sat) -> self.star(q, sat, outs)?
@@ -2690,6 +2742,53 @@ struct SqlTr
 
         Ok(outs)
     end items
+
+    /** `items` with each `(x).*` replaced by `(x).f` for every field `f` of `x`'s composite type, in field
+     * order (`sql.md` §3.8a rule 7): one level, so a field that is itself a composite stays one item. A
+     * type whose structure is not known yet is `Q8010`; a value that is not a record is `Q3001`, as `(x).f`
+     * of one is.
+     */
+    field_stars(self, items: Buf[SqlItem]) -> Result[Buf[SqlItem], SqlError]
+        var any = false
+        for item in items
+            item.expr match
+                SqFieldStar(_, _) -> any = true
+                _ -> ()
+        if !any then return Ok(items)
+
+        val out = buf[SqlItem]()
+        var first: u64 = 0
+        for item in items
+            item.expr match
+                SqFieldStar(x, at) ->
+                    if out.len() == 0 && first == 0 then first = at
+                    for f in self.star_fields(*x, at)?
+                        out.push(SqlItem(SqField(x, f.name, at), None))
+                _ -> out.push(item)
+        // A list left with no item would read as a lone `*` that passes its input on.
+        if out.len() == 0 then return sql_fail("Q8001", "the list stands for no columns: every (x).* in it is of a composite type of no fields", first)
+        Ok(out)
+
+    /** The fields `(x).*` stands for. */
+    star_fields(self, x: SqlExpr, at: u64) -> Result[Buf[Field], SqlError]
+        val t = self.peek_type(x) match
+            Some(t) -> t
+            None -> return sql_fail("Q8010", "the type of the value is not known here, so (x).* cannot be expanded: name the fields", at)
+        self.record_fields(t) match
+            Some(fs) -> return Ok(fs)
+            None -> ()
+        // A catalog type whose structure is not known yet is not known to be no record.
+        var b = self.domain_base(t)
+        var depth = 0
+        while depth < 64
+            b.base() match
+                Named(s, n) -> self.type_of(QualName(s, n)) match
+                    Some(u) -> b = self.domain_base(u)
+                    None -> return sql_fail("Q8010", s"the structure of type $s.$n is not known here, so (x).* cannot be expanded: name the fields", at)
+                StructuredRef(s, n) -> return sql_fail("Q8005", s"(x).* of structured type $s.$n is not supported: name the attributes", at)
+                _ -> return sql_fail("Q3001", s"(x).* reads the fields of a value that is not a record, but this one is ${type_text(t)}", at)
+            depth += 1
+        sql_fail("Q8010", "the type of the value is not known here, so (x).* cannot be expanded: name the fields", at)
 
     all_known(self) -> bool
         for s in self.level().sources
@@ -3301,7 +3400,7 @@ struct SqlTr
                     Some(w) -> Some(self.definition(t.name, info, w, None)?)
                     None -> None
                 Ok(CreateIndex(name, IndexDef(q, unique, ks, pred), ine))
-            StDropIndex(n, ie, _) -> Ok(DropIndex(self.qual(n), ie))
+            StDropIndex(n, ie, cascade, _) -> Ok(DropIndex(self.qual(n), ie, cascade))
             StCreateSchema(n, ine, _) -> Ok(CreateNamespace(n, ine))
             StDropSchema(n, ie, cascade, _) -> Ok(DropNamespace(n, ie, cascade))
             StCreateView(v, query, replace, _) -> Ok(CreateView(self.qual(v), self.query(query, "view", buf())?.rel, replace))
@@ -3321,10 +3420,11 @@ struct SqlTr
                 if !ine || self.type_of(q).is_none() then self.type_overlay.push(SqlTypeOverlay(q, Some(ty)))
                 Ok(CreateType(q, ty, ine, AliasType))
             StAlterType(n, change, _) -> self.alter_enum(self.qual(n), change)
-            StDropType(n, ie, _) ->
+            StDropType(n, ie, cascade, _) ->
                 val q = self.qual(n)
+                if cascade then self.forget_types_over(q)
                 self.type_overlay.push(SqlTypeOverlay(q, None))
-                Ok(DropType(q, ie))
+                Ok(DropType(q, ie, cascade))
             StCreateCollation(n, locale, deterministic, ine, _) ->
                 self.script_collations.push((n, true))
                 Ok(CreateCollation(n, locale, deterministic, ine))
@@ -3333,23 +3433,24 @@ struct SqlTr
                 Ok(DropCollation(n, ie))
             StCreateDomain(n, ty, default, not_null, checks, _) -> self.create_domain(self.qual(n), ty, default, not_null, checks)
             StAlterDomain(n, change, _) -> self.alter_domain(self.qual(n), change)
-            StDropDomain(n, ie, _) ->
+            StDropDomain(n, ie, cascade, _) ->
                 val q = self.qual(n)
+                if cascade then self.forget_types_over(q)
                 self.type_overlay.push(SqlTypeOverlay(q, None))
-                Ok(DropType(q, ie))
+                Ok(DropType(q, ie, cascade))
             StCreateSequence(n, o, ine, _) -> Ok(self.create_sequence(self.qual(n), o, ine))
             StAlterSequence(n, o, _) -> self.alter_sequence(self.qual(n), o, n.at)
-            StDropSequence(n, ie, _) ->
+            StDropSequence(n, ie, cascade, _) ->
                 val q = self.qual(n)
                 self.seq_overlay.push(SqlSeqOverlay(q, None))
-                Ok(DropSequence(q, ie))
+                Ok(DropSequence(q, ie, cascade))
             StCreateRole(n, o, ine, at) -> self.create_role(n, o, ine, at)
             StAlterRole(n, o, new_name, at) -> self.alter_role(n, o, new_name, at)
             StDropRole(n, ie, _) ->
                 self.role_overlay.push((n, RoleAbsent))
                 Ok(DropRole(n, ie))
-            StGrant(ps, t, r, grantable, _) -> Ok(Grant(sql_privileges_of(ps, t.kind), self.grant_object(t), r, grantable))
-            StRevoke(ps, t, r, _) -> Ok(Revoke(sql_privileges_of(ps, t.kind), self.grant_object(t), r))
+            StGrant(ps, t, rs, grantable, _) -> Ok(Grant(sql_privileges_of(ps, t.kind), self.grant_object(t), rs[0], grantable, sql_more_grantees(rs)))
+            StRevoke(ps, t, rs, _) -> Ok(Revoke(sql_privileges_of(ps, t.kind), self.grant_object(t), rs[0], sql_more_grantees(rs)))
             StGrantRole(roles, m, at) -> self.membership(roles, m, true, at)
             StRevokeRole(roles, m, at) -> self.membership(roles, m, false, at)
             _ -> sql_fail("Q8005", "not a DDL statement", 0)
@@ -3361,14 +3462,15 @@ struct SqlTr
     create_sequence(*self, q: QualName, o: SqlSeqOptions, ine: bool) -> Statement
         val ty = o.ty.unwrap_or(Int64)
         if !ine || self.sequence_of(q).is_none()
-            val info = if ine then None else Some(SqlSequenceInfo(ty, Some(o.start.unwrap_or(1))))
+            val info = if ine then None else Some(SqlSequenceInfo(ty, Some(o.start.unwrap_or(sequence_default_start(o.increment, o.min, o.max)))))
             self.seq_overlay.push(SqlSeqOverlay(q, info))
         CreateSequence(q, SequenceDef(ty, o.start, o.increment, o.min, o.max, o.cycle, o.cache), ine)
 
     /** `ALTER SEQUENCE` (`sql.md` §3.10 rules 3–4): `AlterSequence { q, def, restart }`. `def.type` is the
      * `AS` type, else the type the sequence has, which the script or the resolver must know (`Q8010` at
      * the name otherwise). `RESTART WITH n` restarts at `n`; `RESTART` alone at the `START` the statement
-     * gives, else the sequence's start, likewise known or `Q8010` at `RESTART`.
+     * gives, else the sequence's start, likewise known or `Q8010` at `RESTART`. `NO MINVALUE`, `NO
+     * MAXVALUE` and `NO CYCLE` are `no_min`, `no_max` and `no_cycle`.
      */
     alter_sequence(*self, q: QualName, o: SqlSeqOptions, at: u64) -> Result[Statement, SqlError]
         val known = self.sequence_of(q)
@@ -3390,7 +3492,7 @@ struct SqlTr
                     Some(s) -> Some(s)
                     None -> return sql_fail("Q8010", s"the start of sequence ${sql_qual_text(q, self.schema)} is not known: write RESTART WITH n", o.restart_at)
         self.seq_overlay.push(SqlSeqOverlay(q, Some(SqlSequenceInfo(ty, start))))
-        Ok(AlterSequence(q, SequenceDef(ty, o.start, o.increment, o.min, o.max, o.cycle, o.cache), restart))
+        Ok(AlterSequence(q, SequenceDef(ty, o.start, o.increment, o.min, o.max, o.cycle, o.cache), restart, o.no_min, o.no_max, o.no_cycle))
 
     // -- roles and privileges (`sql.md` §3.11) ---------------------------------------------------------
 
@@ -3803,6 +3905,17 @@ private sql_translator(schema: string, tables: &SqlTables) -> SqlTr =
 private sql_apply_role_options(d: RoleDef, o: SqlRoleOptions) -> RoleDef =
     RoleDef(o.login.unwrap_or(d.login), o.superuser.unwrap_or(d.superuser), o.member_of.unwrap_or(d.member_of))
 
+/** The grantees of a `GRANT` or `REVOKE` after the first, written order kept (`sql.md` §3.11 rule 8):
+ * the tree's `more_grantees`.
+ */
+private sql_more_grantees(rs: Buf[string]) -> Buf[string]
+    val out = buf[string]()
+
+    for i in 1..<rs.len()
+        out.push(rs[i])
+
+    out
+
 /** The privileges of a `GRANT` or `REVOKE` on an object of tree kind `kind`: those written, or for
  * `ALL` (`None`) every one that applies to the kind (`sql.md` §3.11 rule 5; `ddl.md` §2.10 rule 3).
  */
@@ -3822,6 +3935,9 @@ private sql_privileges_of(ps: Option[Buf[Privilege]], kind: string) -> Buf[Privi
     else if kind == "namespace"
         out.push(PrivUsage)
         out.push(PrivCreate)
+    else if kind == "sequence"
+        out.push(PrivUsage)
+        out.push(PrivUpdate)
     else
         out.push(PrivUsage)
 

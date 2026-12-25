@@ -111,6 +111,8 @@ private struct PgPrepared
     /** The parameter types the front end gave (`Prepared.params`). */
     params: Buf[Type]
     result: Option[Type]
+    /** The parameter type OIDs the `Parse` declared, which a binary parameter is sent in (§8.5). */
+    declared: Buf[u32]
 
 /** A portal (§7 rules 2 and 4): a statement and its bound parameter block. */
 private struct PgPortal
@@ -122,6 +124,8 @@ private struct PgPortal
     rows: Buf[Buf[Option[Buf[u8]]]]
     next: usize
     counts: Buf[u64]
+    /** Each result column's format code, 0 text or 1 binary (§8.4). */
+    formats: Buf[u16]
 
 struct PgSession
     config: PgConfig
@@ -194,6 +198,10 @@ struct PgSession
     private portal_at: string
     private max_rows: u32
     private ext_rows: Buf[Buf[Option[Buf[u8]]]]
+    /** A result batch failed to become rows, its error already sent: the statement's later batches are
+     * dropped, and its end fails the statement like any other error (§5.1 rule 5, §7 rule 6).
+     */
+    private batch_failed: bool
 
     /** The `BackendKeyData` process id (§10 rule 1). */
     pid(self) -> u32 = u32(self.config.connection_id & 0x7fff_ffff)
@@ -633,7 +641,7 @@ struct PgSession
         kind match
             Some(PgRun(_)) ->
                 self.next_handle += 1
-                self.pending = Some(PgPrepared(name, sql, kind, self.next_handle, buf(), None))
+                self.pending = Some(PgPrepared(name, sql, kind, self.next_handle, buf(), None, buf()))
                 self.declared = types
                 self.phase = PgBusy
                 self.extended = true
@@ -642,7 +650,7 @@ struct PgSession
             _ ->
                 if types.len() > 0 then
                     return self.ext_error(pg_error("ERROR", "Q4002", s"Parse declares ${types.len()} parameter types, but the statement uses none"))
-                self.statements.push(PgPrepared(name, sql, kind, 0, buf(), None))
+                self.statements.push(PgPrepared(name, sql, kind, 0, buf(), None, buf()))
                 self.send(PgParseComplete)
 
     /** What the text of a `Parse` holds: `None` for no statement; a parse error, or more than one
@@ -689,12 +697,14 @@ struct PgSession
                 return self.ext_fail()
             None -> ()
 
-        self.statements.push(PgPrepared(p.name, p.text, p.kind, p.handle, params, result))
+        self.statements.push(PgPrepared(p.name, p.text, p.kind, p.handle, params, result, self.declared))
         self.send(PgParseComplete)
         self.ext_finish()
 
-    /** `Bind` (§7 rule 2, §8.5): each text value is read by its parameter's type into the native
-     * parameter block the portal's `ExecutePrepared` sends.
+    /** `Bind` (§7 rule 2, §8.5): each value is read by its parameter's type into the native parameter
+     * block the portal's `ExecutePrepared` sends: a text value in the type's text forms, a binary one in
+     * the binary form of the OID `Parse` declared for it (the inferred type's when none), then converted
+     * through its text. A refused value fails the `Bind` with PostgreSQL's code and SQLSTATE.
      */
     private bind(*self, portal: string, name: string, formats: Buf[u16], values: Buf[Option[Buf[u8]]], results: Buf[u16], now: u64)
         val st = self.find_statement(name) match
@@ -707,12 +717,24 @@ struct PgSession
             return self.ext_error(pg_fields("ERROR", "08P01",
                 s"bind message has ${formats.len()} parameter formats but ${values.len()} parameters", "terndb code W1001", None))
         for f in formats
-            if f != 0 then return self.ext_error(format_refusal(f, "parameters"))
-        for f in results
-            if f != 0 then return self.ext_error(format_refusal(f, "results"))
+            if f > 1 then return self.ext_error(format_refusal(f))
+        val param_formats = formats
         if values.len() != st.params.len() then
             return self.ext_error(pg_error("ERROR", "Q4004",
                 s"bind message supplies ${values.len()} parameters, but prepared statement \"$name\" requires ${st.params.len()}"))
+        // Result formats (§8.4): none means all text, one applies to every column, else one per column.
+        val cols = result_columns(st)
+        if results.len() > 1 && cols.len() > 0 && results.len() != cols.len() then
+            return self.ext_error(pg_fields("ERROR", "08P01",
+                s"bind message has ${results.len()} result formats but query has ${cols.len()} columns", "terndb code W1001", None))
+        for f in results
+            if f > 1 then return self.ext_error(format_refusal(f))
+        val formats = buf[u16]()
+        for i in 0..<cols.len()
+            val f = if results.len() == 0 then u16(0) else (if results.len() == 1 then results[0] else results[i])
+            if f == 1 && !pg_binary_ok(cols[i]) then
+                return self.ext_error(pg_error("ERROR", "W2018", s"result column ${i + 1} of type ${type_text(cols[i])} has no binary format"))
+            formats.push(f)
 
         val tuple = buf[Value]()
         for i in 0..<values.len()
@@ -722,14 +744,9 @@ struct PgSession
                     if !t.is_nullable() then
                         return self.ext_error(pg_error("ERROR", "Q4005", s"parameter ${i + 1} is null, but its type ${type_text(t)} is not nullable"))
                     tuple.push(Value.Null)
-                Some(b) ->
-                    val text = from_utf8(b.view()) match
-                        Ok(s) -> s
-                        Err(_) -> return self.ext_error(pg_error("ERROR", "Q1004", s"parameter ${i + 1} is not valid UTF-8"))
-                    pg_param_value(t, text) match
-                        Ok(v) -> tuple.push(v)
-                        Err(e) -> return self.ext_error(pg_error("ERROR", e.code,
-                            s"invalid input for parameter ${i + 1} of type ${type_text(t)}: \"$text\" (${e.message})"))
+                Some(b) -> bind_param(t, b, i, param_formats, if i < st.declared.len() then st.declared[i] else 0) match
+                    Ok(v) -> tuple.push(v)
+                    Err(fs) -> return self.ext_error(fs)
         val tuples = buf[Buf[Value]]()
         tuples.push(tuple)
         val block = encode_params(st.params.view(), Params(buf(), tuples)) match
@@ -737,7 +754,7 @@ struct PgSession
             Err(e) -> return self.ext_error(pg_error("ERROR", e.code, e.message))
 
         if portal == "" then self.drop_portal("", now)
-        self.portals.push(PgPortal(portal, st, block, false, buf(), 0, buf()))
+        self.portals.push(PgPortal(portal, st, block, false, buf(), 0, buf(), formats))
         self.send(PgBindComplete)
 
     /** `Describe` (§7 rule 3). */
@@ -751,28 +768,34 @@ struct PgSession
             for t in st.params
                 oids.push(pg_type(t).oid)
             self.send(PgParameterDescription(oids))
-            self.describe_rows(st)
+            self.describe_rows(st, buf())
         elif kind == u8('P')
             val p = self.find_portal(name) match
                 Some(i) -> self.portals[i]
                 None -> return self.ext_error(no_portal(name))
             if self.block == u8('E') && !ends_block(p.stmt.kind) then return self.ext_error(aborted_fields())
-            self.describe_rows(p.stmt)
+            self.describe_rows(p.stmt, p.formats)
         else self.ext_error(pg_fields("ERROR", "08P01", s"invalid DESCRIBE message subtype $kind", "terndb code W1001", None))
 
-    /** The `RowDescription` of what a statement returns, or `NoData`. */
-    private describe_rows(*self, st: PgPrepared)
+    /** The `RowDescription` of what a statement returns, each column with its format code from
+     * `formats` (a statement's, which has none, says text), or `NoData`.
+     */
+    private describe_rows(*self, st: PgPrepared, formats: Buf[u16])
         st.kind match
             Some(PgRun(s)) ->
-                if returns_rows(s) && st.result.is_some() then self.send(PgRowDescription(pg_row_fields(st.result.unwrap(), s)))
+                if returns_rows(s) && st.result.is_some() then
+                    self.send(PgRowDescription(with_formats(pg_row_fields(st.result.unwrap(), s), formats)))
                 else self.send(PgNoData)
-            Some(PgShow(n)) -> self.send(PgRowDescription(show_fields(n)))
-            Some(PgShowAll) -> self.send(PgRowDescription(show_all_fields()))
+            Some(PgShow(n)) -> self.send(PgRowDescription(with_formats(show_fields(n), formats)))
+            Some(PgShowAll) -> self.send(PgRowDescription(with_formats(show_all_fields(), formats)))
             _ -> self.send(PgNoData)
 
     /** `Execute` (§7 rule 4). A statement of TernDB's dialect runs once, by `ExecutePrepared` in the
-     * open transaction, an implicit one opened first when there is none; its rows are kept in the
-     * portal and sent `max_rows` at a time (Q471).
+     * open transaction, an implicit one opened first when there is none; its rows, and those of
+     * `SHOW`, are kept in the portal and sent `max_rows` at a time (Q471). A portal that has run
+     * again sends the rows it has left, if it returns rows, and is otherwise refused (Q560). The
+     * checks come in PostgreSQL's order: the portal exists, then the block has not failed, then the
+     * portal can run.
      */
     private execute(*self, name: string, max_rows: u32, now: u64)
         val p = self.find_portal(name) match
@@ -789,12 +812,31 @@ struct PgSession
             None -> self.send(PgEmptyQuery)
             Some(PgRun(s)) ->
                 self.current = Some(PgStmt(0, p.stmt.text.len, PgRun(s)))
-                if p.ran then return self.serve()
+                if p.ran
+                    if !returns_rows(s) then return self.ext_error(cannot_run(name))
+                    return self.serve()
                 if self.txn == 0 then return self.begin_native(WaitExtBegin, no_txn_options(), now)
                 return self.ext_run(now)
-            Some(PgControl(c)) -> return self.ext_control(c, now)
-            Some(k) -> self.session_kind(k)
+            Some(PgControl(c)) ->
+                if p.ran then return self.ext_error(cannot_run(name))
+                // A transaction's end drops the portal with it (§7 rule 9), so it is marked first.
+                self.mark_ran(name)
+                return self.ext_control(c, now)
+            Some(k) ->
+                if p.ran
+                    if !shows(k) then return self.ext_error(cannot_run(name))
+                    return self.serve()
+                self.ext_rows = buf()
+                self.session_kind(k)
+                if shows(k) && !self.failed then return self.keep(buf[u64]())
+                self.mark_ran(name)
         self.ext_settle(now)
+
+    /** The portal has run, though it keeps no rows. */
+    private mark_ran(*self, name: string)
+        val i = self.find_portal(name).unwrap()
+        val p = self.portals[i]
+        self.portals[i] = PgPortal(p.name, p.stmt, p.params, true, p.rows, p.next, p.counts, p.formats)
 
     /** The portal's `ExecutePrepared`, in the open transaction. */
     private ext_run(*self, now: u64)
@@ -811,14 +853,20 @@ struct PgSession
         val counts = m match
             Complete(cs, _) -> cs
             _ -> buf[u64]()
+        self.keep(counts)
+
+    /** The rows gathered in `ext_rows` become the portal's, and the first of them are sent. */
+    private keep(*self, counts: Buf[u64])
         val i = self.find_portal(self.portal_at).unwrap()
         val p = self.portals[i]
-        self.portals[i] = PgPortal(p.name, p.stmt, p.params, true, self.ext_rows, 0, counts)
+        self.portals[i] = PgPortal(p.name, p.stmt, p.params, true, self.ext_rows, 0, counts, p.formats)
         self.ext_rows = buf()
         self.serve()
 
-    /** Sends a portal's rows from where it stopped, at most `max_rows` (0: all), then `PortalSuspended`
-     * while rows are left, else `CommandComplete`, whose row count is this `Execute`'s, as PostgreSQL's is.
+    /** Sends a portal's rows from where it stopped, at most `max_rows` (0: all). An `Execute` that
+     * sent all `max_rows` it asked for ends with `PortalSuspended`, even when no row is left, as
+     * PostgreSQL's does (Q561); any other ends with `CommandComplete`, whose row count is the rows
+     * this `Execute` sent (Q562).
      */
     private serve(*self)
         val i = self.find_portal(self.portal_at).unwrap()
@@ -827,11 +875,19 @@ struct PgSession
         val n = if self.max_rows == 0 || usize(self.max_rows) >= left then left else usize(self.max_rows)
         for k in 0..<n
             self.send(PgDataRow(p.rows[p.next + k]))
-        self.portals[i] = PgPortal(p.name, p.stmt, p.params, true, p.rows, p.next + n, p.counts)
-        if p.next + n < p.rows.len() then self.send(PgPortalSuspended)
+        self.portals[i] = PgPortal(p.name, p.stmt, p.params, true, p.rows, p.next + n, p.counts, p.formats)
+        if self.max_rows > 0 && n == usize(self.max_rows) then self.send(PgPortalSuspended)
         else
             self.rows = u64(n)
-            self.send(PgCommandComplete(self.tag(p.counts)))
+            val tag = p.stmt.kind match
+                Some(PgRun(s)) ->
+                    if returns_rows(s)
+                        val sent = buf[u64]()
+                        sent.push(u64(n))
+                        pg_tag(s, sent, u64(n))
+                    else self.tag(p.counts)
+                _ -> "SHOW"
+            self.send(PgCommandComplete(tag))
         self.ext_finish()
 
     /** A transaction-control statement in a portal: in the run's implicit transaction as PostgreSQL
@@ -1163,14 +1219,29 @@ struct PgSession
         val w = self.wait
         m match
             ResultHeaderMsg(h) -> self.header(h)
-            BatchReply(payload) -> self.batch(payload)
+            BatchReply(payload) -> if !self.batch_failed then self.batch(payload)
             ErrorReply(e) ->
                 self.wait = WaitNothing
-                self.native_error(w, e, now)
+                if !self.batch_failed then return self.native_error(w, e, now)
+                // The client has its error already; only the native transaction's state is taken.
+                e.txn_state match
+                    Closed -> self.end_txn(now)
+                    _ -> ()
+                self.batch_error(now)
             _ ->
                 if !is_terminal(m) then return
                 self.wait = WaitNothing
+                if self.batch_failed then return self.batch_error(now)
                 self.done(w, m, now)
+
+    /** The statement whose batch failed has ended: it fails like any other error, so an explicit block
+     * fails and an implicit one is rolled back, and no `DataRow` or `CommandComplete` follows.
+     */
+    private batch_error(*self, now: u64)
+        self.batch_failed = false
+        self.ext_rows = buf()
+        if self.txn != 0 && !self.implicit then self.block = u8('E')
+        self.fail_query(now)
 
     /** A request that ended without an error. */
     private done(*self, w: PgWait, m: Message, now: u64)
@@ -1301,6 +1372,7 @@ struct PgSession
             Ok(b) -> b
             Err(e) ->
                 self.send(PgErrorResponse(pg_error("ERROR", e.code, e.message)))
+                self.batch_failed = true
                 return
         val elem = elem_type(t.unwrap())
         s.unwrap() match
@@ -1311,8 +1383,21 @@ struct PgSession
                         values.push(Some(text_octets(line)))
                         self.emit_row(values)
             _ ->
+                val formats = self.result_formats()
                 for r in b.rows()
-                    self.emit_row(row_values(elem, r, self.extra_float_digits))
+                    row_values(elem, r, self.extra_float_digits, formats) match
+                        Ok(values) -> self.emit_row(values)
+                        Err(e) ->
+                            self.send(PgErrorResponse(pg_error("ERROR", e.code, e.message)))
+                            self.batch_failed = true
+                            return
+
+    /** The format code of each result column of the portal an `Execute` runs; none, all text, else. */
+    private result_formats(self) -> Buf[u16]
+        if !self.extended then return buf()
+        self.find_portal(self.portal_at) match
+            Some(i) -> self.portals[i].formats
+            None -> buf()
 
     /** One result row: sent, or kept in the portal an `Execute` runs (§7 rule 4). */
     private emit_row(*self, values: Buf[Option[Buf[u8]]])
@@ -1348,8 +1433,8 @@ struct PgSession
         if !self.extended then self.send(PgRowDescription(show_fields(name)))
         val values = buf[Option[Buf[u8]]]()
         values.push(Some(text_octets(self.parameter(name))))
-        self.send(PgDataRow(values))
-        self.send(PgCommandComplete("SHOW"))
+        self.emit_row(values)
+        self.show_complete()
 
     private do_show_all(*self)
         if !self.extended then self.send(PgRowDescription(show_all_fields()))
@@ -1358,8 +1443,12 @@ struct PgSession
             values.push(Some(text_octets(display_name(name))))
             values.push(Some(text_octets(self.parameter(name))))
             values.push(Some(text_octets("")))
-            self.send(PgDataRow(values))
-        self.send(PgCommandComplete("SHOW"))
+            self.emit_row(values)
+        self.show_complete()
+
+    /** A `SHOW` in a `Query` is complete; in a portal its rows are kept and sent by `serve` (Q563). */
+    private show_complete(*self)
+        if !self.extended then self.send(PgCommandComplete("SHOW"))
 
     /** A parameter's value now (§4 rule 1), by its lower-case name. */
     private parameter(self, name: string) -> string = name.to_lower() match
@@ -1442,7 +1531,7 @@ pg_session(config: PgConfig, exec: &Executor, authority: &Authority, now: u64) -
     PgSession(config, PgAwaitStartup, pg_framer(), exec, authority, server_session(config.native, exec, authority, now), now, "", "",
         "", "MDY", 1, 0, 0, None, "", None, u8('I'), 0, false, Serializable, "", buf(), 0, None, WaitNothing, 0, 0, 0, None, 0,
         false, false, buf(), false, no_params, buf(), false, None, None, buf(), false, false, false, false,
-        buf(), buf(), false, false, None, buf(), "", 0, buf())
+        buf(), buf(), false, false, None, buf(), "", 0, buf(), false)
 
 // -- parameters (§4) ---------------------------------------------------------------------------------
 
@@ -1610,12 +1699,41 @@ private no_statement(name: string) -> Buf[PgErrorField] =
     pg_fields("ERROR", "26000", s"prepared statement \"$name\" does not exist", "terndb code W2005", None)
 
 private no_portal(name: string) -> Buf[PgErrorField] =
-    pg_fields("ERROR", "34000", s"portal \"$name\" does not exist", "terndb code W2005", None)
+    pg_error("ERROR", "W2020", s"portal \"$name\" does not exist")
 
-/** A format code other than text (0): binary (1) waits for stage 3 (§8.4); any other is no format. */
-private format_refusal(f: u16, what: string) -> Buf[PgErrorField] =
-    if f == 1 then pg_error("ERROR", "W2018", s"binary-format $what are not served yet")
-    else pg_fields("ERROR", "08P01", s"unsupported format code: $f", "terndb code W1001", None)
+/** A portal that has run and returns no rows, run again (Q560). */
+private cannot_run(name: string) -> Buf[PgErrorField] =
+    pg_error("ERROR", "W2019", s"portal \"$name\" cannot be run")
+
+/** Whether a session statement returns rows. */
+private shows(k: PgKind) -> bool = k match
+    PgShow(_) | PgShowAll -> true
+    _ -> false
+
+/** A format code Bind does not take, named as the int16 the client sent: only 0 (text) and 1 (binary)
+ * are formats.
+ */
+private format_refusal(f: u16) -> Buf[PgErrorField]
+    val code = if f > 0x7fff then i32(f) - 65536 else i32(f)
+    pg_fields("ERROR", "08P01", s"unsupported format code: $code", "terndb code W1001", None)
+
+/** The value of parameter `i` (from 0), of type `t`, from its octets `b` in the format `formats` gives
+ * it (§8.4: none means text, one applies to every parameter, else one each): a text value read as
+ * §8.5 says, a binary one as PostgreSQL's receive function for the type reads it (`pg_recv`).
+ */
+private bind_param(t: Type, b: Buf[u8], i: usize, formats: Buf[u16], declared: u32) -> Result[Value, Buf[PgErrorField]]
+    val f = if formats.len() == 0 then u16(0) elif formats.len() == 1 then formats[0] else formats[i]
+    if f == 1 then return pg_recv(t, b.view(), i + 1, declared) match
+        Ok(v) -> Ok(v)
+        Err(e) ->
+            if e.state != "" then Err(pg_fields("ERROR", e.state, e.message, s"terndb code ${e.code}", None))
+            else Err(pg_error("ERROR", e.code, e.message))
+    val text = from_utf8(b.view()) match
+        Ok(s) -> s
+        Err(_) -> return Err(pg_error("ERROR", "Q1004", s"parameter ${i + 1} is not valid UTF-8"))
+    pg_param_value(t, text) match
+        Ok(v) -> Ok(v)
+        Err(e) -> Err(pg_error("ERROR", e.code, s"invalid input for parameter ${i + 1} of type ${type_text(t)}: \"$text\" (${e.message})"))
 
 /** Whether an OID a `Parse` declares fits the type the front end gave the parameter (Q470): 0 and
  * `unknown` (705) leave it unspecified; otherwise the type's own OID, or one of its PostgreSQL
@@ -1666,22 +1784,22 @@ pg_tag(s: SqlStmt, counts: Buf[u64], rows: u64) -> string
         StDropTable(_, _, _, _) -> "DROP TABLE"
         StAlterTable(_, _, _) -> "ALTER TABLE"
         StCreateIndex(_, _, _, _, _, _, _) -> "CREATE INDEX"
-        StDropIndex(_, _, _) -> "DROP INDEX"
+        StDropIndex(_, _, _, _) -> "DROP INDEX"
         StCreateSchema(_, _, _) -> "CREATE SCHEMA"
         StDropSchema(_, _, _, _) -> "DROP SCHEMA"
         StCreateView(_, _, _, _) -> "CREATE VIEW"
         StDropView(_, _, _, _) -> "DROP VIEW"
         StCreateEnum(_, _, _) | StCreateRecordType(_, _, _, _) -> "CREATE TYPE"
         StAlterType(_, _, _) -> "ALTER TYPE"
-        StDropType(_, _, _) -> "DROP TYPE"
+        StDropType(_, _, _, _) -> "DROP TYPE"
         StCreateCollation(_, _, _, _, _) -> "CREATE COLLATION"
         StDropCollation(_, _, _) -> "DROP COLLATION"
         StCreateDomain(_, _, _, _, _, _) -> "CREATE DOMAIN"
         StAlterDomain(_, _, _) -> "ALTER DOMAIN"
-        StDropDomain(_, _, _) -> "DROP DOMAIN"
+        StDropDomain(_, _, _, _) -> "DROP DOMAIN"
         StCreateSequence(_, _, _, _) -> "CREATE SEQUENCE"
         StAlterSequence(_, _, _) -> "ALTER SEQUENCE"
-        StDropSequence(_, _, _) -> "DROP SEQUENCE"
+        StDropSequence(_, _, _, _) -> "DROP SEQUENCE"
         StCreateRole(_, _, _, _) -> "CREATE ROLE"
         StAlterRole(_, _, _, _) -> "ALTER ROLE"
         StDropRole(_, _, _) -> "DROP ROLE"
@@ -1719,14 +1837,60 @@ private pg_row_fields(t: Type, s: SqlStmt) -> Buf[PgField]
             out.push(PgField("?column?", 0, 0, p.oid, p.typlen, p.typmod, 0))
     out
 
-/** One row's `DataRow` values in text format. */
-private row_values(e: Type, r: Value, efd: int) -> Buf[Option[Buf[u8]]]
+/** One row's `DataRow` values, column `i` in binary (§8.4) where `formats[i]` is 1, else in text. */
+private row_values(e: Type, r: Value, efd: int, formats: Buf[u16]) -> Result[Buf[Option[Buf[u8]]], CodecError]
     val out = buf[Option[Buf[u8]]]()
     (e.base(), r) match
         (Record(fs), Record(vs)) ->
             for i in 0..<fs.len()
-                out.push(pg_cell(fs[i].ty, vs[i], efd).map(s -> text_octets(s)))
-        _ -> out.push(pg_cell(e, r, efd).map(s -> text_octets(s)))
+                cell_octets(fs[i].ty, vs[i], efd, i < formats.len() && formats[i] == 1) match
+                    Ok(c) -> out.push(c)
+                    Err(err) -> return Err(err)
+        _ -> cell_octets(e, r, efd, formats.len() > 0 && formats[0] == 1) match
+            Ok(c) -> out.push(c)
+            Err(err) -> return Err(err)
+    Ok(out)
+
+/** One value's octets in a `DataRow`: `None` for null. */
+private cell_octets(t: Type, v: Value, efd: int, binary: bool) -> Result[Option[Buf[u8]], CodecError]
+    if v.is_null() then return Ok(None)
+    if !binary then return Ok(Some(text_octets(pg_text(t, v, efd))))
+    pg_send(t, v) match
+        Ok(b) -> Ok(Some(b))
+        Err(err) -> Err(err)
+
+/** Each field of `fields` with its format code from `formats`, which is empty (all text) or one per field. */
+private with_formats(fields: Buf[PgField], formats: Buf[u16]) -> Buf[PgField]
+    val out = buf[PgField]()
+    for i in 0..<fields.len()
+        val f = fields[i]
+        val code = if i < formats.len() then i16(formats[i]) else i16(0)
+        out.push(PgField(f.name, f.table_oid, f.column, f.type_oid, f.typlen, f.typmod, code))
+    out
+
+/** The type of each column a prepared statement returns (§5.2 rule 3); none for one returning no rows. */
+private result_columns(st: PgPrepared) -> Buf[Type]
+    val out = buf[Type]()
+    st.kind match
+        Some(PgRun(s)) ->
+            if !returns_rows(s) || st.result.is_none() then return out
+            s match
+                StExplain(_, _, _, _) ->
+                    out.push(Text)
+                    return out
+                _ -> ()
+            val e = elem_type(st.result.unwrap())
+            e.base() match
+                Record(fs) ->
+                    for f in fs
+                        out.push(f.ty)
+                _ -> out.push(e)
+        Some(PgShow(_)) -> out.push(Text)
+        Some(PgShowAll) ->
+            out.push(Text)
+            out.push(Text)
+            out.push(Text)
+        _ -> ()
     out
 
 private text_octets(s: string) -> Buf[u8]

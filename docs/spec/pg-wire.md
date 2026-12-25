@@ -318,15 +318,26 @@ configure the PostgreSQL session, which TernDB's dialect has no business knowing
 2. `Bind(portal, statement, formats, values, result formats)` decodes each text value by the parameter's inferred
    type (§8.5), packs the values as the native parameter block and keeps the portal. The unnamed portal `""` is
    replaced by the next `Bind`; a named portal that already exists is refused. A wrong number of values, a `NULL`
-   for a type that is not nullable, and any format other than text (`0`) are refused. `BindComplete`.
+   for a type that is not nullable, and any parameter format other than text (`0`) are refused. The result-format
+   codes choose text or binary for each result column (§8.4). `BindComplete`.
 3. `Describe('S', name)` answers `ParameterDescription` (`pg_type` OIDs of the native `Prepared.params`) then
-   `RowDescription` or `NoData`; `Describe('P', name)` answers `RowDescription` (with the portal's result formats)
-   or `NoData`.
+   `RowDescription` (every format code `0`, since none is bound yet) or `NoData`; `Describe('P', name)` answers
+   `RowDescription` (each column with the portal's result format) or `NoData`.
 4. `Execute(portal, max_rows)` runs the portal by `ExecutePrepared` with the bound parameters, first opening a
    native implicit `Begin` if no transaction is open. The portal runs to completion on its first `Execute` and
-   keeps its rows in memory. Each `Execute` sends at most `max_rows` of them (`0`: all), then `PortalSuspended`
-   while rows are left, else `CommandComplete`, whose row count for a query is that of this `Execute`. `Execute`
-   sends no `RowDescription`. A large result costs memory in the listener.
+   keeps its rows in memory, as does a portal of `SHOW name` or `SHOW ALL`. Each `Execute` sends at most
+   `max_rows` of them (`0`: all). One that sent all `max_rows` it asked for (`max_rows` > 0) ends with
+   `PortalSuspended`, even when no row is left, so the end of the rows is reported by the next `Execute`; any
+   other ends with `CommandComplete`. For a statement that returns rows the tag's row count is the rows this
+   `Execute` sent: `SELECT 1` then `SELECT 0`, `INSERT 0 1` then `INSERT 0 0` for DML with `RETURNING`; `SHOW`
+   is tagged `SHOW`. `Execute` sends no `RowDescription`. A large result costs memory in the listener. The
+   checks run in PostgreSQL's order (`exec_execute_message`): the portal must exist (`W2020`, `34000`), then a
+   failed block refuses every portal but one that ends it (`W2003`, `25P02`), then the portal must be able to run:
+   - a portal that returns rows (a query, `EXPLAIN`, DML with `RETURNING`, `SHOW`) runs again by sending the
+     rows it has left, none once they are all sent, and ends with `CommandComplete`;
+   - any other portal that has run — transaction control, `SET`, `RESET`, DDL, DML without `RETURNING` — is
+     refused with `W2019` (`55000`, `portal "<name>" cannot be run`), which inside a block makes it failed;
+   - a portal whose `COMMIT` or `ROLLBACK` ended its transaction no longer exists (rule 9): `W2020`.
 5. `Close('S'|'P', name)` releases the statement or the portal. Closing one that does not exist is not an error.
    `CloseComplete`.
 6. `Sync` commits the run's implicit transaction, or rolls it back after an error, then answers `ReadyForQuery`.
@@ -348,13 +359,19 @@ configure the PostgreSQL session, which TernDB's dialect has no business knowing
 | a named statement that already exists | `W2006` | `42P05` |
 | a named portal that already exists | `W2006` | `42P03` |
 | a statement that does not exist | `W2005` | `26000` |
-| a portal that does not exist | `W2005` | `34000` |
+| a portal that does not exist, or ended with its transaction | `W2020` | `34000` |
+| a portal that has run and returns no rows, executed again | `W2019` | `55000` |
 | more than one statement | `Q8016` | `42601` |
 | more parameter types than the statement uses | `Q4002` | `08P01` |
 | a declared parameter type that does not fit | `Q4003` | `42804` |
 | a wrong number of parameter values | `Q4004` | `08P01` |
 | `NULL` for a type that is not nullable | `Q4005` | `22004` |
-| binary format (`1`) | `W2018` | `0A000` |
+| a binary parameter whose octets are no value of its binary form (§8.5) | `W2021` | `22P03` (or §8.5's) |
+| a binary parameter ending before its value does (§8.5) | `W1001` | `08P01` |
+| a binary parameter of a type with no binary parameter form (§8.5) | `W2018` | `0A000` |
+| a number of result formats other than 0, 1 or the number of columns (§8.4) | `W1001` | `08P01` |
+| a binary result column of a type with no binary form (§8.4) | `W2018` | `0A000` |
+| at `Execute`, a binary array with no PostgreSQL form (§8.4) | `W2018` | `0A000` |
 | any other format code, or an unknown `Describe`/`Close` subtype | `W1001` | `08P01` |
 | `BEGIN` with options in the implicit transaction | `W2011` | `25001` |
 
@@ -405,6 +422,10 @@ The array types of the multiranges are PostgreSQL's too: `_int4multirange` 6150,
 `_tsmultirange` 6152, `_tstzmultirange` 6153, `_datemultirange` 6155, `_int8multirange` 6157; that of `record` is
 2287. An array of a type sent as `text` is a `text[]`, 1009.
 
+PostgreSQL has no array of arrays: an array type holds any number of dimensions. An array of arrays, however
+deep, is therefore described by the array type of its **innermost** element (`array<array<int32>>` is `_int4`,
+1007) and sent as one multidimensional array, in either format.
+
 ### 8.2 TernDB-only types
 
 1. A TernDB integer type without a PostgreSQL counterpart is sent as the narrowest PostgreSQL integer type that
@@ -433,7 +454,7 @@ TernDB's canonical text form (`query-tree.md` §3.5) the listener sends that; it
 | `float32`, `float64` | shortest round-trip digits; exponent form `1e+21`, `1e-05` (sign, at least two digits) when the decimal exponent is below −4 or at least 15 (`float64`) / 6 (`float32`); `NaN`, `Infinity`, `-Infinity` | `1e21`, `nan`, `inf` |
 | `timestamp` | `2024-01-02 03:04:05.5`; a year ≤ 0 as `<1 − year> BC` | `2024-01-02T03:04:05.5` |
 | `timestamptz` | `2024-01-02 03:04:05.5+00` (the session time zone is UTC) | `…T…Z` |
-| `date` | a year ≤ 0 as `0044-03-15 BC` | `-0043-03-15` |
+| `date` | a year ≤ 0 as `0044-03-15 BC` | `-00043-03-15` |
 | `timetz` | `03:04:05+00`, `03:04:05+05:30` (minutes and seconds of the offset only when not zero) | `03:04:05+00:00` |
 | `interval`, `interval_ym`, `interval_dt` | `postgres` style: `1 year 2 mons 3 days 04:05:06.5`, `-1 years`, `00:00:00` | ISO 8601 `P1Y2M3DT4H5M6.5S` |
 | `decfloat`, `numeric` specials | `NaN`, `Infinity`, `-Infinity` | as TernDB prints them |
@@ -448,13 +469,55 @@ Infinite `date`, `timestamp` and `timestamptz` values are `infinity` and `-infin
 
 ### 8.4 Binary format (stage 3)
 
-1. A type of §8.1 has PostgreSQL's binary send/receive form ([PG] `typsend`/`typreceive`): network-order
-   integers and floats, `bool` one octet, `numeric` as base-10000 digit groups with weight, sign and display
-   scale, `date` as days since 2000-01-01, `time`/`timestamp`/`timestamptz` as microseconds since midnight /
-   2000-01-01 00:00, `interval` as microseconds, days, months, `uuid` 16 octets, `jsonb` a version octet 1 then
-   the text, arrays and records by PostgreSQL's array and record binary layouts.
-2. A TernDB type sent under a wider PostgreSQL type (§8.2 rule 1) is sent in that type's binary form.
-3. A result column of a type of §8.2 rules 2–4 requested in binary is refused at `Bind` with `W2018` (`0A000`).
+Result columns and parameters can be sent in binary; how a binary parameter is read is §8.5.
+
+**Choosing the format.** `Bind`'s result-format codes are read as PostgreSQL reads them:
+
+1. no codes: every column is text; one code: it applies to every column; otherwise one code per column, in order.
+2. When the statement returns columns, more than one code and a count other than the number of columns is refused
+   with `W1001` (`08P01`, `bind message has N result formats but query has M columns`). A statement that returns
+   no columns takes any number of codes.
+3. A code other than `0` (text) or `1` (binary) is refused with `W1001` (`08P01`).
+4. A column requested in binary whose type has no binary form is refused at `Bind` with `W2018` (`0A000`). These
+   are the types of §8.2 rules 2–4, and an array or record holding one at any depth.
+
+**Encodings.** A binary value has the layout of PostgreSQL's send function ([PG] `typsend`) for the type it is
+sent as, in network byte order. A TernDB type sent under a wider PostgreSQL type (§8.2 rule 1) takes that type's
+form. A null has no bytes, as in text.
+
+| Type sent | Binary form |
+|---|---|
+| `bool` | one octet, 0 or 1 |
+| `int2`, `int4`, `int8` | two's complement in 2, 4 or 8 octets |
+| `money` | the amount in cents, as `int8` |
+| `float4`, `float8` | the IEEE 754 bits |
+| `bytea` | the octets |
+| `text`, `varchar`, `bpchar`, `json`, `xml` | the text |
+| `jsonb` | the version octet 1, then the text |
+| `uuid` | 16 octets |
+| `date` | `int4` days since 2000-01-01; the infinities are `int4`'s extremes |
+| `time` | `int8` microseconds since midnight |
+| `timestamp`, `timestamptz` | `int8` microseconds since 2000-01-01 00:00; the infinities are `int8`'s extremes |
+| `timetz` | the local time as `time`, then the zone as `int4` seconds west of UTC |
+| `interval` | `int8` microseconds, `int4` days, `int4` months |
+| `bit`, `varbit` | the length in bits as `int4`, then the bits packed from the high end of each octet |
+| `inet`, `cidr` | the family, the prefix length, the `is_cidr` flag, the address length, then the address |
+| `macaddr`, `macaddr8` | the 6 or 8 octets |
+| `numeric` | the digit count, weight, sign and display scale, then the base-10000 digits |
+| array | the dimension count, a has-null flag, the element OID, each dimension's length and lower bound (1), then the elements in row-major order, each with its length (−1 for null) |
+| `record` | the field count, then each field's type OID, length (−1 for null) and value |
+| range | a flags octet, then each finite bound with its length |
+| multirange | the range count, then each range with its length |
+
+`numeric` serves every TernDB decimal type, `uint64`, `int128` and `decfloat`. Its digits, weight and scale are
+those of the value's text form (§8.3); `NaN`, `Infinity` and `-Infinity` have no digits and PostgreSQL's special
+sign words (the infinities as PostgreSQL 14 and later has them).
+
+**Arrays of arrays** are one multidimensional array (§8.1). An array with no elements has dimension count 0.
+PostgreSQL's multidimensional arrays are rectangular, so an array of arrays whose sub-arrays at one level differ
+in length, or one holding a null sub-array, has no binary form. Only the value shows this, so it is refused at
+`Execute`, not at `Bind`, with `W2018` (`0A000`); the error is handled as any other in the extended protocol
+(§7 rule 6).
 
 ### 8.5 Parameters (stage 2)
 
@@ -464,11 +527,68 @@ A text parameter value is read in TernDB's canonical form for the type, and in t
 - `bool`: `t`, `tr`, `tru`, `true`, `y`, `ye`, `yes`, `on`, `1` and `f`, `fa`, `fal`, `fals`, `false`, `n`, `no`,
   `of`, `off`, `0`, in any case, with blanks around;
 - floating point: `NaN`, `Infinity`, `inf`, each infinity with a sign, in any case, and `e+` in an exponent;
-- `timestamp` and `timestamptz`: a space between the date and the time;
-- `timestamptz`: an offset of hours only (`+00`, `-05`).
+- `interval` (and `interval_ym`, `interval_dt`), in any case, with blanks around (Q565):
+  - the `postgres` form: items separated by blanks, optionally led by `@` and ended by `ago`, which negates
+    the whole value (`@ 1 hour ago` is `-01:00:00`; `1 year -2 days ago` is `-1 years +2 days`). An item is a
+    signed number and a unit, with or without a blank (`1day`, `1 DAY`): `mil` (millennium), `c`, `dec`, `y`,
+    `mon`, `w`, `d`, `h`, `m`, `s`, `ms`, `us`, each also by its long and plural names (`millennia`,
+    `centuries`, `decades`, `years`, `months`, `weeks`, `days`, `hours`, `minutes`, `seconds`,
+    `milliseconds`, `microseconds`) and PostgreSQL's abbreviations (`yr`, `hr`, `min`, `sec`, `msec`,
+    `usec`, …); a time `h:mm`, `h:mm:ss[.f]` or `mm:ss.f`, a leading sign negating all of it
+    (`-02:03:04.5`); `years-months` (`1-2`); a bare number, which is days before a time (`1 2:03:04`) and
+    seconds otherwise (`10` is `00:00:10`);
+  - ISO 8601: `P`, then signed, possibly fractional numbers with `Y`, `M`, `W`, `D`, then `T` and `H`, `M`,
+    `S` (`P1Y2M3DT4H5M6.5S`, `P1W`, `PT-3S`, `P-1Y-2M`, `P1.5Y`); or the alternative form
+    `P0001-02-03T04:05:06`;
+  - a fraction spills down as PostgreSQL's does: of a year or larger unit to the nearest month, of a month
+    into days at 30 a month, of a week into days, of a day into µs (1.5 years is 1 year 6 mons, 1.5 months
+    1 mon 15 days, 1.5 weeks 10 days 12:00); below a day, rounded to a microsecond;
+  - a field given twice (`1 day 1 day`), an unknown unit (`1 fortnight`), `''` and `P` are `R0033` (22007); a
+    number whose whole part passes `int32` is `R0035` (22015); a result whose months or days pass `int32`
+    or whose µs pass `int64` is `R0034` (22008). A qualified interval takes the parts its fields hold
+    (`interval_ym` only months, `interval_dt` no months; any other is `R0033`), and a value past its leading
+    field's precision is `R0035`;
+- `money`, under `lc_monetary` `C` (Q566): blanks around; a `-` or `+` and a `$` in either order (`-$5`,
+  `$-5.00`) or parentheses (`($5.00)`) for a negative value; digits grouped by `,` anywhere (`1,234`,
+  `1,2,3` is `$123.00`); a fraction rounded half away from zero to a hundredth (`12.345` is `$12.35`); `$`
+  alone is zero. Any other text is `R0006` (22P02); a value outside money's range is `R0001` (22003);
+- `date`, `timestamp` and `timestamptz` (Q567, Q568): `Y-M-D` with a year of three or more digits, then in
+  any order and case, separated by blanks (or a `T` between date and time): a time `h:mm[:ss[.f]]` (`24:00:00`
+  is the end of the day, a second of 60 rolls over); a time zone, `Z`, `UTC`, `GMT` or a numeric offset
+  `±hh`, `±hhmm`, `±hh:mm[:ss]`, which may follow the time directly; the era `BC` or `AD`
+  (`0044-03-15 BC`, `2024-01-01 BC 03:04:05`). Year `Y` BC is TernDB's year 1 − `Y`. A `timestamptz`
+  without a zone is in UTC, the session's time zone (§4); a `timestamp` ignores a zone and a `date` a time
+  and a zone, as PostgreSQL does. `infinity` and `-infinity` are read as §8.3 gives them;
+  - year 0, a month or day that does not exist (`2024-02-30 BC`), an hour past 24, a date before 4714-11-24 BC
+    (PostgreSQL's lower limit, Q569), and a timestamp outside TernDB's range are `R0034` (22008); any other
+    text that is not TernDB's canonical form either (`abc`, `-0001-01-01`) is `R0033` (22007).
 
-PostgreSQL's input forms for `interval`, money and BC dates are not accepted yet; a client sends TernDB's
-canonical forms.
+A text that is not a PostgreSQL form is read in the canonical form, so TernDB's own spellings still work
+(`-00043-03-15`, `-P1Y` for an `interval_ym`); a PostgreSQL form refused as out of range is not, so
+`0000-01-01` is `R0034` as in PostgreSQL rather than TernDB's 1 BC.
+
+A binary parameter (format code 1 in `Bind`, the codes read by the rules of §8.4's result codes) is read in
+the binary form of the type `Parse` declared for it, as PostgreSQL reads it with that type's `typreceive`;
+with no declaration, `unknown` (705), or the inferred type's own OID, in the inferred type's form (Q591).
+The forms are §8.4's: the integers big-endian in their widened PostgreSQL type, `float4`/`float8` as IEEE
+bits, `numeric` as base-10000 digits, the date-times from 2000-01-01, `interval` as µs, days and months,
+`uuid` 16 octets, `bool` one octet (any but 0 true), text-like types their UTF-8 octets, `jsonb` version 1
+then its text, `bytea` its octets, and arrays as PostgreSQL's `array_recv` reads them. The value read is then
+converted to the inferred type through its text, as a text parameter is. A NULL is length −1 in either
+format. The refusals, each with PostgreSQL 17's message (Q590):
+
+- octets left over once the value is read: `W2021`, `incorrect binary data format in bind parameter N`;
+- a value ending early, or an array element's length word missing: `W1001` (`08P01`, `insufficient data
+  left in message`), as `pq_getmsgint` refuses it; an element length below −1 or past the octets left is
+  `W2021` (`22P03`), `array_recv`'s own check;
+- octets that are no value of the type: `W2021`, whose `ErrorResponse` carries PostgreSQL's SQLSTATE for the
+  case: `22P03` mostly, `22003` for a `time` out of range, `XX000` for a `jsonb` version other than 1,
+  `42804` for an array element OID other than the type's, `54000` for an array of more than 6 dimensions or
+  more than 134217727 elements; text-like octets that are not UTF-8 are `Q1004`;
+- an array whose dimension count differs from the type's nesting is `W2021` (Q593); one whose lower
+  bounds are not 1 is `W2018` (Q592); an empty array fits every nesting;
+- a type with no binary parameter form (`inet`, `cidr`, `macaddr`, `macaddr8`, `timetz`, ranges,
+  multiranges, `bit`, `varbit`, TernDB-only types; Q594) is `W2018` at `Bind`.
 
 ## 9. Errors and notices
 
@@ -516,6 +636,7 @@ row for row. The `C` codes are never sent on the wire and are listed for complet
 | `Q6013` | `42830` | `Q6014` | `42939` | `Q6015` | `42501` | `Q6016` | `42701` |
 | `Q6017` | `22023` | `Q6018` | `0A000` | `Q6019` | `42602` | `Q6020` | `0LP01` |
 | `Q6021` | `0LP01` | `Q6022` | `54000` | `Q6023` | `55000` | `Q6024` | `55000` |
+| `Q6025` | `42939` | | | | | | |
 | `Q7001` | `0A000` | `Q7002` | `0A000` | `Q7003` | `0A000` | `Q7004` | `0A000` |
 | `Q8001` | `42601` | `Q8002` | `42601` | `Q8003` | `42601` | `Q8004` | `22P02` |
 | `Q8005` | `0A000` | `Q8006` | `42704` | `Q8007` | `42P18` | `Q8008` | `42702` |
@@ -527,7 +648,8 @@ row for row. The `C` codes are never sent on the wire and are listed for complet
 | `R0012` | `2202F` | `R0013` | `2200M` | `R0014` | `2200N` | `R0015` | `22000` |
 | `R0016` | `22000` | `R0017` | `2201B` | `R0018` | `2200L` | `R0019` | `42601` |
 | `R0020` | `22000` | `R0024` | `22034` | `R0025` | `22035` | `R0026` | `2203F` |
-| `R0027` | `22030` | `R0029` | `10000` | `R0030` | `21000` | | |
+| `R0027` | `22030` | `R0029` | `10000` | `R0030` | `21000` | `R0031` | `55000` |
+| `R0032` | `22003` | `R0033` | `22007` | `R0034` | `22008` | `R0035` | `22015` |
 | `T1001` | `40001` | `T1002` | `40P01` | `T1003` | `55P03` | `T1004` | `40001` |
 | `T1005` | `57014` | `T1006` | `40001` | `T1007` | `57014` | `T1008` | `53000` |
 | `T2001` | `08007` | `T2002` | `01000` | `T2003` | `72000` | `T3001` | `23505` |
@@ -537,8 +659,9 @@ row for row. The `C` codes are never sent on the wire and are listed for complet
 | `W2002` | `25001` | `W2003` | `25P02` | `W2004` | `26000` | `W2005` | `26000` |
 | `W2006` | `42P05` | `W2007` | `0A000` | `W2008` | `54000` | `W2010` | `55000` |
 | `W2011` | `22023` | `W2012` | `3B001` | `W2014` | `54000` | `W2016` | `54000` |
-| `W2018` | `0A000` | `W3001` | `28P01` | `W3002` | `28000` | `W3003` | `28000` |
-| `W3004` | `3D000` | `W4001` | `57P01` | `W4002` | `57P05` | `D1001` | `XX001` |
+| `W2018` | `0A000` | `W2019` | `55000` | `W2020` | `34000` | `W2021` | `22P03` |
+| `W3001` | `28P01` | `W3002` | `28000` | `W3003` | `28000` | `W3004` | `3D000` |
+| `W4001` | `57P01` | `W4002` | `57P05` | `D1001` | `XX001` | | |
 | `D2001` | `54000` | `D2002` | `54000` | `D2003` | `54000` | `D3001` | `0A000` |
 | `D3002` | `25006` | `D3003` | `0A000` | `D4001` | `55006` | `D4002` | `3D000` |
 | `D4003` | `42P04` | `D4004` | `58030` | `C1001` | `XX000` | `C1002` | `XX000` |
@@ -812,7 +935,7 @@ One difference runs rather than fails, because it changes no value:
    with SQLSTATE, `SET`/`SHOW`/`RESET`, cancel requests.
 2. **Stage 2 (built).** The extended protocol (§7): `Parse`, `Bind`, `Describe`, `Execute` with `max_rows`, `Close`,
    `Sync`, `Flush`; text-format parameters (§8.5).
-3. **Stage 3.** Binary formats for results and parameters (§8.4).
+3. **Stage 3.** Binary formats (§8.4). Built: binary results and binary parameters (§8.5).
 4. **Stage 4.** `COPY FROM STDIN` and `COPY TO STDOUT`, `text` and `csv` (§11).
 5. **Stage 5.** `pg_catalog` and `information_schema` (§12.2), so psql's `\d` family and JDBC's `DatabaseMetaData`
    work; enum OIDs. Built: the relations of §12.4.

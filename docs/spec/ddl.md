@@ -1,6 +1,6 @@
 # TernDB data definition, the catalog and online schema change
 
-**Status:** normative, draft. **Tree schema version:** 1.0 (statement kinds 32–63, type kind 32).
+**Status:** normative, draft. **Tree schema version:** 1.1 (statement kinds 32–63, type kind 32).
 
 This document defines TernDB's schema: the objects the catalog holds, the DDL statements that create and change
 them, the catalog as ordinary relations, how a table's rows survive a change of its columns, and how every change
@@ -273,7 +273,19 @@ Every constraint has a name unique in the table's namespace, and is one of:
    one transaction, giving each affected table a new schema version. Any other change is `Q6018`: define a new
    type and retype the columns. A name or tag rename conflicts with every running transaction that resolved the
    old name (§6.3).
-6. Dropping a named type that a column, another type or a view uses is `Q6007`.
+6. Dropping a named type that a column, another type, a view or a definition uses is `Q6007`, unless `DropType`'s
+   `cascade` can drop every use. With `cascade`, the statement first drops, in this order:
+   - the views that name the type, and the views over those;
+   - the check constraints that name it;
+   - the indexes whose key expression or predicate names it; where such an index backs a constraint, the constraint
+     is dropped, as `drop_column` with `cascade` drops it (§2.13 rule 5);
+   - the column defaults that name it, each column staying, without a default;
+   - the domains, distinct types and range types over it, and the structured types under it, each with its own
+     dependents, by this same rule.
+
+   `cascade` never drops a column or an attribute (§2.11). A column of the type or of an array of it, an attribute
+   of a composite or structured type that holds it, a generated column that names it and a conversion (§8.5) to it
+   still refuse the drop (`Q6007`), as does any such use of a type that `cascade` would drop with it.
 7. **Enum values.** PostgreSQL's `ALTER TYPE … ADD VALUE 'v'` is `append_variants` with one `{}` variant, so the
    new label sorts last; `ADD VALUE … BEFORE`/`AFTER`, which would renumber the discriminants every stored value
    and key holds, is `Q6018`. `RENAME VALUE` is `rename_member`. An `append_variants` of no variants (what
@@ -361,7 +373,7 @@ Every constraint has a name unique in the table's namespace, and is one of:
    superuser may alter or drop the object and grant privileges on it.
 3. The privileges are: on a table or view, `select`, `insert`, `update`, `delete`, `references` (needed to create a
    foreign key to it); on a namespace, `usage` (to name objects in it) and `create`; on a sequence, `usage` (to call
-   `next_value`); on a named type, `usage`. `Grant` and `Revoke` change them; `grantable` lets the grantee grant on.
+   `next_value`, `current_value` and `last_drawn_value`) and `update` (to call `set_value`; [QT] §7.12); on a named type, `usage`. `Grant` and `Revoke` change them; `grantable` lets the grantee grant on.
 4. Privileges are checked at validation, against the statement's catalog snapshot: a missing one is `Q6015`. A
    `Revoke` does not abort a running transaction.
 5. Every role may read every `catalog` relation (§4). Not in v1: column privileges, row-level security, default
@@ -391,6 +403,18 @@ Every constraint has a name unique in the table's namespace, and is one of:
 9. A privilege that does not apply to its object's kind (rule 3) is `Q6021`. A `member_of` naming no role is
    `Q6003`, and a membership that would make a role a member of itself, directly or through others, is `Q6020`. A
    role that owns an object, holds or granted a privilege, or has members cannot be dropped (`Q6007`).
+10. **Grantees.** A `Grant` or `Revoke` grantee is a role's name or one of four names no role may take
+    (`CreateRole`, or `AlterRole` renaming to one, is `Q6025`): `public` is **PUBLIC**, the group every role
+    belongs to, so a privilege granted to it is held by every role, present and future, and every check of
+    rule 8 consults it; `current_user`, `current_role` and `session_user` are the statement's role, resolved
+    when the statement is applied (no statement changes a connection's role, rule 1, so the three are one).
+    A grant to PUBLIC is stored with grantee oid 0, which no role has (PostgreSQL's aclitem grantee 0), and
+    `catalog.grants` shows its grantee as `public`. Revoking from PUBLIC removes PUBLIC's grant only: a role's
+    own grant of the same privilege stays.
+    A `Grant` or `Revoke` names `grantee` and then `more_grantees` (tree 1.1), and applies to every one of them
+    or to none, as in PostgreSQL: a missing role anywhere in the list (`Q6003`), or a check of rule 8 failing,
+    applies nothing. A grantee named twice, or two names of one role (`alice` and `current_user` for alice),
+    is one grantee: the grant is stored once, and a revoke removes it once.
 
 ### 2.11 Dependencies
 
@@ -399,7 +423,11 @@ table, a foreign key to its referenced table, a view to each object it reads, a 
 types it refers to, an identity sequence to its column's table. Column-level dependencies are read from the
 definitions themselves, which name columns. A `Drop…` or `drop_column` whose target has dependents is `Q6007`
 unless `cascade` is set, in which case the dependents are dropped first, in the same statement. `cascade` never
-drops a table or a column: a dependent table (through a foreign key) loses only the foreign key.
+drops a table or a column, under `DropType` as under every other drop: a dependent table (through a foreign key)
+loses only the foreign key, a column whose default is dropped stays (a new schema version of its table), and a
+drop that could proceed only by dropping a column is `Q6007`. `DropType` (§2.8 rule 6) and `DropSequence` (§2.13
+rule 4) say what their `cascade` drops. A plain index has no dependents, since a foreign key references a
+constraint, so `cascade` on `DropIndex` drops nothing more (§2.13 rule 5).
 
 ### 2.12 Definition expressions
 
@@ -411,7 +439,8 @@ index component or a partial-index predicate.
 2. It MUST NOT contain `Param`, `Relation`, `Scalar`, `Exists`, `In` over a relation, `Action`, an aggregate or a
    window call (`Q6006`). Literals and named type references are allowed.
 3. **Deterministic** means calling only functions that the function catalog does not mark volatile; in [QT] §7.12,
-   `statement_timestamp`, the statement-time functions of [QT] §2.11 rule 7 and `next_value` are the volatile ones,
+   `statement_timestamp`, the statement-time functions of [QT] §2.11 rule 7 and the sequence functions
+   (`next_value`, `current_value`, `set_value`, `last_drawn_value`) are the volatile ones,
    and so is `at_zone` of a `timetz`, which takes the zone's offset at the statement's timestamp ([QT] §2.11 rule 4;
    `at_zone` of a `timestamptz` and `from_zone` are deterministic). Volatility is decided on the typed expression,
    so a call whose volatility depends on its argument's type is judged by that type. Checks, generated columns,
@@ -419,8 +448,11 @@ index component or a partial-index predicate.
    is evaluated per row (§8.2).
 4. It is stored in the canonical encoding ([QT] §12) of the expression, with `row` as its binder, and reported in
    `catalog.*` in the text form ([QT] §15).
-5. A stored `next_value` names its sequence by two text `Literal`s, so that the dependency can be recorded
-   (§2.11); any other argument is `Q6006`, and a sequence that does not exist is `Q6003`.
+5. A stored `next_value`, `current_value` or `set_value` names its sequence by two text `Literal`s, so that the
+   dependency can be recorded (§2.11); any other argument is `Q6006`, and a sequence that does not exist is
+   `Q6003`. Its owner needs `usage` on each such sequence's namespace, `usage` on each sequence a
+   `next_value` or `current_value` reads, and `update` (alone, as for PostgreSQL's `setval`) on each a
+   `set_value` moves.
 6. It is typed as [QT] types an expression: a default against its column's type, which its type must reach by
    coercion or by store assignment ([QT] §4.1 rule 15, the value checked at each write; `Q3001`), a generated column or a `using`
    coercing to its column's type (`Q3001`), a check or predicate as a condition (`Q3004`), naming only the ready
@@ -454,12 +486,14 @@ These settle what §2 leaves to the catalog; each is checked when the statement 
    (`Q6002`). A unique constraint and its index share one name. Renaming a table renames neither.
 4. **Dependencies the definitions add** (§2.11): a definition that calls `next_value` depends on that sequence, so
    a sequence a definition draws from cannot be dropped, nor the table owning an identity sequence another
-   table's definition draws from (`Q6007`). An identity's sequence is dropped with its column, and `DropSequence`
-   of it is `Q6007`.
+   table's definition draws from (`Q6007`). `DropSequence` with `cascade` first drops the column defaults that
+   call the sequence, keeping the columns; a generated column, a fill or a `using` that draws from it still refuses
+   the drop (`Q6007`). An identity's sequence is dropped with its column, and `DropSequence` of it is `Q6007`, with
+   or without `cascade`.
 5. **`drop_column`** of a column that a generated column reads is `Q6007` even with `cascade`, since `cascade`
    never drops a column (§2.11, §8.3). With `cascade`, an index that uses the column is dropped, and a constraint
    that uses it (with its index, and the foreign keys that reference its key). An index backing a constraint is
-   dropped only with the constraint (`DropIndex` of it is `Q6007`).
+   dropped only with the constraint (`DropIndex` of it is `Q6007`, with or without `cascade`).
 6. **What a change leaves.** After an `AlterTable` or `AlterType`, every view is typed again and must have exactly
    the columns it had, and every definition expression of every table must still type, its index key components
    still key components; anything else is `Q6007`. So a column rename or a dropped `not null` whose column a view
@@ -478,7 +512,10 @@ These settle what §2 leaves to the catalog; each is checked when the statement 
    - It may change a sequence's `type` unless an identity owns it (`Q6017`). A new type resets a `min` equal to
      the old type's minimum to the new type's minimum, and a `max` equal to the old type's maximum to the new
      type's maximum, whether or not those bounds were defaulted; any other bound is kept, and is `Q6017` when the
-     new type cannot hold it. A `min` or `max` the statement gives replaces either.
+     new type cannot hold it. A `min` or `max` the statement gives replaces either; `no_min` and `no_max` (§3.2
+     rule 3) take the default for the resulting type and increment, and `no_cycle` clears `cycle`. The start
+     is kept: one outside the resulting range is `Q6017`, as PostgreSQL's "START value … cannot be less than
+     MINVALUE".
    - The sequence's **current value** is PostgreSQL's `last_value`: once the sequence has been drawn from, the
      value it last handed out (`is_called`); before that — after its creation, a `restart`, or the store's
      reopening, which resumes at the stored bound (§2.7 rule 5) — the value its next draw takes. A `restart`
@@ -567,7 +604,8 @@ These settle what §2 leaves to the catalog; each is checked when the statement 
    DDL statements therefore share a shape only when they differ in nothing but those binders and CTE names, and
    a DDL statement with no such binder has its encoding as its shape form.
 7. A field marked *tree 1.1* (§3.2, §3.3) is absent from an envelope of minor 0 and takes its default there
-   ([QT] §13 rule 5): an absent `collation`, `CreateType.def` `alias`. An encoder asked to write one holding
+   ([QT] §13 rule 5): an absent `collation`, `CreateType.def` `alias`, the `cascade` of `DropIndex`, `DropType` and
+   `DropSequence` false. An encoder asked to write one holding
    anything else under minor 0 refuses with `Q1002`, as for a kind of a later minor; a `TypeChange` ordinal of
    4–9 under minor 0 is out of range, `Q1002`, when written or read.
 
@@ -581,20 +619,20 @@ These settle what §2 leaves to the catalog; each is checked when the statement 
 | 35 | `DropTable` | `table: QualName, if_exists: bool, cascade: bool` |
 | 36 | `AlterTable` | `table: QualName, actions: [AlterAction]` |
 | 37 | `CreateIndex` | `name: str, def: IndexDef, if_not_exists: bool` |
-| 38 | `DropIndex` | `index: QualName, if_exists: bool` |
+| 38 | `DropIndex` | `index: QualName, if_exists: bool, cascade: bool` (`cascade` from tree 1.1; absent, false) |
 | 39 | `CreateType` | `type_name: QualName, type: Type, if_not_exists: bool, def: TypeDef` (`def` from tree 1.1; absent, `alias`) |
 | 40 | `AlterType` | `type_name: QualName, change: TypeChange` |
-| 41 | `DropType` | `type_name: QualName, if_exists: bool` |
+| 41 | `DropType` | `type_name: QualName, if_exists: bool, cascade: bool` (`cascade` from tree 1.1; absent, false) |
 | 42 | `CreateSequence` | `sequence: QualName, def: SequenceDef, if_not_exists: bool` |
-| 43 | `AlterSequence` | `sequence: QualName, def: SequenceDef, restart: opt<svar>` |
-| 44 | `DropSequence` | `sequence: QualName, if_exists: bool` |
+| 43 | `AlterSequence` | `sequence: QualName, def: SequenceDef, restart: opt<svar>, no_min: bool, no_max: bool, no_cycle: bool` (the last three: tree 1.1) |
+| 44 | `DropSequence` | `sequence: QualName, if_exists: bool, cascade: bool` (`cascade` from tree 1.1; absent, false) |
 | 45 | `CreateView` | `view: QualName, query: node Query, replace: bool` |
 | 46 | `DropView` | `view: QualName, if_exists: bool, cascade: bool` |
 | 47 | `CreateRole` | `name: str, def: RoleDef` |
 | 48 | `AlterRole` | `name: str, def: RoleDef, new_name: opt<str>` |
 | 49 | `DropRole` | `name: str, if_exists: bool` |
-| 50 | `Grant` | `privileges: [Privilege], object: ObjectRef, grantee: str, grantable: bool` |
-| 51 | `Revoke` | `privileges: [Privilege], object: ObjectRef, grantee: str` |
+| 50 | `Grant` | `privileges: [Privilege], object: ObjectRef, grantee: str, grantable: bool, more_grantees: [str]` (`more_grantees` from tree 1.1; absent, empty) |
+| 51 | `Revoke` | `privileges: [Privilege], object: ObjectRef, grantee: str, more_grantees: [str]` (`more_grantees` from tree 1.1; absent, empty) |
 | 52 | `AwaitJobs` | `txid: uvar` |
 | 53 | `CancelJob` | `job: uvar` |
 | 54 | `CreateCollation` | `name: str, locale: str, deterministic: bool, if_not_exists: bool` |
@@ -608,7 +646,9 @@ These settle what §2 leaves to the catalog; each is checked when the statement 
 3. `AlterSequence` changes the options given in `def` that differ from the defaults of `SequenceDef`; `restart`,
    when present, sets the next value. A `def.type` other than the sequence's resets a `min` or `max` that is the
    old type's bound to the new type's, and the next value follows from the last one drawn, as in PostgreSQL
-   (§2.13 rule 8).
+   (§2.13 rule 8). `no_min` and `no_max`, fields of tree 1.1 false by default, set `min` and `max` back to
+   their defaults (§3.3 rule 1) for the type and `increment` the sequence has after the statement; `no_cycle`
+   clears `cycle`. In tree 1.0, which has none of them, nothing is set back.
 4. `AwaitJobs` waits until every job started by the committed transaction `txid` (§7) has finished, then returns
    `bag<{job: uint64, kind: text, object: uint64, state: union<succeeded: {}, failed: {code: text, message: text},
    cancelled: {}>}>`, one row per job; an unknown `txid` or one with no jobs returns the empty relation. It MUST NOT
@@ -677,8 +717,9 @@ AlterAction   = choice {
 
 1. `ColumnDef`: at most one of `default`, `generated` and a non-`none` `identity` (`Q6006`); `sequence` only with
    an identity (its `type` MUST equal the column's), and defaulted when absent. Absent `SequenceDef` options take
-   `start` 1, `increment` 1, `min` 1 (or the type's minimum when `increment` < 0), `max` the type's maximum, and
-   `cache` 32.
+   PostgreSQL's defaults: `increment` 1; ascending, `min` 1 and `max` the type's maximum; descending
+   (`increment` < 0), `min` the type's minimum and `max` -1; `start` the `min` ascending and the `max`
+   descending, each as given or defaulted; and `cache` 32.
 2. In `append_fields`, the `Expr?` is the fill of existing values: a constant `Literal` (or absent for null, which
    requires a nullable field type). A non-constant fill is `Q6006`.
 3. `AlterTable` applies its actions in order, as one statement: one new schema version if any action changes the
@@ -813,7 +854,7 @@ each phase in pre-order. They need nothing but the tree, so a client library MAY
 4. **Structure**:
    - `Q6019`: every name the statement's own fields hold — each part of a `QualName`, a column, constraint, index,
      role, member, field, variant, attribute or domain check name, a `multirange_name`, a declared collation, a
-     `grantee` — that is empty or longer than 255 octets. Names inside a
+     `grantee` or one of `more_grantees` — that is empty or longer than 255 octets. Names inside a
      `Type` or an `Expr` follow [QT].
    - `Q6014`: a `CreateNamespace` or `DropNamespace` of `sys`, `catalog` or `pg_catalog`, or a statement whose created, changed or
      dropped object (`table`, `def.table`, `index`, `type_name`, `sequence`, `view`) is in one. `Grant`, `Revoke`
@@ -834,7 +875,8 @@ each phase in pre-order. They need nothing but the tree, so a client library MAY
      `AlterSequence.restart`, is outside its type's range; a `ColumnDef.sequence` whose type is not the column's.
      For a `CreateSequence` or a column's sequence, the options with their defaults (§3.3 rule 1) filled in must
      have `min` ≤ `max` and `min` ≤ `start` ≤ `max`; for an `AlterSequence`, which keeps the options it does not
-     give, only when `min` and `max` are both given, and then `start` and `restart` must lie between them.
+     give, only when `min` and `max` are both given, and then `start` and `restart` must lie between them. An
+     `AlterSequence` with `no_min` and a `min`, `no_max` and a `max`, or `no_cycle` and `cycle` is `Q6017` too.
 
 ## 4. The catalog as relations
 
@@ -1157,8 +1199,10 @@ updates with `UPDATE` undo records), so a crash before `T`'s commit record undoe
    interleavings of §8 then reduce to writers that did not see the DDL, which reconcile at their commit (§6.4).
    Such a job cannot wait, so where a job of §8 would wait for a row's lock, it first rolls back with
    `schema_changed` (`T1004`) every live transaction holding a row lock in its table. It has no `resume_key`: a
-   job ends at the commit that started it, so a crash before that commit returns loses the job with the commit's
-   publication, and there is nothing to restart or recover (rule 4 does not apply).
+   job ends before the commit that started it returns, in one batch. Its row is still written `queued` by that
+   commit (rule 1) and rewritten with its end by the job's final transaction, so a crash between the two leaves the
+   row `queued` and the object as the commit left it (an index `building`, §8.9 "Crash"); a later commit that drops
+   the object rewrites the row `cancelled` (rule 6, Q574).
 8. On a replica, jobs do not run: their effects arrive by WAL replay, like all writes.
 
 ## 8. Online operations

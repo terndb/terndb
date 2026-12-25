@@ -1,6 +1,6 @@
 # TernDB query tree
 
-**Status:** normative, draft. **Tree schema version:** 1.0.
+**Status:** normative, draft. **Tree schema version:** 1.1.
 
 This document defines TernDB's native query input: the **typed query tree**. It fixes the type system,
 every node kind, how names resolve, how parameters work, what validation reports, the canonical binary
@@ -1187,9 +1187,9 @@ These are named in the catalog (`ddl.md` §2.8).
 
 ### 2.21 Collations
 
-1. **Now.** Every text comparison is binary: unsigned octets of UTF-8, which is code point order, ISO's `UCS_BASIC`
-   and PostgreSQL's `C`. §3.1 rule 4 reserves the hook: a collation is a property of the **comparison**, never of
-   the type.
+1. **Default.** A text comparison that names no collation is binary: unsigned octets of UTF-8, which is code point
+   order, ISO's `UCS_BASIC` and PostgreSQL's `C`. A collation is a property of the **comparison**, never of the
+   type (§3.1 rule 4).
 2. **Required.** ISO/IEC 9075-2:2023 requires a `<collate clause>` on expressions, columns and `ORDER BY` items,
    collation derivation, and named collations (features F690, F692); PostgreSQL clients expect ICU locale
    collations, case-insensitive (nondeterministic) ones among them (PostgreSQL 17 §24.2). TernDB provides:
@@ -1301,11 +1301,12 @@ constraints and hash indexes.
 2. Integers and decimals compare by numeric value after coercion to a common type (§4.2).
 3. Floats: `same(NaN, NaN)` is `true` for every NaN payload; `same(-0.0, +0.0)` is `true`; otherwise
    IEEE equality.
-4. `text`, `bytes` and `json` (in canonical form, §3.5) compare as octet sequences. No collation
-   applies in version 1.0: `text` orders by binary UTF-8. *Reserved hook:* collations, when added, are a
-   property of the **comparison**, never of the type: a later minor (§13.2) appends an optional
-   `collation` field to `SortKey` and to the comparison calls, whose absence means binary order, and an
-   index on a collated key stores UCA sort keys (§2.21 rule 6, `on-disk-format.md` §4.6).
+4. `bytes` and `json` (in canonical form, §3.5) compare as octet sequences, and so does `text` where no
+   collation is named: binary UTF-8 order. A collation is a property of the **comparison**, never of the
+   type (§2.21). The optional `collation` argument of `same` and the other comparison calls, and the
+   `collation` field of `SortKey`, both of tree 1.1, name it. Under a deterministic collation `same` is
+   that of binary order; under a nondeterministic one (§2.21 rule 7), strings the collation makes equal
+   are `same`. An index on a collated key stores UCA sort keys (§2.21 rule 6, `on-disk-format.md` §4.6).
 5. `interval` compares **componentwise**: `same('1 month', '30 days')` is `false`.
    *Rationale: Postgres's normalisation makes equal intervals produce different dates.*
 6. Records: fieldwise `same`, all fields.
@@ -2133,7 +2134,32 @@ the core operators' names and typing:
 - the operators and functions of §2.8–§2.21, as each section's **Operators** rule names them, with
   the typing of §4.4 rules 5–9 (§2.7 rule 3 for those given no rule yet);
 - sequences: `next_value(schema: text, name: text) → int64`, which draws the next value of a sequence
-  (`ddl.md` §2.7). It is **volatile**: each call draws a new value, and it is never folded.
+  (`ddl.md` §2.7). It is **volatile**: each call draws a new value, and it is never folded. The other
+  sequence functions are PostgreSQL 17's `currval`, `setval` and `lastval` (§9.17), equally volatile, all
+  strict (null, doing nothing, where an argument is), and all naming a sequence that does not exist `Q6003`:
+  - `current_value(schema: text, name: text) → int64`: the value this **session** (connection) last took
+    from the sequence, by a draw or by a `set_value` with `is_called`, whatever other sessions have drawn
+    since; `R0031` (`currval of sequence "s" is not yet defined in this session`) if it has taken none. A
+    sequence dropped and created again under the same name is a new sequence. Needs `usage`.
+  - `set_value(schema: text, name: text, v: int64 [, is_called: bool]) → int64` is `v`, and moves the
+    sequence: with `is_called` (the default) `v` counts as handed out, so the next draw takes the value one
+    `increment` past it — wrapping a cycling sequence, and exhausting a non-cycling one at its bound
+    (`ddl.md` §2.7 rule 6) — and `v` becomes the session's value of it (its `current_value`,
+    and its `last_drawn_value` only if it is the sequence last drawn from); without, the next draw takes `v` itself. `v` outside the sequence's committed `min`
+    to `max` is `R0032` (`setval: value v is out of bounds for sequence "s" (min..max)`). Needs `update`
+    on the sequence and `usage` on its namespace, and not `usage` on the sequence (`ddl.md` §2.10 rule 3).
+  - `last_drawn_value() → int64`: the session's value of the sequence it last drew from (a `next_value`,
+    a default's or an identity column's). A `set_value` never changes *which* sequence that is, but a
+    `set_value` with `is_called` on that same sequence changes the value returned, as PostgreSQL's
+    `lastval` after `setval` does: draw 1, `set_value(…, 9)`, then `last_drawn_value()` is 9. `R0031`
+    (`lastval is not yet defined in this session`) if it has drawn none, or the sequence it last drew
+    from no longer exists in the statement's catalog. Needs `usage` on that sequence and no namespace
+    `usage`, since no name is looked up. (The name is not `last_value`, which is the window function of §6.8.)
+
+  **They are not transactional**, as PostgreSQL's are not: a `set_value` moves the shared position at once,
+  seen by every transaction, and a rollback does not take it back; the session's values belong to the
+  connection, not to a transaction, so a rollback leaves them too. A `set_value` reads the sequence's
+  committed options, as a draw does (`ddl.md` §2.7 rule 8).
 
 The operands of the comparisons, `same` and `coalesce` meet at their common type (§4.2, `Q3001`);
 `eq`/`ne` then refuse a relation type anywhere in it (`Q3006`) and the orderings an unorderable one

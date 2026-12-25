@@ -1,0 +1,701 @@
+module sh.sysl.terndb
+
+import sysl.text.from_utf8
+
+// PostgreSQL 17's text input forms for `interval`, `money`, `date`, `timestamp` and `timestamptz`
+// (`pg-wire.md` §8.5), each read into TernDB's canonical text form (`query-tree.md` §3.5), which
+// `from_text` then reads. A text that is no PostgreSQL form is refused with the code whose SQLSTATE
+// PostgreSQL gives: `R0033` (22007) for a malformed date, time or interval, `R0034` (22008) for a
+// field or a result outside its range, `R0035` (22015) for an interval field past `int32`, `R0006`
+// (22P02) for malformed money and `R0001` (22003) for money out of range.
+
+private const PgiUsPerDay: i128 = 86400000000
+private const PgiUsPerSec: i128 = 1000000
+
+private pgi_format[T](why: string) -> Result[T, CodecError] = fail("R0033", why)
+
+private pgi_range[T](why: string) -> Result[T, CodecError] = fail("R0034", why)
+
+/** Whether a refusal of the PostgreSQL reading stands, rather than leaving the text to be read in
+ * TernDB's canonical form: a value out of range does, a text of the wrong shape does not.
+ */
+private[terndb] pg_input_final(e: CodecError) -> bool = e.code != "R0033" && e.code != "R0006"
+
+/** A position in the text being read. */
+private struct PgiText
+    b: []const u8
+    at: usize
+
+    done(self) -> bool = self.at >= self.b.len
+
+    peek(self) -> u8 = self.b[self.at]
+
+    peek_is(self, c: u8) -> bool = self.at < self.b.len && self.b[self.at] == c
+
+    skip_blanks(*self)
+        while self.at < self.b.len && (self.b[self.at] == u8(' ') || self.b[self.at] == u8('\t'))
+            self.at += 1
+
+private pgi_letter(c: u8) -> bool = c >= u8('a') && c <= u8('z')
+
+/** The digits at `c`, their value (capped well past any field) and how many there are. */
+private pgi_digits(c: *PgiText) -> (i128, usize)
+    var n: i128 = 0
+    var k: usize = 0
+
+    while !c.done() && is_digit(c.peek())
+        if n < i128(1) << 100 then n = n * 10 + i128(c.peek() - u8('0'))
+        k += 1
+        c.at += 1
+
+    (n, k)
+
+/** The word of letters at `c`. */
+private pgi_word(c: *PgiText) -> string
+    val start = c.at
+
+    while !c.done() && pgi_letter(c.peek())
+        c.at += 1
+
+    from_utf8(c.b[start..<c.at]).unwrap()
+
+/** `num / den` rounded half away from zero. */
+private pgi_round(num: i128, den: i128) -> i128 =
+    if num >= 0 then (2 * num + den) / (2 * den) else -((2 * -num + den) / (2 * den))
+
+/** A number as read: the whole part and the fraction `fnum / fden`, both carrying its sign. */
+private struct PgiNum
+    whole: i128
+    fnum: i128
+    fden: i128
+
+/** The fraction digits at `c`, after the `.`: the first 18 as `num / den`. */
+private pgi_fraction(c: *PgiText) -> (i128, i128)
+    var num: i128 = 0
+    var den: i128 = 1
+    var k = 0
+
+    while !c.done() && is_digit(c.peek())
+        if k < 18
+            num = num * 10 + i128(c.peek() - u8('0'))
+            den *= 10
+        k += 1
+        c.at += 1
+
+    (num, den)
+
+/** The unsigned number at `c`, negated when `neg`: digits, then optionally `.` and digits. A whole
+ * part past `int32` is `R0035`, as PostgreSQL's "interval field value out of range".
+ */
+private pgi_number(c: *PgiText, neg: bool) -> Result[PgiNum, CodecError]
+    val (whole, k) = pgi_digits(c)
+    var num: i128 = 0
+    var den: i128 = 1
+    var digits = k
+
+    if c.peek_is(u8('.'))
+        c.at += 1
+        val before = c.at
+        val (fn, fd) = pgi_fraction(c)
+        num = fn
+        den = fd
+        digits += c.at - before
+
+    if digits == 0 then return pgi_format("a number was expected")
+    if whole > (if neg then i128(2147483648) else i128(2147483647)) then
+        return fail("R0035", "an interval field is out of range")
+
+    Ok(if neg then PgiNum(-whole, -num, den) else PgiNum(whole, num, den))
+
+// -- interval --------------------------------------------------------------------------------------
+
+/** The interval read so far, and the fields already given (a field given twice is refused). */
+private struct PgiIval
+    months: i128
+    days: i128
+    micros: i128
+    mask: u32
+
+    claim(*self, bits: u32) -> Result[(), CodecError]
+        if (self.mask & bits) != 0 then return pgi_format("an interval field is given twice")
+        self.mask = self.mask | bits
+        Ok(())
+
+    /** `n` of a unit of `months` months; the fraction rounds to a whole month, as PostgreSQL's does. */
+    add_months(*self, n: PgiNum, months: i128)
+        self.months += n.whole * months + pgi_round(n.fnum * months, n.fden)
+
+    /** `n` of a unit of `days` days; the fraction spills into whole days, then microseconds. */
+    add_days(*self, n: PgiNum, days: i128)
+        val x = n.fnum * days
+        self.days += n.whole * days + x / n.fden
+        self.micros += pgi_round(x % n.fden * PgiUsPerDay, n.fden)
+
+    /** `n` of a unit of `unit` microseconds, the fraction rounded to a microsecond. */
+    add_micros(*self, n: PgiNum, unit: i128)
+        self.micros += n.whole * unit + pgi_round(n.fnum * unit, n.fden)
+
+    negate(*self)
+        self.months = -self.months
+        self.days = -self.days
+        self.micros = -self.micros
+
+private const PgiYear: u32 = 1
+private const PgiMonth: u32 = 2
+private const PgiDay: u32 = 4
+private const PgiWeek: u32 = 8
+private const PgiHour: u32 = 16
+private const PgiMinute: u32 = 32
+private const PgiSecond: u32 = 64
+private const PgiMilli: u32 = 128
+private const PgiMicro: u32 = 256
+
+/** The unit a word names, 0 (millennium) to 11 (microsecond), with PostgreSQL's spellings. */
+private pgi_unit(w: string) -> Option[u8] = w match
+    "mil" | "mils" | "millennium" | "millennia" | "millenniums" -> Some(u8(0))
+    "c" | "cent" | "century" | "centuries" -> Some(u8(1))
+    "dec" | "decs" | "decade" | "decades" -> Some(u8(2))
+    "y" | "yr" | "yrs" | "year" | "years" -> Some(u8(3))
+    "mon" | "mons" | "month" | "months" -> Some(u8(4))
+    "w" | "week" | "weeks" -> Some(u8(5))
+    "d" | "day" | "days" -> Some(u8(6))
+    "h" | "hr" | "hrs" | "hour" | "hours" -> Some(u8(7))
+    "m" | "min" | "mins" | "minute" | "minutes" -> Some(u8(8))
+    "s" | "sec" | "secs" | "second" | "seconds" -> Some(u8(9))
+    "ms" | "msec" | "msecs" | "millisecond" | "milliseconds" -> Some(u8(10))
+    "us" | "usec" | "usecs" | "microsecond" | "microseconds" -> Some(u8(11))
+    _ -> None
+
+private pgi_unit_bit(u: u8) -> u32 = u match
+    0 | 1 | 2 | 3 -> PgiYear
+    4 -> PgiMonth
+    5 -> PgiWeek
+    6 -> PgiDay
+    7 -> PgiHour
+    8 -> PgiMinute
+    9 -> PgiSecond
+    10 -> PgiMilli
+    _ -> PgiMicro
+
+/** `n` of unit `u` added to `acc`. */
+private pgi_apply(acc: *PgiIval, n: PgiNum, u: u8) -> Result[(), CodecError]
+    acc.claim(pgi_unit_bit(u))?
+
+    if u == 0 then acc.add_months(n, 12000)
+    elif u == 1 then acc.add_months(n, 1200)
+    elif u == 2 then acc.add_months(n, 120)
+    elif u == 3 then acc.add_months(n, 12)
+    elif u == 4
+        acc.months += n.whole
+        acc.add_days(PgiNum(0, n.fnum, n.fden), 30)
+    elif u == 5 then acc.add_days(n, 7)
+    elif u == 6 then acc.add_days(n, 1)
+    elif u == 7 then acc.add_micros(n, 3600 * PgiUsPerSec)
+    elif u == 8 then acc.add_micros(n, 60 * PgiUsPerSec)
+    elif u == 9 then acc.add_micros(n, PgiUsPerSec)
+    elif u == 10 then acc.add_micros(n, 1000)
+    else acc.add_micros(n, 1)
+
+    Ok(())
+
+/** Whether a time (`[sign]digits:`) begins at `at`. */
+private pgi_time_ahead(b: []const u8, at: usize) -> bool
+    var i = at
+
+    if i < b.len && (b[i] == u8('+') || b[i] == u8('-')) then i += 1
+
+    val start = i
+
+    while i < b.len && is_digit(b[i])
+        i += 1
+
+    i > start && i < b.len && b[i] == u8(':')
+
+/** A time whose hours `hours` (unsigned) are read and whose `:` is at `c`: `h:mm`, `h:mm:ss[.f]` or
+ * `mm:ss.f`, the whole of it negated when `neg`.
+ */
+private pgi_time(c: *PgiText, acc: *PgiIval, neg: bool, hours: i128) -> Result[(), CodecError]
+    acc.claim(PgiHour | PgiMinute | PgiSecond)?
+    c.at += 1
+
+    val (second, k2) = pgi_digits(c)
+
+    if k2 == 0 || k2 > 2 then return pgi_format("a time's minutes are two digits")
+
+    var h = hours
+    var mi = second
+    var s: i128 = 0
+    var fnum: i128 = 0
+    var fden: i128 = 1
+
+    if c.peek_is(u8(':'))
+        c.at += 1
+        val (third, k3) = pgi_digits(c)
+
+        if k3 == 0 || k3 > 2 then return pgi_format("a time's seconds are two digits")
+
+        s = third
+
+        if c.peek_is(u8('.'))
+            c.at += 1
+            val (fn, fd) = pgi_fraction(c)
+            fnum = fn
+            fden = fd
+    elif c.peek_is(u8('.'))
+        c.at += 1
+        val (fn, fd) = pgi_fraction(c)
+        fnum = fn
+        fden = fd
+        s = mi
+        mi = h
+        h = 0
+
+    if mi > 59 || s > 59 then return pgi_range("a time field is out of range")
+
+    val total = ((h * 60 + mi) * 60 + s) * PgiUsPerSec + pgi_round(fnum * PgiUsPerSec, fden)
+
+    acc.micros += if neg then -total else total
+    Ok(())
+
+/** One item of the `postgres` form at `c`: a number and its unit, a time, `years-months`, or a bare
+ * number (days before a time, seconds otherwise).
+ */
+private pgi_item(c: *PgiText, acc: *PgiIval) -> Result[(), CodecError]
+    val neg = c.peek_is(u8('-'))
+
+    if neg || c.peek_is(u8('+')) then c.at += 1
+
+    val n = pgi_number(c, neg)?
+
+    if c.peek_is(u8(':'))
+        if n.fden != 1 then return pgi_format("an hour has no fraction")
+        return pgi_time(c, acc, neg, if neg then -n.whole else n.whole)
+
+    if c.peek_is(u8('-')) && n.fden == 1 && c.at + 1 < c.b.len && is_digit(c.b[c.at + 1])
+        c.at += 1
+        val (mo, k) = pgi_digits(c)
+
+        if k > 10 then return fail("R0035", "an interval field is out of range")
+
+        acc.claim(PgiYear | PgiMonth)?
+
+        val months = (if neg then -n.whole else n.whole) * 12 + mo
+
+        acc.months += if neg then -months else months
+        return Ok(())
+
+    val save = c.at
+    c.skip_blanks()
+
+    if !c.done() && pgi_letter(c.peek())
+        val w = pgi_word(c)
+
+        pgi_unit(w) match
+            Some(u) -> return pgi_apply(acc, n, u)
+            None -> if w != "ago" then return pgi_format(s"'$w' is no interval unit")
+
+    c.at = save
+    c.skip_blanks()
+
+    if pgi_time_ahead(c.b, c.at)
+        acc.claim(PgiDay)?
+        acc.add_days(n, 1)
+    else
+        acc.claim(PgiSecond)?
+        acc.add_micros(n, PgiUsPerSec)
+
+    Ok(())
+
+/** The `postgres` form: items separated by blanks, an optional leading `@`, an optional final `ago`. */
+private pgi_postgres(b: []const u8) -> Result[PgiIval, CodecError]
+    var c = PgiText(b, 0)
+    var acc = PgiIval(0, 0, 0, 0)
+    var ago = false
+    var any = false
+
+    if c.peek_is(u8('@')) then c.at += 1
+
+    while true
+        c.skip_blanks()
+
+        if c.done() then break
+        if ago then return pgi_format("'ago' comes last")
+
+        val ch = c.peek()
+
+        if pgi_letter(ch)
+            val w = pgi_word(&c)
+
+            if w != "ago" || !any then return pgi_format(s"'$w' has no number before it")
+
+            ago = true
+        elif ch == u8('+') || ch == u8('-') || ch == u8('.') || is_digit(ch)
+            pgi_item(&c, &acc)?
+            any = true
+        else
+            return pgi_format("the text is not an interval")
+
+    if !any then return pgi_format("the text is not an interval")
+    if ago then acc.negate()
+
+    Ok(acc)
+
+/** Whether ISO 8601's alternative form (`P0001-02-03T04:05:06`) begins at `at`. */
+private pgi_alternative_ahead(b: []const u8, at: usize) -> bool
+    var i = at
+
+    while i < b.len && is_digit(b[i])
+        i += 1
+
+    i > at && i < b.len && b[i] == u8('-')
+
+/** A two-digit field at `c` followed by `sep` (none when `sep` is 0). */
+private pgi_two(c: *PgiText, sep: u8) -> Result[i128, CodecError]
+    val (n, k) = pgi_digits(c)
+
+    if k == 0 || k > 2 then return pgi_format("a field of two digits was expected")
+
+    if sep != 0
+        if !c.peek_is(sep) then return pgi_format("a separator was expected")
+        c.at += 1
+
+    Ok(n)
+
+/** ISO 8601's alternative form after `P`: `Y-MM-DD`, then optionally `THH:MM:SS[.f]`. */
+private pgi_alternative(c: *PgiText) -> Result[PgiIval, CodecError]
+    val (y, ky) = pgi_digits(c)
+
+    if ky > 10 || y > 2147483647 then return fail("R0035", "an interval field is out of range")
+
+    c.at += 1
+
+    val mo = pgi_two(c, u8('-'))?
+    val d = pgi_two(c, 0)?
+    var acc = PgiIval(y * 12 + mo, d, 0, 0)
+
+    if c.peek_is(u8('t'))
+        c.at += 1
+
+        val h = pgi_two(c, u8(':'))?
+        val mi = pgi_two(c, u8(':'))?
+        val s = pgi_two(c, 0)?
+        var fnum: i128 = 0
+        var fden: i128 = 1
+
+        if c.peek_is(u8('.'))
+            c.at += 1
+            val (fn, fd) = pgi_fraction(c)
+            fnum = fn
+            fden = fd
+
+        if mi > 59 || s > 59 then return pgi_range("a time field is out of range")
+
+        acc.micros = ((h * 60 + mi) * 60 + s) * PgiUsPerSec + pgi_round(fnum * PgiUsPerSec, fden)
+
+    if !c.done() then return pgi_format("the text is not an interval")
+
+    Ok(acc)
+
+/** The unit a designator names (as `pgi_unit` numbers them), before or after `T`; 12 for none. */
+private pgi_designator(timed: bool, d: u8) -> u8
+    if timed
+        if d == u8('h') then return 7
+        if d == u8('m') then return 8
+        if d == u8('s') then return 9
+        return 12
+
+    if d == u8('y') then return 3
+    if d == u8('m') then return 4
+    if d == u8('w') then return 5
+    if d == u8('d') then return 6
+
+    12
+
+/** ISO 8601's duration after `P`: signed, possibly fractional numbers each with its designator,
+ * `Y`, `M`, `W`, `D`, then after `T` `H`, `M`, `S`; or the alternative form.
+ */
+private pgi_iso(b: []const u8) -> Result[PgiIval, CodecError]
+    var c = PgiText(b, 1)
+
+    if pgi_alternative_ahead(b, 1) then return pgi_alternative(&c)
+
+    var acc = PgiIval(0, 0, 0, 0)
+    var timed = false
+    var any = false
+
+    while !c.done()
+        if c.peek_is(u8('t'))
+            if timed then return pgi_format("a duration has one T")
+            timed = true
+            c.at += 1
+        else
+            val neg = c.peek_is(u8('-'))
+
+            if neg || c.peek_is(u8('+')) then c.at += 1
+
+            val n = pgi_number(&c, neg)?
+
+            if c.done() then return pgi_format("a duration's number needs a designator")
+
+            val d = c.peek()
+            c.at += 1
+
+            val u = pgi_designator(timed, d)
+
+            if u == 12 then return pgi_format("the text is not an ISO 8601 duration")
+
+            pgi_apply(&acc, n, u)?
+            any = true
+
+    if !any then return pgi_format("a duration needs at least one field")
+
+    Ok(acc)
+
+/** The (months, days, µs) of `text` in PostgreSQL's `interval` input: the `postgres` form or ISO
+ * 8601's, in any case, with blanks around. A part past `int32` (months, days) or `int64` (µs) is
+ * `R0034`, as PostgreSQL's "interval out of range".
+ */
+private[terndb] pg_interval_parts(text: string) -> Result[(i32, i32, i64), CodecError]
+    val w = text.trim().to_lower()
+    val b = w.bytes
+    val acc = if b.len > 0 && b[0] == u8('p') then pgi_iso(b)? else pgi_postgres(b)?
+    val lo32 = -(i128(1) << 31)
+    val lo64 = -(i128(1) << 63)
+
+    if acc.months < lo32 || acc.months >= -lo32 || acc.days < lo32 || acc.days >= -lo32 ||
+        acc.micros < lo64 || acc.micros >= -lo64 then return pgi_range("the interval is out of range")
+
+    Ok((i32(acc.months), i32(acc.days), i64(acc.micros)))
+
+// -- money -----------------------------------------------------------------------------------------
+
+/** The canonical text of `text` in PostgreSQL's `money` input under `lc_monetary` C: blanks around,
+ * a `-` or `+` and a `$` in either order or parentheses for a negative value, digits grouped by `,`
+ * anywhere, and a fraction rounded half away from zero to a hundredth. `$` alone is zero.
+ */
+private[terndb] pg_money_text(text: string) -> Result[string, CodecError]
+    var w = text.trim()
+    var neg = false
+    val wb = w.bytes
+
+    if wb.len >= 2 && wb[0] == u8('(') && wb[wb.len - 1] == u8(')')
+        neg = true
+        w = w[1..<w.len - 1].trim()
+
+    var c = PgiText(w.bytes, 0)
+    var signed = false
+    var dollar = false
+    var any = false
+
+    while !c.done() && (c.peek() == u8('-') || c.peek() == u8('+') || c.peek() == u8('$') || c.peek() == u8(' '))
+        val ch = c.peek()
+
+        if ch == u8('$')
+            if dollar then return fail("R0006", "the text is not money")
+            dollar = true
+            any = true
+        elif ch != u8(' ')
+            if signed then return fail("R0006", "the text is not money")
+            signed = true
+            if ch == u8('-') then neg = !neg
+
+        c.at += 1
+
+    var units: i128 = 0
+
+    while !c.done() && (is_digit(c.peek()) || (any && c.peek() == u8(',')))
+        if c.peek() != u8(',')
+            units = units * 10 + i128(c.peek() - u8('0'))
+            if units > 92233720368547758 then return fail("R0001", "the value is out of the range of money")
+        any = true
+        c.at += 1
+
+    var cents: i128 = 0
+
+    if c.peek_is(u8('.'))
+        c.at += 1
+        var k = 0
+
+        while !c.done() && is_digit(c.peek())
+            val digit = i128(c.peek() - u8('0'))
+
+            if k < 2 then cents = cents * 10 + digit
+            elif k == 2 && digit >= 5 then cents += 1
+            k += 1
+            c.at += 1
+
+        if k == 1 then cents *= 10
+
+    c.skip_blanks()
+
+    if !any || !c.done() then return fail("R0006", "the text is not money")
+
+    val n = units * 100 + cents
+    val v = if neg then -n else n
+
+    if v < -9223372036854775808 || v > 9223372036854775807 then
+        return fail("R0001", "the value is out of the range of money")
+
+    Ok(money_text(v))
+
+// -- date, timestamp, timestamptz -----------------------------------------------------------------
+
+private pgi_leap(y: i128) -> bool = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+
+private pgi_month_days(y: i128, m: i128) -> i128 = m match
+    2 -> if pgi_leap(y) then 29 else 28
+    4 | 6 | 9 | 11 -> 30
+    _ -> 31
+
+/** Days since 1970-01-01 of a proleptic Gregorian date with an astronomical year. */
+private pgi_days_from_civil(y0: i128, m: i128, d: i128) -> i128
+    val y = if m <= 2 then y0 - 1 else y0
+    val era = (if y >= 0 then y else y - 399) / 400
+    val yoe = y - era * 400
+    val mp = if m > 2 then m - 3 else m + 9
+    val doy = (153 * mp + 2) / 5 + d - 1
+    val doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+
+    era * 146097 + doe - 719468
+
+/** A time of day at `c`, `h:mm[:ss[.f]]`, as µs; `24:00:00` is the end of the day. */
+private pgi_clock(c: *PgiText) -> Result[i128, CodecError]
+    val (h, kh) = pgi_digits(c)
+
+    if kh == 0 || kh > 2 || !c.peek_is(u8(':')) then return pgi_format("the time is malformed")
+
+    c.at += 1
+
+    val mi = pgi_two(c, 0)?
+    var s: i128 = 0
+    var fnum: i128 = 0
+    var fden: i128 = 1
+
+    if c.peek_is(u8(':'))
+        c.at += 1
+        s = pgi_two(c, 0)?
+
+        if c.peek_is(u8('.'))
+            c.at += 1
+            val (fn, fd) = pgi_fraction(c)
+            fnum = fn
+            fden = fd
+
+    if h > 24 || mi > 59 || s > 60 || (h == 24 && (mi != 0 || s != 0 || fnum != 0)) then
+        return pgi_range("a time field is out of range")
+
+    Ok(((h * 60 + mi) * 60 + s) * PgiUsPerSec + pgi_round(fnum * PgiUsPerSec, fden))
+
+/** A numeric UTC offset at `c` after its sign: `hh`, `hhmm`, `hh:mm` or `hh:mm:ss`, as µs. */
+private pgi_offset(c: *PgiText, neg: bool) -> Result[i128, CodecError]
+    val (n, k) = pgi_digits(c)
+    var h = n
+    var mi: i128 = 0
+    var s: i128 = 0
+
+    if k == 4
+        h = n / 100
+        mi = n % 100
+    elif k == 0 || k > 2
+        return pgi_format("the time zone offset is malformed")
+    elif c.peek_is(u8(':'))
+        c.at += 1
+        mi = pgi_two(c, 0)?
+
+        if c.peek_is(u8(':'))
+            c.at += 1
+            s = pgi_two(c, 0)?
+
+    if h > 15 || mi > 59 || s > 59 then return pgi_range("the time zone offset is out of range")
+
+    val total = ((h * 60 + mi) * 60 + s) * PgiUsPerSec
+
+    Ok(if neg then -total else total)
+
+/** The canonical text of `text` in PostgreSQL's input for `u` (`Date`, `Timestamp` or `TimestampTz`):
+ * `Y-M-D` with a year of three or more digits, then in any order and case, separated by blanks (a `T`
+ * between date and time), a time, a time zone (`Z`, `UTC`, `GMT` or a numeric offset, which may follow
+ * the time directly) and the era `BC` or `AD`. A `timestamptz` without a zone is in UTC, the session's
+ * time zone; a `timestamp` ignores a zone, a `date` a time and a zone, as PostgreSQL does. Year 0, a
+ * field out of range or a day before 4714-11-24 BC is `R0034`; any other shape is `R0033`.
+ */
+private[terndb] pg_datetime_text(u: Type, text: string) -> Result[string, CodecError]
+    val w = text.trim().to_lower()
+
+    if w == "infinity" || w == "+infinity" || w == "-infinity" then return Ok(w)
+
+    var c = PgiText(w.bytes, 0)
+    val (y, ky) = pgi_digits(&c)
+
+    if ky < 3 || !c.peek_is(u8('-')) then return pgi_format("a date is year-month-day, the year of three or more digits")
+
+    c.at += 1
+
+    val mo = pgi_two(&c, u8('-'))?
+    val d = pgi_two(&c, 0)?
+    var bc = false
+    var era = false
+    var micros: i128 = 0
+    var timed = false
+    var offset: i128 = 0
+    var zoned = false
+
+    if c.peek_is(u8('t'))
+        c.at += 1
+        if c.done() || !is_digit(c.peek()) then return pgi_format("a time follows T")
+
+    while true
+        c.skip_blanks()
+
+        if c.done() then break
+
+        val ch = c.peek()
+
+        if pgi_letter(ch)
+            val word = pgi_word(&c)
+
+            if word == "bc" || word == "ad"
+                if era then return pgi_format("the era is given twice")
+                era = true
+                bc = word == "bc"
+            elif word == "z" || word == "utc" || word == "gmt"
+                if zoned then return pgi_format("the time zone is given twice")
+                zoned = true
+            else
+                return pgi_format(s"'$word' is not part of a date")
+        elif is_digit(ch)
+            if timed then return pgi_format("the time is given twice")
+            micros = pgi_clock(&c)?
+            timed = true
+        elif ch == u8('+') || ch == u8('-')
+            if zoned || !timed then return pgi_format("a time zone offset follows the time")
+            c.at += 1
+            offset = pgi_offset(&c, ch == u8('-'))?
+            zoned = true
+        else
+            return pgi_format("the text is not a date")
+
+    if y == 0 then return pgi_range("year 0 is out of range")
+
+    val year = if bc then 1 - y else y
+
+    if mo < 1 || mo > 12 || d < 1 || d > pgi_month_days(year, mo) then return pgi_range("the date is out of range")
+    if year < -4713 || (year == -4713 && (mo < 11 || (mo == 11 && d < 24))) || year > 294276 then
+        return pgi_range("the date is out of range")
+
+    val days = pgi_days_from_civil(year, mo, d)
+
+    u match
+        Date -> return to_text(Date, Int(days))
+        _ -> ()
+
+    val local = days * PgiUsPerDay + micros
+    val instant = u match
+        TimestampTz | TimestampTzP(_) -> local - offset
+        _ -> local
+
+    if instant <= -(i128(1) << 63) || instant >= (i128(1) << 63) - 1 then return pgi_range("the timestamp is out of range")
+
+    u match
+        TimestampTz | TimestampTzP(_) -> to_text(TimestampTz, Int(instant))
+        _ -> to_text(Timestamp, Int(instant))
