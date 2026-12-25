@@ -146,9 +146,15 @@ the `CATALOG` flag) and, at `synchronous = on`, waits for `durable_lsn` past it 
 level but `off`; a log that fails answers as Q452 says. `UndoRows.abort` and `rollback_to` set each step on the sink
 with `RedoSink.compensate` (a `Compensation`), and `abort` appends `TXN_ABORT` for a transaction that wrote undo
 records.
-**To build:** open, recovery and `serve --data`. Open runs §6.9: analysis from `redo_lsn`, redo onto the loaded
-generation's frames, undo of losers with COMPENSATION records, then the store's own state is rebuilt (transaction counter, horizon, `TableData` from the
-catalog; Q208). `terndb serve --data <dir>` opens the directory; without `--data` the server stays the anonymous
+**Built:** open in memory mode. `recover_store` (`recovery_open.sysl`) runs §6.9 over a log: analysis from
+`redo_lsn`, seeded by a `CHECKPOINT_END`; redo onto zero pages; a log holding no database opens as a new one;
+otherwise `rows_from_pages` rebuilds the data and undo spaces and the transaction table (Q537),
+`open_store_attached` reads the catalog back and attaches every tree, `recovery_undo` frees the relations losers
+created (Q538) and undoes the rest of their writes (Q534), and the indexes are synced and cut `build_index` jobs
+resumed (Q536). `recovery_open_tests.sysl` covers committed rows after a reopen, losers' rows and DDL gone with
+their pages freed and handed out again, counters never lowered, two reopens in a row, a clean shutdown, an empty
+log, a checkpoint begun and never ended, and a commit lost before its flush.
+**To build:** open over a loaded generation's frames and `serve --data`. `terndb serve --data <dir>` opens the directory; without `--data` the server stays the anonymous
 in-memory one (Q200, Q201). **Tests:** a committed INSERT survives a restart; an uncommitted transaction is gone
 after one; a crash mid-commit simulated by truncating the WAL at every byte boundary of the last record (the
 commit present only when its record is whole); DDL survives a restart; sequences never repeat a value; a crash
