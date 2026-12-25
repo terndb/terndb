@@ -390,8 +390,9 @@ create_record = CREATE TYPE [IF NOT EXISTS] qname AS "(" [attribute {"," attribu
 attribute     = name type
 alter_record  = ALTER TYPE qname ( attr_action {"," attr_action}
                                  | RENAME ATTRIBUTE name TO name [CASCADE | RESTRICT] )
-attr_action   = ADD ATTRIBUTE name type [CASCADE | RESTRICT]
-              | ( DROP | ALTER ) ATTRIBUTE …
+attr_action   = ( ADD ATTRIBUTE name type
+                | DROP ATTRIBUTE [IF EXISTS] name
+                | ALTER ATTRIBUTE name [SET DATA] TYPE type ) [CASCADE | RESTRICT]
 ```
 
 1. `CREATE TYPE q AS (f₁ T₁, …)` is `CreateType { q, {f₁: T₁?, …}, if_not_exists, def: alias }` ([DDL] §2.8
@@ -404,21 +405,26 @@ attr_action   = ADD ATTRIBUTE name type [CASCADE | RESTRICT]
    name only when quoted (§2.2). `AS ()` is a record of no fields, which is allowed (Q435).
 2. `ADD ATTRIBUTE f T` is `AlterType { q, append_fields [(f, T?, absent)] }` ([DDL] §2.8 rule 5): the field
    is appended last, nullable, and every value stored before the change reads it as null. Several `ADD
-   ATTRIBUTE` actions are one `append_fields` of all their fields, in the order written (Q434); a field named
-   twice in the list is `Q3015` at the second, and one the type already has is validation's `Q6002`. An
-   attribute's `COLLATE` is `Q8005`.
+   ATTRIBUTE` actions are one `append_fields` of all their fields, in the order written (Q434); a field added
+   twice in the list, with no `DROP ATTRIBUTE` of it between, is `Q3015` at the second, and one the type
+   already has is validation's `Q6002`. An attribute's `COLLATE` is `Q8005`.
 3. `RENAME ATTRIBUTE a TO b` is `rename_member { a, b }`, and stands alone: after another action, or with one
    after it, it is `Q8001`.
 4. `CASCADE` and `RESTRICT` after an attribute action are accepted and change nothing (Q432): the tree's
    changes already carry every table whose column uses the type to a new schema version ([DDL] §2.8 rule 5),
    which is what PostgreSQL's `CASCADE` asks for, and a change that a view or definition depends on is refused
    whichever word is written ([DDL] §2.13 rule 6).
-5. `DROP ATTRIBUTE` and `ALTER ATTRIBUTE … TYPE` are `Q6018` at their first word, wherever they stand in the
-   list (Q433): the tree changes a type only by appending and renaming, which no stored value has to be
-   rewritten for ([DDL] §2.8 rule 5).
+5. A list with a `DROP ATTRIBUTE` or an `ALTER ATTRIBUTE … TYPE` is `AlterType { q, change_fields [a₁, …] }`
+   ([DDL] §2.8 rule 12) of every action in the order written (Q580): `ADD ATTRIBUTE f T` is `add (f, T?,
+   absent)`, `DROP ATTRIBUTE [IF EXISTS] f` is `drop (f, if_exists)`, and `ALTER ATTRIBUTE f [SET DATA] TYPE
+   T` is `retype (f, T?)`. So `DROP ATTRIBUTE x, ADD ATTRIBUTE x T` drops `x` and appends a new `x` last. As
+   in PostgreSQL, a type that a table column uses, directly or within another type, has no field dropped or
+   retyped (`Q6007`, Q581), whichever of `CASCADE` and `RESTRICT` is written (Q582); one no column uses
+   changes freely, its views and definitions still bound by [DDL] §2.13 rule 6.
 6. A composite type a script creates or changes is known as it then is to the statements after it (§1 rule 5),
    as an enum is (§3.8 rule 4): after `ADD ATTRIBUTE` a row cast to it takes the new field, after `RENAME
-   ATTRIBUTE` the new name. `CREATE TYPE IF NOT EXISTS` of a type the script already has keeps the type as
+   ATTRIBUTE` the new name, after `DROP ATTRIBUTE` and `ALTER ATTRIBUTE … TYPE` the fields the actions leave,
+   in order. `CREATE TYPE IF NOT EXISTS` of a type the script already has keeps the type as
    it was. `DROP TYPE`, with `CASCADE` or `RESTRICT`, is §3.5's.
 7. **Composite values** are §5.8 rule 11's rows, with field access `(x).f`; `c.f` stays table `c`'s column `f`,
    as in PostgreSQL (Q430), and `(x).*` is `Q8005` (Q436). A string beside a composite value, or cast to a

@@ -108,7 +108,7 @@ during the handshake.
 | `Q6015` | `insufficient_privilege` | The role lacks a privilege the statement needs, or does not own the object (`ddl.md` §2.10). Raised for every statement kind. |
 | `Q6016` | `conflicting_alter_actions` | Two actions of one `AlterTable` change the same column. |
 | `Q6017` | `invalid_sequence_options` | Sequence options that are inconsistent (zero increment, `min > max`, start outside the range). |
-| `Q6018` | `type_change_not_permitted` | An `AlterType` change other than appending or renaming members. |
+| `Q6018` | `type_change_not_permitted` | An `AlterType` change the type's kind does not take (`ddl.md` §2.13 rule 7), or an enum value placed `BEFORE` or `AFTER` another. |
 | `Q6019` | `invalid_name` | A name that is empty, longer than 255 octets or not UTF-8. |
 | `Q6020` | `circular_membership` | A role membership that would make a role a member of itself, directly or through others (`ddl.md` §2.10 rule 9). |
 | `Q6021` | `privilege_not_applicable` | A `Grant` or `Revoke` of a privilege that does not apply to the object's kind (`ddl.md` §2.10 rules 3, 9). |
