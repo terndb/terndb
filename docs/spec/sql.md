@@ -520,9 +520,11 @@ SEQUENCE`, `ALTER SEQUENCE`, `DROP SEQUENCE` and `nextval`, as far as the tree's
 3. `ALTER SEQUENCE q …` is `AlterSequence { q, def, restart }`, the options read as in rules 1 and 2, `def`
    holding those written ([DDL] §3.2 rule 3). The tree's `def.type` is never absent, so without `AS` it is the
    type the sequence has, known from an earlier statement of the script (rule 5) or the resolver (§1 rule 4);
-   when neither knows it the statement is `Q8010`, at the sequence's name. `NO MINVALUE`, `NO MAXVALUE` and `NO
-   CYCLE` are `Q8005`: an alter keeps every option it does not give, and the tree has no way to set one back to
-   its default.
+   when neither knows it the statement is `Q8010`, at the sequence's name. An alter keeps every option it does
+   not give; `NO MINVALUE`, `NO MAXVALUE` and `NO CYCLE` set `no_min`, `no_max` and `no_cycle`, which set theirs
+   back to the default as PostgreSQL 17 does: `min` and `max` to rule 1's defaults for the type and increment the
+   sequence has after the statement, `cycle` to clear. The start is kept, so a `NO MINVALUE` or `NO MAXVALUE`
+   that leaves it, or the current value, outside the new range is `Q6017` ([DDL] §2.13 rule 8).
 4. `RESTART WITH n` (or `RESTART n`) is `restart: n`. `RESTART` alone restarts at the sequence's start: the
    `START` the statement gives, else the start the script or the resolver knows, else `Q8010` at `RESTART`.
    `RESTART` appears only in `ALTER` (`Q8001` in `CREATE`).
