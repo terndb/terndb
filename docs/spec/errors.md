@@ -229,6 +229,7 @@ names the code each of its failures takes). Section references below are to `wir
 | `W2018` | `unsupported_request` | A request this server does not support; like any error in a transaction it aborts it (§5.3). Every server implements savepoints (§5.5); a server at wire 1.1 or later that serves no replication answers the replication requests (`replication.md` §2.3) with it (§2.2 rule 6) | | |
 | `W2019` | `portal_cannot_be_run` | (PostgreSQL listener only, `pg-wire.md` §7 rule 4) A portal that has run and returns no rows — a transaction-control, `SET`, `RESET` or DDL statement, or DML without `RETURNING` — executed again. SQLSTATE 55000 | | |
 | `W2020` | `unknown_portal` | (PostgreSQL listener only, `pg-wire.md` §7) A portal that does not exist, or that ended with its transaction, named by `Describe` or `Execute`. SQLSTATE 34000 | | |
+| `W2021` | `invalid_binary_parameter` | (PostgreSQL listener only, `pg-wire.md` §8.5) A binary `Bind` parameter whose octets are no value in its type's binary form: octets left over, a bad `numeric` sign, scale or digit, a malformed array header or element. SQLSTATE 22P03, or PostgreSQL's own for the case (`pg-wire.md` §8.5) | | |
 | `W2017` | `union_not_encodable` | *Withdrawn*: a union wider than 65,536 variants is now refused by validation (`Q3016`) | | |
 | `W3001` | `authentication_failed` | Authentication failed | yes | |
 | `W3002` | `no_auth_method` | No acceptable authentication method | yes | |
