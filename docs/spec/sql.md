@@ -421,7 +421,14 @@ attr_action   = ADD ATTRIBUTE name type [CASCADE | RESTRICT]
    ATTRIBUTE` the new name. `CREATE TYPE IF NOT EXISTS` of a type the script already has keeps the type as
    it was. `DROP TYPE`, with `CASCADE` or `RESTRICT`, is §3.5's.
 7. **Composite values** are §5.8 rule 11's rows, with field access `(x).f`; `c.f` stays table `c`'s column `f`,
-   as in PostgreSQL (Q430), and `(x).*` is `Q8005` (Q436). A string beside a composite value, or cast to a
+   as in PostgreSQL (Q430). **`(x).*`**, as a select-list or `RETURNING` item, stands for `(x).f₁, …, (x).fₙ`, one
+   column per field of `x`'s composite type in field order, each named by its field (Q585): one level, so a
+   composite field is one column, a null `x` gives null in every column, and the names are derived names, suffixed
+   as §5.4 says when another item has one already (Q588). It takes no alias. A value of a known type that is no
+   record is `Q3001` at the `*`, one whose type or structure is not known to the translation `Q8010`, and one of a
+   structured type `Q8005` (Q587); a type of no fields stands for no columns, and a list left with none is `Q8001`
+   (Q588). Anywhere else — `WHERE`, `ORDER BY`, an operand, a function's argument, and inside `ROW(…)` — `(x).*` is
+   `Q8005` (Q586). A string beside a composite value, or cast to a
    composite type, is its text form ([QT] §2.15 rule 3), and `IS [NOT] NULL` on one tests every field (§5.8 rule
    12).
 8. **`SET c.f₁…fₙ = v`** in `UPDATE` (and `ON CONFLICT … DO UPDATE SET`) assigns to `c` the record of its
@@ -1063,7 +1070,7 @@ From lowest to highest; all binary operators are left-associative except the com
     `row(…)` or a catalog record type, an assignment's target — a row of as many items takes that type's field
     names, and each item is typed as its field is (§5.9); two row constructors of one length compare field by field,
     each pair typed as two operands are. Rows of different lengths are refused by validation. `(x).f` is
-    `Field(x, f)`, and `(x).f.g` reads on; `t.c` stays a column reference, as in PostgreSQL, and `(x).*` is `Q8005`.
+    `Field(x, f)`, and `(x).f.g` reads on; `t.c` stays a column reference, as in PostgreSQL, and `(x).*` is a select-list or `RETURNING` item's every field, `Q8005` elsewhere (§3.8a rule 7).
 12. **`IS [NOT] NULL` on a row** is ISO's: `ROW(a, b) IS NULL` is `and(is_null(a), is_null(b))`, and a value `x` of
     a known record type `{f, g}` is `and(is_null(Field(x, f)), is_null(Field(x, g)))`, a field of a null record
     being null; `IS NOT NULL` is the same with `is_not_null`. So a row of nulls is null, and a row with some nulls
