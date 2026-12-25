@@ -1,6 +1,6 @@
 # TernDB query tree
 
-**Status:** normative, draft. **Tree schema version:** 1.0.
+**Status:** normative, draft. **Tree schema version:** 1.1.
 
 This document defines TernDB's native query input: the **typed query tree**. It fixes the type system,
 every node kind, how names resolve, how parameters work, what validation reports, the canonical binary
