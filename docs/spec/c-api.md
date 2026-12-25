@@ -1,7 +1,7 @@
 # TernDB C ABI (`libterndb`)
 
 **Status:** normative, draft. **ABI version:** 1.0. **Tree schema version carried:** 1.1. **Wire protocol version
-of the network mode:** 1.0.
+of the network mode:** 1.2.
 
 This document defines `libterndb`'s C application binary interface: the one header `terndb.h`, what each function
 does, who owns what crosses it, which threads may call what, and how the ABI evolves. It is the contract every

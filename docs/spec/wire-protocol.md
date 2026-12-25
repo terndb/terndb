@@ -1,6 +1,6 @@
 # TernDB native wire protocol and result encoding
 
-**Status:** normative, draft. **Wire protocol version:** 1.0. **Tree schema version carried:** 1.1.
+**Status:** normative, draft. **Wire protocol version:** 1.2. **Tree schema version carried:** 1.1.
 
 This document defines how a client talks to a TernDB server over a byte stream, and the **one nested result
 encoding** that the wire and the C ABI (`libterndb`) both use. A client in any language can be written from this

@@ -1301,11 +1301,12 @@ constraints and hash indexes.
 2. Integers and decimals compare by numeric value after coercion to a common type (§4.2).
 3. Floats: `same(NaN, NaN)` is `true` for every NaN payload; `same(-0.0, +0.0)` is `true`; otherwise
    IEEE equality.
-4. `text`, `bytes` and `json` (in canonical form, §3.5) compare as octet sequences. No collation
-   applies in version 1.0: `text` orders by binary UTF-8. *Reserved hook:* collations, when added, are a
-   property of the **comparison**, never of the type: a later minor (§13.2) appends an optional
-   `collation` field to `SortKey` and to the comparison calls, whose absence means binary order, and an
-   index on a collated key stores UCA sort keys (§2.21 rule 6, `on-disk-format.md` §4.6).
+4. `bytes` and `json` (in canonical form, §3.5) compare as octet sequences, and so does `text` where no
+   collation is named: binary UTF-8 order. A collation is a property of the **comparison**, never of the
+   type (§2.21). The optional `collation` argument of `same` and the other comparison calls, and the
+   `collation` field of `SortKey`, both of tree 1.1, name it. Under a deterministic collation `same` is
+   that of binary order; under a nondeterministic one (§2.21 rule 7), strings the collation makes equal
+   are `same`. An index on a collated key stores UCA sort keys (§2.21 rule 6, `on-disk-format.md` §4.6).
 5. `interval` compares **componentwise**: `same('1 month', '30 days')` is `false`.
    *Rationale: Postgres's normalisation makes equal intervals produce different dates.*
 6. Records: fieldwise `same`, all fields.
