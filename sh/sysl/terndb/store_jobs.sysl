@@ -19,8 +19,18 @@ enum JobEnd derives Eq
     JobSucceeded
     JobFailed(code: string, message: string)
 
+/** Where a job stands (`ddl.md` §7 rules 1 and 6): `queued` from the commit of the DDL that started
+ * it until it ends, `ended` (succeeded or failed, as its `end` says), or `cancelled` by a commit that
+ * dropped its object before it ran.
+ */
+enum JobState derives Eq
+    JobQueued
+    JobEnded
+    JobCancelled
+
 /** A job (`ddl.md` §7; a row of `sys.jobs`): its id, the transaction whose commit started it, its
- * kind, the object it works on, and how it ended.
+ * kind, the object it works on, how it ended, and where it stands. Its `end` means something only
+ * once `state` is `JobEnded`.
  */
 struct JobRecord
     id: u64
@@ -28,6 +38,7 @@ struct JobRecord
     kind: string
     object: u64
     end: JobEnd
+    state: JobState
 
 impl Store
     /** The jobs the commit of transaction `txid` started, oldest first: what `AwaitJobs(txid)`
@@ -40,6 +51,57 @@ impl Store
             if j.txid == txid then out.push(j)
 
         out
+
+    /** The position in `self.jobs` of the queued `build_index` job of index `oid`, if there is one. */
+    private[terndb] queued_build(self, oid: u64) -> Option[usize]
+        for k in 0..<self.jobs.len()
+            val j = self.jobs[k]
+            if j.state == JobQueued && j.kind == "build_index" && j.object == oid then return Some(k)
+
+        None
+
+    /** The `build_index` jobs the commit of `txid`, whose merged catalog is `m`, queues (`ddl.md` §7
+     * rule 1, §8.9): one for each index of `m` a job is to build (`builds_due`) that no queued job
+     * builds already, numbered after the jobs `self.jobs` holds. Its rows are written as writes of
+     * the commit, so they are durable with it and gone if it rolls back.
+     */
+    private[terndb] builds_queued(self, txid: u64, m: MemCatalog) -> Buf[JobRecord]
+        val out = buf[JobRecord]()
+
+        for oid in builds_due(m)
+            if self.queued_build(oid).is_none()
+                out.push(JobRecord(u64(self.jobs.len() + out.len()) + 1, txid, "build_index", oid, JobSucceeded, JobQueued))
+
+        out
+
+    /** The positions in `self.jobs` of the queued `build_index` jobs whose index the merged catalog
+     * `m` of a commit no longer holds: the jobs that commit cancels, in its own transaction (§7 rule
+     * 6, Q574).
+     */
+    private[terndb] builds_cancelled(self, m: MemCatalog) -> Buf[usize]
+        val out = buf[usize]()
+
+        for k in 0..<self.jobs.len()
+            val j = self.jobs[k]
+            if j.state == JobQueued && j.kind == "build_index" && m.index_by_oid(j.object).is_none() then out.push(k)
+
+        out
+
+    /** Records in `self.jobs` the jobs the commit of `t`, now committed, queued and cancelled: those
+     * whose rows `write_catalog` wrote under it.
+     */
+    private[terndb] queue_jobs(*self, t: &Txn)
+        val m = self.txn_catalog(t.id) match
+            Some(tc) -> tc.merged match
+                Some(x) -> x
+                None -> return
+            None -> return
+
+        for k in self.builds_cancelled(m)
+            self.jobs[k].state = JobCancelled
+
+        for r in self.builds_queued(t.id, m)
+            self.jobs.push(r)
 
     /** Runs the jobs the commit of transaction `txid` started (`ddl.md` §7 rule 1): a `build_index`
      * for every index of the newest committed catalog that is `building` and backs no constraint,
@@ -56,16 +118,13 @@ impl Store
      */
     private[terndb] run_jobs(*self, txid: u64)
         val c = self.latest_catalog()
-        val due = buf[u64]()
+        val due = builds_due(c)
         val checks = buf[u64]()
-
-        for x in c.indexes
-            if x.state == IndexBuilding && x.constraint == 0 then due.push(x.oid)
 
         for k in c.constraints
             if k.job
                 k.kind match
-                    ConUnique(_) -> if k.index != 0 then due.push(k.index)
+                    ConUnique(_) -> ()
                     ConPrimaryKey(_) -> ()
                     _ -> checks.push(k.oid)
 
@@ -150,7 +209,7 @@ impl Store
                     Err(e) -> JobFailed(e.code, e.message)
 
                 if end != JobSucceeded then failed = true
-                self.jobs.push(JobRecord(u64(self.jobs.len()) + 1, txid, "validate_constraint", oid, end))
+                self.jobs.push(JobRecord(u64(self.jobs.len()) + 1, txid, "validate_constraint", oid, end, JobEnded))
 
         // The catalog `before` stays as it committed: `m` is a copy, since a `Buf` is shared.
         var m = before.clone()
@@ -257,7 +316,7 @@ impl Store
                 m.constraints[i].job = false
                 if end == JobSucceeded then m.constraints[i].validated = true
 
-        self.jobs.push(JobRecord(u64(self.jobs.len()) + 1, txid, "validate_constraint", oid, end))
+        self.jobs.push(JobRecord(u64(self.jobs.len()) + 1, txid, "validate_constraint", oid, end, JobEnded))
         self.write_job_catalog(j.id, before, m, self.jobs.len() - 1)
         val c = self.rows.commit(j.id).unwrap()
         self.publish_job(before, m, c)
@@ -471,7 +530,7 @@ impl Store
             val _ = done.end_conversion(ti, id, false)
 
         self.install(before, false)
-        self.jobs.push(JobRecord(u64(self.jobs.len()) + 1, txid, "convert_column", oid, end))
+        self.jobs.push(JobRecord(u64(self.jobs.len()) + 1, txid, "convert_column", oid, end, JobEnded))
         self.write_job_catalog(j.id, before, done, self.jobs.len() - 1)
         val c = self.rows.commit(j.id).unwrap()
         self.publish_job(before, done, c)
@@ -559,7 +618,7 @@ impl Store
         val from = self.jobs.len()
 
         for end in ends
-            self.jobs.push(JobRecord(u64(self.jobs.len()) + 1, txid, "fill_column", oid, end))
+            self.jobs.push(JobRecord(u64(self.jobs.len()) + 1, txid, "fill_column", oid, end, JobEnded))
 
         self.write_job_catalog(j.id, before, m, from)
         val c = self.rows.commit(j.id).unwrap()
@@ -798,8 +857,16 @@ impl Store
             else
                 val _ = m.indexes.remove(i)
 
-        self.jobs.push(JobRecord(u64(self.jobs.len()) + 1, txid, "build_index", oid, end))
-        self.write_job_catalog(j.id, before, m, self.jobs.len() - 1)
+        // The job's row was written queued by the commit that started it; it now records the end.
+        self.queued_build(oid) match
+            Some(q) ->
+                self.jobs[q].end = end
+                self.jobs[q].state = JobEnded
+                self.write_job_update(j.id, before, m, q)
+            None ->
+                self.jobs.push(JobRecord(u64(self.jobs.len()) + 1, txid, "build_index", oid, end, JobEnded))
+                self.write_job_catalog(j.id, before, m, self.jobs.len() - 1)
+
         val c = self.rows.commit(j.id).unwrap()
         self.publish_job(before, m, c)
         self.horizon = c
@@ -857,3 +924,21 @@ impl Store
         Ok(())
     end unique_holds
 end Store
+
+/** The indexes of catalog `c` a `build_index` job is to build (`ddl.md` §8.9, §8.7): each that is
+ * `building` and backs no constraint, and the index of each `unique` constraint whose validation is
+ * due.
+ */
+private builds_due(c: MemCatalog) -> Buf[u64]
+    val due = buf[u64]()
+
+    for x in c.indexes
+        if x.state == IndexBuilding && x.constraint == 0 then due.push(x.oid)
+
+    for k in c.constraints
+        if k.job
+            k.kind match
+                ConUnique(_) -> if k.index != 0 then due.push(k.index)
+                _ -> ()
+
+    due

@@ -14,13 +14,61 @@ import sysl.buf.{Buf, buf}
 struct Draws
     store: &Store
     role: Option[u64]
+    /** The session whose `current_value` and `last_drawn_value` the draws set; absent for a
+     * statement run outside a connection and for a job.
+     */
+    session: Option[&SeqSession] = None
 
 /** `d` for a definition expression's draws (a default's `next_value`), which need no privilege of
- * the statement's role (§2.10 rule 8).
+ * the statement's role (§2.10 rule 8), and still set the session's values.
  */
 as_definer(d: Option[Draws]) -> Option[Draws] = d match
-    Some(x) -> Some(Draws(x.store, None))
+    Some(x) -> Some(Draws(x.store, None, x.session))
     None -> None
+
+/** The value a session last took from one sequence, by oid. */
+struct SeqValue
+    oid: u64
+    value: i64
+
+/** One session's sequence values (`query-tree.md` §7.12): the value it last drew from each sequence,
+ * or set with `set_value(…, true)`, and the sequence it last drew from. They belong to the session,
+ * not to a transaction, so a rollback leaves them as they are, as PostgreSQL's do.
+ */
+struct SeqSession
+    values: Buf[SeqValue]
+    last: Option[u64]
+
+    /** The value the session last took from sequence `oid`, if any. */
+    value_of(self, oid: u64) -> Option[i64]
+        for v in self.values
+            if v.oid == oid then return Some(v.value)
+
+        None
+
+    /** Records `value` as the session's value of sequence `oid`. */
+    took(*self, oid: u64, value: i64)
+        for i in 0..<self.values.len()
+            if self.values[i].oid == oid
+                self.values[i] = SeqValue(oid, value)
+                return
+
+        self.values.push(SeqValue(oid, value))
+
+/** A new session, which has taken no value from any sequence. */
+seq_session() -> &SeqSession = SeqSession(buf[SeqValue](), None)
+
+/** The session of `d`, if it has one. */
+private session_of(d: Option[Draws]) -> Option[&SeqSession] = d match
+    Some(x) -> x.session
+    None -> None
+
+/** Records a draw of `value` from sequence `oid` in `session`: its current value, and its last draw. */
+private record_draw(session: Option[&SeqSession], oid: u64, value: i64) = session match
+    Some(ss) ->
+        ss.took(oid, value)
+        ss.last = Some(oid)
+    None -> ()
 
 /** The next value of sequence `i` of `s`'s catalog, which is never handed out again. A sequence that
  * has handed out the last value of its range is exhausted, and each draw from it is `R0008` until a
@@ -28,7 +76,7 @@ as_definer(d: Option[Draws]) -> Option[Draws] = d match
  * committed definition and shared position, so an `AlterSequence` that has not committed moves no
  * draw, its own transaction's included (§2.7 rule 8).
  */
-draw(s: &Store, i: usize) -> Result[i64, CodecError]
+draw(s: &Store, i: usize, session: Option[&SeqSession] = None) -> Result[i64, CodecError]
     var q = s.drawing(s.catalog.sequences[i])
     var v = q.next
 
@@ -47,12 +95,44 @@ draw(s: &Store, i: usize) -> Result[i64, CodecError]
 
     q.last = Some(v)
     s.drawn(q)
+    record_draw(session, q.oid, v)
     Ok(v)
 
-/** The next value of sequence `q`, drawn for `d`'s role: one that exists (`Q6003`) and that the role
- * may use (`Q6015`).
+/** Moves sequence `i` of `s`'s catalog to `v` (`set_value`, `query-tree.md` §7.12), as PostgreSQL's
+ * `setval` does: with `called`, `v` counts as handed out and the next draw takes the value one
+ * `increment` past it (wrapping a cycling sequence, exhausting a non-cycling one at its bound);
+ * without, the next draw takes `v` itself. `v` must lie within the sequence's committed `min` to `max`
+ * (`R0032`). The move is made on the shared position, outside every transaction, so a rollback does
+ * not take it back (`ddl.md` §2.7 rule 5).
  */
-private draw_named(d: Draws, q: QualName) -> Result[i64, CodecError]
+set_position(s: &Store, i: usize, v: i64, called: bool) -> Result[CatSequence, CodecError]
+    var q = s.drawing(s.catalog.sequences[i])
+
+    if v < q.min || v > q.max
+        return fail("R0032", s"setval: value $v is out of bounds for sequence \"${q.name}\" (${q.min}..${q.max})")
+
+    if called
+        q.last = Some(v)
+
+        sequence_after(q, v) match
+            Some(n) ->
+                q.next = n
+                q.exhausted = false
+            None ->
+                q.next = v
+                q.exhausted = true
+    else
+        q.last = None
+        q.next = v
+        q.exhausted = false
+
+    s.drawn(q, true)
+    Ok(q)
+
+/** Sequence `q` of `d`'s catalog, for `d`'s role: one that exists (`Q6003`), and on which the role
+ * holds `usage` on its namespace and `p` (`Q6015`).
+ */
+private named_sequence(d: Draws, q: QualName, p: Privilege) -> Result[usize, CodecError]
     val c = d.store.catalog
     val i = c.sequence_at(q) match
         Some(i) -> i
@@ -61,10 +141,116 @@ private draw_named(d: Draws, q: QualName) -> Result[i64, CodecError]
     d.role match
         Some(who) ->
             c.need_usage(who, q.schema)?
-            c.need(who, c.sequence_target(i), PrivUsage)?
+            c.need(who, c.sequence_target(i), p)?
         None -> ()
 
-    draw(d.store, i)
+    Ok(i)
+
+/** The next value of sequence `q`, drawn for `d`'s role: one that exists (`Q6003`) and that the role
+ * may use (`Q6015`).
+ */
+private draw_named(d: Draws, q: QualName) -> Result[i64, CodecError]
+    val i = named_sequence(d, q, PrivUsage)?
+    draw(d.store, i, d.session)
+
+/** The `Draws` of `env`'s statement. */
+private draws_of(env: Env, f: string) -> Draws = env.ctx.draws match
+    Some(d) -> d
+    None -> panic(s"$f is evaluated outside a statement of the store")
+
+/** `current_value(schema, name)` over the rows of `env`: the value the session last took from the
+ * sequence, by a draw or by `set_value(…, true)`, whatever other sessions have drawn since; `R0031`
+ * if it has taken none (PostgreSQL's "not yet defined in this session"). Null where either argument is.
+ */
+private[terndb] current_values(x: TExpr, env: Env) -> Result[ColumnVector, CodecError]
+    val schemas = eval(x.kids[0], env)?
+    val names = eval(x.kids[1], env)?
+    val d = draws_of(env, "current_value")
+    val out = buf[Value]()
+
+    for i in 0..<env.n
+        (value_at(schemas, i), value_at(names, i)) match
+            (Text(schema), Text(name)) ->
+                val k = named_sequence(d, QualName(schema, name), PrivUsage)?
+                val q = d.store.catalog.sequences[k]
+                val v = d.session match
+                    Some(ss) -> ss.value_of(q.oid)
+                    None -> None
+
+                v match
+                    Some(n) -> out.push(Int(i128(n)))
+                    None -> return fail("R0031", s"currval of sequence \"${q.name}\" is not yet defined in this session")
+            _ -> out.push(Null)
+
+    Ok(vector_of(x.ty, out.view()))
+
+/** `set_value(schema, name, v [, is_called])` over the rows of `env`: each row moves the sequence by
+ * `set_position`, `is_called` true when absent, and is `v`; with `is_called`, `v` becomes the
+ * session's value of the sequence, so its `current_value` — and its `last_drawn_value` only when it is
+ * the sequence last drawn from, which a `set_value` never changes — as PostgreSQL's `setval` does.
+ * Moving needs `update` on the sequence, not `usage`. Null, moving nothing, where any argument is.
+ */
+private[terndb] set_values(x: TExpr, env: Env) -> Result[ColumnVector, CodecError]
+    val schemas = eval(x.kids[0], env)?
+    val names = eval(x.kids[1], env)?
+    val values = eval(x.kids[2], env)?
+    val calls = if x.kids.len() > 3 then Some(eval(x.kids[3], env)?) else None
+    val d = draws_of(env, "set_value")
+    val out = buf[Value]()
+
+    for i in 0..<env.n
+        val called = calls match
+            Some(cs) -> value_at(cs, i)
+            None -> Bool(true)
+
+        (value_at(schemas, i), value_at(names, i), value_at(values, i), called) match
+            (Text(schema), Text(name), Int(v), Bool(b)) ->
+                val k = named_sequence(d, QualName(schema, name), PrivUpdate)?
+                val q = set_position(d.store, k, i64(v), b)?
+
+                if b
+                    d.session match
+                        Some(ss) -> ss.took(q.oid, i64(v))
+                        None -> ()
+
+                out.push(Int(v))
+            _ -> out.push(Null)
+
+    Ok(vector_of(x.ty, out.view()))
+
+/** `last_drawn_value()` over the rows of `env`: the value of the session's last draw from any sequence
+ * (PostgreSQL's `lastval`), which needs `usage` on that sequence; `R0031` if the session has drawn
+ * none, or the sequence it last drew from no longer exists in the statement's catalog.
+ */
+private[terndb] last_drawn_values(x: TExpr, env: Env) -> Result[ColumnVector, CodecError]
+    val d = draws_of(env, "last_drawn_value")
+    val undefined = "lastval is not yet defined in this session"
+
+    val ss = d.session match
+        Some(ss) -> ss
+        None -> return fail("R0031", undefined)
+
+    val oid = ss.last match
+        Some(o) -> o
+        None -> return fail("R0031", undefined)
+
+    val c = d.store.catalog
+    var at: Option[usize] = None
+
+    for k in 0..<c.sequences.len()
+        if c.sequences[k].oid == oid then at = Some(k)
+
+    val k = at match
+        Some(k) -> k
+        None -> return fail("R0031", undefined)
+
+    // No name is looked up, so no namespace `usage` is needed, as PostgreSQL's `lastval` checks none.
+    d.role match
+        Some(who) -> c.need(who, c.sequence_target(k), PrivUsage)?
+        None -> ()
+
+    val v = ss.value_of(oid).unwrap()
+    Ok(repeated(x.ty, Int(i128(v)), env.n))
 
 /** `next_value(schema, name)` over the rows of `env`: one value drawn per row, in row order, and null
  * where either argument is.
@@ -73,10 +259,7 @@ private[terndb] next_values(x: TExpr, env: Env) -> Result[ColumnVector, CodecErr
     val schemas = eval(x.kids[0], env)?
     val names = eval(x.kids[1], env)?
 
-    val d = env.ctx.draws match
-        Some(d) -> d
-        None -> panic("next_value is evaluated outside a statement of the store")
-
+    val d = draws_of(env, "next_value")
     val out = buf[Value]()
 
     for i in 0..<env.n
@@ -86,8 +269,10 @@ private[terndb] next_values(x: TExpr, env: Env) -> Result[ColumnVector, CodecErr
 
     Ok(vector_of(x.ty, out.view()))
 
-/** `n` values drawn from the identity sequence `oid`, as a vector of its column's type `ty`. */
-private[terndb] identity_values(s: &Store, oid: u64, ty: Type, n: usize) -> Result[ColumnVector, CodecError]
+/** `n` values drawn from the identity sequence `oid`, as a vector of its column's type `ty`, the last
+ * recorded in the session of `d`, if any.
+ */
+private[terndb] identity_values(s: &Store, oid: u64, ty: Type, n: usize, d: Option[Draws]) -> Result[ColumnVector, CodecError]
     var at: usize = 0
 
     for i in 0..<s.catalog.sequences.len()
@@ -96,6 +281,18 @@ private[terndb] identity_values(s: &Store, oid: u64, ty: Type, n: usize) -> Resu
     val out = buf[Value]()
 
     for _ in 0..<n
-        out.push(Int(i128(draw(s, at)?)))
+        out.push(Int(i128(draw(s, at, session_of(d))?)))
 
     Ok(vector_of(ty, out.view()))
+
+/** The sequence functions of `query-tree.md` §7.12, all volatile: `next_value`, `current_value`,
+ * `set_value` and `last_drawn_value`.
+ */
+private[terndb] is_sequence_function(f: string) -> bool = f match
+    "next_value" | "current_value" | "set_value" | "last_drawn_value" -> true
+    _ -> false
+
+/** The sequence functions that name their sequence by their first two arguments. */
+private[terndb] names_sequence(f: string) -> bool = f match
+    "next_value" | "current_value" | "set_value" -> true
+    _ -> false

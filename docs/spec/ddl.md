@@ -388,7 +388,7 @@ Every constraint has a name unique in the table's namespace, and is one of:
    superuser may alter or drop the object and grant privileges on it.
 3. The privileges are: on a table or view, `select`, `insert`, `update`, `delete`, `references` (needed to create a
    foreign key to it); on a namespace, `usage` (to name objects in it) and `create`; on a sequence, `usage` (to call
-   `next_value`); on a named type, `usage`. `Grant` and `Revoke` change them; `grantable` lets the grantee grant on.
+   `next_value`, `current_value` and `last_drawn_value`) and `update` (to call `set_value`; [QT] §7.12); on a named type, `usage`. `Grant` and `Revoke` change them; `grantable` lets the grantee grant on.
 4. Privileges are checked at validation, against the statement's catalog snapshot: a missing one is `Q6015`. A
    `Revoke` does not abort a running transaction.
 5. Every role may read every `catalog` relation (§4). Not in v1: column privileges, row-level security, default
@@ -418,6 +418,14 @@ Every constraint has a name unique in the table's namespace, and is one of:
 9. A privilege that does not apply to its object's kind (rule 3) is `Q6021`. A `member_of` naming no role is
    `Q6003`, and a membership that would make a role a member of itself, directly or through others, is `Q6020`. A
    role that owns an object, holds or granted a privilege, or has members cannot be dropped (`Q6007`).
+10. **Grantees.** A `Grant` or `Revoke` grantee is a role's name or one of four names no role may take
+    (`CreateRole`, or `AlterRole` renaming to one, is `Q6025`): `public` is **PUBLIC**, the group every role
+    belongs to, so a privilege granted to it is held by every role, present and future, and every check of
+    rule 8 consults it; `current_user`, `current_role` and `session_user` are the statement's role, resolved
+    when the statement is applied (no statement changes a connection's role, rule 1, so the three are one).
+    A grant to PUBLIC is stored with grantee oid 0, which no role has (PostgreSQL's aclitem grantee 0), and
+    `catalog.grants` shows its grantee as `public`. Revoking from PUBLIC removes PUBLIC's grant only: a role's
+    own grant of the same privilege stays.
 
 ### 2.11 Dependencies
 
@@ -442,7 +450,8 @@ index component or a partial-index predicate.
 2. It MUST NOT contain `Param`, `Relation`, `Scalar`, `Exists`, `In` over a relation, `Action`, an aggregate or a
    window call (`Q6006`). Literals and named type references are allowed.
 3. **Deterministic** means calling only functions that the function catalog does not mark volatile; in [QT] §7.12,
-   `statement_timestamp`, the statement-time functions of [QT] §2.11 rule 7 and `next_value` are the volatile ones,
+   `statement_timestamp`, the statement-time functions of [QT] §2.11 rule 7 and the sequence functions
+   (`next_value`, `current_value`, `set_value`, `last_drawn_value`) are the volatile ones,
    and so is `at_zone` of a `timetz`, which takes the zone's offset at the statement's timestamp ([QT] §2.11 rule 4;
    `at_zone` of a `timestamptz` and `from_zone` are deterministic). Volatility is decided on the typed expression,
    so a call whose volatility depends on its argument's type is judged by that type. Checks, generated columns,
@@ -450,8 +459,11 @@ index component or a partial-index predicate.
    is evaluated per row (§8.2).
 4. It is stored in the canonical encoding ([QT] §12) of the expression, with `row` as its binder, and reported in
    `catalog.*` in the text form ([QT] §15).
-5. A stored `next_value` names its sequence by two text `Literal`s, so that the dependency can be recorded
-   (§2.11); any other argument is `Q6006`, and a sequence that does not exist is `Q6003`.
+5. A stored `next_value`, `current_value` or `set_value` names its sequence by two text `Literal`s, so that the
+   dependency can be recorded (§2.11); any other argument is `Q6006`, and a sequence that does not exist is
+   `Q6003`. Its owner needs `usage` on each such sequence's namespace, `usage` on each sequence a
+   `next_value` or `current_value` reads, and `update` (alone, as for PostgreSQL's `setval`) on each a
+   `set_value` moves.
 6. It is typed as [QT] types an expression: a default against its column's type, which its type must reach by
    coercion or by store assignment ([QT] §4.1 rule 15, the value checked at each write; `Q3001`), a generated column or a `using`
    coercing to its column's type (`Q3001`), a check or predicate as a condition (`Q3004`), naming only the ready
@@ -715,8 +727,9 @@ AlterAction   = choice {
 
 1. `ColumnDef`: at most one of `default`, `generated` and a non-`none` `identity` (`Q6006`); `sequence` only with
    an identity (its `type` MUST equal the column's), and defaulted when absent. Absent `SequenceDef` options take
-   `start` 1, `increment` 1, `min` 1 (or the type's minimum when `increment` < 0), `max` the type's maximum, and
-   `cache` 32.
+   PostgreSQL's defaults: `increment` 1; ascending, `min` 1 and `max` the type's maximum; descending
+   (`increment` < 0), `min` the type's minimum and `max` -1; `start` the `min` ascending and the `max`
+   descending, each as given or defaulted; and `cache` 32.
 2. In `append_fields` (and a `change_fields` `add`), the `Expr?` is the fill of existing values: a constant `Literal` (or absent for null, which
    requires a nullable field type). A non-constant fill is `Q6006`.
 3. `AlterTable` applies its actions in order, as one statement: one new schema version if any action changes the
@@ -1195,8 +1208,10 @@ updates with `UPDATE` undo records), so a crash before `T`'s commit record undoe
    interleavings of §8 then reduce to writers that did not see the DDL, which reconcile at their commit (§6.4).
    Such a job cannot wait, so where a job of §8 would wait for a row's lock, it first rolls back with
    `schema_changed` (`T1004`) every live transaction holding a row lock in its table. It has no `resume_key`: a
-   job ends at the commit that started it, so a crash before that commit returns loses the job with the commit's
-   publication, and there is nothing to restart or recover (rule 4 does not apply).
+   job ends before the commit that started it returns, in one batch. Its row is still written `queued` by that
+   commit (rule 1) and rewritten with its end by the job's final transaction, so a crash between the two leaves the
+   row `queued` and the object as the commit left it (an index `building`, §8.9 "Crash"); a later commit that drops
+   the object rewrites the row `cancelled` (rule 6, Q574).
 8. On a replica, jobs do not run: their effects arrive by WAL replay, like all writes.
 
 ## 8. Online operations
