@@ -1191,7 +1191,9 @@ updates with `UPDATE` undo records), so a crash before `T`'s commit record undoe
    internal transaction; a conflict or timeout in a batch is retried, and is not a failure.
 6. **Cancellation.** `CancelJob`, or a `Drop` of the job's object, stops the job after its current batch and undoes
    its operation as for a failure, with state `cancelled`. A DDL on the job's table that conflicts with the job's
-   operation (dropping the column being filled) cancels it in the same transaction.
+   operation (dropping the column being filled) cancels it in the same transaction. A commit cancels each queued
+   job its catalog no longer has due — the index, constraint, column or table dropped — rewriting its row
+   `cancelled` (Q574, Q602); a rolled-back commit cancels nothing.
 7. **Priority.** Jobs run at a priority below user work, and a server SHOULD bound their I/O (`job_io_limit`).
    Several jobs may run at once, on different tables or on one. An engine MAY instead run each job to its end, in
    one batch, after the commit that started it is published and before that commit returns; its final transaction
@@ -1201,8 +1203,13 @@ updates with `UPDATE` undo records), so a crash before `T`'s commit record undoe
    `schema_changed` (`T1004`) every live transaction holding a row lock in its table. It has no `resume_key`: a
    job ends before the commit that started it returns, in one batch. Its row is still written `queued` by that
    commit (rule 1) and rewritten with its end by the job's final transaction, so a crash between the two leaves the
-   row `queued` and the object as the commit left it (an index `building`, §8.9 "Crash"); a later commit that drops
-   the object rewrites the row `cancelled` (rule 6, Q574).
+   row `queued` and the object as the commit left it: an index `building` (§8.9 "Crash"), a constraint whose
+   validation is due (§8.7), a column `converting` (§8.5, §8.11) or `filling` (§8.2). This holds for every kind —
+   `build_index`, `validate_constraint`, `convert_column`, `fill_column` and `rebuild_table` (Q601) — except a
+   domain's validations (§2.8 rule 8), recorded only when they end (Q604). The final transaction rewrites the queued
+   row, adding none (Q603); a queued job is found by its kind, object and column (`column_id`, Q600), so a later
+   commit while a row is still queued queues no second one. A later commit that drops the object rewrites the row
+   `cancelled` (rule 6, Q574).
 8. On a replica, jobs do not run: their effects arrive by WAL replay, like all writes.
 
 ## 8. Online operations

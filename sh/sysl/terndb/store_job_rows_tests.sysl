@@ -1,0 +1,407 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf}
+
+// The `sys.jobs` row of every job kind but `build_index` (`store_index_build_tests.sysl`), written
+// `queued` by its DDL's commit (`ddl.md` §7 rules 1, 6 and 7; Q600–Q603): for `validate_constraint`,
+// `convert_column`, `fill_column` and `rebuild_table`, a commit cut before its job leaves the row
+// queued and the object in progress, across a reopen; the job's end rewrites that row, succeeded or
+// failed with its error, with no second row; a rolled-back DDL leaves no row; a commit dropping the
+// job's object cancels the row, and a rolled-back drop leaves it queued; two kinds in one commit get
+// a row each; a second commit while a row is queued queues only its own.
+
+/** The job kinds this file covers. */
+private enum JrKind derives Eq
+    JrValidate
+    JrConvert
+    JrFill
+    JrRebuild
+
+/** `app.t(id int64, a int64?, b int64?)`, keyed by `id`, holding `(1, 1, 1)` and `(2, 2, 2)`. */
+private jr_store() -> &Store
+    var c = cat_ok(mem_catalog(), CreateNamespace("app", false))
+    c = cat_ok(c, cat_table("t", [cat_col("id", Int64), cat_col("a", nullable(Int64)), cat_col("b", nullable(Int64))], ["id"]))
+    val s = mem_store(c)
+    jr_put(s, 1, 1, 1)
+    jr_put(s, 2, 2, 2)
+    s
+
+/** Inserts `(id, a, b)` into `t` in a transaction of its own, which must commit. */
+private jr_put(s: &Store, id: i128, a: i128, b: i128, file: string = __FILE__, line: long = __LINE__)
+    val t = s.begin(Snapshot)
+    s.enter(t).unwrap()
+    val oid = st_oid(s, "t")
+    assert_eq(st_code(s.insert(t, oid, store_row(s, oid, rec([Int(id), Int(a), Int(b)])))), "ok", "", file, line)
+    val _ = st_commit(s, t, file, line)
+
+/** The statement that starts a job of kind `k`. */
+private jr_start(k: JrKind) -> Statement = k match
+    JrValidate -> cat_alter("t", [AddConstraint(cat_check("t_a_pos", call("gt", [cat_row("a"), cat_int(0)])), false)])
+    JrConvert -> cat_alter("t", [RetypeColumn("a", nullable(Int32), None)])
+    JrFill -> cat_alter("t", [AddColumn(ColumnDef("g", nullable(Int64), None, Some(call("div", [cat_int(10), cat_row("b")])), NoIdentity, None))])
+    JrRebuild -> cat_alter("t", [RetypeColumn("id", Int32, None)])
+
+/** Inserts a row the job of kind `k` fails on. */
+private jr_bad(s: &Store, k: JrKind)
+    k match
+        JrValidate -> jr_put(s, 3, -1, 1)
+        JrConvert -> jr_put(s, 3, 5000000000, 1)
+        JrFill -> jr_put(s, 3, 1, 0)
+        JrRebuild -> jr_put(s, 5000000000, 1, 1)
+
+/** The statement that drops the object of the job of kind `k`. */
+private jr_drop(k: JrKind) -> Statement = k match
+    JrValidate -> cat_alter("t", [DropConstraint("t_a_pos", false)])
+    JrConvert -> cat_alter("t", [DropColumn("a", false)])
+    JrFill -> DropTable(cat_q("t"), false, false)
+    JrRebuild -> DropTable(cat_q("t"), false, false)
+
+/** Runs the jobs of kind `k` the commit of `txid` started, as the store or the engine runs them. */
+private jr_run(s: &Store, k: JrKind, txid: u64)
+    if k == JrFill then run_fills(s, txid) else s.run_jobs(txid)
+
+/** Where the object of the job of kind `k` stands: "due" or "validated" or "not validated" for the
+ * constraint, the column's "converting", "filling" or "ready"; "absent" when it is gone.
+ */
+private jr_object(s: &Store, k: JrKind) -> string
+    val c = s.latest_catalog()
+
+    if k == JrValidate
+        for x in c.constraints
+            if x.name == "t_a_pos" then return if x.job then "due" else if x.validated then "validated" else "not validated"
+
+        return "absent"
+
+    val name = k match
+        JrConvert -> "a"
+        JrFill -> "g"
+        _ -> "id"
+
+    for t in c.tables
+        if t.name == "t"
+            for col in t.columns
+                if col.name == name
+                    return if col.state == ColumnConverting then "converting" else if col.state == ColumnFilling then "filling" else "ready"
+
+    "absent"
+
+/** What the object of the job of kind `k` is while its job is queued. */
+private jr_pending(k: JrKind) -> string = k match
+    JrValidate -> "due"
+    JrFill -> "filling"
+    _ -> "converting"
+
+/** What the object of the job of kind `k` is once its job succeeded. */
+private jr_done(k: JrKind) -> string = if k == JrValidate then "validated" else "ready"
+
+/** Runs `sts` in one transaction and commits it as a crash right after the commit leaves it, its
+ * jobs never run. The transaction's id.
+ */
+private jr_cut(s: &Store, sts: []const Statement, file: string = __FILE__, line: long = __LINE__) -> u64
+    val t = s.begin(Snapshot)
+    s.enter(t).unwrap()
+
+    for st in sts
+        assert_eq(st_done(s.ddl(t, envelope([], st), BootstrapRole), file, line), 0, "", file, line)
+
+    val _ = s.commit_before_jobs(t).unwrap()
+    t.id
+
+/** Runs `st` in a transaction of its own, which must commit, its jobs run. The transaction's id. */
+private jr_ddl(s: &Store, st: Statement, file: string = __FILE__, line: long = __LINE__) -> u64
+    val t = s.begin(Snapshot)
+    s.enter(t).unwrap()
+    assert_eq(st_done(s.ddl(t, envelope([], st), BootstrapRole), file, line), 0, "", file, line)
+    val _ = st_commit(s, t, file, line)
+    t.id
+
+/** Runs `st` in a transaction that then rolls back. */
+private jr_aborted(s: &Store, st: Statement) -> u64
+    val t = s.begin(Snapshot)
+    s.enter(t).unwrap()
+    assert_eq(st_done(s.ddl(t, envelope([], st), BootstrapRole)), 0)
+    s.abort(t).unwrap()
+    t.id
+
+/** The `sys.jobs` rows of the jobs transaction `txid` started, as `id:state`, where the state is
+ * "queued", "cancelled", "succeeded" or the failure's code; "none" when there are none.
+ */
+private jr_rows(s: &Store, txid: u64) -> string
+    var out = ""
+
+    for j in s.jobs_of(txid)
+        val st = j.state match
+            JobQueued -> "queued"
+            JobCancelled -> "cancelled"
+            JobEnded -> j.end match
+                JobSucceeded -> "succeeded"
+                JobFailed(code, _) -> code
+
+        out = if out.len == 0 then s"${j.id}:$st" else s"$out ${j.id}:$st"
+
+    if out.len == 0 then "none" else out
+
+/** The kinds of the jobs transaction `txid` started, oldest first. */
+private jr_kinds(s: &Store, txid: u64) -> string
+    var out = ""
+
+    for j in s.jobs_of(txid)
+        out = if out.len == 0 then j.kind else s"$out ${j.kind}"
+
+    out
+
+private jr_reopen(s: &Store) -> &Store = open_store(reopened_rows(s.rows)).unwrap()
+
+/** The id of column `name` of `t`; 0 when there is none. */
+private jr_col_id(s: &Store, name: string) -> u32
+    for t in s.latest_catalog().tables
+        if t.name == "t"
+            for col in t.columns
+                if col.name == name then return col.id
+
+    0
+
+/** The column the job of kind `k` names in its row (Q600): its column's id for a column job, 0 for
+ * a job of a whole object.
+ */
+private jr_column(s: &Store, k: JrKind) -> u32 = k match
+    JrConvert -> jr_col_id(s, "a")
+    JrFill -> jr_col_id(s, "g")
+    _ -> 0
+
+private jr_column_kept(k: JrKind)
+    val s = jr_store()
+    val txid = jr_cut(s, [jr_start(k)])
+    val want = jr_column(s, k)
+    assert(k == JrValidate || k == JrRebuild || want != 0, "a column job's column exists")
+    assert_eq(s.jobs_of(txid)[0].column, want)
+    assert_eq(jr_reopen(s).jobs_of(txid)[0].column, want)
+    jr_run(s, k, txid)
+    assert_eq(s.jobs_of(txid)[0].column, want)
+    assert_eq(jr_reopen(s).jobs_of(txid)[0].column, want)
+
+// -- the cases, one body each, run for every kind -----------------------------------------------------
+
+private jr_cut_leaves_queued(k: JrKind)
+    val s = jr_store()
+    val txid = jr_cut(s, [jr_start(k)])
+    assert_eq(jr_rows(s, txid), "1:queued")
+    assert_eq(jr_object(s, k), jr_pending(k))
+    val o = jr_reopen(s)
+    assert_eq(jr_rows(o, txid), "1:queued")
+    assert_eq(jr_object(o, k), jr_pending(k))
+
+private jr_succeeds(k: JrKind)
+    val s = jr_store()
+    val txid = jr_cut(s, [jr_start(k)])
+    jr_run(s, k, txid)
+    assert_eq(jr_rows(s, txid), "1:succeeded")
+    assert_eq(jr_object(s, k), jr_done(k))
+    assert_eq(s.jobs.len(), 1)
+    val o = jr_reopen(s)
+    assert_eq(jr_rows(o, txid), "1:succeeded")
+    assert_eq(jr_object(o, k), jr_done(k))
+
+private jr_fails(k: JrKind)
+    val s = jr_store()
+    jr_bad(s, k)
+    val txid = jr_cut(s, [jr_start(k)])
+    jr_run(s, k, txid)
+    val rows = jr_rows(s, txid)
+    assert(rows != "1:queued" && rows != "1:succeeded" && rows.len > 2, s"the job failed: $rows")
+    assert_eq(s.jobs.len(), 1)
+
+    s.jobs_of(txid)[0].end match
+        JobFailed(_, m) -> assert(m.len > 0, "the failure has a message")
+        JobSucceeded -> assert(false, "the job failed")
+
+    val o = jr_reopen(s)
+    assert_eq(jr_rows(o, txid), rows)
+    assert(o.jobs_of(txid)[0].end == s.jobs_of(txid)[0].end, "the reopened row keeps the error's message")
+
+private jr_rolled_back(k: JrKind)
+    val s = jr_store()
+    val txid = jr_aborted(s, jr_start(k))
+    assert_eq(jr_rows(s, txid), "none")
+    assert_eq(s.jobs.len(), 0)
+    assert_eq(jr_rows(jr_reopen(s), txid), "none")
+
+private jr_drop_cancels(k: JrKind)
+    val s = jr_store()
+    val txid = jr_cut(s, [jr_start(k)])
+    val dropped = jr_ddl(s, jr_drop(k))
+    assert_eq(jr_object(s, k), "absent")
+    assert_eq(jr_rows(s, txid), "1:cancelled")
+    assert_eq(jr_rows(s, dropped), "none")
+    assert_eq(jr_rows(jr_reopen(s), txid), "1:cancelled")
+
+private jr_drop_rolled_back(k: JrKind)
+    val s = jr_store()
+    val txid = jr_cut(s, [jr_start(k)])
+    val _ = jr_aborted(s, jr_drop(k))
+    assert_eq(jr_object(s, k), jr_pending(k))
+    assert_eq(jr_rows(s, txid), "1:queued")
+    assert_eq(jr_rows(jr_reopen(s), txid), "1:queued")
+
+@test
+a_validate_constraint_cut_before_its_job_stays_queued_across_a_reopen()
+    jr_cut_leaves_queued(JrValidate)
+
+@test
+a_convert_column_cut_before_its_job_stays_queued_across_a_reopen()
+    jr_cut_leaves_queued(JrConvert)
+
+@test
+a_fill_column_cut_before_its_job_stays_queued_across_a_reopen()
+    jr_cut_leaves_queued(JrFill)
+
+@test
+a_rebuild_table_cut_before_its_job_stays_queued_across_a_reopen()
+    jr_cut_leaves_queued(JrRebuild)
+
+@test
+a_queued_validate_constraint_that_succeeds_rewrites_its_row_succeeded()
+    jr_succeeds(JrValidate)
+
+@test
+a_queued_convert_column_that_succeeds_rewrites_its_row_succeeded()
+    jr_succeeds(JrConvert)
+
+@test
+a_queued_fill_column_that_succeeds_rewrites_its_row_succeeded()
+    jr_succeeds(JrFill)
+
+@test
+a_queued_rebuild_table_that_succeeds_rewrites_its_row_succeeded()
+    jr_succeeds(JrRebuild)
+
+@test
+a_queued_validate_constraint_that_fails_rewrites_its_row_failed()
+    jr_fails(JrValidate)
+
+@test
+a_queued_convert_column_that_fails_rewrites_its_row_failed()
+    jr_fails(JrConvert)
+
+@test
+a_queued_fill_column_that_fails_rewrites_its_row_failed()
+    jr_fails(JrFill)
+
+@test
+a_queued_rebuild_table_that_fails_rewrites_its_row_failed()
+    jr_fails(JrRebuild)
+
+@test
+a_rolled_back_add_constraint_leaves_no_job_row()
+    jr_rolled_back(JrValidate)
+
+@test
+a_rolled_back_retype_leaves_no_job_row()
+    jr_rolled_back(JrConvert)
+
+@test
+a_rolled_back_add_column_leaves_no_job_row()
+    jr_rolled_back(JrFill)
+
+@test
+a_rolled_back_key_retype_leaves_no_job_row()
+    jr_rolled_back(JrRebuild)
+
+@test
+dropping_a_constraint_whose_validation_is_queued_cancels_its_job()
+    jr_drop_cancels(JrValidate)
+
+@test
+dropping_a_column_whose_conversion_is_queued_cancels_its_job()
+    jr_drop_cancels(JrConvert)
+
+@test
+dropping_a_table_whose_fill_is_queued_cancels_its_job()
+    jr_drop_cancels(JrFill)
+
+@test
+dropping_a_table_whose_rebuild_is_queued_cancels_its_job()
+    jr_drop_cancels(JrRebuild)
+
+@test
+a_rolled_back_drop_of_a_constraint_whose_validation_is_queued_leaves_it_queued()
+    jr_drop_rolled_back(JrValidate)
+
+@test
+a_rolled_back_drop_of_a_column_whose_conversion_is_queued_leaves_it_queued()
+    jr_drop_rolled_back(JrConvert)
+
+@test
+a_rolled_back_drop_of_a_table_whose_fill_is_queued_leaves_it_queued()
+    jr_drop_rolled_back(JrFill)
+
+@test
+a_rolled_back_drop_of_a_table_whose_rebuild_is_queued_leaves_it_queued()
+    jr_drop_rolled_back(JrRebuild)
+
+@test
+a_validate_constraint_row_names_no_column()
+    jr_column_kept(JrValidate)
+
+@test
+a_convert_column_row_names_its_column_across_its_end_and_a_reopen()
+    jr_column_kept(JrConvert)
+
+@test
+a_fill_column_row_names_its_column_across_its_end_and_a_reopen()
+    jr_column_kept(JrFill)
+
+@test
+a_rebuild_table_row_names_no_column()
+    jr_column_kept(JrRebuild)
+
+@test
+a_validation_and_a_conversion_in_one_commit_queue_one_row_each()
+    val s = jr_store()
+    val txid = jr_cut(s, [jr_start(JrValidate), cat_alter("t", [RetypeColumn("b", nullable(Int32), None)])])
+    assert_eq(jr_rows(s, txid), "1:queued 2:queued")
+    assert_eq(jr_kinds(s, txid), "validate_constraint convert_column")
+    assert_eq(jr_rows(jr_reopen(s), txid), "1:queued 2:queued")
+    s.run_jobs(txid)
+    assert_eq(jr_rows(s, txid), "1:succeeded 2:succeeded")
+    assert_eq(jr_rows(jr_reopen(s), txid), "1:succeeded 2:succeeded")
+    assert_eq(s.jobs.len(), 2)
+
+@test
+a_fill_and_a_rebuild_in_one_commit_queue_one_row_each()
+    val s = jr_store()
+    val txid = jr_cut(s, [jr_start(JrRebuild), jr_start(JrFill)])
+    assert_eq(jr_rows(s, txid), "1:queued 2:queued")
+    assert_eq(jr_kinds(s, txid), "rebuild_table fill_column")
+    assert_eq(jr_rows(jr_reopen(s), txid), "1:queued 2:queued")
+
+@test
+a_second_commit_while_a_conversion_is_queued_queues_only_its_own_row()
+    val s = jr_store()
+    val first = jr_cut(s, [jr_start(JrConvert)])
+    val second = jr_cut(s, [cat_alter("t", [AddConstraint(cat_check("t_b_pos", call("gt", [cat_row("b"), cat_int(0)])), false)])])
+    assert_eq(jr_rows(s, first), "1:queued")
+    assert_eq(jr_rows(s, second), "2:queued")
+    assert_eq(jr_rows(jr_reopen(s), first), "1:queued")
+    s.run_jobs(second)
+    assert_eq(jr_rows(s, first), "1:succeeded")
+    assert_eq(jr_rows(s, second), "2:succeeded")
+    assert_eq(s.jobs.len(), 2)
+    assert_eq(jr_rows(jr_reopen(s), first), "1:succeeded")
+
+@test
+a_second_fill_committed_while_the_first_is_queued_ends_each_column_s_own_row()
+    val s = jr_store()
+    val first = jr_cut(s, [jr_start(JrFill)])
+    val h = ColumnDef("h", nullable(Int64), None, Some(call("div", [cat_int(20), cat_row("b")])), NoIdentity, None)
+    val second = jr_cut(s, [cat_alter("t", [AddColumn(h)])])
+    assert_eq(jr_rows(s, first), "1:queued")
+    assert_eq(jr_rows(s, second), "2:queued")
+    run_fills(s, second)
+    assert_eq(jr_rows(s, first), "1:succeeded")
+    assert_eq(jr_rows(s, second), "2:succeeded")
+    assert_eq(s.jobs.len(), 2)
+    val o = jr_reopen(s)
+    assert_eq(jr_rows(o, first), "1:succeeded")
+    assert_eq(jr_rows(o, second), "2:succeeded")
