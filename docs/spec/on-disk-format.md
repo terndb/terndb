@@ -325,7 +325,7 @@ The catalog is a set of ordinary B+trees whose roots have fixed PIDs in data seg
 | 3 | `sys.names` | (`namespace_oid` u64, `name` text) → `oid` i64. This is a unique secondary index of `sys.objects` (below) |
 | 4 | `sys.depends` | (`oid` u64, `ref_oid` u64) → `kind` i8, `ref_kind` i8 (the two objects' `sys.objects.kind`): `oid`'s definition refers to `ref_oid` (`ddl.md` §2.11) |
 | 5 | `sys.grants` | (`object_oid` u64, `grantee_oid` u64, `privilege` u8) → `object_kind` i8, `grantable` bool, `grantor_oid` i64 (`ddl.md` §2.10) |
-| 6 | `sys.jobs` | `job_id` u64 → `txid` i64, `kind` text, `object_oid` i64, `state` i8 (0 succeeded, 1 failed, 2 queued, 3 cancelled), `code` text, `message` text (`ddl.md` §7) |
+| 6 | `sys.jobs` | `job_id` u64 → `txid` i64, `kind` text, `object_oid` i64, `state` i8 (0 succeeded, 1 failed, 2 queued, 3 cancelled), `code` text, `message` text, `column_id` u32 (the column a `convert_column` or `fill_column` job works on, 0 for a job of a whole object; Q600) (`ddl.md` §7) |
 | 7 | `sys.sequence_state` | `oid` u64 → `next` i64, `cached_to` i64, `exhausted` u8 (`ddl.md` §2.7 rules 5–6; below) |
 | 8 | `sys.statistics` | (`object_oid` u64, `column_id` u32, `type_epoch` u32, `kind` u8, `path` text, `ordinal` u32) (`ddl.md` §4.2; below) |
 | 9–15 | reserved for later system trees |
