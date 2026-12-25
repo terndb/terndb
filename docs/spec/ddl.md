@@ -37,8 +37,8 @@ Abbreviations: [QT] `query-tree.md`, [DISK] `on-disk-format.md`, [ISO] `isolatio
    name), unique within the namespace across all those kinds (`Q6002`). Roles and namespaces have unqualified
    names, unique among their kind.
 2. A name is 1–255 octets of UTF-8 and compares byte-for-byte ([QT] §8.1); anything else is `Q6019`. The
-   namespaces `sys` and `catalog` are **reserved**: they hold the system objects, and every DDL statement that
-   would create, change or drop an object in them is `Q6014`.
+   namespaces `sys`, `catalog` and `pg_catalog` (`pg-wire.md` §12) are **reserved**: they hold the system objects,
+   and every DDL statement that would create, change or drop an object in them is `Q6014`.
 3. The **catalog version** is the commit sequence number ([ISO] §4.1) of the newest committed transaction that
    changed the catalog. It is what [WIRE] §3.6 `Prepared.catalog_version` reports and what a plan cache keys on
    ([QT] §10.2).
@@ -273,7 +273,19 @@ Every constraint has a name unique in the table's namespace, and is one of:
    one transaction, giving each affected table a new schema version. Any other change is `Q6018`: define a new
    type and retype the columns. A name or tag rename conflicts with every running transaction that resolved the
    old name (§6.3).
-6. Dropping a named type that a column, another type or a view uses is `Q6007`.
+6. Dropping a named type that a column, another type, a view or a definition uses is `Q6007`, unless `DropType`'s
+   `cascade` can drop every use. With `cascade`, the statement first drops, in this order:
+   - the views that name the type, and the views over those;
+   - the check constraints that name it;
+   - the indexes whose key expression or predicate names it; where such an index backs a constraint, the constraint
+     is dropped, as `drop_column` with `cascade` drops it (§2.13 rule 5);
+   - the column defaults that name it, each column staying, without a default;
+   - the domains, distinct types and range types over it, and the structured types under it, each with its own
+     dependents, by this same rule.
+
+   `cascade` never drops a column or an attribute (§2.11). A column of the type or of an array of it, an attribute
+   of a composite or structured type that holds it, a generated column that names it and a conversion (§8.5) to it
+   still refuse the drop (`Q6007`), as does any such use of a type that `cascade` would drop with it.
 7. **Enum values.** PostgreSQL's `ALTER TYPE … ADD VALUE 'v'` is `append_variants` with one `{}` variant, so the
    new label sorts last; `ADD VALUE … BEFORE`/`AFTER`, which would renumber the discriminants every stored value
    and key holds, is `Q6018`. `RENAME VALUE` is `rename_member`. An `append_variants` of no variants (what
@@ -399,7 +411,11 @@ table, a foreign key to its referenced table, a view to each object it reads, a 
 types it refers to, an identity sequence to its column's table. Column-level dependencies are read from the
 definitions themselves, which name columns. A `Drop…` or `drop_column` whose target has dependents is `Q6007`
 unless `cascade` is set, in which case the dependents are dropped first, in the same statement. `cascade` never
-drops a table or a column: a dependent table (through a foreign key) loses only the foreign key.
+drops a table or a column, under `DropType` as under every other drop: a dependent table (through a foreign key)
+loses only the foreign key, a column whose default is dropped stays (a new schema version of its table), and a
+drop that could proceed only by dropping a column is `Q6007`. `DropType` (§2.8 rule 6) and `DropSequence` (§2.13
+rule 4) say what their `cascade` drops. A plain index has no dependents, since a foreign key references a
+constraint, so `cascade` on `DropIndex` drops nothing more (§2.13 rule 5).
 
 ### 2.12 Definition expressions
 
@@ -458,12 +474,14 @@ These settle what §2 leaves to the catalog; each is checked when the statement 
    (`Q6002`). A unique constraint and its index share one name. Renaming a table renames neither.
 4. **Dependencies the definitions add** (§2.11): a definition that calls `next_value` depends on that sequence, so
    a sequence a definition draws from cannot be dropped, nor the table owning an identity sequence another
-   table's definition draws from (`Q6007`). An identity's sequence is dropped with its column, and `DropSequence`
-   of it is `Q6007`.
+   table's definition draws from (`Q6007`). `DropSequence` with `cascade` first drops the column defaults that
+   call the sequence, keeping the columns; a generated column, a fill or a `using` that draws from it still refuses
+   the drop (`Q6007`). An identity's sequence is dropped with its column, and `DropSequence` of it is `Q6007`, with
+   or without `cascade`.
 5. **`drop_column`** of a column that a generated column reads is `Q6007` even with `cascade`, since `cascade`
    never drops a column (§2.11, §8.3). With `cascade`, an index that uses the column is dropped, and a constraint
    that uses it (with its index, and the foreign keys that reference its key). An index backing a constraint is
-   dropped only with the constraint (`DropIndex` of it is `Q6007`).
+   dropped only with the constraint (`DropIndex` of it is `Q6007`, with or without `cascade`).
 6. **What a change leaves.** After an `AlterTable` or `AlterType`, every view is typed again and must have exactly
    the columns it had, and every definition expression of every table must still type, its index key components
    still key components; anything else is `Q6007`. So a column rename or a dropped `not null` whose column a view
@@ -571,7 +589,8 @@ These settle what §2 leaves to the catalog; each is checked when the statement 
    DDL statements therefore share a shape only when they differ in nothing but those binders and CTE names, and
    a DDL statement with no such binder has its encoding as its shape form.
 7. A field marked *tree 1.1* (§3.2, §3.3) is absent from an envelope of minor 0 and takes its default there
-   ([QT] §13 rule 5): an absent `collation`, `CreateType.def` `alias`. An encoder asked to write one holding
+   ([QT] §13 rule 5): an absent `collation`, `CreateType.def` `alias`, the `cascade` of `DropIndex`, `DropType` and
+   `DropSequence` false. An encoder asked to write one holding
    anything else under minor 0 refuses with `Q1002`, as for a kind of a later minor; a `TypeChange` ordinal of
    4–9 under minor 0 is out of range, `Q1002`, when written or read.
 
@@ -585,13 +604,13 @@ These settle what §2 leaves to the catalog; each is checked when the statement 
 | 35 | `DropTable` | `table: QualName, if_exists: bool, cascade: bool` |
 | 36 | `AlterTable` | `table: QualName, actions: [AlterAction]` |
 | 37 | `CreateIndex` | `name: str, def: IndexDef, if_not_exists: bool` |
-| 38 | `DropIndex` | `index: QualName, if_exists: bool` |
+| 38 | `DropIndex` | `index: QualName, if_exists: bool, cascade: bool` (`cascade` from tree 1.1; absent, false) |
 | 39 | `CreateType` | `type_name: QualName, type: Type, if_not_exists: bool, def: TypeDef` (`def` from tree 1.1; absent, `alias`) |
 | 40 | `AlterType` | `type_name: QualName, change: TypeChange` |
-| 41 | `DropType` | `type_name: QualName, if_exists: bool` |
+| 41 | `DropType` | `type_name: QualName, if_exists: bool, cascade: bool` (`cascade` from tree 1.1; absent, false) |
 | 42 | `CreateSequence` | `sequence: QualName, def: SequenceDef, if_not_exists: bool` |
 | 43 | `AlterSequence` | `sequence: QualName, def: SequenceDef, restart: opt<svar>` |
-| 44 | `DropSequence` | `sequence: QualName, if_exists: bool` |
+| 44 | `DropSequence` | `sequence: QualName, if_exists: bool, cascade: bool` (`cascade` from tree 1.1; absent, false) |
 | 45 | `CreateView` | `view: QualName, query: node Query, replace: bool` |
 | 46 | `DropView` | `view: QualName, if_exists: bool, cascade: bool` |
 | 47 | `CreateRole` | `name: str, def: RoleDef` |
@@ -820,7 +839,7 @@ each phase in pre-order. They need nothing but the tree, so a client library MAY
      role, member, field, variant, attribute or domain check name, a `multirange_name`, a declared collation, a
      `grantee` — that is empty or longer than 255 octets. Names inside a
      `Type` or an `Expr` follow [QT].
-   - `Q6014`: a `CreateNamespace` or `DropNamespace` of `sys` or `catalog`, or a statement whose created, changed or
+   - `Q6014`: a `CreateNamespace` or `DropNamespace` of `sys`, `catalog` or `pg_catalog`, or a statement whose created, changed or
      dropped object (`table`, `def.table`, `index`, `type_name`, `sequence`, `view`) is in one. `Grant`, `Revoke`
      and a foreign key's `ref_table` name an object without changing it, and are not checked.
    - `Q6006`: §2.12 rule 2 in every definition expression (`default`, `generated`, a check, an index key or

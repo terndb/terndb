@@ -104,7 +104,7 @@ during the handshake.
 | `Q6011` | `table_too_wide` | More than 65,535 columns or record fields, or a fixed area plus key beyond the on-disk limit. |
 | `Q6012` | `schema_versions_exhausted` | The table's next schema version would exceed 65,535; rewrite the table. |
 | `Q6013` | `foreign_key_mismatch` | Foreign-key columns do not match a unique key of the referenced table, or `set_null` on a non-null column, or a `retype_column` of a column a foreign key pairs with another to a type the other does not have (`ddl.md` §8.5 rule 8). |
-| `Q6014` | `reserved_namespace` | DDL on an object in `sys` or `catalog`, or dropping, renaming or giving `login` to the predefined role `terndb_replication` (`ddl.md` §2.10 rule 7). |
+| `Q6014` | `reserved_namespace` | DDL on an object in `sys`, `catalog` or `pg_catalog`, or dropping, renaming or giving `login` to the predefined role `terndb_replication` (`ddl.md` §2.10 rule 7). |
 | `Q6015` | `insufficient_privilege` | The role lacks a privilege the statement needs, or does not own the object (`ddl.md` §2.10). Raised for every statement kind. |
 | `Q6016` | `conflicting_alter_actions` | Two actions of one `AlterTable` change the same column. |
 | `Q6017` | `invalid_sequence_options` | Sequence options that are inconsistent (zero increment, `min > max`, start outside the range). |
@@ -223,6 +223,8 @@ names the code each of its failures takes). Section references below are to `wir
 | `W2014` | `row_not_encodable` | A single row exceeds an encoding limit (§6.3.8) or `max_message_size` | | |
 | `W2016` | `too_many_transactions` | Too many open transactions on the connection | | |
 | `W2018` | `unsupported_request` | A request this server does not support; like any error in a transaction it aborts it (§5.3). Every server implements savepoints (§5.5); a server at wire 1.1 or later that serves no replication answers the replication requests (`replication.md` §2.3) with it (§2.2 rule 6) | | |
+| `W2019` | `portal_cannot_be_run` | (PostgreSQL listener only, `pg-wire.md` §7 rule 4) A portal that has run and returns no rows — a transaction-control, `SET`, `RESET` or DDL statement, or DML without `RETURNING` — executed again. SQLSTATE 55000 | | |
+| `W2020` | `unknown_portal` | (PostgreSQL listener only, `pg-wire.md` §7) A portal that does not exist, or that ended with its transaction, named by `Describe` or `Execute`. SQLSTATE 34000 | | |
 | `W2017` | `union_not_encodable` | *Withdrawn*: a union wider than 65,536 variants is now refused by validation (`Q3016`) | | |
 | `W3001` | `authentication_failed` | Authentication failed | yes | |
 | `W3002` | `no_auth_method` | No acceptable authentication method | yes | |

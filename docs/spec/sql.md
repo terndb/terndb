@@ -294,8 +294,7 @@ action       = NO ACTION | RESTRICT | CASCADE | SET NULL | SET DEFAULT
 ### 3.5 DROP, CREATE INDEX, CREATE SCHEMA, CREATE VIEW
 
 ```
-drop          = DROP ( TABLE | VIEW | SCHEMA ) [IF EXISTS] qname [CASCADE | RESTRICT]
-              | DROP ( INDEX | TYPE | DOMAIN ) [IF EXISTS] qname [RESTRICT]
+drop          = DROP ( TABLE | VIEW | SCHEMA | INDEX | TYPE | DOMAIN ) [IF EXISTS] qname [CASCADE | RESTRICT]
 create_index  = CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON qname "(" key {"," key} ")" [WHERE expr]
 key           = ( name | "(" expr ")" ) [ASC | DESC]
 create_schema = CREATE SCHEMA [IF NOT EXISTS] name
@@ -303,10 +302,12 @@ create_view   = CREATE [OR REPLACE] VIEW qname AS query
 ```
 
 1. `DropTable { table, if_exists, cascade }`, `DropView`, `DropNamespace { name, … }`, `DropIndex { index,
-   if_exists }` and `DropType { type_name, if_exists }` ([DDL] §3.2), which `DROP DOMAIN` is too (§3.9 rule 4). A
-   list of names is `Q8005`; `DROP INDEX … CASCADE`, `DROP TYPE … CASCADE` (Q437) and `DROP DOMAIN …
-   CASCADE` are `Q8005`. `DROP TYPE` drops an enum and a composite type alike; one still in use is the
-   catalog's `Q6007` ([DDL] §2.8 rule 6).
+   if_exists, cascade }` and `DropType { type_name, if_exists, cascade }` ([DDL] §3.2), which `DROP DOMAIN` is too
+   (§3.9 rule 4). `CASCADE` sets `cascade`; `RESTRICT`, the default, leaves it false. A list of names is `Q8005`.
+   `DROP TYPE` drops an enum and a composite type alike; one still in use is the catalog's `Q6007`, and `CASCADE`
+   drops the uses that can be dropped without dropping a column ([DDL] §2.8 rule 6). `DROP INDEX … CASCADE` drops
+   nothing more than `RESTRICT` does, and an index backing a constraint is `Q6007` with either ([DDL] §2.13
+   rule 5).
 2. `CreateIndex { name, def: { table, unique, keys, predicate }, if_not_exists }`: a column key is `column`, a
    parenthesised one `expr` (§3.4 rule 7); `NULLS FIRST`/`LAST` is `Q8005` (an index orders nulls itself, [DDL]
    §2.5 rule 1), and so is `CONCURRENTLY`. An index needs a name.
@@ -418,7 +419,7 @@ attr_action   = ADD ATTRIBUTE name type [CASCADE | RESTRICT]
 6. A composite type a script creates or changes is known as it then is to the statements after it (§1 rule 5),
    as an enum is (§3.8 rule 4): after `ADD ATTRIBUTE` a row cast to it takes the new field, after `RENAME
    ATTRIBUTE` the new name. `CREATE TYPE IF NOT EXISTS` of a type the script already has keeps the type as
-   it was. `DROP TYPE` is §3.5's, and `DROP TYPE … CASCADE` stays `Q8005` (Q437).
+   it was. `DROP TYPE`, with `CASCADE` or `RESTRICT`, is §3.5's.
 7. **Composite values** are §5.8 rule 11's rows, with field access `(x).f`; `c.f` stays table `c`'s column `f`,
    as in PostgreSQL (Q430), and `(x).*` is `Q8005` (Q436). A string beside a composite value, or cast to a
    composite type, is its text form ([QT] §2.15 rule 3), and `IS [NOT] NULL` on one tests every field (§5.8 rule
@@ -440,7 +441,7 @@ domain_check  = [CONSTRAINT name] CHECK "(" expr ")"
 alter_domain  = ALTER DOMAIN qname ( SET DEFAULT bexpr | DROP DEFAULT | SET NOT NULL | DROP NOT NULL
                                    | ADD domain_check | DROP CONSTRAINT name [RESTRICT]
                                    | RENAME TO name | RENAME CONSTRAINT name TO name )
-drop          = DROP DOMAIN [IF EXISTS] qname [RESTRICT]
+drop          = DROP DOMAIN [IF EXISTS] qname [CASCADE | RESTRICT]
 ```
 
 The surface is ISO/IEC 9075-2 §11.24–§11.30 (`<domain definition>`, `<alter domain statement>`, `<drop domain
@@ -473,7 +474,7 @@ statement>`) and PostgreSQL 17's `CREATE DOMAIN`, `ALTER DOMAIN` and `DROP DOMAI
    name. `ADD … NOT VALID` (the job validates every added check, [DDL] §8.7), `VALIDATE CONSTRAINT`, `DROP
    CONSTRAINT IF EXISTS` (the tree has no flag for it), `DROP CONSTRAINT … CASCADE`, `OWNER TO` and `SET SCHEMA`
    are `Q8005`.
-4. `DROP DOMAIN [IF EXISTS] d` is `DropType { d, if_exists }`, as `DROP TYPE` is; `CASCADE` is `Q8005`. The tree
+4. `DROP DOMAIN [IF EXISTS] d` is `DropType { d, if_exists, cascade }`, as `DROP TYPE` is. The tree
    does not say what kind of type it drops, so `DROP DOMAIN` of a named type that is not a domain drops it, as
    `DROP TYPE` of a domain does.
 5. A domain a script creates, renames or drops is known to the statements after it as a type is (§3.8 rule 4).
@@ -484,7 +485,7 @@ statement>`) and PostgreSQL 17's `CREATE DOMAIN`, `ALTER DOMAIN` and `DROP DOMAI
 ```
 create_sequence = CREATE SEQUENCE [IF NOT EXISTS] qname { seq_option }
 alter_sequence  = ALTER SEQUENCE qname alter_option { alter_option }
-drop            = DROP SEQUENCE [IF EXISTS] qname [RESTRICT]
+drop            = DROP SEQUENCE [IF EXISTS] qname [CASCADE | RESTRICT]
 seq_option      = AS type | INCREMENT [BY] signed | MINVALUE signed | NO MINVALUE | MAXVALUE signed
                 | NO MAXVALUE | START [WITH] signed | CACHE signed | CYCLE | NO CYCLE
 alter_option    = seq_option | RESTART [[WITH] signed]
@@ -533,8 +534,9 @@ SEQUENCE`, `ALTER SEQUENCE`, `DROP SEQUENCE` and `nextval`, as far as the tree's
    (fewer than two arguments, or more than three, `Q8001`); `lastval()` is `last_drawn_value()` (an argument
    is `Q8001`). The printer writes `current_value` and `set_value` named by two text constants as `currval`
    and `setval`, the schema left out when it is the default, and `last_drawn_value()` as `lastval()`.
-7. `DROP SEQUENCE [IF EXISTS] q [RESTRICT]` is `DropSequence { q, if_exists }`. A sequence a definition draws
-   from is never dropped ([DDL] §2.13 rule 4, `Q6007`), so `CASCADE` is `Q8005`, as are a list of names.
+7. `DROP SEQUENCE [IF EXISTS] q [CASCADE | RESTRICT]` is `DropSequence { q, if_exists, cascade }`. A sequence a
+   definition draws from is `Q6007`; `CASCADE` drops the column defaults that call it and keeps the columns
+   ([DDL] §2.13 rule 4). A list of names is `Q8005`.
 8. `OWNED BY`, `TEMPORARY`, `UNLOGGED`, `ALTER SEQUENCE IF EXISTS`, and `ALTER SEQUENCE`'s `RENAME`, `OWNER
    TO` and `SET …` are `Q8005`. An `ALTER SEQUENCE` with no option is `Q8001`.
 9. *Required by:* ISO/IEC 9075-2:2023 `<sequence generator definition>` (feature T176) and `<next value

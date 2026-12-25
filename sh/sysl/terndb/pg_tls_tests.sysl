@@ -1,0 +1,729 @@
+module sh.sysl.terndb
+@tests
+
+import sh.sysl.openssl.{Sent as TlsSent, Step as TlsStep, Stream as TlsStream}
+import sysl.buf.{Buf, buf}
+import sysl.crypto.sha256
+import sysl.fs.remove_dir_all
+
+// TLS on the PostgreSQL listener (`pg-wire.md` §1 rules 2–5, §3.2 rule 1, §10): a real OpenSSL client
+// `Stream` against the session machine, their octets crossed by hand as `tls_tests.sysl` crosses them
+// with a bare `TlsLink`; and once through the server over a loopback socket. The certificate fixtures
+// and client helpers are `tls_tests.sysl`'s.
+
+/** An `SSLRequest`. */
+pt_ssl_request() -> Buf[u8] = hex("00 00 00 08 04 d2 16 2f")
+
+/** A `GSSENCRequest`. */
+pt_gss_request() -> Buf[u8] = hex("00 00 00 08 04 d2 16 30")
+
+/** The PostgreSQL identity (ALPN `postgresql`) of the `localhost` certificate. */
+pt_identity() -> TlsIdentity = pg_tls_identity(tl_cert().bytes, tl_key().bytes).unwrap()
+
+/** A TCP session over `e` with TLS configured (unless `tls` is false), on a loopback listener unless
+ * `plaintext` is false.
+ */
+pt_new(e: &Engine, plaintext: bool = true, tls: bool = true, local: bool = false) -> Pgs =
+    Pgs(pg_session(pgs_config(local, false, plaintext, if tls then Some(pt_identity()) else None), e.connect(""),
+        ew_authority(e), 0), false, None)
+
+/** A PostgreSQL client stream offering `protocols` (none when empty). */
+pt_client(protocols: []const string = [PgTlsAlpn]) -> &TlsStream = tl_client(protocols)
+
+/** What one read of `bytes` drew from the session, raw: `close` noted on `p`. */
+pt_feed(p: *Pgs, bytes: []const u8, now: u64 = 0) -> Buf[u8]
+    val st = p.s.receive(bytes, now)
+    if st.close then p.closed = true
+    if st.cancel.is_some() then p.cancel = st.cancel
+    st.out
+
+/** Drives the client's handshake against the session, cutting what the client sends into reads of at
+ * most `chunk` octets; answers whether the client finished it with the session still open.
+ */
+pt_handshake(p: *Pgs, cl: &TlsStream, chunk: usize = 1000000) -> bool
+    for _ in 0..<64
+        val step = cl.handshake()
+        val done = step match
+            Ok(TlsStep.Done) -> true
+            Ok(TlsStep.Wants) -> false
+            Err(_) -> return false
+        val c2s = tl_out(cl)
+        if c2s.len() == 0 then return done && !p.closed
+        var at: usize = 0
+        while at < c2s.len() && !p.closed
+            val end = if c2s.len() - at > chunk then at + chunk else c2s.len()
+            val out = pt_feed(p, c2s.view()[at..<end])
+            if out.len() > 0 then val _ = cl.incoming(out.view())
+            at = end
+        if p.closed
+            val _ = cl.handshake()
+            return false
+    false
+
+/** Seals `bytes` from the client, hands the records to the session in one read, and answers the
+ * messages the session sent back, decrypted, and whether its close-notify came.
+ */
+pt_send(p: *Pgs, cl: &TlsStream, bytes: Buf[u8]) -> (Buf[PgsMsg], bool)
+    var at: usize = 0
+    while at < bytes.len()
+        cl.send(bytes.view()[at..]).unwrap() match
+            TlsSent.Took(n) -> at += n
+            TlsSent.Wants -> assert(false, "the client can send after its handshake")
+    val out = pt_feed(p, tl_out(cl).view())
+    if out.len() > 0 then val _ = cl.incoming(out.view())
+    val (plain, closed) = tl_receive(cl)
+    (pgs_parse(plain), closed)
+
+/** Messages sent over TLS, the close-notify ignored. */
+pt_msgs(p: *Pgs, cl: &TlsStream, bytes: Buf[u8]) -> Buf[PgsMsg]
+    val (ms, _) = pt_send(p, cl, bytes)
+    ms
+
+/** A session answered `S` and finished a handshake with a client offering `protocols`. */
+pt_negotiated(e: &Engine, protocols: []const string = [PgTlsAlpn], plaintext: bool = true) -> (Pgs, &TlsStream)
+    var p = pt_new(e, plaintext)
+    val s = pgs_parse(pt_feed(&p, pt_ssl_request().view()))
+    assert_eq(pgs_kinds(s), "S")
+    val cl = pt_client(protocols)
+    assert(pt_handshake(&p, cl), "the handshake finished")
+    (p, cl)
+
+/** The `tls-server-end-point` binding as a client computes it from the certificate it was sent: the
+ * SHA-256 of its DER octets, the fixture being signed with ECDSA-SHA256.
+ */
+pt_client_end_point(cl: &TlsStream) -> Buf[u8]
+    val certs = cl.peer_certificates().unwrap()
+    val b = buf[u8]()
+    b.extend(sha256(certs[0].view())[..])
+    b
+
+/** A SCRAM exchange over TLS: `mechanism` in the `SASLInitialResponse`, `gs2` the method whose header
+ * opens the client-first-message, `binding` the channel-binding octets of the final message. Answers
+ * the server's last messages.
+ */
+pt_scram(p: *Pgs, cl: &TlsStream, mechanism: string, gs2: string, binding: Buf[u8], password: string = "pencil",
+        first_gs2: string = "") -> Buf[PgsMsg]
+    val r = pt_msgs(p, cl, pgs_startup(["user", BootstrapRole, "database", "app"]))
+    assert_eq(pgs_kinds(r), "R")
+    val header = if first_gs2.len > 0 then first_gs2 else gs2_header(gs2)
+    val cf = s"${header}n=,r=CLIENTNONCE"
+    val cont = pt_msgs(p, cl, pgs_sasl_initial(mechanism, cf))
+    if cont.len() == 0 || cont[0].kind != u8('R') then return cont
+    val sf = pgs_text(cont[0].body.view()[4..])
+    val fin = client_final(password, "", "CLIENTNONCE", header, binding.view(), sf).unwrap()
+    pt_msgs(p, cl, pgs_sasl_response(fin.message))
+
+/** A `CancelRequest` for `pid` and `key`. */
+pt_cancel_request(pid: u32, key: Buf[u8]) -> Buf[u8]
+    val out = hex("00 00 00 10 04 d2 16 2e")
+    pgs_be32(out, pid)
+    out.extend(key.view())
+    out
+
+// -- SSLRequest, the handshake and authentication (§1 rule 2, §3.2 rule 1) ------------------------------
+
+@test
+an_ssl_request_is_answered_s_then_the_handshake_scram_and_a_query_run_inside_tls()
+    val (p0, cl) = pt_negotiated(ew_engine())
+    var p = p0
+    val r = pt_msgs(&p, cl, pgs_startup(["user", BootstrapRole, "database", "app"]))
+    assert_eq(pgs_kinds(r), "R")
+    same_bytes(r[0].body, hex("00 00 00 0a 53 43 52 41 4d 2d 53 48 41 2d 32 35 36 2d 50 4c 55 53 00 53 43 52 41 4d 2d 53 48 41 2d 32 35 36 00 00"),
+        "AuthenticationSASL offers SCRAM-SHA-256-PLUS first, then SCRAM-SHA-256")
+    val cont = pt_msgs(&p, cl, pgs_sasl_initial("SCRAM-SHA-256-PLUS", "p=tls-server-end-point,,n=,r=CLIENTNONCE"))
+    assert_eq(pgs_kinds(cont), "R")
+    val sf = pgs_text(cont[0].body.view()[4..])
+    val fin = client_final("pencil", "", "CLIENTNONCE", "p=tls-server-end-point,,", pt_client_end_point(cl).view(), sf).unwrap()
+    val ok = pt_msgs(&p, cl, pgs_sasl_response(fin.message))
+    assert_eq(pgs_kinds_no_params(ok), "RRKZ")
+    assert_eq(pgs_status(ok), "I")
+    assert_eq(pgs_rows(pt_msgs(&p, cl, pgs_query("SELECT 41 + 1"))), "42")
+    assert(!p.closed, "open")
+
+@test
+scram_sha_256_plus_with_the_right_channel_binding_logs_in()
+    val (p0, cl) = pt_negotiated(ew_engine())
+    var p = p0
+    val ms = pt_scram(&p, cl, "SCRAM-SHA-256-PLUS", ScramPlusEndPoint, pt_client_end_point(cl))
+    assert_eq(pgs_kinds_no_params(ms), "RRKZ")
+
+@test
+scram_sha_256_plus_with_a_wrong_channel_binding_is_28p01()
+    val (p0, cl) = pt_negotiated(ew_engine())
+    var p = p0
+    val other = tls_server_end_point(tl_other_cert().bytes).unwrap()
+    val ms = pt_scram(&p, cl, "SCRAM-SHA-256-PLUS", ScramPlusEndPoint, other)
+    assert_eq(pgs_state(ms), "28P01")
+    assert(p.closed, "closed")
+
+@test
+scram_sha_256_plus_with_an_empty_channel_binding_is_28p01()
+    val (p0, cl) = pt_negotiated(ew_engine())
+    var p = p0
+    val ms = pt_scram(&p, cl, "SCRAM-SHA-256-PLUS", ScramPlusEndPoint, buf())
+    assert_eq(pgs_state(ms), "28P01")
+    assert(p.closed, "closed")
+
+@test
+scram_sha_256_plus_naming_tls_exporter_is_refused()
+    val (p0, cl) = pt_negotiated(ew_engine())
+    var p = p0
+    val ms = pt_scram(&p, cl, "SCRAM-SHA-256-PLUS", ScramPlus, pt_client_end_point(cl))
+    assert_eq(pgs_state(ms), "28P01")
+    assert(p.closed, "closed")
+
+@test
+plain_scram_sha_256_over_tls_logs_in()
+    val (p0, cl) = pt_negotiated(ew_engine())
+    var p = p0
+    val ms = pt_scram(&p, cl, "SCRAM-SHA-256", ScramPlain, buf())
+    assert_eq(pgs_kinds_no_params(ms), "RRKZ")
+    assert_eq(pgs_status(ms), "I")
+
+@test
+plain_scram_with_a_wrong_password_over_tls_is_28p01()
+    val (p0, cl) = pt_negotiated(ew_engine())
+    var p = p0
+    val ms = pt_scram(&p, cl, "SCRAM-SHA-256", ScramPlain, buf(), "crayon")
+    assert_eq(pgs_state(ms), "28P01")
+    assert(p.closed, "closed")
+
+@test
+gs2_flag_y_when_plus_was_offered_is_a_downgrade_and_28p01()
+    val (p0, cl) = pt_negotiated(ew_engine())
+    var p = p0
+    val ms = pt_scram(&p, cl, "SCRAM-SHA-256", ScramPlain, buf(), "pencil", "y,,")
+    assert_eq(pgs_state(ms), "28P01")
+    assert(p.closed, "closed")
+
+@test
+plain_scram_carrying_a_p_flag_is_refused()
+    val (p0, cl) = pt_negotiated(ew_engine())
+    var p = p0
+    val ms = pt_scram(&p, cl, "SCRAM-SHA-256", ScramPlain, pt_client_end_point(cl), "pencil", "p=tls-server-end-point,,")
+    assert_eq(pgs_state(ms), "28P01")
+    assert(p.closed, "closed")
+
+@test
+gs2_flag_y_in_plaintext_is_still_served()
+    var p = pt_new(ew_engine())
+    val _ = pt_feed(&p, pgs_startup(["user", BootstrapRole, "database", "app"]).view())
+    val cont = pgs_parse(pt_feed(&p, pgs_sasl_initial("SCRAM-SHA-256", "y,,n=,r=CLIENTNONCE").view()))
+    assert_eq(pgs_kinds(cont), "R")
+    val sf = pgs_text(cont[0].body.view()[4..])
+    val fin = client_final("pencil", "", "CLIENTNONCE", "y,,", buf[u8]().view(), sf).unwrap()
+    assert_eq(pgs_status(pgs_parse(pt_feed(&p, pgs_sasl_response(fin.message).view()))), "I")
+
+@test
+plus_is_not_offered_in_plaintext_on_a_tls_listener()
+    var p = pt_new(ew_engine())
+    val r = pgs_parse(pt_feed(&p, pgs_startup(["user", BootstrapRole, "database", "app"]).view()))
+    same_bytes(r[0].body, hex("00 00 00 0a 53 43 52 41 4d 2d 53 48 41 2d 32 35 36 00 00"), "SCRAM-SHA-256 alone")
+    val ms = pgs_parse(pt_feed(&p, pgs_sasl_initial("SCRAM-SHA-256-PLUS", "p=tls-server-end-point,,n=,r=X").view()))
+    assert_eq(pgs_field(ms, u8('D')), "terndb code W3002")
+    assert(p.closed, "closed")
+
+@test
+a_client_before_postgresql_17_offering_no_alpn_is_served_after_an_ssl_request()
+    val (p0, cl) = pt_negotiated(ew_engine(), [])
+    var p = p0
+    assert_eq(pgs_kinds_no_params(pt_scram(&p, cl, "SCRAM-SHA-256-PLUS", ScramPlusEndPoint, pt_client_end_point(cl))), "RRKZ")
+
+@test
+a_client_offering_only_another_alpn_after_an_ssl_request_is_refused()
+    var p = pt_new(ew_engine())
+    val _ = pt_feed(&p, pt_ssl_request().view())
+    val cl = pt_client([TlsAlpn])
+    assert(!pt_handshake(&p, cl), "refused")
+    assert(p.closed, "closed")
+
+// -- no TLS (§1 rule 2) ---------------------------------------------------------------------------------
+
+@test
+an_ssl_request_without_tls_configured_is_answered_n()
+    var p = pt_new(ew_engine(), true, false)
+    val s = pgs_parse(pt_feed(&p, pt_ssl_request().view()))
+    assert_eq(pgs_kinds(s), "N")
+    assert_eq(pgs_kinds(pgs_parse(pt_feed(&p, pgs_startup(["user", BootstrapRole, "database", "app"]).view()))), "R")
+
+@test
+an_ssl_request_on_the_unix_socket_is_answered_n_even_with_tls_configured()
+    var p = pt_new(ew_engine(), true, true, true)
+    assert_eq(pgs_kinds(pgs_parse(pt_feed(&p, pt_ssl_request().view()))), "N")
+
+@test
+without_tls_a_plaintext_startup_may_follow_the_n_in_the_same_read()
+    var p = pt_new(ew_engine(), true, false)
+    val both = pt_ssl_request()
+    both.extend(pgs_startup(["user", BootstrapRole, "database", "app"]).view())
+    // The answer octet is not a typed message, so it is split off before the rest is parsed.
+    val out = pt_feed(&p, both.view())
+    assert(out.len() > 0 && out[0] == u8('N'), "N first")
+    val rest = buf[u8]()
+    rest.extend(out.view()[1..])
+    assert_eq(pgs_kinds(pgs_parse(rest)), "R")
+
+// -- CVE-2021-23214: plaintext after the request ----------------------------------------------------------
+
+@test
+octets_after_an_ssl_request_in_the_same_read_are_refused_and_the_connection_closed()
+    var p = pt_new(ew_engine())
+    val both = pt_ssl_request()
+    both.extend(pgs_startup(["user", BootstrapRole, "database", "app"]).view())
+    val ms = pgs_parse(pt_feed(&p, both.view()))
+    assert_eq(pgs_kinds(ms), "E")
+    assert_eq(pgs_state(ms), "08P01")
+    assert_eq(pgs_field(ms, u8('M')), "received unencrypted data after SSL request")
+    assert(p.closed, "closed")
+
+@test
+one_octet_after_an_ssl_request_is_refused()
+    var p = pt_new(ew_engine())
+    val both = pt_ssl_request()
+    both.push(0x16)
+    val ms = pgs_parse(pt_feed(&p, both.view()))
+    assert_eq(pgs_state(ms), "08P01")
+    assert(p.closed, "closed")
+
+@test
+a_plaintext_startup_after_the_s_is_not_read_as_a_startup()
+    var p = pt_new(ew_engine())
+    val _ = pt_feed(&p, pt_ssl_request().view())
+    val out = pt_feed(&p, pgs_startup(["user", BootstrapRole, "database", "app"]).view())
+    assert(p.closed, "the handshake failed and the connection closed")
+    // An alert at most: never a PostgreSQL message.
+    assert(out.len() == 0 || out[0] == 0x15, "nothing but a TLS alert")
+
+@test
+a_split_ssl_request_with_nothing_after_it_is_answered_s()
+    var p = pt_new(ew_engine())
+    val req = pt_ssl_request()
+    assert_eq(pt_feed(&p, req.view()[0..<3]).len(), 0)
+    assert_eq(pgs_kinds(pgs_parse(pt_feed(&p, req.view()[3..]))), "S")
+
+// -- direct TLS (§1 rule 3) -------------------------------------------------------------------------
+
+@test
+direct_tls_with_alpn_postgresql_logs_in_and_queries()
+    var p = pt_new(ew_engine())
+    val cl = pt_client()
+    assert(pt_handshake(&p, cl), "direct TLS is served")
+    assert_eq(pgs_kinds_no_params(pt_scram(&p, cl, "SCRAM-SHA-256-PLUS", ScramPlusEndPoint, pt_client_end_point(cl))), "RRKZ")
+    assert_eq(pgs_rows(pt_msgs(&p, cl, pgs_query("SELECT 6 * 7"))), "42")
+
+@test
+direct_tls_with_a_wrong_alpn_is_refused_with_no_application_protocol()
+    var p = pt_new(ew_engine())
+    val cl = pt_client([TlsAlpn])
+    assert(!pt_handshake(&p, cl), "refused")
+    assert(p.closed, "closed")
+    assert(cl.handshake().is_err(), "the client heard the refusal")
+
+@test
+direct_tls_with_no_alpn_is_refused()
+    var p = pt_new(ew_engine())
+    val cl = pt_client([])
+    assert(!pt_handshake(&p, cl), "refused")
+    assert(p.closed, "closed")
+
+@test
+direct_tls_without_tls_configured_is_closed_without_a_response()
+    var p = pt_new(ew_engine(), true, false)
+    val cl = pt_client()
+    val _ = cl.handshake()
+    assert_eq(pt_feed(&p, tl_out(cl).view()).len(), 0)
+    assert(p.closed, "closed")
+
+@test
+a_tls_record_after_an_n_is_closed_without_a_response()
+    var p = pt_new(ew_engine(), true, false)
+    val _ = pt_feed(&p, pt_ssl_request().view())
+    assert_eq(pt_feed(&p, hex("16 03 01 00 05 01 00 00 01 00").view()).len(), 0)
+    assert(p.closed, "closed")
+
+@test
+direct_tls_after_a_gssenc_request_is_closed()
+    var p = pt_new(ew_engine())
+    assert_eq(pgs_kinds(pgs_parse(pt_feed(&p, pt_gss_request().view()))), "N")
+    val cl = pt_client()
+    val _ = cl.handshake()
+    assert_eq(pt_feed(&p, tl_out(cl).view()).len(), 0)
+    assert(p.closed, "closed")
+
+@test
+a_gssenc_request_then_an_ssl_request_is_answered_n_then_s()
+    var p = pt_new(ew_engine())
+    assert_eq(pgs_kinds(pgs_parse(pt_feed(&p, pt_gss_request().view()))), "N")
+    assert_eq(pgs_kinds(pgs_parse(pt_feed(&p, pt_ssl_request().view()))), "S")
+    val cl = pt_client()
+    assert(pt_handshake(&p, cl), "the handshake finished")
+
+// -- handshake failures ---------------------------------------------------------------------------
+
+@test
+garbage_after_the_s_fails_the_handshake_and_closes_cleanly()
+    var p = pt_new(ew_engine())
+    val _ = pt_feed(&p, pt_ssl_request().view())
+    val out = pt_feed(&p, hex("16 03 01 00 05 ff ff ff ff ff").view())
+    assert(p.closed, "closed")
+    assert(out.len() == 0 || out[0] == 0x15, "nothing but a TLS alert")
+    assert_eq(pt_feed(&p, pgs_query("SELECT 1").view()).len(), 0)
+
+@test
+a_tls12_only_client_is_refused_and_the_connection_closed()
+    var p = pt_new(ew_engine())
+    val _ = pt_feed(&p, pt_ssl_request().view())
+    val cl = tl_client([PgTlsAlpn], tl_cert(), "localhost", true)
+    assert(!pt_handshake(&p, cl), "refused")
+    assert(p.closed, "closed")
+
+@test
+a_client_that_does_not_trust_the_certificate_fails_and_the_session_closes()
+    var p = pt_new(ew_engine())
+    val _ = pt_feed(&p, pt_ssl_request().view())
+    val cl = tl_client([PgTlsAlpn], tl_other_cert())
+    assert(!pt_handshake(&p, cl), "the client gave up")
+    // The client's alert reaches the server.
+    val _ = pt_feed(&p, tl_out(cl).view())
+    assert(p.closed, "closed")
+
+// -- plaintext rules (§1 rule 5) ------------------------------------------------------------------------
+
+@test
+off_loopback_a_plaintext_startup_is_refused_but_a_tls_one_is_served()
+    var plain = pt_new(ew_engine(), false)
+    assert_eq(pgs_field(pgs_parse(pt_feed(&plain, pgs_startup(["user", BootstrapRole, "database", "app"]).view())), u8('D')),
+        "terndb code W3003")
+    val (p0, cl) = pt_negotiated(ew_engine(), [PgTlsAlpn], false)
+    var p = p0
+    assert_eq(pgs_kinds_no_params(pt_scram(&p, cl, "SCRAM-SHA-256", ScramPlain, buf())), "RRKZ")
+
+@test
+on_loopback_with_tls_configured_a_plaintext_startup_is_still_served()
+    var p = pt_new(ew_engine())
+    assert_eq(pgs_kinds(pgs_parse(pt_feed(&p, pgs_startup(["user", BootstrapRole, "database", "app"]).view()))), "R")
+
+// -- cancel (§10) and repeated requests ------------------------------------------------------------------
+
+@test
+a_cancel_request_on_a_separate_plaintext_connection_names_the_tls_session()
+    val e = ew_engine()
+    val (p0, cl) = pt_negotiated(e)
+    var p = p0
+    val ms = pt_scram(&p, cl, "SCRAM-SHA-256", ScramPlain, buf())
+    var key = buf[u8]()
+    var pid: u32 = 0
+    for m in ms
+        if m.kind == u8('K')
+            pid = (u32(m.body[0]) << 24) | (u32(m.body[1]) << 16) | (u32(m.body[2]) << 8) | u32(m.body[3])
+            key.extend(m.body.view()[4..])
+    assert_eq(pid, p.s.pid())
+    var c = pt_new(e)
+    assert_eq(pt_feed(&c, pt_cancel_request(pid, key).view()).len(), 0)
+    assert(c.closed, "the cancelling connection closes without a response")
+    val routed = c.cancel.unwrap()
+    assert_eq(routed.pid, pid)
+    same_bytes(routed.key, key, "the cancel carries the key")
+    assert(p.s.secret_matches(key.view()), "the key read inside TLS is the session's")
+
+@test
+a_cancel_request_inside_tls_after_the_s_is_routed_and_answers_nothing()
+    val e = ew_engine()
+    val (p0, cl) = pt_negotiated(e)
+    var p = p0
+    val ms = pt_scram(&p, cl, "SCRAM-SHA-256", ScramPlain, buf())
+    var key = buf[u8]()
+    var pid: u32 = 0
+    for m in ms
+        if m.kind == u8('K')
+            pid = (u32(m.body[0]) << 24) | (u32(m.body[1]) << 16) | (u32(m.body[2]) << 8) | u32(m.body[3])
+            key.extend(m.body.view()[4..])
+    // A second connection: `S`, a handshake, then the CancelRequest sealed (§10 rule 2, as libpq 17 sends it).
+    val (c0, ccl) = pt_negotiated(e)
+    var c = c0
+    val (answer, _) = pt_send(&c, ccl, pt_cancel_request(pid, key))
+    assert_eq(answer.len(), 0)
+    assert(c.closed, "the cancelling connection closes without a response")
+    val routed = c.cancel.unwrap()
+    assert_eq(routed.pid, pid)
+    same_bytes(routed.key, key, "the cancel carries the key")
+    assert(p.s.secret_matches(routed.key.view()), "the key read inside TLS matches the first session")
+
+@test
+a_second_ssl_request_inside_tls_is_a_protocol_violation()
+    val (p0, cl) = pt_negotiated(ew_engine())
+    var p = p0
+    val (ms, closed) = pt_send(&p, cl, pt_ssl_request())
+    assert_eq(pgs_kinds(ms), "E")
+    assert_eq(pgs_state(ms), "08P01")
+    assert(p.closed, "closed")
+    assert(closed, "the server's close-notify follows the error")
+
+@test
+a_second_ssl_request_after_an_n_is_a_protocol_violation()
+    var p = pt_new(ew_engine(), true, false)
+    val _ = pt_feed(&p, pt_ssl_request().view())
+    val ms = pgs_parse(pt_feed(&p, pt_ssl_request().view()))
+    assert_eq(pgs_state(ms), "08P01")
+    assert(p.closed, "closed")
+
+@test
+an_ssl_request_after_the_startup_is_refused()
+    val (p0, cl) = pt_negotiated(ew_engine())
+    var p = p0
+    val _ = pt_scram(&p, cl, "SCRAM-SHA-256", ScramPlain, buf())
+    val ms = pt_msgs(&p, cl, pt_ssl_request())
+    assert_eq(pgs_field(ms, u8('S')), "FATAL")
+    assert(p.closed, "closed")
+
+// -- the session's end over TLS ----------------------------------------------------------------------------
+
+@test
+terminate_over_tls_ends_with_the_server_s_close_notify()
+    val (p0, cl) = pt_negotiated(ew_engine())
+    var p = p0
+    val _ = pt_scram(&p, cl, "SCRAM-SHA-256", ScramPlain, buf())
+    val (ms, closed) = pt_send(&p, cl, hex("58 00 00 00 04"))
+    assert_eq(ms.len(), 0)
+    assert(closed, "close-notify")
+    assert(p.closed, "closed")
+
+@test
+a_client_close_notify_closes_the_session()
+    val (p0, cl) = pt_negotiated(ew_engine())
+    var p = p0
+    val _ = pt_scram(&p, cl, "SCRAM-SHA-256", ScramPlain, buf())
+    val _ = cl.close()
+    val _ = pt_feed(&p, tl_out(cl).view())
+    assert(p.closed, "closed")
+
+@test
+a_query_and_its_close_notify_in_one_read_are_both_served()
+    val (p0, cl) = pt_negotiated(ew_engine())
+    var p = p0
+    val _ = pt_scram(&p, cl, "SCRAM-SHA-256", ScramPlain, buf())
+    val _ = cl.send(pgs_query("SELECT 42").view())
+    val _ = cl.close()
+    val out = pt_feed(&p, tl_out(cl).view())
+    assert(p.closed, "closed")
+    val _ = cl.incoming(out.view())
+    val (plain, closed) = tl_receive(cl)
+    assert_eq(pgs_rows(pgs_parse(plain)), "42")
+    assert(closed, "the server's close-notify")
+
+@test
+a_large_result_crosses_tls_in_many_records()
+    val (p0, cl) = pt_negotiated(ew_engine())
+    var p = p0
+    val _ = pt_scram(&p, cl, "SCRAM-SHA-256", ScramPlain, buf())
+    val ms = pt_msgs(&p, cl, pgs_query("SELECT repeat('x', 100000)"))
+    assert_eq(pgs_rows(ms).len, 100000)
+
+/** Whether `needle` occurs in `hay`. */
+pt_contains(hay: []const u8, needle: []const u8) -> bool
+    if needle.len > hay.len then return false
+    for i in 0..<hay.len - needle.len + 1
+        var j: usize = 0
+        while j < needle.len && hay[i + j] == needle[j]
+            j += 1
+        if j == needle.len then return true
+    false
+
+@test
+an_extended_query_with_a_parameter_over_tls_returns_sealed_rows_and_ready_for_query()
+    val (p0, cl) = pt_negotiated(pgs_engine())
+    var p = p0
+    val _ = pt_scram(&p, cl, "SCRAM-SHA-256", ScramPlain, buf())
+    val bytes = buf[u8]()
+    for m in [pgx_parse("", "SELECT name FROM t WHERE id = $1"), pgx_bind("", "", [Some("1")]), pgx_execute(""), pgx_sync()]
+        bytes.extend(m.view())
+    val _ = cl.send(bytes.view())
+    val out = pt_feed(&p, tl_out(cl).view())
+    assert(out.len() > 0, "the replies went out")
+    assert_eq(out[0], u8(0x17))
+    assert(!pt_contains(out.view(), "SELECT 1".bytes), "no command tag in plaintext")
+    val _ = cl.incoming(out.view())
+    val (plain, _) = tl_receive(cl)
+    val ms = pgs_parse(plain)
+    assert_eq(pgs_kinds(ms), "12DCZ")
+    assert_eq(pgs_rows(ms), "one")
+    assert_eq(pgs_status(ms), "I")
+
+// -- the channel binding itself (RFC 5929 §4.1) ----------------------------------------------------------
+
+@test
+the_end_point_is_the_sha256_of_the_certificate_the_client_was_sent()
+    val (_, cl) = pt_negotiated(ew_engine())
+    same_bytes(pt_identity().end_point.unwrap(), pt_client_end_point(cl), "tls-server-end-point")
+
+@test
+both_identities_of_one_certificate_have_the_same_end_point()
+    same_bytes(tl_identity().end_point.unwrap(), pt_identity().end_point.unwrap(), "one certificate")
+    assert_eq(pt_identity().alpn, PgTlsAlpn)
+    assert_eq(tl_identity().alpn, TlsAlpn)
+
+@test
+different_certificates_have_different_end_points()
+    assert(tls_server_end_point(tl_cert().bytes).unwrap().view() != tls_server_end_point(tl_other_cert().bytes).unwrap().view(),
+        "different")
+
+@test
+an_end_point_is_none_for_what_is_not_a_certificate()
+    assert(tls_server_end_point([]).is_none(), "empty")
+    assert(tls_server_end_point("not pem".bytes).is_none(), "no PEM armour")
+    assert(tls_server_end_point("-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n".bytes).is_none(), "not base64")
+    assert(tls_server_end_point("-----BEGIN CERTIFICATE-----\nMAA=\n-----END CERTIFICATE-----\n".bytes).is_none(), "an empty SEQUENCE")
+    assert(tls_server_end_point("-----BEGIN CERTIFICATE-----\nMIIBAA==\n-----END CERTIFICATE-----\n".bytes).is_none(), "a length past the end")
+    assert(tls_server_end_point(tl_key().bytes).is_none(), "a key, not a certificate")
+
+@test
+the_end_point_is_of_the_first_certificate_of_a_chain()
+    val chain = s"${tl_cert()}${tl_other_cert()}"
+    same_bytes(tls_server_end_point(chain.bytes).unwrap(), tls_server_end_point(tl_cert().bytes).unwrap(), "the leaf")
+
+// -- edge cases: reads cut small, and clients that vanish ------------------------------------------------
+
+@test
+a_handshake_fed_one_octet_at_a_time_completes_and_logs_in()
+    var p = pt_new(ew_engine())
+    val _ = pt_feed(&p, pt_ssl_request().view())
+    val cl = pt_client()
+    assert(pt_handshake(&p, cl, 1), "one octet at a time")
+    assert_eq(pgs_kinds_no_params(pt_scram(&p, cl, "SCRAM-SHA-256-PLUS", ScramPlusEndPoint, pt_client_end_point(cl))), "RRKZ")
+
+@test
+a_direct_handshake_fed_in_seven_octet_reads_completes()
+    var p = pt_new(ew_engine())
+    val cl = pt_client()
+    assert(pt_handshake(&p, cl, 7), "seven octets at a time")
+    assert_eq(pgs_kinds_no_params(pt_scram(&p, cl, "SCRAM-SHA-256", ScramPlain, buf())), "RRKZ")
+
+@test
+a_direct_handshake_whose_first_read_is_the_record_octet_alone_completes()
+    var p = pt_new(ew_engine())
+    val cl = pt_client()
+    val _ = cl.handshake()
+    val hello = tl_out(cl)
+    assert_eq(pt_feed(&p, hello.view()[0..<1]).len(), 0)
+    assert(!p.closed, "waiting for the rest")
+    val out = pt_feed(&p, hello.view()[1..])
+    val _ = cl.incoming(out.view())
+    assert(pt_handshake(&p, cl), "the handshake finished")
+
+@test
+a_client_that_disconnects_mid_handshake_is_closed()
+    var p = pt_new(ew_engine())
+    val _ = pt_feed(&p, pt_ssl_request().view())
+    val cl = pt_client()
+    val _ = cl.handshake()
+    val hello = tl_out(cl)
+    val _ = pt_feed(&p, hello.view()[0..<hello.len() / 2])
+    assert(!p.closed, "half a ClientHello waits")
+    val st = p.s.lost()
+    assert(p.s.phase == PgClosed, "closed")
+    assert_eq(st.out.len(), 0)
+    assert_eq(pt_feed(&p, hello.view()[hello.len() / 2..]).len(), 0)
+
+@test
+a_client_that_disconnects_after_the_s_is_closed()
+    var p = pt_new(ew_engine())
+    val _ = pt_feed(&p, pt_ssl_request().view())
+    val st = p.s.lost()
+    assert(p.s.phase == PgClosed, "closed")
+    assert_eq(st.out.len(), 0)
+
+@test
+a_handshake_that_stalls_past_the_startup_deadline_is_closed()
+    var p = pt_new(ew_engine())
+    val _ = pt_feed(&p, pt_ssl_request().view())
+    val cl = pt_client()
+    val _ = cl.handshake()
+    val hello = tl_out(cl)
+    val _ = pt_feed(&p, hello.view()[0..<10])
+    val st = p.s.tick(10000)
+    assert(st.close, "closed at the deadline")
+    assert_eq(st.out.len(), 0)
+
+@test
+a_session_that_times_out_inside_tls_sends_its_close_notify()
+    val (p0, cl) = pt_negotiated(ew_engine())
+    var p = p0
+    val st = p.s.tick(10000)
+    assert(st.close, "closed at the deadline")
+    val _ = cl.incoming(st.out.view())
+    val (_, closed) = tl_receive(cl)
+    assert(closed, "close-notify")
+
+// -- through the server ----------------------------------------------------------------------------------
+
+/** One handshake round over a real socket: the client's flight sent, the server turned until it
+ * answers or goes quiet, the answer handed back.
+ */
+pt_net_handshake(srv: *Server, c: &PgNet, cl: &TlsStream) -> bool
+    for _ in 0..<64
+        val done = cl.handshake() match
+            Ok(TlsStep.Done) -> true
+            Ok(TlsStep.Wants) -> false
+            Err(_) -> return false
+        val c2s = tl_out(cl)
+        if c2s.len() == 0 && done then return true
+        if c2s.len() > 0 then c.put(c2s)
+        pn_pump_until(srv, [c], _ -> c.got.len() > 0 || c.eof)
+        if c.got.len() > 0
+            val _ = cl.incoming(c.got.view())
+            c.got = buf()
+        if c.eof then return false
+    false
+
+/** Seals `bytes` to the server, and waits until a message of type `until` (a `ReadyForQuery` unless
+ * said otherwise), an `ErrorResponse` or the end arrives decrypted.
+ */
+pt_net_send(srv: *Server, c: &PgNet, cl: &TlsStream, bytes: Buf[u8], until: u8 = 0x5a) -> Buf[PgsMsg]
+    val _ = cl.send(bytes.view())
+    c.put(tl_out(cl))
+    val plain = buf[u8]()
+    for _ in 0..<50
+        pn_pump_until(srv, [c], _ -> c.got.len() > 0 || c.eof)
+        if c.got.len() > 0
+            val _ = cl.incoming(c.got.view())
+            c.got = buf()
+            val (more, _) = tl_receive(cl)
+            plain.extend(more.view())
+        val ms = pgs_parse(plain)
+        for m in ms
+            if m.kind == until || m.kind == u8('E') then return ms
+        if c.eof then return ms
+    pgs_parse(plain)
+
+@test
+the_server_answers_s_and_serves_a_tls_login_and_query_on_its_tcp_port()
+    var (srv, dir) = pn_server("pgtls", false)
+    srv.settings.pg_tls = Some(pt_identity())
+    val c = pn_tcp(&srv)
+    c.put(pt_ssl_request())
+    pn_pump_until(&srv, [c], _ -> c.got.len() > 0)
+    same_bytes(c.got, hex("53"), "S")
+    c.got = buf()
+    val cl = pt_client()
+    assert(pt_net_handshake(&srv, c, cl), "the handshake finished through the server")
+    // The answers to the startup and to the SASL initial response are one `R` each, with no `Z`.
+    val r = pt_net_send(&srv, c, cl, pgs_startup(["user", BootstrapRole]), u8('R'))
+    assert_eq(pgs_kinds(r), "R")
+    val cont = pt_net_send(&srv, c, cl, pgs_sasl_initial("SCRAM-SHA-256-PLUS", "p=tls-server-end-point,,n=,r=CLIENTNONCE"),
+        u8('R'))
+    val sf = pgs_text(cont[0].body.view()[4..])
+    val fin = client_final("pencil", "", "CLIENTNONCE", "p=tls-server-end-point,,", pt_client_end_point(cl).view(), sf).unwrap()
+    val ok = pt_net_send(&srv, c, cl, pgs_sasl_response(fin.message))
+    assert_eq(pgs_status(ok), "I")
+    assert_eq(pgs_rows(pt_net_send(&srv, c, cl, pgs_query("SELECT 41 + 1"))), "42")
+    val _ = remove_dir_all(dir)
+
+@test
+the_server_still_answers_n_on_its_unix_socket_with_tls_configured()
+    var (srv, dir) = pn_server("pgtlsunix", true)
+    srv.settings.pg_tls = Some(pt_identity())
+    val c = pn_unix(&srv)
+    c.put(pt_ssl_request())
+    pn_pump_until(&srv, [c], _ -> c.got.len() > 0)
+    same_bytes(c.got, hex("4e"), "N")
+    val _ = remove_dir_all(dir)

@@ -41,20 +41,38 @@ them. The cost is an in-process message translation per request, which is small 
      `host=<dir> port=<port>` (`terndb serve --pg-socket-dir <dir>`, port 5432 unless `--pg-port` names another);
    - **TCP** on `127.0.0.1:<port>` (`terndb serve --pg-port <port>`).
    Sockets are opened only by `server.sysl`; the session machine of `pg_session.sysl` opens none (§14).
-2. **TLS hook.** A connection may open with an `SSLRequest` ([PG] §55.2.10). The server answers one octet:
-   `S` when it can serve TLS on that transport, then a TLS 1.3 handshake follows and the startup continues inside
-   it; `N` otherwise, and the startup continues in plaintext on the same connection. Until the server has TLS
-   (branch `tcptls`) it always answers `N`. TLS is never offered on the Unix socket.
-3. A first octet `0x16` (a TLS record: PostgreSQL 17's `sslnegotiation=direct`) is closed without a response
-   until the server has TLS; then it starts the TLS handshake directly and requires ALPN `postgresql`.
-4. A `GSSENCRequest` is answered `N`; GSSAPI is not served.
+2. **TLS.** TLS is configured by the native listener's own `--tls-cert` and `--tls-key` (`wire-protocol.md`
+   §1.1): the same certificate and key make a second TLS context for this listener, TLS 1.3 only, whose one ALPN
+   protocol is `postgresql`. A connection may open with an `SSLRequest` ([PG] §55.2.10). The server answers one
+   octet: `S` when TLS is configured and the connection is TCP, and a TLS 1.3 handshake follows, the startup
+   continuing inside it; `N` otherwise, and the startup continues in plaintext on the same connection. TLS is
+   never offered on the Unix socket. In the handshake after `S`, a client offering ALPN MUST offer `postgresql`
+   (refused with the alert `no_application_protocol` otherwise); a client offering no ALPN at all, as every
+   libpq before version 17 does, is served.
+   - Any octet that arrived after the `SSLRequest` and before the server answered it is refused with `FATAL`
+     `W1004` (`08P01`, `received unencrypted data after SSL request`), in plaintext and without the `S`, and
+     the connection is closed: such octets cannot be told apart from ones a man in the middle injected
+     (CVE-2021-23214). Octets arriving after the `S` are the TLS handshake's and nothing else.
+   - A second `SSLRequest`, whatever the first was answered and whether inside TLS or not, is `FATAL` `W1004`.
+   - A TLS handshake that fails closes the connection after the TLS alert, if any; no PostgreSQL message is
+     sent. A connection inside TLS that closes is ended by the server's close-notify, after its last message;
+     a client's close-notify is a `Terminate` (§2 rule 4) once what came before it has been served.
+3. A first octet `0x16` (a TLS record: PostgreSQL 17's `sslnegotiation=direct`) starts the TLS handshake
+   directly when TLS is configured, the connection is TCP and it is the very first octet (no `SSLRequest` or
+   `GSSENCRequest` before it); the client MUST offer ALPN `postgresql`, and one offering another protocol or
+   none is refused with `no_application_protocol`, as PostgreSQL 17 refuses it. Anywhere else, and without TLS,
+   it is closed without a response.
+4. A `GSSENCRequest` is answered `N`; GSSAPI is not served. An `SSLRequest` may follow it, as libpq sends one
+   when `gssencmode=prefer` is refused.
 5. **Plaintext TCP.** A plaintext startup on TCP is accepted only when the listener is bound to a loopback address
    (`127.0.0.0/8`, `::1`); on any other address it is refused with `FATAL` `W3003` (`28000`) before authentication.
-   Once TLS exists, a non-loopback listener requires it.
+   A non-loopback listener so requires TLS. A loopback listener with TLS configured still accepts a plaintext
+   startup (and answers `S` to a client that asks).
 
 *Rationale (5): the native protocol refuses plaintext TCP outright (`wire-protocol.md` §1.1). PostgreSQL clients
-default to `sslmode=prefer`, which falls back to plaintext on `N`; refusing that on loopback would break every
-local tool for no gain, while SCRAM still keeps the password off the wire.*
+default to `sslmode=prefer`, which asks with `SSLRequest` and so gets TLS whenever it is configured, and falls back
+to plaintext on `N`; refusing plaintext on loopback would break every local tool run with `sslmode=disable` for no
+gain, while SCRAM still keeps the password off the wire.*
 
 ## 2. Framing and limits
 
@@ -99,10 +117,18 @@ local tool for no gain, while SCRAM still keeps the password off the wire.*
 ### 3.2 Methods
 
 1. **SCRAM-SHA-256** ([PG] §55.3.1, RFC 5802, RFC 7677) is served on every transport. The server sends
-   `AuthenticationSASL` listing `SCRAM-SHA-256` (and, once TLS is served and the connection uses it,
-   `SCRAM-SHA-256-PLUS` first, with channel binding `tls-server-end-point`, which is what libpq implements). The
-   client answers `SASLInitialResponse`; the server `AuthenticationSASLContinue` with the server-first-message;
-   the client `SASLResponse`; the server `AuthenticationSASLFinal` then `AuthenticationOk`.
+   `AuthenticationSASL` listing `SCRAM-SHA-256`, and on a connection inside TLS `SCRAM-SHA-256-PLUS` first, with
+   channel binding `tls-server-end-point` (RFC 5929 §4.1), which is what libpq implements. The client answers
+   `SASLInitialResponse`; the server `AuthenticationSASLContinue` with the server-first-message; the client
+   `SASLResponse`; the server `AuthenticationSASLFinal` then `AuthenticationOk`.
+   - The binding is the hash of the server certificate's DER octets (the first of its chain) under the hash of
+     its signature algorithm, SHA-256 in place of MD5 and SHA-1. A certificate whose algorithm names no such hash
+     (Ed25519, RSASSA-PSS) gets no `SCRAM-SHA-256-PLUS` offer; `SCRAM-SHA-256` is still served.
+   - Under `SCRAM-SHA-256-PLUS` the GS2 header MUST be `p=tls-server-end-point` and the final message's binding
+     MUST be this connection's; anything else fails authentication (§3.3).
+   - Under `SCRAM-SHA-256` the GS2 flag is `n`, or `y` (the client can bind but believes the server cannot).
+     When `SCRAM-SHA-256-PLUS` was offered, `y` means the offer was removed on the way, and fails authentication
+     (RFC 5802 §6), as PostgreSQL fails it. `SCRAM-SHA-256-PLUS` named when it was not offered is `W3002`.
 2. The user name is the startup message's `user`; the SCRAM `n=` attribute is ignored, as PostgreSQL ignores it
    (libpq sends it empty). The nonce, salt and iteration count are the native protocol's (`session_auth.sysl`), and
    the role's verifier is the one the native protocol uses: one role directory serves both listeners.
@@ -298,9 +324,19 @@ configure the PostgreSQL session, which TernDB's dialect has no business knowing
    or `NoData`.
 4. `Execute(portal, max_rows)` runs the portal by `ExecutePrepared` with the bound parameters, first opening a
    native implicit `Begin` if no transaction is open. The portal runs to completion on its first `Execute` and
-   keeps its rows in memory. Each `Execute` sends at most `max_rows` of them (`0`: all), then `PortalSuspended`
-   while rows are left, else `CommandComplete`, whose row count for a query is that of this `Execute`. `Execute`
-   sends no `RowDescription`. A large result costs memory in the listener.
+   keeps its rows in memory, as does a portal of `SHOW name` or `SHOW ALL`. Each `Execute` sends at most
+   `max_rows` of them (`0`: all). One that sent all `max_rows` it asked for (`max_rows` > 0) ends with
+   `PortalSuspended`, even when no row is left, so the end of the rows is reported by the next `Execute`; any
+   other ends with `CommandComplete`. For a statement that returns rows the tag's row count is the rows this
+   `Execute` sent: `SELECT 1` then `SELECT 0`, `INSERT 0 1` then `INSERT 0 0` for DML with `RETURNING`; `SHOW`
+   is tagged `SHOW`. `Execute` sends no `RowDescription`. A large result costs memory in the listener. The
+   checks run in PostgreSQL's order (`exec_execute_message`): the portal must exist (`W2020`, `34000`), then a
+   failed block refuses every portal but one that ends it (`W2003`, `25P02`), then the portal must be able to run:
+   - a portal that returns rows (a query, `EXPLAIN`, DML with `RETURNING`, `SHOW`) runs again by sending the
+     rows it has left, none once they are all sent, and ends with `CommandComplete`;
+   - any other portal that has run — transaction control, `SET`, `RESET`, DDL, DML without `RETURNING` — is
+     refused with `W2019` (`55000`, `portal "<name>" cannot be run`), which inside a block makes it failed;
+   - a portal whose `COMMIT` or `ROLLBACK` ended its transaction no longer exists (rule 9): `W2020`.
 5. `Close('S'|'P', name)` releases the statement or the portal. Closing one that does not exist is not an error.
    `CloseComplete`.
 6. `Sync` commits the run's implicit transaction, or rolls it back after an error, then answers `ReadyForQuery`.
@@ -322,7 +358,8 @@ configure the PostgreSQL session, which TernDB's dialect has no business knowing
 | a named statement that already exists | `W2006` | `42P05` |
 | a named portal that already exists | `W2006` | `42P03` |
 | a statement that does not exist | `W2005` | `26000` |
-| a portal that does not exist | `W2005` | `34000` |
+| a portal that does not exist, or ended with its transaction | `W2020` | `34000` |
+| a portal that has run and returns no rows, executed again | `W2019` | `55000` |
 | more than one statement | `Q8016` | `42601` |
 | more parameter types than the statement uses | `Q4002` | `08P01` |
 | a declared parameter type that does not fit | `Q4003` | `42804` |
@@ -375,6 +412,10 @@ Every TernDB type that has a PostgreSQL counterpart is sent under that type's OI
 | `multirange<…>` of the same subtypes | `int4multirange` 4451, `int8multirange` 4536, `nummultirange` 4532, `tsmultirange` 4533, `tstzmultirange` 4534, `datemultirange` 4535 | | −1 | −1 |
 | a record of types with a text form | `record` | 2249 | −1 | −1 |
 
+The array types of the multiranges are PostgreSQL's too: `_int4multirange` 6150, `_nummultirange` 6151,
+`_tsmultirange` 6152, `_tstzmultirange` 6153, `_datemultirange` 6155, `_int8multirange` 6157; that of `record` is
+2287. An array of a type sent as `text` is a `text[]`, 1009.
+
 ### 8.2 TernDB-only types
 
 1. A TernDB integer type without a PostgreSQL counterpart is sent as the narrowest PostgreSQL integer type that
@@ -384,7 +425,8 @@ Every TernDB type that has a PostgreSQL counterpart is sent under that type's OI
 2. A nested relation (`bag`, `list`), a union that is not an enum, a record holding either, and a distinct or
    structured type whose representation is one of them are sent as **`text` (OID 25)** in TernDB's compact text
    form (`{field: value, …}`, `[…]`, `variant {…}`), the form the shell prints. They have no binary format.
-3. An enum is sent as `text` (OID 25), its value its label, until the catalog views (§12) give enum types OIDs.
+3. An enum is sent as `text` (OID 25), its value its label. `pg_type` gives an enum type an OID of its own
+   (§12.4), which `RowDescription` does not yet send (§12.4.6).
 4. A range or multirange whose subtype has no PostgreSQL range type is sent as `text` (OID 25) in its text form.
 
 *Rationale (2): flattening is the listener's job (`wire-protocol.md` §0 rule 2), but a nested value has no faithful
@@ -507,8 +549,9 @@ row for row. The `C` codes are never sent on the wire and are listed for complet
 | `W2002` | `25001` | `W2003` | `25P02` | `W2004` | `26000` | `W2005` | `26000` |
 | `W2006` | `42P05` | `W2007` | `0A000` | `W2008` | `54000` | `W2010` | `55000` |
 | `W2011` | `22023` | `W2012` | `3B001` | `W2014` | `54000` | `W2016` | `54000` |
-| `W2018` | `0A000` | `W3001` | `28P01` | `W3002` | `28000` | `W3003` | `28000` |
-| `W3004` | `3D000` | `W4001` | `57P01` | `W4002` | `57P05` | `D1001` | `XX001` |
+| `W2018` | `0A000` | `W2019` | `55000` | `W2020` | `34000` | `W3001` | `28P01` |
+| `W3002` | `28000` | `W3003` | `28000` | `W3004` | `3D000` | `W4001` | `57P01` |
+| `W4002` | `57P05` | `D1001` | `XX001` | | | | |
 | `D2001` | `54000` | `D2002` | `54000` | `D2003` | `54000` | `D3001` | `0A000` |
 | `D3002` | `25006` | `D3003` | `0A000` | `D4001` | `55006` | `D4002` | `3D000` |
 | `D4003` | `42P04` | `D4004` | `58030` | `C1001` | `XX000` | `C1002` | `XX000` |
@@ -538,7 +581,8 @@ Three rows of the table, each following `errors.md` and PostgreSQL:
 
 1. `BackendKeyData` carries a process id, the native connection id taken modulo 2³¹, and a secret key of four
    octets from the operating system's cryptographic generator.
-2. A `CancelRequest` arrives on a new connection, before any startup. The server looks for a PostgreSQL
+2. A `CancelRequest` arrives on a new connection, before any startup, in plaintext or inside TLS (after `S` or
+   direct TLS, as libpq 17 sends it when its own connection used TLS); either may cancel either. The server looks for a PostgreSQL
    connection whose process id and secret match, comparing the secret in constant time; if one is running a
    statement, that statement is cancelled through the native `Cancel` of its stream (`wire-protocol.md` §7.3),
    which ends it with `T1007` (`57014`, `canceling statement due to user request`). Then, match or not, the
@@ -582,8 +626,8 @@ parameter encoding of stage 2 to load efficiently; doing it first would mean doi
    functions of `query-tree.md`), `pg_settings` (§4). Columns are PostgreSQL 16's, in its order; a column TernDB
    has no fact for holds PostgreSQL's neutral value (`false`, `0`, empty array, `NULL`).
 2. **OIDs.** A built-in type has its PostgreSQL OID (§8.1). A TernDB catalog object has OID `16384 +` its catalog
-   id, stable for the object's life; an enum type therefore has one too, and from then on is sent under it (§8.2
-   rule 3 is withdrawn when this lands). Namespaces `pg_catalog` 11 and `public` 2200 keep PostgreSQL's.
+   id, stable for the object's life; an enum type therefore has one too, and is to be sent under it (stage 5;
+   §8.2 rule 3 is then withdrawn). Namespaces `pg_catalog` 11 and `public` 2200 keep PostgreSQL's.
 3. **`information_schema`**, read-only, holds the standard views `schemata`, `tables`, `columns`, `views`,
    `table_constraints`, `key_column_usage`, `referential_constraints`, over the same relations.
 4. The functions psql and JDBC call (rule 12.1) are added to `pg_catalog` as listener-visible functions; the types
@@ -594,7 +638,142 @@ parameter encoding of stage 2 to load efficiently; doing it first would mean doi
 ### 12.3 Built now
 
 Stage 1 builds the parts drivers use on connect: `SET`, `SHOW`, `RESET` of the parameters of §4 (§5.6), which
-answer `SHOW server_version`, `SHOW transaction_isolation` and JDBC's connect-time `SET`s. The views are stage 5.
+answer `SHOW server_version`, `SHOW transaction_isolation` and JDBC's connect-time `SET`s. Of stage 5, the four
+relations of §12.4 are built.
+
+### 12.4 The `pg_catalog` relations
+
+#### 12.4.1 Rules common to all four
+
+1. `pg_catalog.pg_namespace`, `pg_class`, `pg_attribute` and `pg_type` are relations of the engine, so every
+   front end serves them, not only this listener. Each has all of PostgreSQL 16's columns, in PostgreSQL's order.
+2. A name resolves only when qualified with `pg_catalog` (§13 rule 10). Unquoted names fold to lower case, as
+   everywhere in the dialect.
+3. They are read-only views with no unique key: a write is `Q5003`. The namespace is reserved (`ddl.md` §1
+   rule 2). Another relation name in it does not exist (`Q2001`).
+4. A statement's rows are built from the catalog that statement sees, its own transaction's DDL included, when the
+   scan is made; `EXPLAIN` shows it as `CatalogScan pg_catalog.<name>`. They are not filtered by privilege. Rows
+   have no order without `ORDER BY`.
+5. Column types: an `oid` (or `regproc`) column is `uint32`, sent as `int8`, until the `oid` type exists;
+   `int2`, `int4`, `bool` and `float4` columns are `int16`, `int32`, `bool` and `float32`; a `name`, `"char"` or
+   `text` column is `text`. The `aclitem[]` and `text[]` columns, `pg_node_tree` columns and `attmissingval` are
+   nullable.
+6. **OIDs.** A built-in type has the PostgreSQL OID that `RowDescription` sends (§8.1). A namespace, table,
+   primary key, index, view, sequence, named type or role of the catalog has `16384 +` its catalog id, which is
+   unique across those kinds and stable for the object's life; an object dropped and created again has a new one.
+   `pg_catalog` is 11 and `public` 2200, as in PostgreSQL.
+7. "The bootstrap role" below is the role the engine is created with.
+
+#### 12.4.2 `pg_namespace`
+
+One row for `pg_catalog` (owned by the bootstrap role) and one for each namespace of the catalog, `sys` and
+`catalog` among them.
+
+| Column | Value |
+|---|---|
+| `oid` | rule 6 |
+| `nspname` | the name |
+| `nspowner` | the owner's OID |
+| `nspacl` | null |
+
+#### 12.4.3 `pg_class`
+
+One row per table, per primary key (as its index), per index (a `UNIQUE` constraint's included, one still being
+built included), per view and per sequence (an identity column's included).
+
+| Column | Value |
+|---|---|
+| `oid` | rule 6; a primary key's is its constraint's |
+| `relname`, `relnamespace`, `relowner` | the object's; an index takes its table's namespace and owner |
+| `relkind` | `r` table, `i` primary key or index, `v` view, `S` sequence |
+| `relnatts` | a table's or view's columns; an index's key parts; 0 for a sequence |
+| `relhasindex` | true for a table (every table has a primary key), false otherwise |
+| `relam` | 403 (`btree`) for `i`, else 0 |
+| `relreplident` | `d` for a table, else `n` |
+| `relhasrules` | true for a view |
+| `relpersistence`, `relispopulated` | `p`, true |
+| `reltuples` | −1 (PostgreSQL's "never analysed") |
+| `reltype`, `reloftype`, `relfilenode`, `reltablespace`, `reltoastrelid`, `relrewrite`, `relfrozenxid`, `relminmxid` | 0 |
+| `relpages`, `relallvisible`, `relchecks` | 0 |
+| `relisshared`, `relhastriggers`, `relhassubclass`, `relrowsecurity`, `relforcerowsecurity`, `relispartition` | false |
+| `relacl`, `reloptions`, `relpartbound` | null |
+
+#### 12.4.4 `pg_attribute`
+
+One row per column of each table and view. Indexes and sequences have none. A table's dropped columns, and columns
+not yet ready, have no row, and `attnum` numbers the rest from 1 in ordinal order with no gaps.
+
+| Column | Value |
+|---|---|
+| `attrelid`, `attname`, `attnum` | the relation's OID, the column's name and number |
+| `atttypid` | the OID of the column's named type (enum, composite, range, domain, distinct or other alias); otherwise the OID `RowDescription` sends (§8.1, §8.2) |
+| `attlen`, `attbyval`, `attalign`, `attstorage` | that type's `typlen`, `typbyval`, `typalign`, `typstorage` (§12.4.5) |
+| `atttypmod` | §8.1's `typmod`; −1 for a column of a named type |
+| `attndims` | 1 for an array (or a named type standing for one), else 0 |
+| `attnotnull` | a table column that is in the primary key or whose type is not nullable; false for a view's columns |
+| `atthasdef` | the table column has a default or is generated |
+| `attidentity` | `a` (`ALWAYS`), `d` (`BY DEFAULT`) or empty |
+| `attgenerated` | `s` for a generated column, else empty |
+| `attislocal` | true |
+| `attcacheoff`, `attstattarget` | −1 |
+| `attinhcount`, `attcollation` | 0 |
+| `attcompression` | empty |
+| `atthasmissing`, `attisdropped` | false |
+| `attacl`, `attoptions`, `attfdwoptions`, `attmissingval` | null |
+
+#### 12.4.5 `pg_type`
+
+**Built-in rows.** One for each of `bool`, `bytea`, `int2`, `int4`, `int8`, `text`, `json`, `xml`, `cidr`,
+`float4`, `float8`, `macaddr8`, `money`, `macaddr`, `inet`, `bpchar`, `varchar`, `date`, `time`, `timestamp`,
+`timestamptz`, `interval`, `timetz`, `bit`, `varbit`, `numeric`, `uuid`, `jsonb`, the six range types and six
+multirange types of §8.1 and `record`; and one for the array type of each, named `_` and the element's name. Their
+namespace is `pg_catalog` and their owner the bootstrap role.
+
+**Catalog rows.** One per named type of the catalog, with its name, namespace and owner.
+
+| Named type | `typtype` | `typcategory` | `typlen` | `typinput` | `typbasetype` |
+|---|---|---|---|---|---|
+| enum | `e` | `E` | 4 | `enum_in` | 0 |
+| composite (record) | `c` | `C` | −1 | `record_in` | 0 |
+| range | `r` | `R` | −1 | `range_in` | 0 |
+| domain, distinct type or other alias | `d` | the underlying type's | the underlying type's | `domain_in` | the OID the underlying type is sent under |
+
+The underlying type is the structural type the name finally stands for, so a domain over a domain names the
+built-in type, not the inner domain, and a domain over an enum names `text`.
+
+| Column | Value |
+|---|---|
+| `oid`, `typname`, `typnamespace`, `typowner` | rule 6 and the above |
+| `typlen` | built-in: §8.1 (−1 for an array) |
+| `typbyval` | `typlen` is 1, 2, 4 or 8 |
+| `typtype` | built-in: `r` a range, `m` a multirange, `p` `record`, else `b` |
+| `typcategory` | built-in: PostgreSQL's (`A` an array, `R` a range or multirange, `P` `record`) |
+| `typispreferred` | built-in: PostgreSQL's; false for a catalog type |
+| `typisdefined`, `typdelim` | true, `,` |
+| `typelem` | an array's element type, else 0 |
+| `typarray` | a built-in non-array type's array type, else 0 |
+| `typsubscript` | `array_subscript_handler` for category `A`, else `-` |
+| `typinput` | built-in: PostgreSQL's function name (`array_in`, `range_in`, `multirange_in` for those kinds) |
+| `typoutput`, `typreceive`, `typsend` | `typinput` with its `in` replaced by `out`, `recv`, `send` |
+| `typmodin`, `typmodout`, `typanalyze` | `-` |
+| `typalign` | `c` for `uuid` and `typlen` 1; `s` for `typlen` 2; `i` for `typlen` 4, 6 or −1; else `d` |
+| `typstorage` | `p` where `typlen` > 0, else `x` |
+| `typnotnull` | a domain's `NOT NULL`, else false |
+| `typtypmod` | a `d` type's underlying `typmod` (§8.1), else −1 |
+| `typrelid`, `typndims`, `typcollation` | 0 |
+| `typdefault` | a domain's default as TernDB SQL text (`'x'`, where PostgreSQL prints `'x'::text`); null without one |
+| `typdefaultbin`, `typacl` | null |
+
+#### 12.4.6 Not served
+
+1. The other relations of §12.2 rule 1, `information_schema`, the catalog functions, and the `oid`, `name` and
+   `reg*` types. So psql's `\d` family and JDBC's `DatabaseMetaData` do not work yet.
+2. Rows for the system relations themselves (`catalog`, `pg_catalog`): neither `pg_class` nor `pg_attribute`
+   lists them.
+3. The row types of tables, the `pg_class` rows of composite types, and the array types of catalog types; an array
+   of an enum or composite column has the `atttypid` of the array type `RowDescription` sends.
+4. Enum OIDs in `RowDescription`, `ParameterDescription` and `Parse`: an enum column is sent as `text` (§8.2
+   rule 3) while its `atttypid` is the enum's OID.
 
 ## 13. Dialect divergences a PostgreSQL client will hit
 
@@ -605,8 +784,9 @@ different meaning:
    `DISTINCT ON`, `ILIKE`, `SIMILAR TO`, `NULLIF`, dollar-quoted strings, sequences as objects, roles and `GRANT`,
    `CREATE TABLE AS`, `COPY`, `PREPARE`/`EXECUTE` statements (`Q8005`, `0A000`).
 2. `SET`/`SHOW`/`RESET` of any parameter not in §4 (`W2011`, `42704`).
-3. The `pg_catalog` and `information_schema` views, the `oid`/`regclass` family and the catalog functions, until
-   stage 5 (`Q2001` `42P01` for a view, `Q2007` `42883` for a function); so psql's `\d` family does not work yet.
+3. The `pg_catalog` relations other than those of §12.4, the `information_schema` views, the `oid`/`regclass`
+   family and the catalog functions, until stage 5 is complete (`Q2001` `42P01` for a view, `Q2007` `42883` for a
+   function); so psql's `\d` family does not work yet.
 4. `OPERATOR(schema.op)` syntax and `COLLATE pg_catalog.default` (`Q8001`, `42601`).
 5. PostgreSQL-only types: `oid`, `name`, `regclass`, `point`, `polygon`, `tsvector`, `hstore`, … (`Q8006`,
    `42704`); TernDB-only types are sent as §8.2 says.
@@ -632,8 +812,10 @@ One difference runs rather than fails, because it changes no value:
 | `pg_codec.sysl` | The message codec: the client-message framer and decoder (§2), the server-message encoder |
 | `pg_types.sysl` | §8: OIDs, `typlen`, `typmod`, the text forms |
 | `pg_errors.sysl` | §9: SQLSTATEs and the `ErrorResponse` fields |
-| `pg_session.sysl` | The session machine: startup, authentication, simple and extended query, transaction status, `SET`/`SHOW`; pure, no sockets |
+| `pg_session.sysl` | The session machine: startup, `SSLRequest` and its TLS session, authentication, simple and extended query, transaction status, `SET`/`SHOW`; pure, no sockets |
+| `tls.sysl` | The TLS contexts of both listeners (ALPN `terndb`, `postgresql`), `TlsLink`, the `tls-server-end-point` binding |
 | `server.sysl` | The listeners and connections, beside the native ones; cancel routing |
+| `pg_catalog.sysl` | §12.4: the `pg_catalog` relations and their rows |
 
 ## 15. Stages
 
@@ -646,8 +828,9 @@ One difference runs rather than fails, because it changes no value:
 3. **Stage 3.** Binary formats for results and parameters (§8.4).
 4. **Stage 4.** `COPY FROM STDIN` and `COPY TO STDOUT`, `text` and `csv` (§11).
 5. **Stage 5.** `pg_catalog` and `information_schema` (§12.2), so psql's `\d` family and JDBC's `DatabaseMetaData`
-   work; enum OIDs.
-6. **Stage 6.** TLS once the server has it: `SSLRequest` answered `S`, direct TLS with ALPN, `SCRAM-SHA-256-PLUS`
-   with `tls-server-end-point` (§1 rules 2–3, §3.2 rule 1).
+   work; enum OIDs. Built: the relations of §12.4.
+6. **Stage 6 (built).** TLS: `SSLRequest` answered `S` when TLS is configured, the CVE-2021-23214 refusal,
+   direct TLS with ALPN `postgresql`, `SCRAM-SHA-256-PLUS` with `tls-server-end-point` (§1 rules 2–5, §3.2
+   rule 1).
 7. **Stage 7.** Protocol 3.2 (PostgreSQL 18: variable-length cancel keys), and the remaining session parameters
    clients ask for.
