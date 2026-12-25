@@ -1321,7 +1321,8 @@ Each of these is refused with `Q8005` (or `Q8006` for a type), so a script that 
   `NULLS`, view column lists, named types other than enums, composite types and domains (§3.8–§3.9), `DROP` of
   several objects, `ALTER` of anything but a table, a named type, a domain, a sequence or a role, `IF [NOT] EXISTS`
   on columns;
-- `COMMIT AND CHAIN`, `DEFERRABLE` transactions, `SET`, `SHOW`, `COPY`, `PREPARE`, dollar-quoted
+- `COMMIT AND CHAIN`, `DEFERRABLE` transactions, `SET`, `SHOW`, `COPY` (which the PostgreSQL listener reads
+  itself, `pg-wire.md` §11), `PREPARE`, dollar-quoted
   strings, typed parameters other than by a cast or context, and source spans in envelopes (§1 rule 7).
 
 These are features the tree or engine has (or will have) that the dialect does not spell yet; none needs a change
