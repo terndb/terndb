@@ -422,7 +422,9 @@ index component or a partial-index predicate.
    `catalog.*` in the text form ([QT] §15).
 5. A stored `next_value`, `current_value` or `set_value` names its sequence by two text `Literal`s, so that the
    dependency can be recorded (§2.11); any other argument is `Q6006`, and a sequence that does not exist is
-   `Q6003`. Its owner needs `usage` on each such sequence, and `update` on each a `set_value` moves.
+   `Q6003`. Its owner needs `usage` on each such sequence's namespace, `usage` on each sequence a
+   `next_value` or `current_value` reads, and `update` (alone, as for PostgreSQL's `setval`) on each a
+   `set_value` moves.
 6. It is typed as [QT] types an expression: a default against its column's type, which its type must reach by
    coercion or by store assignment ([QT] §4.1 rule 15, the value checked at each write; `Q3001`), a generated column or a `using`
    coercing to its column's type (`Q3001`), a check or predicate as a condition (`Q3004`), naming only the ready
@@ -679,8 +681,9 @@ AlterAction   = choice {
 
 1. `ColumnDef`: at most one of `default`, `generated` and a non-`none` `identity` (`Q6006`); `sequence` only with
    an identity (its `type` MUST equal the column's), and defaulted when absent. Absent `SequenceDef` options take
-   `start` 1, `increment` 1, `min` 1 (or the type's minimum when `increment` < 0), `max` the type's maximum, and
-   `cache` 32.
+   PostgreSQL's defaults: `increment` 1; ascending, `min` 1 and `max` the type's maximum; descending
+   (`increment` < 0), `min` the type's minimum and `max` -1; `start` the `min` ascending and the `max`
+   descending, each as given or defaulted; and `cache` 32.
 2. In `append_fields`, the `Expr?` is the fill of existing values: a constant `Literal` (or absent for null, which
    requires a nullable field type). A non-constant fill is `Q6006`.
 3. `AlterTable` applies its actions in order, as one statement: one new schema version if any action changes the

@@ -2143,14 +2143,17 @@ the core operators' names and typing:
   - `set_value(schema: text, name: text, v: int64 [, is_called: bool]) → int64` is `v`, and moves the
     sequence: with `is_called` (the default) `v` counts as handed out, so the next draw takes the value one
     `increment` past it — wrapping a cycling sequence, and exhausting a non-cycling one at its bound
-    (`ddl.md` §2.7 rule 6) — and `v` becomes the session's `current_value` of it (not its
-    `last_drawn_value`); without, the next draw takes `v` itself. `v` outside the sequence's committed `min`
+    (`ddl.md` §2.7 rule 6) — and `v` becomes the session's value of it (its `current_value`,
+    and its `last_drawn_value` only if it is the sequence last drawn from); without, the next draw takes `v` itself. `v` outside the sequence's committed `min`
     to `max` is `R0032` (`setval: value v is out of bounds for sequence "s" (min..max)`). Needs `update`
-    on the sequence (`ddl.md` §2.10 rule 3).
-  - `last_drawn_value() → int64`: the value of this session's last draw from any sequence (a `next_value`,
-    a default's or an identity column's); `R0031` (`lastval is not yet defined in this session`) if it has
-    drawn none, or the sequence it last drew from no longer exists in the statement's catalog. Needs
-    `usage` on that sequence. (The name is not `last_value`, which is the window function of §6.8.)
+    on the sequence and `usage` on its namespace, and not `usage` on the sequence (`ddl.md` §2.10 rule 3).
+  - `last_drawn_value() → int64`: the session's value of the sequence it last drew from (a `next_value`,
+    a default's or an identity column's). A `set_value` never changes *which* sequence that is, but a
+    `set_value` with `is_called` on that same sequence changes the value returned, as PostgreSQL's
+    `lastval` after `setval` does: draw 1, `set_value(…, 9)`, then `last_drawn_value()` is 9. `R0031`
+    (`lastval is not yet defined in this session`) if it has drawn none, or the sequence it last drew
+    from no longer exists in the statement's catalog. Needs `usage` on that sequence and no namespace
+    `usage`, since no name is looked up. (The name is not `last_value`, which is the window function of §6.8.)
 
   **They are not transactional**, as PostgreSQL's are not: a `set_value` moves the shared position at once,
   seen by every transaction, and a rollback does not take it back; the session's values belong to the

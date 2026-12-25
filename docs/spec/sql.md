@@ -501,8 +501,9 @@ SEQUENCE`, `ALTER SEQUENCE`, `DROP SEQUENCE` and `nextval`, as far as the tree's
    `Q8013`. `AS T` is `def.type` (`int64` when not written); `INCREMENT [BY] n`, `MINVALUE n`, `MAXVALUE n`,
    `START [WITH] n` and `CACHE n` are `increment`, `min`, `max`, `start` and `cache`; `CYCLE` sets `cycle`.
    `NO MINVALUE`, `NO MAXVALUE` and `NO CYCLE` leave theirs absent (or clear), which is the default. An option
-   not written is absent, so it takes [DDL] §3.3 rule 1's default: `start` 1, `increment` 1, `min` 1 (the
-   type's minimum when `increment` < 0), `max` the type's maximum, `cache` 32, no `cycle`.
+   not written is absent, so it takes [DDL] §3.3 rule 1's default, PostgreSQL's: `increment` 1; `min` 1 and
+   `max` the type's maximum ascending, the type's minimum and -1 descending; `start` the `min` ascending and
+   the `max` descending; `cache` 32, no `cycle`.
 2. Each `n` is an integer constant with an optional sign: a number with a point or an exponent, or one outside
    `int64`, is `Q8004`; anything but a number (a parameter, a string, an expression) is `Q8001`. A negative
    `CACHE` is `Q6017`, the code validation gives `CACHE 0`, since the tree's `cache` is unsigned. Everything
