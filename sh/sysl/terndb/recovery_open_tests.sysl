@@ -1,0 +1,202 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf}
+
+// Opening a log after a crash (`recovery_open.sysl`, `on-disk-format.md` §6.9, Q536, Q537): committed
+// rows visible after a reopen, a loser's rows gone, the counters at least their values before the
+// crash, two reopens in a row giving the same state, and a clean shutdown's reopen undoing nothing.
+// Edge cases: an empty log, a log whose checkpoint raises the counters, a checkpoint begun and never
+// ended, a commit lost because its record never reached the media, and a loser that created a table.
+// Logs use `redo_property_tests.sysl`'s configuration in a simulated directory.
+
+/** A database in a simulated directory: its log and an SQL session over its store. */
+struct RoDb
+    dir: &SimWalDir
+    wal: &Wal
+    store: &Store
+    s: SqSession
+
+private ro_session(st: &Store) -> SqSession
+    val e = engine_over(st, 1700000000000000, ManualClock(0))
+    SqSession(e, ew_duo(e), 0)
+
+/** A new database: an empty log, opened, which bootstraps it. */
+private ro_new(seed: u64) -> RoDb
+    val d = sim_wal_dir(seed)
+    val w = wal_create(d, rp_cfg()).unwrap()
+    val r = recover_store(d, rp_cfg(), w, 0, 0).unwrap()
+    assert(r.fresh, "an empty log opens as a new database")
+    RoDb(d, w, r.store, ro_session(r.store))
+
+/** A restart: the log flushed first when `flush`, as a crash after its last flush leaves it
+ * otherwise; then a new log handle over the same media, and recovery.
+ */
+private ro_recover_on(db: RoDb, flush: bool = true, checkpoint_lsn: u64 = 0) -> (Recovered, &Wal)
+    if flush then db.wal.flush().unwrap()
+    val w = wal_open(db.dir, rp_cfg(), WalFirstLsn, checkpoint_lsn).unwrap()
+    (recover_store(db.dir, rp_cfg(), w, 0, checkpoint_lsn).unwrap(), w)
+
+private ro_recover(db: RoDb, flush: bool = true, checkpoint_lsn: u64 = 0) -> Recovered
+    val (r, _) = ro_recover_on(db, flush, checkpoint_lsn)
+    r
+
+private ro_reopen(db: RoDb, flush: bool = true) -> RoDb
+    val (r, w) = ro_recover_on(db, flush)
+    assert(!r.fresh, "a reopened database is not new")
+    RoDb(db.dir, w, r.store, ro_session(r.store))
+
+private ro_first(v: Value) -> i128 = v match
+    Value.Record(fs) -> st_int(fs[0])
+    _ -> -1
+
+/** The ids in `t`, in order, as one string. */
+private ro_ids(db: RoDb, t: string) -> string
+    val rows = db.s.rows(s"SELECT id FROM $t ORDER BY id")
+    var out = ""
+
+    for r in rows
+        out = s"$out ${ro_first(r)}"
+
+    out
+
+/** Whether the store's catalog holds a table named `name`. */
+private ro_has_table(st: &Store, name: string) -> bool
+    for t in st.latest_catalog().tables
+        if t.name == name then return true
+
+    false
+
+private ro_with_rows(seed: u64) -> RoDb
+    val db = ro_new(seed)
+    db.s.ok("CREATE TABLE a (id int64 PRIMARY KEY, v text)")
+    db.s.ok("INSERT INTO a VALUES (1, 'one'), (2, 'two')")
+    db.s.ok("INSERT INTO a VALUES (3, 'three')")
+    db
+
+/** Begins a transaction in a second session of `db` and runs `script` in it, never committing. */
+private ro_loser(db: RoDb, script: string)
+    var other = SqSession(db.s.e, ew_duo(db.s.e), 0)
+    other.ok(s"BEGIN; $script")
+
+@test
+committed_rows_are_visible_after_a_reopen()
+    val db = ro_with_rows(1)
+    val o = ro_reopen(db)
+    assert_eq(ro_ids(o, "a"), ro_ids(db, "a"))
+    assert_eq(ro_ids(o, "a"), " 1 2 3")
+
+@test
+a_loser_s_rows_are_gone_after_a_reopen()
+    val db = ro_with_rows(2)
+    ro_loser(db, "INSERT INTO a VALUES (4, 'four'); DELETE FROM a WHERE id = 1; UPDATE a SET v = 'x' WHERE id = 2")
+    val r = ro_recover(db)
+    assert_eq(r.analysis.losers.len(), usize(1))
+    assert(r.undo.steps >= 3, "each of the loser's writes is undone")
+    assert_eq(r.undo.aborted, u64(1))
+    val o = RoDb(db.dir, db.wal, r.store, ro_session(r.store))
+    assert_eq(ro_ids(o, "a"), " 1 2 3")
+    assert_eq(o.s.rows("SELECT v FROM a WHERE id = 2").len(), usize(1))
+    assert_eq(o.s.count("UPDATE a SET v = 'y' WHERE id = 2"), u64(1), "the loser's row lock is gone")
+
+@test
+counters_are_at_least_their_values_before_the_crash()
+    val db = ro_with_rows(3)
+    ro_loser(db, "INSERT INTO a VALUES (9, 'nine')")
+    val next_txid = db.store.next_txid
+    val horizon = db.store.horizon
+    val next_oid = db.store.catalog.next_oid
+    val r = ro_recover(db)
+    assert(r.store.next_txid >= next_txid, "the transaction counter")
+    assert(r.store.horizon >= horizon, "the horizon")
+    assert_eq(r.store.horizon, r.analysis.last_commit_seq)
+    assert(r.store.catalog.next_oid >= next_oid, "the next oid")
+    assert(r.store.catalog.next_oid >= r.analysis.next_oid, "at least every oid the log holds")
+    val o = RoDb(db.dir, db.wal, r.store, ro_session(r.store))
+    o.s.ok("CREATE TABLE c (id int64 PRIMARY KEY)")
+    o.s.ok("INSERT INTO c VALUES (1)")
+    assert(st_oid(r.store, "c") >= next_oid, "a fresh oid collides with none handed out before")
+    val t = r.store.begin(Snapshot)
+    assert(t.id >= next_txid, "a fresh transaction id")
+
+@test
+two_reopens_in_a_row_give_the_same_state()
+    val db = ro_with_rows(4)
+    ro_loser(db, "INSERT INTO a VALUES (5, 'five')")
+    val o1 = ro_reopen(db)
+    val o2 = ro_reopen(o1)
+    assert_eq(ro_ids(o2, "a"), ro_ids(o1, "a"))
+    assert_eq(o2.store.horizon, o1.store.horizon)
+    assert_eq(o2.store.next_txid, o1.store.next_txid)
+    assert_eq(o2.store.catalog.next_oid, o1.store.catalog.next_oid)
+    val r = ro_recover(o2)
+    assert_eq(r.undo, UndoCount(0, 0), "the first reopen's undo left no loser")
+
+@test
+a_clean_shutdown_reopens_with_no_undo()
+    val db = ro_with_rows(5)
+    val r = ro_recover(db)
+    assert_eq(r.analysis.losers.len(), usize(0))
+    assert_eq(r.undo, UndoCount(0, 0))
+
+@test
+writes_after_a_reopen_survive_the_next_one()
+    val db = ro_with_rows(6)
+    val o = ro_reopen(db)
+    o.s.ok("INSERT INTO a VALUES (7, 'seven'); DELETE FROM a WHERE id = 1")
+    val o2 = ro_reopen(o)
+    assert_eq(ro_ids(o2, "a"), " 2 3 7")
+
+// -- edge cases ------------------------------------------------------------------------------------
+
+@test
+an_empty_log_opens_as_a_new_database_and_reopens_as_it()
+    val db = ro_new(10)
+    assert_eq(db.s.rows("SELECT 1").len(), usize(1))
+    val o = ro_reopen(db)
+    assert_eq(o.store.latest_catalog().tables.len(), db.store.latest_catalog().tables.len())
+    o.s.ok("CREATE TABLE z (id int64 PRIMARY KEY); INSERT INTO z VALUES (1)")
+    assert_eq(ro_ids(ro_reopen(o), "z"), " 1")
+
+@test
+a_checkpoint_s_counters_raise_what_the_open_finds()
+    val db = ro_with_rows(11)
+    db.wal.append(WalRecord(0, 0, 0, 0, WbCheckpointBegin)).unwrap()
+    val cp = WalCheckpoint(WalFirstLsn, WalFirstLsn, 500, 90000, 0, 0, 7000, buf[WalActiveTxn]())
+    val at = db.wal.append(WalRecord(0, 0, 0, 0, WbCheckpointEnd(cp))).unwrap().lsns[0]
+    val r = ro_recover(db, true, at)
+    assert(r.store.next_txid >= 500, "the checkpoint's next_txn_id")
+    assert(r.store.catalog.next_oid >= 90000, "the checkpoint's next_oid")
+    assert_eq(r.store.horizon, u64(7000))
+    val o = RoDb(db.dir, db.wal, r.store, ro_session(r.store))
+    assert_eq(ro_ids(o, "a"), " 1 2 3")
+
+@test
+a_checkpoint_begun_and_never_ended_changes_nothing()
+    val db = ro_with_rows(12)
+    db.wal.append(WalRecord(0, 0, 0, 0, WbCheckpointBegin)).unwrap()
+    val o = ro_reopen(db)
+    assert_eq(ro_ids(o, "a"), " 1 2 3")
+
+@test
+a_commit_whose_record_never_reached_the_media_is_lost()
+    val db = ro_with_rows(13)
+    db.wal.flush().unwrap()
+    val t = db.store.begin(Snapshot)
+    db.store.enter(t).unwrap()
+    st_insert(db.store, t, st_oid(db.store, "a"), [Int(8), Value.Text("eight")])
+    val _ = db.store.commit(t, Off).unwrap()
+    assert_eq(ro_ids(db, "a"), " 1 2 3 8")
+    val o = ro_reopen(db, false)
+    assert_eq(ro_ids(o, "a"), " 1 2 3")
+
+@test
+a_loser_that_created_a_table_leaves_no_table()
+    val db = ro_with_rows(14)
+    ro_loser(db, "CREATE TABLE b (id int64 PRIMARY KEY)")
+    assert(ro_has_table(db.store, "b") == false, "an uncommitted table is no one else's")
+    val o = ro_reopen(db)
+    assert(!ro_has_table(o.store, "b"), "the loser's table is gone")
+    o.s.ok("CREATE TABLE b (id int64 PRIMARY KEY)")
+    o.s.ok("INSERT INTO b VALUES (1)")
+    assert_eq(ro_ids(o, "b"), " 1")
