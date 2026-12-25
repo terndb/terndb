@@ -582,7 +582,7 @@ format. The refusals, each with PostgreSQL 17's message (Q590):
   left in message`), as `pq_getmsgint` refuses it; an element length below −1 or past the octets left is
   `W2021` (`22P03`), `array_recv`'s own check;
 - octets that are no value of the type: `W2021`, whose `ErrorResponse` carries PostgreSQL's SQLSTATE for the
-  case: `22P03` mostly, `22003` for a `time` out of range, `XX000` for a `jsonb` version other than 1,
+  case: `22P03` mostly, `22008` for a `time`, `date`, `timestamp` or `timestamptz` out of range (TernDB's range, so a `time` of 24:00:00 is out of it), `XX000` for a `jsonb` version other than 1,
   `42804` for an array element OID other than the type's, `54000` for an array of more than 6 dimensions or
   more than 134217727 elements; text-like octets that are not UTF-8 are `Q1004`;
 - an array whose dimension count differs from the type's nesting is `W2021` (Q593); one whose lower
