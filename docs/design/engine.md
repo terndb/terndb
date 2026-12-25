@@ -142,8 +142,12 @@ which `sysl.net` does not report yet, so `peer` fails (`W3001`).
 
 ```
 TERNDB_PASSWORD=… terndb serve [--socket <path>] [--listen <host:port>] [--tls-cert <path>] [--tls-key <path>]
-    [--database <name>] [--password-file <path>] [--shutdown-grace <ms>]
+    [--database <name>] [--password-file <path>] [--shutdown-grace <ms>] [--data <dir>]
 ```
+
+`--data` names the database's directory (`on-disk-format.md` §2): created if absent, locked (a second server on
+it is `D4001`), recovered from its log before anything listens, and durable there at each commit's
+`synchronous` level (Q615, Q616). Without it the database is anonymous and in memory, gone at exit (Q200).
 
 `--socket` defaults to `terndb.sock` in the working directory (a file left there by an earlier run is
 replaced); `--database` is the one database's name, default `terndb`; the password comes from

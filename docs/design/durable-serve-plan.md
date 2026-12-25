@@ -154,13 +154,19 @@ created (Q538) and undoes the rest of their writes (Q534), and the indexes are s
 resumed (Q536). `recovery_open_tests.sysl` covers committed rows after a reopen, losers' rows and DDL gone with
 their pages freed and handed out again, counters never lowered, two reopens in a row, a clean shutdown, an empty
 log, a checkpoint begun and never ended, and a commit lost before its flush.
-**To build:** open over a loaded generation's frames and `serve --data`. `terndb serve --data <dir>` opens the directory; without `--data` the server stays the anonymous
-in-memory one (Q200, Q201). **Tests:** a committed INSERT survives a restart; an uncommitted transaction is gone
-after one; a crash mid-commit simulated by truncating the WAL at every byte boundary of the last record (the
-commit present only when its record is whole); DDL survives a restart; sequences never repeat a value; a crash
-during recovery's undo recovers again to the same pages (D9); every D-invariant of §9 that applies, under
-`SimWalDir` crashes at every flush point. **Acceptance:** the restart suite green, and a two-process check: a
-`terndb serve --data` killed with SIGKILL after an acknowledged commit serves the row on restart.
+**Built:** `serve --data`. `terndb serve --data <dir>` opens the directory (creating it when new) through
+`serve_engine`, which recovers the log and flushes what recovery wrote before serving (Q615); without `--data` the
+server stays the anonymous in-memory one (Q200, Q201). Each transaction commits at its session's `synchronous`
+(Q616), and a read-only commit waits for a sequence reservation it drew (Q618). Every page comes from the WAL;
+opening over a loaded generation's frames comes with snapshots in stage 6 (Q617). `serve_data_tests.sysl` covers
+a committed INSERT surviving a restart and a clean shutdown; uncommitted and rolled-back transactions gone after
+one; a crash mid-commit simulated by truncating the WAL at every byte boundary of the last record (the commit
+present only when its record is whole); DDL and an empty database surviving a restart; sequences never repeating a
+value; a second server on the same directory refused; `on` commits surviving a crash and `off` ones allowed to be
+lost; a crash during recovery's undo recovering again to the same state (D9); and the D-invariants of §9 that
+apply, under `SimWalDir` crashes at every flush point.
+**To build:** the two-process acceptance check: a `terndb serve --data` killed with SIGKILL after an
+acknowledged commit serves the row on restart.
 
 ### Stage 6 — snapshots as checkpoints
 
