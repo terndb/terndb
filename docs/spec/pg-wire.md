@@ -707,10 +707,12 @@ Three rows of the table, each following `errors.md` and PostgreSQL:
    to the `NULL` string is NULL, a quoted one never is. In both, a line `\.` ends the data, and `HEADER` skips the
    first row. Unreadable data is `W2023` (`22P04`): a backslash ending a line, an unterminated quoted field, a zero
    byte, invalid UTF-8, or a row wider or narrower than the column list (than the first row, with no list). No
-   rows answer `COPY 0`. Otherwise the rows become one `INSERT INTO table [(columns)] VALUES (…), …` of string
-   constants and `NULL`, run in the open transaction, so each field is read from its column's text form
-   (`sql.md` §5.9 rule 1) and defaults, identity, constraints and privileges are the `INSERT`'s own. It is one
-   statement: an error anywhere stores none of the rows. Success is `CommandComplete` `COPY n`.
+   rows answer `COPY 0`. Otherwise the listener prepares `INSERT INTO table [(columns)] VALUES ($1, …, $n)` and
+   runs every row through it as one atomic parameter batch (native `ExecutePrepared`) in the open transaction: each
+   field is a text parameter read from its column's text form (`sql.md` §5.9 rule 1), a NULL field is a NULL
+   parameter, and defaults, identity, constraints and privileges are the `INSERT`'s own, so a NULL into a
+   `NOT NULL` column is `Q4005`. The batch is atomic: an error in any row stores none of the rows. Success is
+   `CommandComplete` `COPY n`.
 5. **`TO STDOUT`.** The query runs; on its result header the listener sends `CopyOutResponse` (format 0, one format
    0 per result column), then with `HEADER` the column names as a line, then one `CopyData` a row, then `CopyDone`
    and `COPY n`. Values are their text format (§8.3). `text` writes NULL as the `NULL` string and escapes `\`,
@@ -723,7 +725,8 @@ Three rows of the table, each following `errors.md` and PostgreSQL:
    `W2019`); `FROM STDIN` then awaits `CopyData` as in rule 3, and an error discards messages up to `Sync` (§7
    rule 6), `CopyData` among them.
 
-*Rationale: one `INSERT` of constants reuses the whole insert path and makes a COPY atomic with no savepoint; the
+*Rationale: one prepared `INSERT` run as an atomic parameter batch reuses the whole insert path, parses the
+statement once however many rows there are, and makes a COPY atomic with no savepoint; the
 data is held whole until `CopyDone`, so errors in it are reported there (Q605–Q607).*
 
 ## 12. Catalog compatibility
