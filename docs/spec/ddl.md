@@ -411,6 +411,10 @@ Every constraint has a name unique in the table's namespace, and is one of:
     A grant to PUBLIC is stored with grantee oid 0, which no role has (PostgreSQL's aclitem grantee 0), and
     `catalog.grants` shows its grantee as `public`. Revoking from PUBLIC removes PUBLIC's grant only: a role's
     own grant of the same privilege stays.
+    A `Grant` or `Revoke` names `grantee` and then `more_grantees` (tree 1.1), and applies to every one of them
+    or to none, as in PostgreSQL: a missing role anywhere in the list (`Q6003`), or a check of rule 8 failing,
+    applies nothing. A grantee named twice, or two names of one role (`alice` and `current_user` for alice),
+    is one grantee: the grant is stored once, and a revoke removes it once.
 
 ### 2.11 Dependencies
 
@@ -627,8 +631,8 @@ These settle what §2 leaves to the catalog; each is checked when the statement 
 | 47 | `CreateRole` | `name: str, def: RoleDef` |
 | 48 | `AlterRole` | `name: str, def: RoleDef, new_name: opt<str>` |
 | 49 | `DropRole` | `name: str, if_exists: bool` |
-| 50 | `Grant` | `privileges: [Privilege], object: ObjectRef, grantee: str, grantable: bool` |
-| 51 | `Revoke` | `privileges: [Privilege], object: ObjectRef, grantee: str` |
+| 50 | `Grant` | `privileges: [Privilege], object: ObjectRef, grantee: str, grantable: bool, more_grantees: [str]` (`more_grantees` from tree 1.1; absent, empty) |
+| 51 | `Revoke` | `privileges: [Privilege], object: ObjectRef, grantee: str, more_grantees: [str]` (`more_grantees` from tree 1.1; absent, empty) |
 | 52 | `AwaitJobs` | `txid: uvar` |
 | 53 | `CancelJob` | `job: uvar` |
 | 54 | `CreateCollation` | `name: str, locale: str, deterministic: bool, if_not_exists: bool` |
@@ -850,7 +854,7 @@ each phase in pre-order. They need nothing but the tree, so a client library MAY
 4. **Structure**:
    - `Q6019`: every name the statement's own fields hold — each part of a `QualName`, a column, constraint, index,
      role, member, field, variant, attribute or domain check name, a `multirange_name`, a declared collation, a
-     `grantee` — that is empty or longer than 255 octets. Names inside a
+     `grantee` or one of `more_grantees` — that is empty or longer than 255 octets. Names inside a
      `Type` or an `Expr` follow [QT].
    - `Q6014`: a `CreateNamespace` or `DropNamespace` of `sys`, `catalog` or `pg_catalog`, or a statement whose created, changed or
      dropped object (`table`, `def.table`, `index`, `type_name`, `sequence`, `view`) is in one. `Grant`, `Revoke`

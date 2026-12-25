@@ -588,20 +588,23 @@ privilege on one object to one role, perhaps `grantable`.
    (`Q6003`). `ALTER ROLE r RENAME TO n` is `AlterRole { r, its definition, n }`, needing the definition the same way.
 4. `DROP ROLE [IF EXISTS] r` is `DropRole { r, if_exists }`; a role that owns objects, holds or granted
    privileges, or has members is refused by validation (`Q6007`).
-5. `GRANT p₁, … ON o TO r` is `Grant { [p₁, …], o, r, grantable }`, the privileges in the order written, one
+5. `GRANT p₁, … ON o TO r₁, r₂, …` is `Grant { [p₁, …], o, r₁, grantable, [r₂, …] }` (`more_grantees`, the
+   grantees after the first in the order written, a name written twice kept: [DDL] §2.10 rule 10 counts it
+   once), the privileges in the order written, one
    written twice kept once; `WITH GRANT OPTION` sets `grantable`. `ON [TABLE] t` is `table { t }`, which names a
    table or a view; `ON SCHEMA n` is `namespace { n }`; `ON SEQUENCE s` is `sequence { s }`; `ON TYPE t` and `ON
    DOMAIN d` are `type { … }`. `ALL [PRIVILEGES]` is every privilege that applies to the object's kind ([DDL] §2.10
    rule 3): on a table `select, insert, update, delete, references`, on a schema `usage, create`, on a sequence or
    a type `usage`. A privilege that does not apply to its object is refused by validation (`Q6021`); granting what
    the role holds already changes nothing but may add `grantable` ([DDL] §2.10 rule 8).
-6. `REVOKE p₁, … ON o FROM r` is `Revoke { [p₁, …], o, r }`, its privileges and object as in rule 5. Revoking a
+6. `REVOKE p₁, … ON o FROM r₁, r₂, …` is `Revoke { [p₁, …], o, r₁, [r₂, …] }`, its privileges, object and
+   grantees as in rule 5. Revoking a
    privilege the role does not hold changes nothing. A grant the role made from the revoked privilege stays.
 7. `GRANT a, b TO m` is `AlterRole { m, def, absent }`, where `def` is `m`'s definition with `a` and `b` appended
    to `member_of` where not already there; `REVOKE a, b FROM m` removes them, and a role `m` is not a member of
    changes nothing. Both need `m`'s definition as rule 3 does (`Q8010`). A membership that would make a role a
    member of itself is refused by validation (`Q6020`).
-8. **Names.** A role's name is a name (§2.2): a reserved word only quoted. As the grantee of rules 5 and 6,
+8. **Names.** A role's name is a name (§2.2): a reserved word only quoted. As a grantee of rules 5 and 6,
    `PUBLIC` (in any case, or quoted as `"public"`, as in PostgreSQL) is the tree's grantee `public`, and
    unquoted `CURRENT_USER`, `CURRENT_ROLE` and `SESSION_USER` are the grantees of those names ([DDL] §2.10
    rule 10); quoted, those three are `Q8005`, since no role may take their names. Elsewhere, unquoted
@@ -615,7 +618,8 @@ privilege on one object to one role, perhaps `grantable`.
      no credential ([DDL] §2.10 rule 1): a role's password is provisioned with the server's authentication, not in
      SQL. The error names the option and never the password's text;
    - `ALTER ROLE … SET`, `RESET`, and `ALTER ROLE ALL`; `CREATE USER`, `CREATE GROUP` and their `ALTER` and `DROP`;
-   - `DROP ROLE` of several roles, and `GRANT` or `REVOKE` to or from several roles (each statement is one tree);
+   - `DROP ROLE` of several roles, and a membership `GRANT` or `REVOKE` (rule 7) to or from several members (each
+     statement is one tree, and rule 7's tree changes one role);
    - column privileges (`SELECT (a, b)`, [DDL] §2.10 rule 5), the privileges `TRUNCATE`, `TRIGGER`, `EXECUTE`,
      `CONNECT`, `TEMPORARY` (`TEMP`) and `MAINTAIN`, objects other than those of the grammar (`FUNCTION`,
      `DATABASE`, `ALL TABLES IN SCHEMA`, …), and an `ON` clause naming several objects;
