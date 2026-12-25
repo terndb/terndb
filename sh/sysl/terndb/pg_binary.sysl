@@ -1,6 +1,7 @@
 module sh.sysl.terndb
 
 import sysl.buf.{Buf, buf}
+import sysl.text.from_utf8
 
 // The binary form of a result value on the PostgreSQL listener (`pg-wire.md` §8.4): PostgreSQL's
 // `typsend` layout of the type the value is sent as (§8.1), network order throughout. A TernDB type
@@ -310,3 +311,306 @@ private pow10(n: i128) -> i128
     for _ in 0..<usize(n)
         r *= 10
     r
+
+// -- binary parameters (§8.5) ----------------------------------------------------------------------
+//
+// A binary parameter is read in the form its type is sent in (§8.4), as PostgreSQL 17's receive
+// function for that type (`typreceive`) reads it, into the type's canonical text, which is then
+// checked against the parameter's type exactly as a text parameter is (`pg_param_value`).
+
+/** Why a binary parameter is refused: the TernDB code, PostgreSQL's SQLSTATE when it is not the
+ * code's own (empty when it is), and PostgreSQL's message.
+ */
+struct PgRecvError derives Eq
+    code: string
+    state: string
+    message: string
+
+/** PostgreSQL's most dimensions in an array (`MAXDIM`). */
+private const PgMaxDim: i128 = 6
+
+/** PostgreSQL's most elements in an array (`MaxArraySize`). */
+private const PgMaxArraySize: i128 = 134217727
+
+/** A read past the end of the octets: `pq_copymsgbytes`' refusal. */
+private recv_short() -> PgRecvError = PgRecvError("W1001", "08P01", "insufficient data left in message")
+
+/** Octets that are no value of the type (`W2021`), with PostgreSQL's SQLSTATE where it is not 22P03. */
+private recv_bad(state: string, message: string) -> PgRecvError = PgRecvError("W2021", state, message)
+
+/** A position in a binary parameter. */
+private struct PgRecv
+    b: []const u8
+    at: usize
+
+    left(self) -> usize = self.b.len - self.at
+
+    /** The next `n` octets as an unsigned big-endian integer. */
+    uint(*self, n: usize) -> Result[i128, PgRecvError]
+        if self.left() < n then return Err(recv_short())
+        var x: i128 = 0
+        for k in 0..<n
+            x = (x << 8) | i128(self.b[self.at + k])
+        self.at += n
+        Ok(x)
+
+    /** The next `n` octets as a two's-complement big-endian integer. */
+    int(*self, n: usize) -> Result[i128, PgRecvError]
+        val x = self.uint(n)?
+        Ok(if x >= i128(1) << (8 * n - 1) then x - (i128(1) << (8 * n)) else x)
+
+    /** The octets left. */
+    rest(*self) -> Buf[u8]
+        val out = buf[u8]()
+        out.extend(self.b[self.at..<self.b.len])
+        self.at = self.b.len
+        out
+
+/** The value of `t` the binary parameter `b` holds; `n` is its number, counted from 1, and `declared`
+ * the type OID `Parse` declared for it (0 for none), whose binary form it is sent in. Octets left
+ * over once the value is read are PostgreSQL's `incorrect binary data format in bind parameter N`.
+ */
+pg_recv(t: Type, b: []const u8, n: usize, declared: u32 = 0) -> Result[Value, PgRecvError]
+    var r = PgRecv(b, 0)
+    val v = recv_value(&r, t, declared_wire(declared, t))?
+    if r.at != b.len then return Err(recv_bad("", s"incorrect binary data format in bind parameter $n"))
+    Ok(v)
+
+/** The type whose binary form a parameter declared by `Parse` as `oid` arrives in, when it is not the
+ * form of `t` itself: another type of `t`'s category (Q470), as PostgreSQL reads a parameter by the
+ * type the client declared.
+ */
+private declared_wire(oid: u32, t: Type) -> Type
+    if oid == 0 || oid == 705 || oid == pg_type(t).oid then return t
+    oid match
+        20 -> Int64
+        21 -> Int16
+        23 -> Int32
+        700 -> Float32
+        701 -> Float64
+        1700 -> UnboundedNumeric
+        18 | 19 | 25 | 1042 | 1043 -> Text
+        else t
+
+/** The value of `t` at `r`, sent in the binary form of `wire`. */
+private recv_value(r: *PgRecv, t: Type, wire: Type) -> Result[Value, PgRecvError]
+    val text = wire.base() match
+        ArrayOf(_, _) -> recv_array_text(r, wire)?
+        _ -> recv_text(r, wire.base())?
+    pg_param_value(t, text) match
+        Ok(v) -> Ok(v)
+        Err(e) -> Err(PgRecvError(e.code, "", e.message))
+
+/** The canonical text of `v` as `w`. */
+private canon(w: Type, v: Value) -> Result[string, PgRecvError] = to_text(w, v) match
+    Ok(s) -> Ok(s)
+    Err(e) -> Err(PgRecvError(e.code, "", e.message))
+
+/** The canonical text of the value of `u`, not an array, at `r`. */
+private recv_text(r: *PgRecv, u: Type) -> Result[string, PgRecvError] = u match
+    // boolrecv: any octet but 0 is true
+    Bool -> canon(Bool, Bool(r.uint(1)? != 0))
+    // int2recv, int4recv, int8recv: the widened integer types in the wider type's form (§8.2 rule 1)
+    Int8 | UInt8 | Int16 -> Ok(r.int(2)?.to_string())
+    UInt16 | Int32 -> Ok(r.int(4)?.to_string())
+    UInt32 | Int64 -> Ok(r.int(8)?.to_string())
+    // cash_recv
+    Money -> canon(Money, Int(r.int(8)?))
+    // float4recv, float8recv
+    Float32 -> canon(Float32, Float(real(f32.from_bits(u32(r.uint(4)?)))))
+    Float64 -> canon(Float64, Float(real.from_bits(u64(r.uint(8)?))))
+    // bytearecv
+    Bytes | Varbinary(_) | Binary(_) -> canon(Bytes, Bytes(r.rest()))
+    // textrecv, varcharrecv, bpcharrecv, json_recv, xml_recv: the text, which must be UTF-8
+    Text | Varchar(_) | Char(_) | Json | Xml -> recv_utf8(r)
+    // jsonb_recv: version 1, then the text
+    Jsonb ->
+        val version = r.uint(1)?
+        if version != 1 then return Err(recv_bad("XX000", s"unsupported jsonb version number $version"))
+        recv_utf8(r)
+    // uuid_recv: 16 octets, read as two big-endian halves since all 128 bits do not fit an i128
+    Uuid ->
+        val hi = u128(r.uint(8)?)
+        val lo = u128(r.uint(8)?)
+        canon(Uuid, Uuid((hi << 64) | lo))
+    // date_recv: days since 2000-01-01; the infinities are int32's extremes in both
+    Date ->
+        val n = r.int(4)?
+        canon(Date, Int(if is_infinite_date(n) then n else n + PgEpochDays))
+    // time_recv: microseconds since midnight, 0 to 24:00:00
+    Time | TimeP(_) ->
+        val n = r.int(8)?
+        if n < 0 || n > MicrosPerDay then return Err(recv_bad("22003", "time out of range"))
+        canon(Time, Int(n))
+    // timestamp_recv, timestamptz_recv: microseconds since 2000-01-01; the infinities int64's extremes
+    Timestamp | TimestampP(_) ->
+        val n = r.int(8)?
+        canon(Timestamp, Int(if is_infinite_stamp(n) then n else n + PgEpochMicros))
+    TimestampTz | TimestampTzP(_) ->
+        val n = r.int(8)?
+        canon(TimestampTz, Int(if is_infinite_stamp(n) then n else n + PgEpochMicros))
+    // interval_recv: microseconds, days, months
+    Interval | IntervalYm(_, _) | IntervalDt(_, _, _) ->
+        val micros = r.int(8)?
+        val days = r.int(4)?
+        val months = r.int(4)?
+        canon(Interval, Value.Interval(i32(months), i32(days), i64(micros)))
+    // numeric_recv; uint64, int128 and decfloat are numeric (§8.2 rule 1)
+    Decimal(_, _) | WideDecimal(_, _) | UnboundedNumeric | UInt64 | Int128 | DecFloat(_) -> recv_numeric(r)
+    _ -> Err(PgRecvError("W2018", "", s"type ${type_text(u)} has no binary parameter form"))
+
+/** The octets left as text: PostgreSQL's `invalid byte sequence` when they are not UTF-8. */
+private recv_utf8(r: *PgRecv) -> Result[string, PgRecvError]
+    val b = r.rest()
+    for i in 0..<b.len()
+        if b[i] == 0 then return Err(PgRecvError("Q1004", "", "invalid byte sequence for encoding \"UTF8\": 0x00"))
+    from_utf8(b.view()) match
+        Ok(s) -> Ok(s)
+        Err(_) -> Err(PgRecvError("Q1004", "", "invalid byte sequence for encoding \"UTF8\""))
+
+/** numeric_recv: the digit count, weight, sign and display scale, then the base-10000 digits, read as
+ * the decimal they spell with exactly the display scale's fraction digits; digits the scale hides are
+ * cut off, as PostgreSQL cuts them. A sign other than the five PostgreSQL has, a scale past 0x3FFF, or
+ * a digit outside 0–9999 is `W2021`.
+ */
+private recv_numeric(r: *PgRecv) -> Result[string, PgRecvError]
+    val ndigits = r.uint(2)?
+    val weight = r.int(2)?
+    val sign = r.uint(2)?
+    if sign != NumericPos && sign != NumericNeg && sign != NumericNaN && sign != NumericPInf && sign != NumericNInf then
+        return Err(recv_bad("", "invalid sign in external \"numeric\" value"))
+    val dscale = r.uint(2)?
+    if dscale > 0x3FFF then return Err(recv_bad("", "invalid scale in external \"numeric\" value"))
+    val ds = buf[i128]()
+    for _ in 0..<usize(ndigits)
+        val d = r.int(2)?
+        if d < 0 || d >= 10000 then return Err(recv_bad("", "invalid digit in external \"numeric\" value"))
+        ds.push(d)
+    if sign == NumericNaN then return Ok("NaN")
+    if sign == NumericPInf then return Ok("Infinity")
+    if sign == NumericNInf then return Ok("-Infinity")
+    // Group g of the integer part stands for 10000^(weight − g); fraction group g for 10000^(−g).
+    val int_part = buf[u8]()
+    var g: i128 = 0
+    while g <= weight
+        put_group(int_part, num_digit(ds, g))
+        g += 1
+    var first: usize = 0
+    while first + 1 < int_part.len() && int_part[first] == u8('0')
+        first += 1
+    val out = buf[u8]()
+    if int_part.len() == 0 then out.push(u8('0')) else out.extend(int_part.view()[first..<int_part.len()])
+    if dscale > 0
+        out.push(u8('.'))
+        val frac = buf[u8]()
+        var f: i128 = 1
+        while i128(frac.len()) < dscale
+            put_group(frac, num_digit(ds, weight + f))
+            f += 1
+        out.extend(frac.view()[0..<usize(dscale)])
+    var zero = true
+    for c in out
+        if c != u8('0') && c != u8('.') then zero = false
+    val text = from_utf8(out.view()).unwrap()
+    Ok(if sign == NumericNeg && !zero then "-" + text else text)
+end recv_numeric
+
+/** Base-10000 digit `k` of `ds`, 0 outside it. */
+private num_digit(ds: Buf[i128], k: i128) -> i128 = if k >= 0 && k < i128(ds.len()) then ds[usize(k)] else 0
+
+/** The four decimal digits of the base-10000 digit `d`. */
+private put_group(out: Buf[u8], d: i128)
+    for k in 0..<4
+        out.push(u8('0') + u8(d / pow10(i128(3 - k)) % 10))
+
+/** array_recv's canonical text of an array of `t`: the dimension count (0 to 6), the has-null flag (0
+ * or 1), the element OID, which must be the one the element type is sent as, each dimension's length
+ * and lower bound, then the elements in row-major order, each with its length (−1 for null). An array
+ * with elements must have as many dimensions as `t` nests arrays, each with lower bound 1.
+ */
+private recv_array_text(r: *PgRecv, t: Type) -> Result[string, PgRecvError]
+    var elem = t
+    var depth: i128 = 0
+    var nested = true
+    while nested
+        elem.base() match
+            ArrayOf(x, _) ->
+                elem = *x
+                depth += 1
+            _ -> nested = false
+    val ndim = r.int(4)?
+    if ndim < 0 then return Err(recv_bad("", s"invalid number of dimensions: $ndim"))
+    if ndim > PgMaxDim then
+        return Err(recv_bad("54000", s"number of array dimensions ($ndim) exceeds the maximum allowed (6)"))
+    val flags = r.int(4)?
+    if flags != 0 && flags != 1 then return Err(recv_bad("", "invalid array flags"))
+    val oid = r.uint(4)?
+    val want = i128(pg_type(elem).oid)
+    if oid != want then
+        return Err(recv_bad("42804",
+            s"binary data has array element type $oid (${pg_type_name(oid)}) instead of expected $want (${pg_type_name(want)})"))
+    val dims = buf[usize]()
+    var count: i128 = 1
+    var bounded = true
+    for _ in 0..<usize(ndim)
+        val d = r.int(4)?
+        val lower = r.int(4)?
+        if d < 0 || count * d > PgMaxArraySize then
+            return Err(recv_bad("54000", s"array size exceeds the maximum allowed ($PgMaxArraySize)"))
+        if lower != 1 then bounded = false
+        count *= d
+        dims.push(usize(d))
+    if ndim == 0 || count == 0 then return canon(t, Relation(buf()))
+    if ndim != depth then
+        return Err(recv_bad("", s"a binary array of $ndim dimensions is no value of type ${type_text(t)}"))
+    if !bounded then return Err(PgRecvError("W2018", "", "array lower bounds other than 1 are not served"))
+    val flat = buf[Value]()
+    for i in 0..<usize(count)
+        val len = r.int(4)?
+        if len < -1 || len > i128(r.left()) then return Err(recv_bad("", "insufficient data left in message"))
+        if len == -1 then flat.push(Value.Null)
+        else
+            var sub = PgRecv(r.b[r.at..<r.at + usize(len)], 0)
+            val v = recv_value(&sub, elem, elem)?
+            if sub.at != usize(len) then return Err(recv_bad("", s"improper binary format in array element ${i + 1}"))
+            r.at += usize(len)
+            flat.push(v)
+    canon(t, nest(flat, dims, 0, 0))
+end recv_array_text
+
+/** The sub-array at `level` whose first element is `flat[start]`. */
+private nest(flat: Buf[Value], dims: Buf[usize], level: usize, start: usize) -> Value
+    var stride: usize = 1
+    for k in level + 1..<dims.len()
+        stride *= dims[k]
+    val xs = buf[Value]()
+    for i in 0..<dims[level]
+        xs.push(if level + 1 == dims.len() then flat[start + i] else nest(flat, dims, level + 1, start + i * stride))
+    Relation(xs)
+
+/** PostgreSQL's `format_type` name of the type `oid` (`???` for one it has not, as
+ * `FORMAT_TYPE_ALLOW_INVALID` writes it).
+ */
+private pg_type_name(oid: i128) -> string = oid match
+    16 -> "boolean"
+    17 -> "bytea"
+    20 -> "bigint"
+    21 -> "smallint"
+    23 -> "integer"
+    25 -> "text"
+    114 -> "json"
+    142 -> "xml"
+    700 -> "real"
+    701 -> "double precision"
+    790 -> "money"
+    1042 -> "character"
+    1043 -> "character varying"
+    1082 -> "date"
+    1083 -> "time without time zone"
+    1114 -> "timestamp without time zone"
+    1184 -> "timestamp with time zone"
+    1186 -> "interval"
+    1700 -> "numeric"
+    2950 -> "uuid"
+    3802 -> "jsonb"
+    else "???"

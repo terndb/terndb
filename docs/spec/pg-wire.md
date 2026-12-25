@@ -366,7 +366,9 @@ configure the PostgreSQL session, which TernDB's dialect has no business knowing
 | a declared parameter type that does not fit | `Q4003` | `42804` |
 | a wrong number of parameter values | `Q4004` | `08P01` |
 | `NULL` for a type that is not nullable | `Q4005` | `22004` |
-| a binary parameter (format `1`) | `W2018` | `0A000` |
+| a binary parameter whose octets are no value of its binary form (§8.5) | `W2021` | `22P03` (or §8.5's) |
+| a binary parameter ending before its value does (§8.5) | `W1001` | `08P01` |
+| a binary parameter of a type with no binary parameter form (§8.5) | `W2018` | `0A000` |
 | a number of result formats other than 0, 1 or the number of columns (§8.4) | `W1001` | `08P01` |
 | a binary result column of a type with no binary form (§8.4) | `W2018` | `0A000` |
 | at `Execute`, a binary array with no PostgreSQL form (§8.4) | `W2018` | `0A000` |
@@ -467,8 +469,7 @@ Infinite `date`, `timestamp` and `timestamptz` values are `infinity` and `-infin
 
 ### 8.4 Binary format (stage 3)
 
-Result columns can be sent in binary. Parameters are text only (§8.5): a binary parameter is refused at `Bind`
-with `W2018` (`0A000`).
+Result columns and parameters can be sent in binary; how a binary parameter is read is §8.5.
 
 **Choosing the format.** `Bind`'s result-format codes are read as PostgreSQL reads them:
 
@@ -566,6 +567,29 @@ A text that is not a PostgreSQL form is read in the canonical form, so TernDB's 
 (`-00043-03-15`, `-P1Y` for an `interval_ym`); a PostgreSQL form refused as out of range is not, so
 `0000-01-01` is `R0034` as in PostgreSQL rather than TernDB's 1 BC.
 
+A binary parameter (format code 1 in `Bind`, the codes read by the rules of §8.4's result codes) is read in
+the binary form of the type `Parse` declared for it, as PostgreSQL reads it with that type's `typreceive`;
+with no declaration, `unknown` (705), or the inferred type's own OID, in the inferred type's form (Q591).
+The forms are §8.4's: the integers big-endian in their widened PostgreSQL type, `float4`/`float8` as IEEE
+bits, `numeric` as base-10000 digits, the date-times from 2000-01-01, `interval` as µs, days and months,
+`uuid` 16 octets, `bool` one octet (any but 0 true), text-like types their UTF-8 octets, `jsonb` version 1
+then its text, `bytea` its octets, and arrays as PostgreSQL's `array_recv` reads them. The value read is then
+converted to the inferred type through its text, as a text parameter is. A NULL is length −1 in either
+format. The refusals, each with PostgreSQL 17's message (Q590):
+
+- octets left over once the value is read: `W2021`, `incorrect binary data format in bind parameter N`;
+- a value ending early, or an array element's length word missing: `W1001` (`08P01`, `insufficient data
+  left in message`), as `pq_getmsgint` refuses it; an element length below −1 or past the octets left is
+  `W2021` (`22P03`), `array_recv`'s own check;
+- octets that are no value of the type: `W2021`, whose `ErrorResponse` carries PostgreSQL's SQLSTATE for the
+  case: `22P03` mostly, `22003` for a `time` out of range, `XX000` for a `jsonb` version other than 1,
+  `42804` for an array element OID other than the type's, `54000` for an array of more than 6 dimensions or
+  more than 134217727 elements; text-like octets that are not UTF-8 are `Q1004`;
+- an array whose dimension count differs from the type's nesting is `W2021` (Q593); one whose lower
+  bounds are not 1 is `W2018` (Q592); an empty array fits every nesting;
+- a type with no binary parameter form (`inet`, `cidr`, `macaddr`, `macaddr8`, `timetz`, ranges,
+  multiranges, `bit`, `varbit`, TernDB-only types; Q594) is `W2018` at `Bind`.
+
 ## 9. Errors and notices
 
 ### 9.1 ErrorResponse
@@ -612,6 +636,7 @@ row for row. The `C` codes are never sent on the wire and are listed for complet
 | `Q6013` | `42830` | `Q6014` | `42939` | `Q6015` | `42501` | `Q6016` | `42701` |
 | `Q6017` | `22023` | `Q6018` | `0A000` | `Q6019` | `42602` | `Q6020` | `0LP01` |
 | `Q6021` | `0LP01` | `Q6022` | `54000` | `Q6023` | `55000` | `Q6024` | `55000` |
+| `Q6025` | `42939` | | | | | | |
 | `Q7001` | `0A000` | `Q7002` | `0A000` | `Q7003` | `0A000` | `Q7004` | `0A000` |
 | `Q8001` | `42601` | `Q8002` | `42601` | `Q8003` | `42601` | `Q8004` | `22P02` |
 | `Q8005` | `0A000` | `Q8006` | `42704` | `Q8007` | `42P18` | `Q8008` | `42702` |
@@ -634,11 +659,11 @@ row for row. The `C` codes are never sent on the wire and are listed for complet
 | `W2002` | `25001` | `W2003` | `25P02` | `W2004` | `26000` | `W2005` | `26000` |
 | `W2006` | `42P05` | `W2007` | `0A000` | `W2008` | `54000` | `W2010` | `55000` |
 | `W2011` | `22023` | `W2012` | `3B001` | `W2014` | `54000` | `W2016` | `54000` |
-| `W2018` | `0A000` | `W2019` | `55000` | `W2020` | `34000` | `W2022` | `0A000` |
-| `W2023` | `22P04` | `W2024` | `57014` | `W2025` | `42601` | `W2026` | `22023` |
-| `W3001` | `28P01` | | | | | | |
-| `W3002` | `28000` | `W3003` | `28000` | `W3004` | `3D000` | `W4001` | `57P01` |
-| `W4002` | `57P05` | `D1001` | `XX001` | | | | |
+| `W2018` | `0A000` | `W2019` | `55000` | `W2020` | `34000` | `W2021` | `22P03` |
+| `W2022` | `0A000` | `W2023` | `22P04` | `W2024` | `57014` | `W2025` | `42601` |
+| `W2026` | `22023` | | | | | | |
+| `W3001` | `28P01` | `W3002` | `28000` | `W3003` | `28000` | `W3004` | `3D000` |
+| `W4001` | `57P01` | `W4002` | `57P05` | `D1001` | `XX001` | | |
 | `D2001` | `54000` | `D2002` | `54000` | `D2003` | `54000` | `D3001` | `0A000` |
 | `D3002` | `25006` | `D3003` | `0A000` | `D4001` | `55006` | `D4002` | `3D000` |
 | `D4003` | `42P04` | `D4004` | `58030` | `C1001` | `XX000` | `C1002` | `XX000` |
@@ -956,7 +981,7 @@ One difference runs rather than fails, because it changes no value:
    with SQLSTATE, `SET`/`SHOW`/`RESET`, cancel requests.
 2. **Stage 2 (built).** The extended protocol (§7): `Parse`, `Bind`, `Describe`, `Execute` with `max_rows`, `Close`,
    `Sync`, `Flush`; text-format parameters (§8.5).
-3. **Stage 3.** Binary formats (§8.4). Built: binary results. Pending: binary parameters.
+3. **Stage 3.** Binary formats (§8.4). Built: binary results and binary parameters (§8.5).
 4. **Stage 4 (built).** `COPY FROM STDIN` and `COPY TO STDOUT`, `text` and `csv` (§11).
 5. **Stage 5.** `pg_catalog` and `information_schema` (§12.2), so psql's `\d` family and JDBC's `DatabaseMetaData`
    work; enum OIDs. Built: the relations of §12.4.

@@ -119,6 +119,8 @@ private struct PgPrepared
     /** The parameter types the front end gave (`Prepared.params`). */
     params: Buf[Type]
     result: Option[Type]
+    /** The parameter type OIDs the `Parse` declared, which a binary parameter is sent in (§8.5). */
+    declared: Buf[u32]
 
 /** A portal (§7 rules 2 and 4): a statement and its bound parameter block. */
 private struct PgPortal
@@ -657,7 +659,7 @@ struct PgSession
         kind match
             Some(PgRun(_)) ->
                 self.next_handle += 1
-                self.pending = Some(PgPrepared(name, sql, kind, self.next_handle, buf(), None))
+                self.pending = Some(PgPrepared(name, sql, kind, self.next_handle, buf(), None, buf()))
                 self.declared = types
                 self.phase = PgBusy
                 self.extended = true
@@ -666,7 +668,7 @@ struct PgSession
             _ ->
                 if types.len() > 0 then
                     return self.ext_error(pg_error("ERROR", "Q4002", s"Parse declares ${types.len()} parameter types, but the statement uses none"))
-                self.statements.push(PgPrepared(name, sql, kind, 0, buf(), None))
+                self.statements.push(PgPrepared(name, sql, kind, 0, buf(), None, buf()))
                 self.send(PgParseComplete)
 
     /** What the text of a `Parse` holds: `None` for no statement; a parse error, or more than one
@@ -717,12 +719,14 @@ struct PgSession
                 return self.ext_fail()
             None -> ()
 
-        self.statements.push(PgPrepared(p.name, p.text, p.kind, p.handle, params, result))
+        self.statements.push(PgPrepared(p.name, p.text, p.kind, p.handle, params, result, self.declared))
         self.send(PgParseComplete)
         self.ext_finish()
 
-    /** `Bind` (§7 rule 2, §8.5): each text value is read by its parameter's type into the native
-     * parameter block the portal's `ExecutePrepared` sends.
+    /** `Bind` (§7 rule 2, §8.5): each value is read by its parameter's type into the native parameter
+     * block the portal's `ExecutePrepared` sends: a text value in the type's text forms, a binary one in
+     * the binary form of the OID `Parse` declared for it (the inferred type's when none), then converted
+     * through its text. A refused value fails the `Bind` with PostgreSQL's code and SQLSTATE.
      */
     private bind(*self, portal: string, name: string, formats: Buf[u16], values: Buf[Option[Buf[u8]]], results: Buf[u16], now: u64)
         val st = self.find_statement(name) match
@@ -735,7 +739,8 @@ struct PgSession
             return self.ext_error(pg_fields("ERROR", "08P01",
                 s"bind message has ${formats.len()} parameter formats but ${values.len()} parameters", "terndb code W1001", None))
         for f in formats
-            if f != 0 then return self.ext_error(format_refusal(f, "parameters"))
+            if f > 1 then return self.ext_error(format_refusal(f))
+        val param_formats = formats
         if values.len() != st.params.len() then
             return self.ext_error(pg_error("ERROR", "Q4004",
                 s"bind message supplies ${values.len()} parameters, but prepared statement \"$name\" requires ${st.params.len()}"))
@@ -745,7 +750,7 @@ struct PgSession
             return self.ext_error(pg_fields("ERROR", "08P01",
                 s"bind message has ${results.len()} result formats but query has ${cols.len()} columns", "terndb code W1001", None))
         for f in results
-            if f > 1 then return self.ext_error(format_refusal(f, "results"))
+            if f > 1 then return self.ext_error(format_refusal(f))
         val formats = buf[u16]()
         for i in 0..<cols.len()
             val f = if results.len() == 0 then u16(0) else (if results.len() == 1 then results[0] else results[i])
@@ -761,14 +766,9 @@ struct PgSession
                     if !t.is_nullable() then
                         return self.ext_error(pg_error("ERROR", "Q4005", s"parameter ${i + 1} is null, but its type ${type_text(t)} is not nullable"))
                     tuple.push(Value.Null)
-                Some(b) ->
-                    val text = from_utf8(b.view()) match
-                        Ok(s) -> s
-                        Err(_) -> return self.ext_error(pg_error("ERROR", "Q1004", s"parameter ${i + 1} is not valid UTF-8"))
-                    pg_param_value(t, text) match
-                        Ok(v) -> tuple.push(v)
-                        Err(e) -> return self.ext_error(pg_error("ERROR", e.code,
-                            s"invalid input for parameter ${i + 1} of type ${type_text(t)}: \"$text\" (${e.message})"))
+                Some(b) -> bind_param(t, b, i, param_formats, if i < st.declared.len() then st.declared[i] else 0) match
+                    Ok(v) -> tuple.push(v)
+                    Err(fs) -> return self.ext_error(fs)
         val tuples = buf[Buf[Value]]()
         tuples.push(tuple)
         val block = encode_params(st.params.view(), Params(buf(), tuples)) match
@@ -1943,13 +1943,30 @@ private shows(k: PgKind) -> bool = k match
     PgShow(_) | PgShowAll -> true
     _ -> false
 
-/** A format code Bind does not take: binary (1) parameters are not served (§8.4); any other code but 0
- * is no format, named as the int16 the client sent.
+/** A format code Bind does not take, named as the int16 the client sent: only 0 (text) and 1 (binary)
+ * are formats.
  */
-private format_refusal(f: u16, what: string) -> Buf[PgErrorField]
+private format_refusal(f: u16) -> Buf[PgErrorField]
     val code = if f > 0x7fff then i32(f) - 65536 else i32(f)
-    if f == 1 then pg_error("ERROR", "W2018", s"binary-format $what are not served yet")
-    else pg_fields("ERROR", "08P01", s"unsupported format code: $code", "terndb code W1001", None)
+    pg_fields("ERROR", "08P01", s"unsupported format code: $code", "terndb code W1001", None)
+
+/** The value of parameter `i` (from 0), of type `t`, from its octets `b` in the format `formats` gives
+ * it (§8.4: none means text, one applies to every parameter, else one each): a text value read as
+ * §8.5 says, a binary one as PostgreSQL's receive function for the type reads it (`pg_recv`).
+ */
+private bind_param(t: Type, b: Buf[u8], i: usize, formats: Buf[u16], declared: u32) -> Result[Value, Buf[PgErrorField]]
+    val f = if formats.len() == 0 then u16(0) elif formats.len() == 1 then formats[0] else formats[i]
+    if f == 1 then return pg_recv(t, b.view(), i + 1, declared) match
+        Ok(v) -> Ok(v)
+        Err(e) ->
+            if e.state != "" then Err(pg_fields("ERROR", e.state, e.message, s"terndb code ${e.code}", None))
+            else Err(pg_error("ERROR", e.code, e.message))
+    val text = from_utf8(b.view()) match
+        Ok(s) -> s
+        Err(_) -> return Err(pg_error("ERROR", "Q1004", s"parameter ${i + 1} is not valid UTF-8"))
+    pg_param_value(t, text) match
+        Ok(v) -> Ok(v)
+        Err(e) -> Err(pg_error("ERROR", e.code, s"invalid input for parameter ${i + 1} of type ${type_text(t)}: \"$text\" (${e.message})"))
 
 /** Whether an OID a `Parse` declares fits the type the front end gave the parameter (Q470): 0 and
  * `unknown` (705) leave it unspecified; otherwise the type's own OID, or one of its PostgreSQL

@@ -520,9 +520,11 @@ SEQUENCE`, `ALTER SEQUENCE`, `DROP SEQUENCE` and `nextval`, as far as the tree's
 3. `ALTER SEQUENCE q …` is `AlterSequence { q, def, restart }`, the options read as in rules 1 and 2, `def`
    holding those written ([DDL] §3.2 rule 3). The tree's `def.type` is never absent, so without `AS` it is the
    type the sequence has, known from an earlier statement of the script (rule 5) or the resolver (§1 rule 4);
-   when neither knows it the statement is `Q8010`, at the sequence's name. `NO MINVALUE`, `NO MAXVALUE` and `NO
-   CYCLE` are `Q8005`: an alter keeps every option it does not give, and the tree has no way to set one back to
-   its default.
+   when neither knows it the statement is `Q8010`, at the sequence's name. An alter keeps every option it does
+   not give; `NO MINVALUE`, `NO MAXVALUE` and `NO CYCLE` set `no_min`, `no_max` and `no_cycle`, which set theirs
+   back to the default as PostgreSQL 17 does: `min` and `max` to rule 1's defaults for the type and increment the
+   sequence has after the statement, `cycle` to clear. The start is kept, so a `NO MINVALUE` or `NO MAXVALUE`
+   that leaves it, or the current value, outside the new range is `Q6017` ([DDL] §2.13 rule 8).
 4. `RESTART WITH n` (or `RESTART n`) is `restart: n`. `RESTART` alone restarts at the sequence's start: the
    `START` the statement gives, else the start the script or the resolver knows, else `Q8010` at `RESTART`.
    `RESTART` appears only in `ALTER` (`Q8001` in `CREATE`).
@@ -599,9 +601,13 @@ privilege on one object to one role, perhaps `grantable`.
    to `member_of` where not already there; `REVOKE a, b FROM m` removes them, and a role `m` is not a member of
    changes nothing. Both need `m`'s definition as rule 3 does (`Q8010`). A membership that would make a role a
    member of itself is refused by validation (`Q6020`).
-8. **Names.** A role's name is a name (§2.2): a reserved word only quoted. Unquoted, `public`, `current_user`,
-   `current_role` and `session_user` are `Q8005` wherever a role is named: PostgreSQL gives them meanings (every
-   role; the connection's role) that the tree has no way to say, and a quoted one is an ordinary role.
+8. **Names.** A role's name is a name (§2.2): a reserved word only quoted. As the grantee of rules 5 and 6,
+   `PUBLIC` (in any case, or quoted as `"public"`, as in PostgreSQL) is the tree's grantee `public`, and
+   unquoted `CURRENT_USER`, `CURRENT_ROLE` and `SESSION_USER` are the grantees of those names ([DDL] §2.10
+   rule 10); quoted, those three are `Q8005`, since no role may take their names. Elsewhere, unquoted
+   `current_user`, `current_role` and `session_user` are `Q8005`, and `public` is the name `public`, which no
+   role holds: `CREATE ROLE public` (or `"public"`) is refused by validation (`Q6025`, SQLSTATE `42939`), while
+   `"PUBLIC"` is an ordinary name.
 9. **What is refused.** Each with `Q8005` at its first word:
    - the role options `PASSWORD` (also `ENCRYPTED PASSWORD`), `VALID UNTIL`, `CONNECTION LIMIT`, `CREATEDB`,
      `CREATEROLE`, `REPLICATION` (membership of `terndb_replication` is the replication right, [DDL] §2.10 rule
@@ -623,7 +629,8 @@ privilege on one object to one role, perhaps `grantable`.
     IN ROLE … | NONE` (every option written, so no resolver is needed), `ALTER ROLE r RENAME TO n` (reading back
     against a catalog holding `r` as the tree defines it), `DROP ROLE [IF EXISTS] r`, and `GRANT`/`REVOKE … ON
     TABLE | SCHEMA | SEQUENCE | TYPE …`. A name is quoted where it would not read back as itself, and a role named
-    `public`, `current_user`, `current_role`, `session_user` or `none` always. Since no statement carries a
+    `public`, `current_user`, `current_role`, `session_user` or `none` always, except a grantee of rule 8, written
+    `PUBLIC`, `CURRENT_USER`, `CURRENT_ROLE` or `SESSION_USER`. Since no statement carries a
     password, none is ever printed.
 12. *Required by:* ISO/IEC 9075-2:2023 `<grant statement>`, `<revoke statement>` and `<role definition>` (features
     T331, T332); PostgreSQL 17 `CREATE ROLE`, `GRANT`, `REVOKE`.

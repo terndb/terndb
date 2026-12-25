@@ -115,6 +115,7 @@ during the handshake.
 | `Q6022` | `row_cannot_fit` | A table whose smallest row (header, key, null bitmap, fixed-width columns, one offset per variable-width column) exceeds the 4,000-octet inline limit, so no row of it could ever be stored; raised by `CreateTable` and by `AlterTable` adding columns (`ddl.md` §2.2 rule 4, §2.13 rule 10). |
 | `Q6023` | `column_retyping` | A `retype_column` of a column whose earlier retype is still `converting`: the conversion must finish first (`ddl.md` §2.13 rule 9, §8.5 rule 4). |
 | `Q6024` | `column_filling` | A `retype_column` of a column that is still `filling`: its `fill_column` job must finish first (`ddl.md` §2.13 rule 11, §8.5 rule 5). |
+| `Q6025` | `reserved_role_name` | A `CreateRole` or `AlterRole` renaming to `public`, `current_user`, `current_role` or `session_user`, the names a privilege's grantee gives meaning to (`ddl.md` §2.10 rule 10). |
 | `Q7001` | `substrait_relation_unsupported` | Substrait relation not supported. |
 | `Q7002` | `substrait_type_unsupported` | Substrait type not supported. |
 | `Q7003` | `substrait_function_unmapped` | Substrait function not in the mapping. |
@@ -228,6 +229,7 @@ names the code each of its failures takes). Section references below are to `wir
 | `W2018` | `unsupported_request` | A request this server does not support; like any error in a transaction it aborts it (§5.3). Every server implements savepoints (§5.5); a server at wire 1.1 or later that serves no replication answers the replication requests (`replication.md` §2.3) with it (§2.2 rule 6) | | |
 | `W2019` | `portal_cannot_be_run` | (PostgreSQL listener only, `pg-wire.md` §7 rule 4) A portal that has run and returns no rows — a transaction-control, `SET`, `RESET` or DDL statement, or DML without `RETURNING` — executed again. SQLSTATE 55000 | | |
 | `W2020` | `unknown_portal` | (PostgreSQL listener only, `pg-wire.md` §7) A portal that does not exist, or that ended with its transaction, named by `Describe` or `Execute`. SQLSTATE 34000 | | |
+| `W2021` | `invalid_binary_parameter` | (PostgreSQL listener only, `pg-wire.md` §8.5) A binary `Bind` parameter whose octets are no value in its type's binary form: octets left over, a bad `numeric` sign, scale or digit, a malformed array header or element. SQLSTATE 22P03, or PostgreSQL's own for the case (`pg-wire.md` §8.5) | | |
 | `W2022` | `copy_not_served` | (PostgreSQL listener only, `pg-wire.md` §11) A COPY the listener does not serve: `FORMAT binary`, or a file or program in place of `STDIN`/`STDOUT`. SQLSTATE 0A000 | | |
 | `W2023` | `bad_copy_data` | (PostgreSQL listener only, `pg-wire.md` §11 rule 4) COPY data that cannot be read: a row wider or narrower than the columns, an unterminated CSV quoted field, a backslash ending a line, a zero byte, or invalid UTF-8. SQLSTATE 22P04 | | |
 | `W2024` | `copy_failed_by_client` | (PostgreSQL listener only, `pg-wire.md` §11 rule 3) The client ended `COPY … FROM STDIN` with `CopyFail`. SQLSTATE 57014 | | |
