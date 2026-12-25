@@ -1,0 +1,312 @@
+module sh.sysl.terndb
+
+import sysl.buf.{Buf, buf}
+
+// The binary form of a result value on the PostgreSQL listener (`pg-wire.md` §8.4): PostgreSQL's
+// `typsend` layout of the type the value is sent as (§8.1), network order throughout. A TernDB type
+// sent under a wider PostgreSQL type is sent in that type's form; a TernDB-only type (§8.2 rules 2–4)
+// has no binary form, which `pg_binary_ok` reports so that `Bind` refuses it.
+
+/** The microseconds from 1970-01-01 00:00, TernDB's epoch, to 2000-01-01 00:00, PostgreSQL's. */
+private const PgEpochMicros: i128 = 946684800000000
+
+/** The days from 1970-01-01 to 2000-01-01. */
+private const PgEpochDays: i128 = 10957
+
+/** Whether a result column of type `t` has a binary form: every type of §8.1, an array or record only
+ * when its elements or fields have one; not a type of §8.2 rules 2–4, which is sent as `text`.
+ */
+pg_binary_ok(t: Type) -> bool
+    val u = t.base()
+    if !has_pg_form(u) || is_enum(u) then return false
+    u match
+        Text -> true
+        ArrayOf(e, _) -> pg_binary_ok(*e)
+        Record(fs) ->
+            for f in fs
+                if !pg_binary_ok(f.ty) then return false
+            true
+        _ -> pg_type(u).oid != PgTextOid
+
+/** The binary form of `v`, which is not null, under `t`, a type `pg_binary_ok` accepts. A
+ * multidimensional array whose sub-arrays differ in length, or one holding a null sub-array, has none
+ * in PostgreSQL either: `W2018`.
+ */
+pg_send(t: Type, v: Value) -> Result[Buf[u8], CodecError]
+    val out = buf[u8]()
+    send_into(out, t, v) match
+        Some(why) -> Err(CodecError("W2018", "", why, buf(), 0))
+        None -> Ok(out)
+
+/** Appends `v`'s binary form; the reason it has none, or `None`. */
+private send_into(out: Buf[u8], t: Type, v: Value) -> Option[string]
+    val u = t.base()
+    (u, v) match
+        // boolsend
+        (Bool, Bool(b)) -> out.push(if b then 1 else 0)
+        // int2send, int4send, int8send: the widened integer types in the wider type's form (§8.2 rule 1)
+        (Int8 | UInt8 | Int16, _) -> put_be(out, int_of(v), 2)
+        (UInt16 | Int32, _) -> put_be(out, int_of(v), 4)
+        (UInt32 | Int64, _) -> put_be(out, int_of(v), 8)
+        // cash_send: the cents as an int8
+        (Money, Int(n)) -> put_be(out, n, 8)
+        // float4send, float8send: the IEEE 754 bits
+        (Float32, Float(x)) -> put_be(out, i128(f32(x).bits()), 4)
+        (Float64, Float(x)) -> put_be(out, i128(x.bits()), 8)
+        // byteasend
+        (Bytes | Varbinary(_) | Binary(_), Bytes(b)) -> out.extend(b.view())
+        // jsonb_send: version 1, then the text
+        (Jsonb, _) ->
+            out.push(1)
+            out.extend(pg_text(u, v, 1).bytes)
+        // textsend, varcharsend, bpcharsend, json_send, xml_send: the text
+        (Text | Varchar(_) | Char(_) | Json | Xml, _) -> out.extend(pg_text(u, v, 1).bytes)
+        // uuid_send: the 16 octets
+        (Uuid, Uuid(bits)) ->
+            for k in 0..<16
+                out.push(u8.wrap(bits >> (8 * (15 - k))))
+        // date_send: days since 2000-01-01; the infinities are int32's extremes in both
+        (Date, Int(n)) -> put_be(out, if is_infinite_date(n) then n else n - PgEpochDays, 4)
+        // time_send: microseconds since midnight
+        (Time | TimeP(_), Int(n)) -> put_be(out, n, 8)
+        // timestamp_send, timestamptz_send: microseconds since 2000-01-01; infinities int64's extremes
+        (Timestamp | TimestampP(_) | TimestampTz | TimestampTzP(_), Int(n)) ->
+            put_be(out, if is_infinite_stamp(n) then n else n - PgEpochMicros, 8)
+        // timetz_send: the local time, then the zone in seconds west of UTC
+        (TimeTz(_), Int(n)) ->
+            put_be(out, timetz_micros(n), 8)
+            put_be(out, -timetz_offset(n), 4)
+        // interval_send: microseconds, days, months
+        (Interval, Interval(m, d, us)) -> put_interval(out, m, d, us)
+        (IntervalYm(_, _) | IntervalDt(_, _, _), _) -> as_pg_interval(u, v) match
+            Interval(m, d, us) -> put_interval(out, m, d, us)
+            _ -> panic("send_into: a qualified interval is not an interval")
+        // bit_send, varbit_send: the length in bits, then the bits packed from the high bit
+        (Bit(_) | VarBit(_), Bytes(b)) ->
+            val n = bits_count(b.view())
+            put_be(out, i128(n), 4)
+            out.extend(b.view()[4..<4 + usize((n + 7) / 8)])
+        // inet_send: family (2 IPv4, 3 IPv6), prefix bits, is_cidr, octet count, the address
+        (Inet | Cidr, Bytes(b)) ->
+            val n: usize = if b[0] == 4 then 4 else 16
+            out.push(if b[0] == 4 then 2 else 3)
+            out.push(b[1])
+            out.push(if u == Cidr then 1 else 0)
+            out.push(u8(n))
+            out.extend(b.view()[2..<2 + n])
+        // macaddr_send, macaddr8_send: the octets
+        (MacAddr | MacAddr8, Bytes(b)) -> out.extend(b.view())
+        // numeric_send; uint64, int128 and decfloat are numeric (§8.2 rule 1)
+        (Decimal(_, _) | WideDecimal(_, _) | UnboundedNumeric | UInt64 | Int128 | DecFloat(_), _) ->
+            send_numeric(out, pg_text(u, v, 1))
+        (ArrayOf(e, _), Relation(xs)) -> return send_array(out, *e, xs)
+        (Record(fs), Record(xs)) -> return send_record(out, fs, xs)
+        (RangeOf(sub), Record(_)) -> return send_range(out, *sub, v)
+        // multirange_send: the count, then each range with its length
+        (MultirangeOf(sub), Relation(xs)) ->
+            put_be(out, i128(xs.len()), 4)
+            for x in xs
+                val r = buf[u8]()
+                val why = send_range(r, *sub, x)
+                if why.is_some() then return why
+                put_be(out, i128(r.len()), 4)
+                out.extend(r.view())
+        _ -> panic("send_into: the value is not of its type, or the type has no binary form")
+    None
+end send_into
+
+private int_of(v: Value) -> i128 = v match
+    Int(n) -> n
+    UInt(n) -> i128(n)
+    _ -> panic("int_of: not an integer")
+
+/** `n`'s low `width` octets, most significant first. */
+private put_be(out: Buf[u8], n: i128, width: usize)
+    for k in 0..<width
+        out.push(u8.wrap(n >> (8 * (width - 1 - k))))
+
+private put_interval(out: Buf[u8], months: i32, days: i32, micros: i64)
+    put_be(out, i128(micros), 8)
+    put_be(out, i128(days), 4)
+    put_be(out, i128(months), 4)
+
+/** One value of an array, record or range, preceded by its length; null as length −1. */
+private send_element(out: Buf[u8], t: Type, v: Value) -> Option[string]
+    if v.is_null()
+        put_be(out, -1, 4)
+        return None
+    val b = buf[u8]()
+    val why = send_into(b, t, v)
+    if why.is_some() then return why
+    put_be(out, i128(b.len()), 4)
+    out.extend(b.view())
+    None
+
+/** array_send: dimensions, a has-null flag, the element OID, each dimension's length and lower bound
+ * (1), then every element in row-major order. An array of arrays is one multidimensional array, as
+ * PostgreSQL has no arrays of arrays; an empty one has no dimensions.
+ */
+private send_array(out: Buf[u8], e: Type, xs: Buf[Value]) -> Option[string]
+    var elem = e
+    var ndim: usize = 1
+    var nested = true
+    while nested
+        elem.base() match
+            ArrayOf(x, _) ->
+                elem = *x
+                ndim += 1
+            _ -> nested = false
+    val dims = buf[usize]()
+    val flat = buf[Value]()
+    val why = flatten(xs, 0, ndim, dims, flat)
+    if why.is_some() then return why
+    var count: usize = 1
+    for d in dims
+        count *= d
+    val empty = dims.len() < ndim || count == 0
+    var has_null = false
+    for x in flat
+        if x.is_null() then has_null = true
+    put_be(out, if empty then 0 else i128(ndim), 4)
+    put_be(out, if has_null && !empty then 1 else 0, 4)
+    put_be(out, i128(pg_type(elem).oid), 4)
+    if empty then return None
+    for d in dims
+        put_be(out, i128(d), 4)
+        put_be(out, 1, 4)
+    for x in flat
+        val bad = send_element(out, elem, x)
+        if bad.is_some() then return bad
+    None
+end send_array
+
+/** Gathers the elements of the `ndim`-dimensional array `xs` at `level` into `flat`, and the length
+ * of each dimension into `dims`, which every sub-array at a level must share.
+ */
+private flatten(xs: Buf[Value], level: usize, ndim: usize, dims: Buf[usize], flat: Buf[Value]) -> Option[string]
+    if dims.len() == level then dims.push(xs.len())
+    elif dims[level] != xs.len() then
+        return Some("a multidimensional array whose sub-arrays differ in length has no binary form")
+    if level + 1 == ndim
+        flat.extend(xs.view())
+        return None
+    for x in xs
+        x match
+            Relation(ys) ->
+                val why = flatten(ys, level + 1, ndim, dims, flat)
+                if why.is_some() then return why
+            _ -> return Some("a multidimensional array holding a null sub-array has no binary form")
+    None
+
+/** record_send: the field count, then each field's type OID and value. */
+private send_record(out: Buf[u8], fs: Buf[Field], xs: Buf[Value]) -> Option[string]
+    put_be(out, i128(fs.len()), 4)
+    for i in 0..<fs.len()
+        put_be(out, i128(pg_type(fs[i].ty).oid), 4)
+        val why = send_element(out, fs[i].ty, xs[i])
+        if why.is_some() then return why
+    None
+
+/** range_send: the flags (empty 0x01, lower inclusive 0x02, upper inclusive 0x04, lower infinite
+ * 0x08, upper infinite 0x10), then each finite bound with its length.
+ */
+private send_range(out: Buf[u8], sub: Type, r: Value) -> Option[string]
+    val (f, lo, hi) = range_parts(r)
+    if f & RangeEmpty != 0
+        out.push(RangeEmpty)
+        return None
+    var flags: u8 = 0
+    if lo.inc && !lo.inf then flags |= RangeLowerInc
+    if hi.inc && !hi.inf then flags |= RangeUpperInc
+    if lo.inf then flags |= RangeLowerInf
+    if hi.inf then flags |= RangeUpperInf
+    out.push(flags)
+    if !lo.inf
+        val why = send_element(out, sub, lo.v)
+        if why.is_some() then return why
+    if !hi.inf
+        val why = send_element(out, sub, hi.v)
+        if why.is_some() then return why
+    None
+
+private const NumericPos: i128 = 0x0000
+private const NumericNeg: i128 = 0x4000
+private const NumericNaN: i128 = 0xC000
+private const NumericPInf: i128 = 0xD000
+private const NumericNInf: i128 = 0xF000
+
+/** numeric_send of the number `text` writes (`NaN`, `Infinity`, `-Infinity`, or a decimal with an
+ * optional sign, point and exponent): the base-10000 digit count, the weight of the first digit, the
+ * sign, the display scale, then the digits, with neither leading nor trailing zero digits. Zero has
+ * no digits, weight 0 and a positive sign. NaN has display scale 0 and the infinities 0x20, as
+ * PostgreSQL 17 sends them.
+ */
+private send_numeric(out: Buf[u8], text: string)
+    if text == "NaN" then return numeric_head(out, 0, 0, NumericNaN, 0)
+    if text == "Infinity" then return numeric_head(out, 0, 0, NumericPInf, 0x20)
+    if text == "-Infinity" then return numeric_head(out, 0, 0, NumericNInf, 0x20)
+    val b = text.bytes
+    var at: usize = 0
+    var neg = false
+    if at < b.len && (b[at] == u8('-') || b[at] == u8('+'))
+        neg = b[at] == u8('-')
+        at += 1
+    val ds = buf[i128]()
+    var frac: i128 = 0
+    var in_frac = false
+    while at < b.len && (pg_digit(b[at]) || b[at] == u8('.'))
+        if b[at] == u8('.') then in_frac = true
+        else
+            ds.push(i128(b[at] - u8('0')))
+            if in_frac then frac += 1
+        at += 1
+    var exp: i128 = 0
+    if at < b.len && (b[at] == u8('e') || b[at] == u8('E'))
+        at += 1
+        var eneg = false
+        if at < b.len && (b[at] == u8('-') || b[at] == u8('+'))
+            eneg = b[at] == u8('-')
+            at += 1
+        while at < b.len && pg_digit(b[at])
+            exp = exp * 10 + i128(b[at] - u8('0'))
+            at += 1
+        if eneg then exp = -exp
+    val scale = frac - exp
+    val dscale = if scale > 0 then scale else 0
+    if ds.len() == 0 then return numeric_head(out, 0, 0, NumericPos, dscale)
+    // Digit i stands for 10^p, p = intlen − 1 − i; it falls in base-10000 group floor(p / 4).
+    val intlen = i128(ds.len()) - scale
+    val top = floor4(intlen - 1)
+    val bottom = floor4(intlen - i128(ds.len()))
+    val groups = buf[i128]()
+    for _ in 0..<usize(top - bottom + 1)
+        groups.push(0)
+    for i in 0..<ds.len()
+        val p = intlen - 1 - i128(i)
+        val g = floor4(p)
+        groups[usize(top - g)] += ds[i] * pow10(p - 4 * g)
+    var first: usize = 0
+    while first < groups.len() && groups[first] == 0
+        first += 1
+    if first == groups.len() then return numeric_head(out, 0, 0, NumericPos, dscale)
+    var last = groups.len() - 1
+    while groups[last] == 0
+        last -= 1
+    numeric_head(out, i128(last - first + 1), top - i128(first), if neg then NumericNeg else NumericPos, dscale)
+    for k in first..last
+        put_be(out, groups[k], 2)
+end send_numeric
+
+private numeric_head(out: Buf[u8], ndigits: i128, weight: i128, sign: i128, dscale: i128)
+    put_be(out, ndigits, 2)
+    put_be(out, weight, 2)
+    put_be(out, sign, 2)
+    put_be(out, dscale, 2)
+
+private floor4(n: i128) -> i128 = if n >= 0 then n / 4 else -((-n + 3) / 4)
+
+private pow10(n: i128) -> i128
+    var r: i128 = 1
+    for _ in 0..<usize(n)
+        r *= 10
+    r

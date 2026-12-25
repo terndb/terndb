@@ -1,6 +1,6 @@
 # TernDB data definition, the catalog and online schema change
 
-**Status:** normative, draft. **Tree schema version:** 1.0 (statement kinds 32–63, type kind 32).
+**Status:** normative, draft. **Tree schema version:** 1.1 (statement kinds 32–63, type kind 32).
 
 This document defines TernDB's schema: the objects the catalog holds, the DDL statements that create and change
 them, the catalog as ordinary relations, how a table's rows survive a change of its columns, and how every change
