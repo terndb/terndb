@@ -270,8 +270,9 @@ Every constraint has a name unique in the table's namespace, and is one of:
 5. **Changing a named type** (`AlterType`, §3.2) changes every column declared with it. The permitted changes are
    the lossless ones of §5.3 rule 3 — append variants to a union, append nullable fields (or fields with a constant
    fill) to a record, rename a tag or field — and they run as a metadata-only retype (§8.5) of every such column, in
-   one transaction, giving each affected table a new schema version. Any other change is `Q6018`: define a new
-   type and retype the columns. A name or tag rename conflicts with every running transaction that resolved the
+   one transaction, giving each affected table a new schema version. A record's field is dropped or retyped
+   only while no column holds the type (rule 12). Any other change is `Q6018`: define a new type and retype
+   the columns. A name or tag rename conflicts with every running transaction that resolved the
    old name (§6.3).
 6. Dropping a named type that a column, another type, a view or a definition uses is `Q6007`, unless `DropType`'s
    `cascade` can drop every use. With `cascade`, the statement first drops, in this order:
@@ -339,6 +340,20 @@ Every constraint has a name unique in the table's namespace, and is one of:
     (`CREATE ORDERING FOR t EQUALS ONLY BY STATE`) sets the hierarchy's one ordering, on its maximal
     supertype; on a type with a supertype it is `Q6018`. Methods, reference types (`REF`) and typed tables are **deferred**, not
     refused for good (`docs/decisions.md` Q95); until they land their SQL is `Q8005`.
+12. **Changing the fields of an unstored record.** `change_fields` applies its actions in order to a record
+    type (any other is `Q6018`, rule 7 of §2.13): `add` appends a field as `append_fields` does, `drop` removes
+    a field, and `retype` gives one a new type, any type the record may hold (`Q6005` if it would hold
+    itself), with no conversion between the old and the new (Q580). A `drop` of a field the type lacks
+    changes nothing with `if_exists` and is otherwise `Q6003`, as is a `retype` of one; a `retype` to the
+    field's own type changes nothing. A dropped field's name is free again, so `drop x, add x` appends a new
+    `x` last. A statement whose actions drop a field or give one a different type is `Q6007` while a column
+    of any table holds the type — declared with it, or with a record, union, array, range or domain that
+    reaches it — whether or not a row is stored (Q581): no stored value is rewritten, as no lossy change
+    is. `cascade` does not lift this (Q582): PostgreSQL's carries such a change to typed tables, which
+    TernDB lacks. A statement whose actions only append (with drops that change nothing) is an
+    `append_fields` of its appends, allowed on a type in use. A refused statement changes nothing. After
+    a drop or a retype no value of the type is older than the change, so the catalog keeps no fills for
+    it (§2.13 rule 7); views and definitions are typed again as after any `AlterType` (§2.13 rule 6).
 
 ### 2.9 Views
 
@@ -500,7 +515,7 @@ These settle what §2 leaves to the catalog; each is checked when the statement 
    outputs as one of its own columns is `Q6007`, as is an `AlterType` change that a definition or view depends on
    (a renamed field a check reads, a payload added to an enum an index keys on).
 7. **`AlterType`** on a type whose definition is not of the kind the change needs (a union for `append_variants`,
-   a record for `append_fields`, either for `rename_member`) is `Q6018`. A member added under a name the type
+   a record for `append_fields` and `change_fields`, either for `rename_member`) is `Q6018`. A member added under a name the type
    already has is `Q6002`, a variant payload that is not a record `Q3014`, a fill that does not coerce to its
    field `Q3001`, and a `rename_member` of a member the type lacks `Q6003`. A change that would make the type
    refer to itself, directly or through others, is `Q6005`. The structural changes give every table with a column
@@ -687,7 +702,11 @@ TypeChange    = choice { append_variants { variants: [(str, Type)] },
                          domain_set_default { default: Expr? },
                          domain_set_not_null { not_null: bool },
                          add_attribute { name: str, type: Type, fill: Expr? },
-                         set_ordering { equals_only_by_state: bool } }
+                         set_ordering { equals_only_by_state: bool },
+                         change_fields { actions: [FieldChange] } }            (tree 1.1, 10; §2.8 rule 12)
+FieldChange   = choice { add { name: str, type: Type, fill: Expr? },
+                         drop { name: str, if_exists: bool },
+                         retype { name: str, type: Type } }
 TypeDef       = choice { alias {},
                          domain { default: Expr?, not_null: bool, checks: [(str, Expr)] },
                          range { multirange_name: opt<str> },
@@ -720,7 +739,7 @@ AlterAction   = choice {
    PostgreSQL's defaults: `increment` 1; ascending, `min` 1 and `max` the type's maximum; descending
    (`increment` < 0), `min` the type's minimum and `max` -1; `start` the `min` ascending and the `max`
    descending, each as given or defaulted; and `cache` 32.
-2. In `append_fields`, the `Expr?` is the fill of existing values: a constant `Literal` (or absent for null, which
+2. In `append_fields` (and a `change_fields` `add`), the `Expr?` is the fill of existing values: a constant `Literal` (or absent for null, which
    requires a nullable field type). A non-constant fill is `Q6006`.
 3. `AlterTable` applies its actions in order, as one statement: one new schema version if any action changes the
    column list, and one job per action that needs one (§7). Two actions on the same column, other than a rename
@@ -863,7 +882,7 @@ each phase in pre-order. They need nothing but the tree, so a client library MAY
      `predicate`, `retype_column.using`, `set_default.default`); rule 3 for checks, generated columns, index keys
      and predicates, a call of `statement_timestamp` or `next_value` being the volatile case; a default with a
      `Col` or `Row` of `row` (§2.7 rule 1); §3.3 rule 1's one-of rule and a `sequence` without an identity; an
-     `append_fields` or `add_attribute` fill that is present and not a `Literal`, or absent for a field type that
+     `append_fields`, `add_attribute` or `change_fields` `add` fill that is present and not a `Literal`, or absent for a field type that
      is not nullable. A domain's default is held to the rules of a default and its checks to those of a check.
    - `Q6009`: a `CreateTable` with an empty `primary_key`.
    - `Q5005`: a column listed twice in a primary key, a `unique` or `foreign_key` column list, or `set_primary_key`.

@@ -2374,7 +2374,7 @@ by one `/<field or element index>` step per level into a composite value. `detai
    implementation's. A component of a tuple the schema writes in parentheses is a step by its name
    where the schema names it (`If`'s `arms/0/cond`) and otherwise by its 0-based position: the
    expression of a `(name, Expr)` item is `items/0/1`, an aggregate's call `aggs/0/1`, a `Match` arm's
-   expression `arms/0/2`, an `append_fields` fill `fields/0/2`. A `choice` adds no step: the chosen
+   expression `arms/0/2`, an `append_fields` fill `fields/0/2`, a `change_fields` add's fill `actions/0/fill`. A `choice` adds no step: the chosen
    alternative's fields follow the field that holds it (`constraints/0/body/expr`,
    `actions/2/def/default`, `on_conflict/set/0/1`). A `Statement` is a choice, so its fields follow
    `/statement` (`/statement/rel`, `/statement/source`); a view's query is the node `/statement/query`
