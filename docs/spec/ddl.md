@@ -508,7 +508,10 @@ These settle what §2 leaves to the catalog; each is checked when the statement 
    - It may change a sequence's `type` unless an identity owns it (`Q6017`). A new type resets a `min` equal to
      the old type's minimum to the new type's minimum, and a `max` equal to the old type's maximum to the new
      type's maximum, whether or not those bounds were defaulted; any other bound is kept, and is `Q6017` when the
-     new type cannot hold it. A `min` or `max` the statement gives replaces either.
+     new type cannot hold it. A `min` or `max` the statement gives replaces either; `no_min` and `no_max` (§3.2
+     rule 3) take the default for the resulting type and increment, and `no_cycle` clears `cycle`. The start
+     is kept: one outside the resulting range is `Q6017`, as PostgreSQL's "START value … cannot be less than
+     MINVALUE".
    - The sequence's **current value** is PostgreSQL's `last_value`: once the sequence has been drawn from, the
      value it last handed out (`is_called`); before that — after its creation, a `restart`, or the store's
      reopening, which resumes at the stored bound (§2.7 rule 5) — the value its next draw takes. A `restart`
@@ -617,7 +620,7 @@ These settle what §2 leaves to the catalog; each is checked when the statement 
 | 40 | `AlterType` | `type_name: QualName, change: TypeChange` |
 | 41 | `DropType` | `type_name: QualName, if_exists: bool, cascade: bool` (`cascade` from tree 1.1; absent, false) |
 | 42 | `CreateSequence` | `sequence: QualName, def: SequenceDef, if_not_exists: bool` |
-| 43 | `AlterSequence` | `sequence: QualName, def: SequenceDef, restart: opt<svar>` |
+| 43 | `AlterSequence` | `sequence: QualName, def: SequenceDef, restart: opt<svar>, no_min: bool, no_max: bool, no_cycle: bool` (the last three: tree 1.1) |
 | 44 | `DropSequence` | `sequence: QualName, if_exists: bool, cascade: bool` (`cascade` from tree 1.1; absent, false) |
 | 45 | `CreateView` | `view: QualName, query: node Query, replace: bool` |
 | 46 | `DropView` | `view: QualName, if_exists: bool, cascade: bool` |
@@ -639,7 +642,9 @@ These settle what §2 leaves to the catalog; each is checked when the statement 
 3. `AlterSequence` changes the options given in `def` that differ from the defaults of `SequenceDef`; `restart`,
    when present, sets the next value. A `def.type` other than the sequence's resets a `min` or `max` that is the
    old type's bound to the new type's, and the next value follows from the last one drawn, as in PostgreSQL
-   (§2.13 rule 8).
+   (§2.13 rule 8). `no_min` and `no_max`, fields of tree 1.1 false by default, set `min` and `max` back to
+   their defaults (§3.3 rule 1) for the type and `increment` the sequence has after the statement; `no_cycle`
+   clears `cycle`. In tree 1.0, which has none of them, nothing is set back.
 4. `AwaitJobs` waits until every job started by the committed transaction `txid` (§7) has finished, then returns
    `bag<{job: uint64, kind: text, object: uint64, state: union<succeeded: {}, failed: {code: text, message: text},
    cancelled: {}>}>`, one row per job; an unknown `txid` or one with no jobs returns the empty relation. It MUST NOT
@@ -866,7 +871,8 @@ each phase in pre-order. They need nothing but the tree, so a client library MAY
      `AlterSequence.restart`, is outside its type's range; a `ColumnDef.sequence` whose type is not the column's.
      For a `CreateSequence` or a column's sequence, the options with their defaults (§3.3 rule 1) filled in must
      have `min` ≤ `max` and `min` ≤ `start` ≤ `max`; for an `AlterSequence`, which keeps the options it does not
-     give, only when `min` and `max` are both given, and then `start` and `restart` must lie between them.
+     give, only when `min` and `max` are both given, and then `start` and `restart` must lie between them. An
+     `AlterSequence` with `no_min` and a `min`, `no_max` and a `max`, or `no_cycle` and `cycle` is `Q6017` too.
 
 ## 4. The catalog as relations
 
