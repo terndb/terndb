@@ -366,7 +366,9 @@ configure the PostgreSQL session, which TernDB's dialect has no business knowing
 | a declared parameter type that does not fit | `Q4003` | `42804` |
 | a wrong number of parameter values | `Q4004` | `08P01` |
 | `NULL` for a type that is not nullable | `Q4005` | `22004` |
-| a binary parameter (format `1`) | `W2018` | `0A000` |
+| a binary parameter whose octets are no value of its binary form (§8.5) | `W2021` | `22P03` (or §8.5's) |
+| a binary parameter ending before its value does (§8.5) | `W1001` | `08P01` |
+| a binary parameter of a type with no binary parameter form (§8.5) | `W2018` | `0A000` |
 | a number of result formats other than 0, 1 or the number of columns (§8.4) | `W1001` | `08P01` |
 | a binary result column of a type with no binary form (§8.4) | `W2018` | `0A000` |
 | at `Execute`, a binary array with no PostgreSQL form (§8.4) | `W2018` | `0A000` |
@@ -467,8 +469,7 @@ Infinite `date`, `timestamp` and `timestamptz` values are `infinity` and `-infin
 
 ### 8.4 Binary format (stage 3)
 
-Result columns can be sent in binary. Parameters are text only (§8.5): a binary parameter is refused at `Bind`
-with `W2018` (`0A000`).
+Result columns and parameters can be sent in binary; how a binary parameter is read is §8.5.
 
 **Choosing the format.** `Bind`'s result-format codes are read as PostgreSQL reads them:
 
@@ -634,9 +635,9 @@ row for row. The `C` codes are never sent on the wire and are listed for complet
 | `W2002` | `25001` | `W2003` | `25P02` | `W2004` | `26000` | `W2005` | `26000` |
 | `W2006` | `42P05` | `W2007` | `0A000` | `W2008` | `54000` | `W2010` | `55000` |
 | `W2011` | `22023` | `W2012` | `3B001` | `W2014` | `54000` | `W2016` | `54000` |
-| `W2018` | `0A000` | `W2019` | `55000` | `W2020` | `34000` | `W3001` | `28P01` |
-| `W3002` | `28000` | `W3003` | `28000` | `W3004` | `3D000` | `W4001` | `57P01` |
-| `W4002` | `57P05` | `D1001` | `XX001` | | | | |
+| `W2018` | `0A000` | `W2019` | `55000` | `W2020` | `34000` | `W2021` | `22P03` |
+| `W3001` | `28P01` | `W3002` | `28000` | `W3003` | `28000` | `W3004` | `3D000` |
+| `W4001` | `57P01` | `W4002` | `57P05` | `D1001` | `XX001` | | |
 | `D2001` | `54000` | `D2002` | `54000` | `D2003` | `54000` | `D3001` | `0A000` |
 | `D3002` | `25006` | `D3003` | `0A000` | `D4001` | `55006` | `D4002` | `3D000` |
 | `D4003` | `42P04` | `D4004` | `58030` | `C1001` | `XX000` | `C1002` | `XX000` |
