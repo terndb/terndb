@@ -9,7 +9,7 @@ import sysl.slices.{contains, sort_by}
 // statement of another transaction runs while a job does (Q71). The kinds it runs are `build_index`
 // (§8.9), for a created index and for the index of a `unique` constraint being validated (§8.7), and
 // `validate_constraint` (§8.7), for a check or foreign-key constraint, for the check `set_nullable`
-// false adds (§8.6) and for a domain's added check or `not_null` (§2.8 rule 8), `convert_column`
+// false adds (§8.6), `validate_domain` (§2.8 rule 8) for a domain's added check or `not_null`, `convert_column`
 // (§8.5 rule 2), for a column left `converting`, and `fill_column` (§8.2), for a column left
 // `filling`, and `rebuild_table` (§8.11, `store_rebuild.sysl`), for a primary-key column left
 // `converting`.
@@ -183,12 +183,7 @@ impl Store
         for oid in rebuilds
             self.rebuild_table(txid, oid)
 
-        val domains = buf[u64]()
-
-        for t in self.latest_catalog().types
-            if t.checks_due.len() > 0 || t.not_null_due then domains.push(t.oid)
-
-        for oid in domains
+        for oid in domains_due(self.latest_catalog())
             self.validate_domain(txid, oid)
     end run_jobs
 
@@ -198,7 +193,9 @@ impl Store
      * index's entries are already every row's (`sync_all_indexes`), so the job re-inserts nothing
      * and runs its checks, ending `ready` or `failed` as the job it resumes would have. It is recorded
      * under the transaction whose commit created the index: the writer of the index's `sys.objects`
-     * row, which no other commit rewrites while the index is `building`.
+     * row, which no other commit rewrites while the index is `building`. Then every domain whose
+     * validation is due runs its `validate_domain` job (§2.8 rule 8, Q631), ending the row its DDL's
+     * commit left `queued`, as `run_jobs` would have.
      */
     private[terndb] resume_jobs(*self)
         val c = self.latest_catalog()
@@ -215,6 +212,13 @@ impl Store
 
         for oid in due
             self.build_index(self.object_writer(oid), oid)
+
+        for oid in domains_due(self.latest_catalog())
+            val txid = self.queued_job(JobDue("validate_domain", oid, 0)) match
+                Some(q) -> self.jobs[q].txid
+                None -> self.object_writer(oid)
+
+            self.validate_domain(txid, oid)
 
     /** The transaction that wrote the current `sys.objects` row of object `oid`, 0 when it has none. */
     private object_writer(*self, oid: u64) -> u64
@@ -233,11 +237,14 @@ impl Store
             Ok(Some(r)) -> r.header.txn
             _ -> 0
 
-    /** The `validate_constraint` jobs of domain `oid`'s checks added and `not_null` set since its last
-     * validation (`ddl.md` §2.8 rule 8, §8.7), one per table with a column declared with the domain,
-     * directly or in a field or element, all in one internal read committed transaction whose snapshot
-     * is the newest commit: every value of such a column visible to it meets the domain's constraints.
-     * In its final transaction the domain's changes are validated; when a job failed, they are taken
+    /** The `validate_domain` job of domain `oid`'s checks added and `not_null` set since its last
+     * validation (`ddl.md` §2.8 rule 8, §8.7, Q630), over every table with a column declared with the
+     * domain, directly or in a field or element, in one internal read committed transaction whose
+     * snapshot is the newest commit: every value of such a column visible to it meets the domain's
+     * constraints, or the job fails with the first violation's code, in table and key order. Its row
+     * is the one the DDL's commit queued, rewritten with its end (Q603); a domain no column uses has
+     * no job, and its changes are validated outright.
+     * In its final transaction the domain's changes are validated; when the job failed, they are taken
      * back instead, as a `set_nullable` false whose check fails is (§8.6): the added checks dropped and
      * `not_null` cleared.
      */
@@ -261,6 +268,8 @@ impl Store
         j.snapshot = self.horizon
         self.install(before, false)
         var failed = false
+        var used = false
+        var end: JobEnd = JobSucceeded
         val from = self.jobs.len()
 
         for tb in before.tables
@@ -270,12 +279,19 @@ impl Store
                 if names_domain(before, tb.columns[k].ty, q) then cols.push(k)
 
             if cols.len() > 0
-                val end = self.domain_violation(j, tb.oid, cols) match
-                    Ok(_) -> JobSucceeded
-                    Err(e) -> JobFailed(e.code, e.message)
+                used = true
 
-                if end != JobSucceeded then failed = true
-                self.jobs.push(JobRecord(u64(self.jobs.len()) + 1, txid, "validate_constraint", oid, end, JobEnded, 0))
+                // The first violation ends the job: the domain's changes are taken back whatever the
+                // other tables hold.
+                if !failed
+                    self.domain_violation(j, tb.oid, cols) match
+                        Ok(_) -> ()
+                        Err(e) ->
+                            end = JobFailed(e.code, e.message)
+                            failed = true
+
+        val ended = buf[usize]()
+        if used then ended.push(self.end_job(txid, JobDue("validate_domain", oid, 0), end))
 
         // The catalog `before` stays as it committed: `m` is a copy, since a `Buf` is shared.
         var m = before.clone()
@@ -293,11 +309,6 @@ impl Store
 
         m.types[ti].checks_due = buf[string]()
         m.types[ti].not_null_due = false
-        val ended = buf[usize]()
-
-        for k in from..<self.jobs.len()
-            ended.push(k)
-
         self.write_job_catalog(j.id, before, m, ended, from)
         val c = self.rows.commit(j.id).unwrap()
         self.publish_job(before, m, c)
@@ -1019,8 +1030,9 @@ private builds_due(c: MemCatalog) -> Buf[u64]
  * them: a `build_index` for each index `builds_due` names; a `validate_constraint` for each check and
  * foreign-key constraint whose validation is due; a `convert_column` for each `converting` column
  * outside the primary key; a `rebuild_table` for each table with a primary-key column `converting` or
- * a key pending; a `fill_column` for each `filling` column. A domain's validations are not among
- * them: they are recorded when they end (Q604).
+ * a key pending; a `fill_column` for each `filling` column; then a `validate_domain` for each domain
+ * with a check or `not_null` whose validation is due and a column declared with it (§2.8 rule 8,
+ * Q630). A domain no column uses validates nothing and has no job.
  */
 private[terndb] jobs_due(c: MemCatalog) -> Buf[JobDue]
     val out = buf[JobDue]()
@@ -1049,4 +1061,45 @@ private[terndb] jobs_due(c: MemCatalog) -> Buf[JobDue]
         for col in t.columns
             if col.state == ColumnFilling then out.push(JobDue("fill_column", t.oid, col.id))
 
+    for oid in domains_due(c)
+        if domain_in_use(c, oid) then out.push(JobDue("validate_domain", oid, 0))
+
     out
+
+/** The domains of catalog `c` with a check added or `not_null` set whose validation is due
+ * (`ddl.md` §2.8 rule 8), in catalog order.
+ */
+private domains_due(c: MemCatalog) -> Buf[u64]
+    val out = buf[u64]()
+
+    for t in c.types
+        if t.checks_due.len() > 0 || t.not_null_due then out.push(t.oid)
+
+    out
+
+/** Whether a column of a table of catalog `c` is declared with domain `oid` — directly, through a
+ * domain over it, or in a field or element — so that its validation has rows to visit.
+ */
+private domain_in_use(c: MemCatalog, oid: u64) -> bool
+    val q = domain_name(c, oid) match
+        Some(n) -> n
+        None -> return false
+
+    for tb in c.tables
+        for col in tb.columns
+            if names_domain(c, col.ty, q) then return true
+
+    false
+
+/** The qualified name of type `oid` of catalog `c`, if it has one. */
+private domain_name(c: MemCatalog, oid: u64) -> Option[QualName]
+    for t in c.types
+        if t.oid == oid
+            var schema = ""
+
+            for n in c.namespaces
+                if n.oid == t.ns then schema = n.name
+
+            return Some(QualName(schema, t.name))
+
+    None
