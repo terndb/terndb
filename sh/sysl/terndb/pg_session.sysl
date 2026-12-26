@@ -137,6 +137,14 @@ private struct PgPortal
     /** Each result column's format code, 0 text or 1 binary (§8.4). */
     formats: Buf[u16]
 
+/** A savepoint of the open block and the roles current when it was made, which `ROLLBACK TO` it restores
+ * (§5.7 rule 4).
+ */
+struct RoleMark
+    name: string
+    role: string
+    session_role: string
+
 struct PgSession
     config: PgConfig
     phase: PgPhase
@@ -170,6 +178,10 @@ struct PgSession
     private session_role: string
     /** `session_role` when the open transaction began, which a rollback restores. */
     private begin_role: string
+    /** The open block's savepoints, oldest first, each with the roles it saves. */
+    private savepoints: Buf[RoleMark]
+    /** The name of the savepoint statement awaiting its native reply. */
+    private savepoint_name: string
     private text: string
     private stmts: Buf[PgStmt]
     private next_stmt: usize
@@ -1359,13 +1371,20 @@ struct PgSession
                     self.send(PgCommandComplete("ROLLBACK"))
                 else self.request(WaitRollback, Rollback(self.txn), now)
             SqlSavepoint(name) ->
-                if block == u8('I') then self.outside_block("SAVEPOINT") else self.request(WaitSavepoint, Savepoint(self.txn, name), now)
+                if block == u8('I') then self.outside_block("SAVEPOINT")
+                else
+                    self.savepoint_name = name
+                    self.request(WaitSavepoint, Savepoint(self.txn, name), now)
             SqlRelease(name) ->
                 if block == u8('I') then self.outside_block("RELEASE SAVEPOINT")
-                else self.request(WaitRelease, ReleaseSavepoint(self.txn, name), now)
+                else
+                    self.savepoint_name = name
+                    self.request(WaitRelease, ReleaseSavepoint(self.txn, name), now)
             SqlRollbackTo(name) ->
                 if block == u8('I') then self.outside_block("ROLLBACK TO SAVEPOINT")
-                else self.request(WaitRollbackTo, RollbackToSavepoint(self.txn, name), now)
+                else
+                    self.savepoint_name = name
+                    self.request(WaitRollbackTo, RollbackToSavepoint(self.txn, name), now)
 
     private outside_block(*self, what: string)
         self.send(PgErrorResponse(pg_fields("ERROR", "25P01", s"$what can only be used in transaction blocks", "terndb code W2001", None)))
@@ -1448,9 +1467,25 @@ struct PgSession
             WaitRollback ->
                 self.end_txn(now, false)
                 self.send(PgCommandComplete("ROLLBACK"))
-            WaitSavepoint -> self.send(PgCommandComplete("SAVEPOINT"))
-            WaitRelease -> self.send(PgCommandComplete("RELEASE"))
+            WaitSavepoint ->
+                self.savepoints.push(RoleMark(self.savepoint_name, self.role, self.session_role))
+                self.send(PgCommandComplete("SAVEPOINT"))
+            WaitRelease ->
+                // the released savepoint and every later one go; the roles they saved are not restored
+                self.last_savepoint() match
+                    Some(i) -> self.savepoints.truncate(i)
+                    None -> ()
+                self.send(PgCommandComplete("RELEASE"))
             WaitRollbackTo ->
+                self.last_savepoint() match
+                    Some(i) ->
+                        // the savepoint stays, every later one goes, and the roles it saved come back
+                        self.savepoints.truncate(i + 1)
+                        self.session_role = self.savepoints[i].session_role
+                        if self.role != self.savepoints[i].role
+                            self.role = self.savepoints[i].role
+                            self.exec.restore_role(if self.role == "" then None else Some(self.role))
+                    None -> ()
                 self.block = u8('T')
                 self.send(PgCommandComplete("ROLLBACK"))
             WaitImplicitCommit | WaitImplicitRollback ->
@@ -1488,10 +1523,19 @@ struct PgSession
         if self.role != self.session_role
             self.role = self.session_role
             self.exec.restore_role(if self.role == "" then None else Some(self.role))
+        self.savepoints.clear()
         self.txn = 0
         self.implicit = false
         self.block = u8('I')
         self.drop_portals(now)
+
+    /** The index of the latest savepoint named as the savepoint statement awaiting its reply names. */
+    private last_savepoint(self) -> Option[usize]
+        var i = self.savepoints.len()
+        while i > 0
+            i -= 1
+            if self.savepoints[i].name == self.savepoint_name then return Some(i)
+        None
 
     /** A native `Error` for the request of kind `w` (§5.1 rule 5, §6, §7). */
     private native_error(*self, w: PgWait, e: WireError, now: u64)
@@ -1513,7 +1557,7 @@ struct PgSession
             WaitBegin | WaitImplicitBegin | WaitExtBegin -> ()
             _ ->
                 e.txn_state match
-                    Closed -> self.end_txn(now)
+                    Closed -> self.end_txn(now, false)
                     Aborted -> if !self.implicit then self.block = u8('E')
                     Unaffected -> ()
         if w == WaitImplicitCommit || w == WaitImplicitRollback then return self.finish_query(now)
@@ -1673,6 +1717,9 @@ struct PgSession
                 self.send(PgCommandComplete(tag))
             Err(f) ->
                 self.send(PgErrorResponse(pg_error_of("ERROR", f.entries, self.text, 0)))
+                // An error in a block makes it failed (§6 rule 2); the native transaction is untouched,
+                // and the block's `ROLLBACK` or `ROLLBACK TO` ends it as any failed block's does.
+                if self.txn != 0 && !self.implicit then self.block = u8('E')
                 self.failed = true
 
     private set_error(*self, sqlstate: string, message: string)
@@ -1782,7 +1829,7 @@ end PgSession
 pg_session(config: PgConfig, exec: &Executor, authority: &Authority, now: u64) -> PgSession
     val no_params = encode_params(buf[Type]().view(), no_params()).expect("the empty parameter block")
     PgSession(config, PgAwaitStartup, pg_framer(), exec, authority, server_session(config.native, exec, authority, now), now, "", "",
-        "", "MDY", 1, 0, 0, None, "", None, u8('I'), 0, false, Serializable, "", "", "", "", buf(), 0, None, WaitNothing, 0, 0, 0, None, 0,
+        "", "MDY", 1, 0, 0, None, "", None, u8('I'), 0, false, Serializable, "", "", "", buf(), "", "", buf(), 0, None, WaitNothing, 0, 0, 0, None, 0,
         false, false, buf(), false, no_params, buf(), false, None, None, buf(), false, false, false, false,
         buf(), buf(), false, false, None, buf(), "", 0, buf(), false, None, buf(), false, buf(), 0)
 
