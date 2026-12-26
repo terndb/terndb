@@ -1,0 +1,145 @@
+module sh.sysl.terndb
+
+import sysl.buf.buf_filled
+import sysl.container.{Map, map}
+import sysl.fs.{IoError, Other, create_update, exists}
+import sysl.path.join
+
+// Segment files (`on-disk-format.md` §2.3): the data and undo segments as files that are created,
+// grown and opened, and the redo of the records that describe those changes, `FILE_CREATE` and
+// `FILE_EXTEND` (§6.4, §6.9). A file record is logged before its change, so redo makes each change
+// at most once more, whatever reached the disk before a crash (Q660).
+
+/** The segment files of a database: whether each exists, a new one created, and each opened. */
+trait SegmentFiles
+    /** Whether segment `number` of page space `space` exists. */
+    segment_exists(*self, space: u64, number: u64) -> Result[bool, CodecError]
+
+    /** Creates segment `number` of `space` as an empty file, emptying any file there, and makes the
+     * creation durable (§2 rule 3) before it answers. A failure is `io_error` (`D4004`).
+     */
+    create_segment(*self, space: u64, number: u64) -> Result[unit, CodecError]
+
+    /** The device of the existing segment `number` of `space`. A failure is `io_error` (`D4004`). */
+    segment_device(*self, space: u64, number: u64) -> Result[&BlockDevice, CodecError]
+
+/** The pages a segment of `space` holds at most (§2.3): 65,536 data, 4,096 undo. */
+segment_max_pages(space: u64) -> u64 = if space == UndoSpace then UndoSegmentPages else SegmentPages
+
+/** The highest segment number a PID of `space` can name (§2.1). */
+segment_max_number(space: u64) -> u64 = PidNumberMask / segment_max_pages(space)
+
+impl SegmentFiles for FileSegments
+    segment_exists(*self, space: u64, number: u64) -> Result[bool, CodecError] =
+        Ok(exists(join(self.dir, segment_path(self.generation, space, number))))
+
+    create_segment(*self, space: u64, number: u64) -> Result[unit, CodecError]
+        val rel = segment_path(self.generation, space, number)
+        val file = join(self.dir, rel)
+        val parent = join(self.dir, if space == DataSpace then f"data.${self.generation}%x" else f"undo.${self.generation}%x")
+
+        create_update(file) match
+            Ok(f) ->
+                var g = f
+                sf_answered(g.close(), "a create", file)?
+            Err(e) -> return Err(wal_io_error("a create", file, e))
+
+        sf_answered(dir_sync(parent), "a sync", parent)
+
+    segment_device(*self, space: u64, number: u64) -> Result[&BlockDevice, CodecError] = self.open_segment(space, number)
+
+private sf_answered[T](r: Result[T, IoError], what: string, file: string) -> Result[T, CodecError] = r match
+    Ok(v) -> Ok(v)
+    Err(e) -> Err(wal_io_error(what, file, e))
+
+/** Segment files over simulated disks, one per segment, for the tests of crashes and failures. A
+ * creation is durable at once, as the directory sync after it makes it on the host.
+ */
+struct SimSegmentFiles
+    disks: Map[u64, &SimDisk]
+    seed: u64
+    /** When set, the next creation fails with `EIO`, once. */
+    fail_create: bool
+
+    /** The disk of segment `number` of `space`, if it exists. */
+    disk(self, space: u64, number: u64) -> Option[&SimDisk] = self.disks.get((space << 60) | number)
+
+    /** How many segments exist. */
+    count(self) -> usize = self.disks.len()
+
+    /** The process dies now: every disk's unsynced writes are resolved as `keep` says, and each
+     * disk restarts as a new process finds it.
+     */
+    crash_and_restart(*self, keep: CrashKeep)
+        for (_, d) in self.disks
+            d.crash_now(keep)
+            d.restart()
+end SimSegmentFiles
+
+impl SegmentFiles for SimSegmentFiles
+    segment_exists(*self, space: u64, number: u64) -> Result[bool, CodecError] = Ok(self.disks.has((space << 60) | number))
+
+    create_segment(*self, space: u64, number: u64) -> Result[unit, CodecError]
+        val name = s"segment ${space}/${number}"
+        if self.fail_create
+            self.fail_create = false
+            return Err(wal_io_error("a create", name, Other(ErrnoIo)))
+
+        self.seed += 1
+        val d = sim_disk(self.seed)
+        d.label = name
+        self.disks.put((space << 60) | number, d)
+        Ok(())
+
+    segment_device(*self, space: u64, number: u64) -> Result[&BlockDevice, CodecError] = self.disks.get((space << 60) | number) match
+        Some(d) ->
+            val dev: &BlockDevice = d
+            Ok(dev)
+        None -> Err(wal_io_error("an open", s"segment ${space}/${number}", Other(ErrnoInvalid)))
+
+/** No simulated segments yet; disk seeds start after `seed`. */
+sim_segment_files(seed: u64) -> &SimSegmentFiles = SimSegmentFiles(map(), seed, false)
+
+/** Grows segment `number` of `space` to at least `pages` pages, the new ones zeros, and syncs it
+ * (§2.3): a page written later into the extension then never depends on an unsynced file length.
+ * Answers whether it grew; a segment already holding `pages` or more is left as it is. A failed
+ * read, write or sync is `io_error` (`D4004`).
+ */
+segment_grow(files: &SegmentFiles, space: u64, number: u64, pages: u64) -> Result[bool, CodecError]
+    require pages >= 1 && pages <= segment_max_pages(space), "a segment holds 1 to its space's segment size of pages"
+
+    val dev = files.segment_device(space, number)?
+    val held = sf_answered(dev.page_count(), "a read", dev.name())?
+    if held >= pages then return Ok(false)
+    val zeros = buf_filled(DbPageSize, u8(0))
+    sf_answered(dev.write_page(pages - 1, zeros.view()), "a write", dev.name())?
+    sf_answered(dev.sync(), "a sync", dev.name())?
+    Ok(true)
+
+private sf_corrupt(rec: WalRecord, what: string) -> CodecError =
+    refusal("D1001", s"the file record at LSN ${rec.lsn} $what", [Detail("lsn", s"${rec.lsn}")])
+
+private sf_check(rec: WalRecord, space: u8, number: u64) -> Result[unit, CodecError]
+    if u64(space) != DataSpace && u64(space) != UndoSpace then return Err(sf_corrupt(rec, s"names page space $space"))
+    if number > segment_max_number(u64(space)) then return Err(sf_corrupt(rec, s"names segment $number, which no PID of space $space can name"))
+    Ok(())
+
+/** Redo of a file record onto `files` (§6.9, Q660–Q662): `FILE_CREATE` creates a missing segment
+ * and leaves an existing one untouched; `FILE_EXTEND` grows a segment holding fewer than
+ * `new_page_count` pages (`segment_grow`) and leaves a longer one as it is. Answers whether a file
+ * changed; any other record changes none. A record naming a space other than data or undo, a
+ * segment no PID can name, a page count of 0 or above the segment size, or extending a segment
+ * that does not exist is `data_corrupted` (`D1001`); a failed file operation is `io_error`.
+ */
+redo_file_record(files: &SegmentFiles, rec: WalRecord) -> Result[bool, CodecError] = rec.body match
+    WbFileCreate(space, number) ->
+        sf_check(rec, space, number)?
+        if files.segment_exists(u64(space), number)? then return Ok(false)
+        files.create_segment(u64(space), number)?
+        Ok(true)
+    WbFileExtend(space, number, pages) ->
+        sf_check(rec, space, number)?
+        if pages == 0 || u64(pages) > segment_max_pages(u64(space)) then return Err(sf_corrupt(rec, s"extends segment $number to $pages pages"))
+        if !files.segment_exists(u64(space), number)? then return Err(sf_corrupt(rec, s"extends segment $number of space $space, which does not exist"))
+        segment_grow(files, u64(space), number, u64(pages))
+    _ -> Ok(false)
