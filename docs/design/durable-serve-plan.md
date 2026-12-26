@@ -235,8 +235,12 @@ Slice 2 is built in pieces, each landing with its tests:
   creates a segment, says whether one exists and opens it, over the host's files (`FileSegments`) or simulated
   disks (`SimSegments`); `segment_grow` extends a segment with zeros and syncs it; `redo_file_record` applies a
   file record idempotently (Q660–Q662). `segment_files_tests.sysl` covers it.
-- **b.** Logging them at run time: allocation that opens a segment logs `FILE_CREATE`/`FILE_EXTEND` and then grows
-  the file; recovery's redo dispatches file records to `redo_file_record` after a barrier (§6.9).
+- **b. Logging them at run time** (built). `log_and_create_segment` and `log_and_grow_segment` (`segment_files.sysl`)
+  append `FILE_CREATE`/`FILE_EXTEND` through a `RedoSink`, wait until it is durable, then change the file; an
+  existing segment or one long enough logs nothing (Q670–Q672). Recovery's redo (`recovery_redo`,
+  `recovery_redo_records`, `recover_store_over`) applies file records through `redo_file_record` in log order
+  among the page records onto the given `SegmentFiles` (Q673). Piece c calls the entry points when allocation opens
+  a segment. `segment_logging_tests.sysl` covers it.
 - **c.** Pool frames as `PageFrame`s behind the page-space interface, `fix`/`unfix` with no eviction, swizzling a
   child reference on fix; the data and undo spaces reached through it.
 - **d.** The slice's tests through the pool: empty database, one page, splits and merges, fix of an unloaded page,
