@@ -1,0 +1,433 @@
+module sh.sysl.terndb
+
+import sysl.buf.{Buf, buf}
+import sysl.text.from_utf8
+
+// `COPY … FROM STDIN` and `COPY … TO STDOUT` on the PostgreSQL listener (`pg-wire.md` §11): the
+// statement, which is not TernDB's dialect and which the listener reads itself, and the `text` and
+// `csv` data formats in both directions.
+
+/** How COPY data is written (§11 rule 2). */
+struct PgCopyFormat derives Eq
+    csv: bool
+    delimiter: u8
+    /** The text standing for NULL: `\N` in `text`, the empty string in `csv`. */
+    null_text: string
+    /** The data's first line names the columns: skipped on input, written on output. */
+    header: bool
+    quote: u8
+    escape: u8
+
+/** A COPY statement (§11 rule 1). */
+struct PgCopyStmt
+    /** `FROM STDIN`; otherwise `TO STDOUT`. */
+    into: bool
+    /** The table as written, for `FROM`. */
+    target: string
+    /** The columns as written, for `FROM`; empty for all of them. */
+    columns: Buf[string]
+    /** The query `TO STDOUT` runs: a table's as `SELECT … FROM t`, or the parenthesised one. */
+    query: string
+    format: PgCopyFormat
+
+/** Rows read from COPY data: each field's text, `None` for NULL. */
+type PgCopyRows = Buf[Buf[Option[string]]]
+
+private copy_syntax[T](message: string) -> Result[T, Buf[PgErrorField]] = Err(pg_error("ERROR", "W2025", message))
+
+private copy_option_error[T](message: string) -> Result[T, Buf[PgErrorField]] = Err(pg_error("ERROR", "W2026", message))
+
+private copy_refused[T](message: string) -> Result[T, Buf[PgErrorField]] = Err(pg_error("ERROR", "W2022", message))
+
+private copy_bad_data[T](message: string) -> Result[T, Buf[PgErrorField]] = Err(pg_error("ERROR", "W2023", message))
+
+private copy_word(t: SqlToken) -> string = t.tok match
+    TkIdent(name, false) -> name
+    _ -> ""
+
+private copy_is_op(t: SqlToken, op: string) -> bool = t.tok match
+    TkOp(o) -> o == op
+    _ -> false
+
+/** The COPY statement `piece` is, if its first word is `COPY`. */
+copy_statement(piece: string) -> Option[Result[PgCopyStmt, Buf[PgErrorField]]]
+    val toks = sql_tokens(piece) match
+        Ok(ts) -> ts
+        Err(_) -> return None
+    if toks.len() == 0 || copy_word(toks[0]) != "copy" then return None
+    Some(copy_parse(piece, toks))
+
+private copy_parse(piece: string, toks: Buf[SqlToken]) -> Result[PgCopyStmt, Buf[PgErrorField]]
+    var i: usize = 1
+    var target = ""
+    var query = ""
+    val columns = buf[string]()
+    if copy_is_op(toks[i], "(")
+        var depth: usize = 0
+        var j = i
+        loop
+            if toks[j].tok == TkEnd then return copy_syntax("syntax error at end of input: the COPY query has no closing parenthesis")
+            if copy_is_op(toks[j], "(") then depth += 1
+            elif copy_is_op(toks[j], ")")
+                depth -= 1
+                if depth == 0 then break
+            j += 1
+        query = piece[usize(toks[i].end)..<usize(toks[j].start)]
+        i = j + 1
+    else
+        val start = i
+        loop
+            toks[i].tok match
+                TkIdent(_, _) -> ()
+                _ -> return copy_syntax("syntax error: COPY needs a table name or a parenthesised query")
+            i += 1
+            if !copy_is_op(toks[i], ".") then break
+            i += 1
+        target = piece[usize(toks[start].start)..<usize(toks[i - 1].end)]
+        if copy_is_op(toks[i], "(")
+            i += 1
+            loop
+                toks[i].tok match
+                    TkIdent(_, _) -> columns.push(piece[usize(toks[i].start)..<usize(toks[i].end)])
+                    _ -> return copy_syntax("syntax error: a COPY column list holds column names")
+                i += 1
+                if copy_is_op(toks[i], ")") then break
+                if !copy_is_op(toks[i], ",") then return copy_syntax("syntax error: a COPY column list holds column names")
+                i += 1
+            i += 1
+
+    val dir = copy_word(toks[i])
+    if dir != "from" && dir != "to" then return copy_syntax("syntax error: COPY needs FROM STDIN or TO STDOUT")
+    val into = dir == "from"
+    if into && query.len > 0 then return copy_syntax("syntax error: COPY FROM takes a table, not a query")
+    i += 1
+    val end = copy_word(toks[i])
+    if end == "program" then return copy_refused("COPY to or from a program is not served; use STDIN or STDOUT")
+    if end != (if into then "stdin" else "stdout")
+        toks[i].tok match
+            TkString(_) -> return copy_refused("COPY to or from a file is not served; use STDIN or STDOUT")
+            _ -> return copy_syntax(if into then "syntax error: COPY FROM needs STDIN" else "syntax error: COPY TO needs STDOUT")
+    i += 1
+
+    val format = copy_options(toks, i)?
+    if !into
+        val cols = if columns.len() == 0 then "*" else copy_join(columns)
+        if query.len == 0 then query = s"SELECT $cols FROM $target"
+    Ok(PgCopyStmt(into, target, columns, query, format))
+end copy_parse
+
+private copy_join(names: Buf[string]) -> string
+    var out = ""
+    for n in names
+        if out.len > 0 then out = out + ", "
+        out = out + n
+    out
+
+/** One option's value: a string constant or a word, or `None` when the option has none. */
+private copy_value(t: SqlToken) -> Option[string] = t.tok match
+    TkString(v) -> Some(v)
+    TkIdent(name, _) -> Some(name)
+    TkNumber(n) -> Some(n)
+    _ -> None
+
+/** The options after `STDIN`/`STDOUT`: `[WITH] (name [value], …)`, or the older bare keywords. */
+private copy_options(toks: Buf[SqlToken], from: usize) -> Result[PgCopyFormat, Buf[PgErrorField]]
+    var i = from
+    var csv = false
+    var binary = false
+    var header = false
+    var delimiter: Option[string] = None
+    var null_text: Option[string] = None
+    var quote: Option[string] = None
+    var escape: Option[string] = None
+    if copy_word(toks[i]) == "with" then i += 1
+    val listed = copy_is_op(toks[i], "(")
+    if listed then i += 1
+    loop
+        if toks[i].tok == TkEnd || copy_is_op(toks[i], ";") then
+            if listed then return copy_syntax("syntax error at end of input: the COPY options have no closing parenthesis")
+            break
+        if listed && copy_is_op(toks[i], ")")
+            i += 1
+            if toks[i].tok != TkEnd && !copy_is_op(toks[i], ";") then return copy_syntax("syntax error: text after the COPY options")
+            break
+        val name = copy_word(toks[i])
+        i += 1
+        if !listed && copy_word(toks[i]) == "as" then i += 1
+        var value: Option[string] = None
+        if listed
+            if !copy_is_op(toks[i], ",") && !copy_is_op(toks[i], ")")
+                value = copy_value(toks[i])
+                if value.is_none() then return copy_syntax(s"syntax error: a bad value for COPY option \"$name\"")
+                i += 1
+        elif name == "delimiter" || name == "null" || name == "quote" || name == "escape"
+            value = toks[i].tok match
+                TkString(v) -> Some(v)
+                _ -> return copy_syntax(s"syntax error: COPY option \"$name\" takes a string")
+            i += 1
+        name match
+            "format" ->
+                val v = value.unwrap_or("").to_lower()
+                if v == "csv" then csv = true
+                elif v == "binary" then binary = true
+                elif v != "text" then return copy_option_error(s"COPY format \"$v\" not recognized")
+            "csv" -> csv = true
+            "binary" -> binary = true
+            "header" ->
+                val v = value.unwrap_or("true").to_lower()
+                header = v match
+                    "true" | "on" | "1" | "match" -> true
+                    "false" | "off" | "0" -> false
+                    _ -> return copy_option_error(s"header requires a Boolean value or \"match\"")
+            "delimiter" -> delimiter = Some(value.unwrap_or(""))
+            "null" -> null_text = Some(value.unwrap_or(""))
+            "quote" -> quote = Some(value.unwrap_or(""))
+            "escape" -> escape = Some(value.unwrap_or(""))
+            "" -> return copy_syntax("syntax error: a COPY option is a name")
+            _ -> return copy_syntax(s"option \"$name\" not recognized")
+        if listed && copy_is_op(toks[i], ",") then i += 1
+
+    if binary then return copy_refused("COPY BINARY is not served; use FORMAT text or csv")
+    val d = copy_char(delimiter, if csv then u8(',') else u8('\t'), "COPY delimiter")?
+    if d == u8('\n') || d == u8('\r') then return copy_option_error("COPY delimiter cannot be newline or carriage return")
+    if !csv && d == u8('\\') then return copy_option_error("COPY delimiter cannot be backslash")
+    if !csv && (quote.is_some() || escape.is_some()) then return copy_option_error("COPY QUOTE and ESCAPE are available only in CSV mode")
+    val q = copy_char(quote, u8('"'), "COPY quote")?
+    val e = copy_char(escape, q, "COPY escape")?
+    if csv && d == q then return copy_option_error("COPY delimiter and quote must be different")
+    val n = null_text.unwrap_or(if csv then "" else "\\N")
+    for c in n.bytes
+        if c == u8('\n') || c == u8('\r') then return copy_option_error("COPY null representation cannot use newline or carriage return")
+        if c == d then return copy_option_error("COPY delimiter must not appear in the NULL specification")
+    Ok(PgCopyFormat(csv, d, n, header, q, e))
+end copy_options
+
+private copy_char(v: Option[string], default: u8, what: string) -> Result[u8, Buf[PgErrorField]] = v match
+    None -> Ok(default)
+    Some(s) -> if s.len == 1 && s.bytes[0] < 0x80 then Ok(s.bytes[0]) else copy_option_error(s"$what must be a single one-byte character")
+
+// -- reading data ------------------------------------------------------------------------------------
+
+/** The rows of COPY `data` (§11 rule 4); a `\.` line ends it early. */
+copy_rows(data: []const u8, f: PgCopyFormat) -> Result[PgCopyRows, Buf[PgErrorField]] =
+    if f.csv then copy_csv_rows(data, f) else copy_text_rows(data, f)
+
+private copy_text(b: Buf[u8], line: usize) -> Result[string, Buf[PgErrorField]] = from_utf8(b.view()) match
+    Ok(s) -> Ok(s)
+    Err(_) -> copy_bad_data(s"invalid UTF-8 in COPY data, line $line")
+
+private copy_is_marker(b: []const u8, from: usize, to: usize) -> bool =
+    to == from + 2 && b[from] == u8('\\') && b[from + 1] == u8('.')
+
+private copy_text_rows(data: []const u8, f: PgCopyFormat) -> Result[PgCopyRows, Buf[PgErrorField]]
+    val rows: PgCopyRows = buf()
+    var at: usize = 0
+    var line: usize = 0
+    while at < data.len
+        line += 1
+        var nl = at
+        while nl < data.len && data[nl] != u8('\n')
+            nl += 1
+        var end = nl
+        if end > at && data[end - 1] == u8('\r') then end -= 1
+        val from = at
+        at = nl + 1
+        if copy_is_marker(data, from, end) then break
+        if line == 1 && f.header then continue
+        rows.push(copy_text_fields(data, from, end, f, line)?)
+    Ok(rows)
+
+private copy_text_fields(data: []const u8, from: usize, to: usize, f: PgCopyFormat, line: usize) -> Result[Buf[Option[string]], Buf[PgErrorField]]
+    val fields = buf[Option[string]]()
+    var start = from
+    var i = from
+    loop
+        if i < to && data[i] == u8('\\')
+            if i + 1 >= to then return copy_bad_data(s"a backslash ends COPY data line $line")
+            i += 2
+        elif i < to && data[i] != f.delimiter then i += 1
+        else
+            fields.push(copy_text_field(data, start, i, f, line)?)
+            if i >= to then break
+            i += 1
+            start = i
+    Ok(fields)
+
+private copy_hex(c: u8) -> Option[u8] =
+    if c >= u8('0') && c <= u8('9') then Some(c - u8('0'))
+    elif c >= u8('a') && c <= u8('f') then Some(c - u8('a') + 10)
+    elif c >= u8('A') && c <= u8('F') then Some(c - u8('A') + 10)
+    else None
+
+/** One `text` field: `None` when its raw text is the null string, else its escapes decoded. */
+private copy_text_field(data: []const u8, from: usize, to: usize, f: PgCopyFormat, line: usize) -> Result[Option[string], Buf[PgErrorField]]
+    if to - from == f.null_text.len && data[from..<to] == f.null_text.bytes then return Ok(None)
+    val out = buf[u8]()
+    var i = from
+    while i < to
+        val c = data[i]
+        if c != u8('\\')
+            out.push(c)
+            i += 1
+            continue
+        val e = data[i + 1]
+        i += 2
+        if e >= u8('0') && e <= u8('7')
+            var v: u32 = u32(e - u8('0'))
+            var k = 0
+            while k < 2 && i < to && data[i] >= u8('0') && data[i] <= u8('7')
+                v = v * 8 + u32(data[i] - u8('0'))
+                i += 1
+                k += 1
+            out.push(u8(v & 0xff))
+        elif e == u8('x') && i < to && copy_hex(data[i]).is_some()
+            var v = copy_hex(data[i]).unwrap()
+            i += 1
+            if i < to && copy_hex(data[i]).is_some()
+                v = v * 16 + copy_hex(data[i]).unwrap()
+                i += 1
+            out.push(v)
+        else
+            out.push(e match
+                u8('b') -> u8(8)
+                u8('f') -> u8(12)
+                u8('n') -> u8('\n')
+                u8('r') -> u8('\r')
+                u8('t') -> u8('\t')
+                u8('v') -> u8(11)
+                _ -> e)
+    for c in out
+        if c == 0 then return copy_bad_data(s"a zero byte in COPY data, line $line")
+    Ok(Some(copy_text(out, line)?))
+
+private copy_csv_rows(data: []const u8, f: PgCopyFormat) -> Result[PgCopyRows, Buf[PgErrorField]]
+    val rows: PgCopyRows = buf()
+    var at: usize = 0
+    var line: usize = 0
+    var first = true
+    while at < data.len
+        line += 1
+        val fields = buf[Option[string]]()
+        var marker = false
+        loop
+            val out = buf[u8]()
+            var quoted = false
+            val field_start = at
+            loop
+                if at >= data.len then break
+                val c = data[at]
+                if c == f.quote
+                    quoted = true
+                    at += 1
+                    loop
+                        if at >= data.len then return copy_bad_data(s"unterminated CSV quoted field, line $line")
+                        val q = data[at]
+                        if q == f.escape && at + 1 < data.len && (data[at + 1] == f.quote || (f.escape != f.quote && data[at + 1] == f.escape))
+                            out.push(data[at + 1])
+                            at += 2
+                        elif q == f.quote
+                            at += 1
+                            break
+                        else
+                            if q == u8('\n') then line += 1
+                            out.push(q)
+                            at += 1
+                elif c == f.delimiter || c == u8('\n') || c == u8('\r') then break
+                else
+                    out.push(c)
+                    at += 1
+            if !quoted && fields.len() == 0 && copy_is_marker(data, field_start, at) then marker = true
+            if !quoted && out.view() == f.null_text.bytes then fields.push(None)
+            else
+                for b in out
+                    if b == 0 then return copy_bad_data(s"a zero byte in COPY data, line $line")
+                fields.push(Some(copy_text(out, line)?))
+            if at < data.len && data[at] == f.delimiter
+                at += 1
+                continue
+            if at < data.len && data[at] == u8('\r') then at += 1
+            if at < data.len && data[at] == u8('\n') then at += 1
+            break
+        if marker && fields.len() == 1 then break
+        if first && f.header
+            first = false
+            continue
+        first = false
+        rows.push(fields)
+    Ok(rows)
+end copy_csv_rows
+
+// -- writing data ------------------------------------------------------------------------------------
+
+/** One row of COPY output, its line end included (§11 rule 5). */
+copy_line(values: Buf[Option[Buf[u8]]], f: PgCopyFormat) -> Buf[u8]
+    val out = buf[u8]()
+    var first = true
+    for v in values
+        if !first then out.push(f.delimiter)
+        v match
+            None -> out.extend(f.null_text.bytes)
+            Some(b) -> if f.csv then copy_csv_value(out, b.view(), f, first) else copy_text_value(out, b.view(), f)
+        first = false
+    out.push(u8('\n'))
+    out
+
+private copy_text_value(out: Buf[u8], b: []const u8, f: PgCopyFormat)
+    for c in b
+        val e: u8 = c match
+            u8('\\') -> u8('\\')
+            u8('\n') -> u8('n')
+            u8('\r') -> u8('r')
+            u8('\t') -> u8('t')
+            8 -> u8('b')
+            12 -> u8('f')
+            11 -> u8('v')
+            _ -> if c == f.delimiter then c else 0
+        if e == 0 then out.push(c)
+        else
+            out.push(u8('\\'))
+            out.push(e)
+
+private copy_csv_value(out: Buf[u8], b: []const u8, f: PgCopyFormat, first: bool)
+    var quote = b == f.null_text.bytes || (first && b.len == 2 && b[0] == u8('\\') && b[1] == u8('.'))
+    for c in b
+        if c == f.delimiter || c == f.quote || c == u8('\n') || c == u8('\r') then quote = true
+    if !quote then return out.extend(b)
+    out.push(f.quote)
+    for c in b
+        if c == f.quote || c == f.escape then out.push(f.escape)
+        out.push(c)
+    out.push(f.quote)
+
+/** The column names as a header line. */
+copy_header(names: Buf[string], f: PgCopyFormat) -> Buf[u8]
+    val values = buf[Option[Buf[u8]]]()
+    for n in names
+        val b = buf[u8]()
+        b.extend(n.bytes)
+        values.push(Some(b))
+    copy_line(values, f)
+
+// -- the INSERT the rows become ----------------------------------------------------------------------
+
+/** The parameterised `INSERT` that stores `rows` (§11 rule 4): `INSERT INTO t [(columns)] VALUES ($1, …)`,
+ * run once per row as a parameter batch, so client data never becomes statement text. The rows must
+ * agree in width with each other and with the column list.
+ */
+copy_insert(c: PgCopyStmt, rows: PgCopyRows) -> Result[string, Buf[PgErrorField]]
+    val width = if c.columns.len() > 0 then c.columns.len() else rows[0].len()
+    val out = buf[u8]()
+    out.extend(s"INSERT INTO ${c.target}".bytes)
+    if c.columns.len() > 0 then out.extend(s" (${copy_join(c.columns)})".bytes)
+    out.extend(" VALUES (".bytes)
+    var line: usize = 0
+    for r in rows
+        line += 1
+        if r.len() > width then return copy_bad_data(s"extra data after last expected column, row $line")
+        if r.len() < width then return copy_bad_data(s"missing data for column ${r.len() + 1}, row $line")
+    for k in 0..<width
+        if k > 0 then out.push(u8(','))
+        out.push(u8('$'))
+        out.extend(s"${k + 1}".bytes)
+    out.push(u8(')'))
+    Ok(from_utf8(out.view()).unwrap())

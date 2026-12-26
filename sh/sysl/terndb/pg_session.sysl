@@ -59,6 +59,8 @@ enum PgPhase
     PgBusy
     /** After an error in a run of extended-protocol messages, everything up to `Sync` is discarded (§7 rule 6). */
     PgDiscarding
+    /** `CopyInResponse` has been sent: `CopyData` is gathered until `CopyDone` or `CopyFail` (§11 rule 3). */
+    PgCopyingIn
     PgClosed
 
 /** One statement of a `Query`, its bytes `start ..< end` of the query text. */
@@ -76,6 +78,10 @@ private enum PgKind
     PgShow(name: string)
     PgResetAll
     PgShowAll
+    /** `COPY … FROM STDIN` (§11). */
+    PgCopyFrom(c: PgCopyStmt)
+    /** `COPY … TO STDOUT`, and the statement of its query (§11). */
+    PgCopyTo(c: PgCopyStmt, stmt: SqlStmt)
 
 /** What the native request in flight is, and so what its answer means. */
 private enum PgWait
@@ -92,6 +98,8 @@ private enum PgWait
     WaitImplicitRollback
     /** A `Parse`'s native `PrepareSql` (§7 rule 1). */
     WaitPrepare
+    /** `COPY … FROM STDIN`'s parameterised `INSERT` is being prepared (§11 rule 4). */
+    WaitCopyPrepare
     /** An `Execute`'s native `ExecutePrepared` (§7 rule 4). */
     WaitExecute
     /** The implicit transaction an `Execute` opens when no transaction is open (§7 rule 6). */
@@ -202,6 +210,15 @@ struct PgSession
      * dropped, and its end fails the statement like any other error (§5.1 rule 5, §7 rule 6).
      */
     private batch_failed: bool
+    /** The COPY running (§11): its data gathered so far, for `FROM STDIN`. */
+    private copy: Option[PgCopyStmt]
+    private copy_data: Buf[u8]
+    /** `CopyOutResponse` has been sent for the running `COPY … TO STDOUT`. */
+    private copy_out_open: bool
+    /** `FROM STDIN`'s rows, read at `CopyDone`, while their `INSERT` is prepared (§11 rule 4). */
+    private copy_rows: PgCopyRows
+    /** The prepared `INSERT`'s handle while its batch runs, 0 when none. */
+    private copy_handle: u64
 
     /** The `BackendKeyData` process id (§10 rule 1). */
     pid(self) -> u32 = u32(self.config.connection_id & 0x7fff_ffff)
@@ -372,6 +389,7 @@ struct PgSession
             PgAwaitStartup -> self.startup_phase(m, now)
             PgAwaitSaslInitial | PgAwaitSaslFinal -> self.auth_phase(m, now)
             PgIdle -> self.idle_phase(m, now)
+            PgCopyingIn -> self.copy_in_phase(m, now)
             PgDiscarding -> m match
                 PgSync -> self.sync(now)
                 PgTerminate -> self.close()
@@ -658,6 +676,10 @@ struct PgSession
      */
     private kind_of(self, sql: string) -> Result[Option[PgKind], Buf[PgErrorField]]
         if !has_sql(sql) then return Ok(None)
+        copy_kind(sql) match
+            Some(Ok(k)) -> return Ok(Some(k))
+            Some(Err(fields)) -> return Err(fields)
+            None -> ()
         session_statement(sql) match
             Some(k) -> return Ok(Some(k))
             None -> ()
@@ -822,6 +844,8 @@ struct PgSession
                 // A transaction's end drops the portal with it (§7 rule 9), so it is marked first.
                 self.mark_ran(name)
                 return self.ext_control(c, now)
+            Some(PgCopyFrom(c)) -> return self.ext_copy(name, PgCopyFrom(c), p.ran, now)
+            Some(PgCopyTo(c, s)) -> return self.ext_copy(name, PgCopyTo(c, s), p.ran, now)
             Some(k) ->
                 if p.ran
                     if !shows(k) then return self.ext_error(cannot_run(name))
@@ -831,6 +855,151 @@ struct PgSession
                 if shows(k) && !self.failed then return self.keep(buf[u64]())
                 self.mark_ran(name)
         self.ext_settle(now)
+
+    /** A COPY in a portal (§11 rule 6): it runs once, in the run's implicit transaction when no
+     * transaction is open, and its data goes straight to the client.
+     */
+    private ext_copy(*self, name: string, k: PgKind, ran: bool, now: u64)
+        if ran then return self.ext_error(cannot_run(name))
+        self.mark_ran(name)
+        self.current = Some(PgStmt(0, self.text.len, k))
+        if self.txn == 0 then return self.begin_native(WaitExtBegin, no_txn_options(), now)
+        self.copy_start(now)
+
+    /** The current statement's COPY starts. */
+    private copy_start(*self, now: u64)
+        val st = self.current.unwrap()
+        st.kind match
+            PgCopyFrom(c) ->
+                self.copy = Some(c)
+                self.copy_data = buf()
+                self.send(PgCopyInResponse(u16(c.columns.len())))
+                self.phase = PgCopyingIn
+            PgCopyTo(c, _) ->
+                self.copy = Some(c)
+                self.copy_out_open = false
+                self.rows = 0
+                self.run_sql(c.query, now)
+            _ -> ()
+
+    /** A message while `CopyData` is awaited (§11 rule 3). `Flush` and `Sync` are ignored, as
+     * PostgreSQL ignores them there; any other message fails the COPY.
+     */
+    private copy_in_phase(*self, m: PgFront, now: u64)
+        m match
+            PgCopyData(d) -> self.copy_data.extend(d.view())
+            PgCopyDone ->
+                self.phase = PgBusy
+                self.copy_done(now)
+            PgCopyFail(message) ->
+                self.phase = PgBusy
+                self.copy_failed(pg_error("ERROR", "W2024", s"COPY from stdin failed: $message"), now)
+            PgFlush | PgSync -> ()
+            PgTerminate -> self.close()
+            _ ->
+                self.phase = PgBusy
+                self.copy_failed(pg_fields("ERROR", "08P01", "unexpected message during COPY from stdin", "terndb code W1001", None), now)
+
+    /** `CopyDone`: the rows are read and checked for width, and the parameterised `INSERT` is prepared
+     * (§11 rule 4); with no rows, `COPY 0` at once. Client data never becomes statement text.
+     */
+    private copy_done(*self, now: u64)
+        val c = self.copy.unwrap()
+        val rows = copy_rows(self.copy_data.view(), c.format) match
+            Ok(rs) -> rs
+            Err(fields) -> return self.copy_failed(fields, now)
+        self.copy_data = buf()
+        if rows.len() == 0
+            self.copy = None
+            self.send(PgCommandComplete("COPY 0"))
+            return self.run_next(now)
+        val sql = copy_insert(c, rows) match
+            Ok(s) -> s
+            Err(fields) -> return self.copy_failed(fields, now)
+        self.copy_rows = rows
+        self.next_handle += 1
+        self.request(WaitCopyPrepare, PrepareSql(self.txn, self.next_handle, sql), now)
+
+    /** The `INSERT` is prepared: each field is read from PostgreSQL's text form of its column's type, as
+     * `Bind` reads a text parameter, and every row runs as one parameter batch, atomically (§11 rule 4).
+     */
+    private copy_prepared(*self, m: Message, now: u64)
+        val params = m match
+            Prepared(_, _, _, ps) -> ps
+            _ -> buf[Type]()
+        val handle = self.next_handle
+        self.copy_handle = handle
+        val rows = self.copy_rows
+        self.copy_rows = buf()
+        val tuples = buf[Buf[Value]]()
+        var line: usize = 0
+        for r in rows
+            line += 1
+            val tuple = buf[Value]()
+            for i in 0..<r.len()
+                val t = params[i]
+                r[i] match
+                    None ->
+                        if !t.is_nullable() then
+                            return self.copy_failed(pg_error("ERROR", "Q4005",
+                                s"null value in column ${i + 1} of type ${type_text(t)}, which is not nullable, row $line"), now)
+                        tuple.push(Value.Null)
+                    Some(text) ->
+                        pg_param_value(t, text) match
+                            Ok(v) -> tuple.push(v)
+                            Err(e) -> return self.copy_failed(pg_error("ERROR", e.code,
+                                    s"invalid input for column ${i + 1} of type ${type_text(t)}: \"$text\" (${e.message}), row $line"), now)
+            tuples.push(tuple)
+        val block = encode_params(params.view(), Params(buf(), tuples)) match
+            Ok(b) -> b
+            Err(e) -> return self.copy_failed(pg_error("ERROR", e.code, e.message), now)
+        val implicit = if self.txn == 0 && self.lock_timeout_ms > 0 then Some(self.txn_options(no_txn_options())) else None
+        val timeout = if self.statement_timeout_ms > 0 then Some(self.statement_timeout_ms) else None
+        self.request(WaitRun, ExecutePreparedMsg(ExecutePrepared(self.txn, implicit, ExecOptions(None, None, None, timeout),
+            ByHandle(handle), block)), now)
+
+    /** The COPY's prepared `INSERT`, if any, is closed once its batch has ended. */
+    private copy_forget(*self, now: u64)
+        if self.copy_handle == 0 then return
+        val handle = self.copy_handle
+        self.copy_handle = 0
+        self.forget(handle, now)
+
+    /** The COPY fails with `fields` before its statement ran: like any error, it fails an open block. */
+    private copy_failed(*self, fields: Buf[PgErrorField], now: u64)
+        self.send(PgErrorResponse(fields))
+        if self.txn != 0 && !self.implicit then self.block = u8('E')
+        self.fail_query(now)
+
+    /** `COPY … TO STDOUT`'s `CopyOutResponse`, and the header line when asked for (§11 rule 5). */
+    private copy_out_header(*self, t: Option[Type])
+        if self.copy_out_open then return
+        self.copy_out_open = true
+        val names = buf[string]()
+        val s = self.current.map(st -> st.kind) match
+            Some(PgCopyTo(_, s)) -> Some(s)
+            _ -> None
+        if t.is_some() && s.is_some()
+            for f in pg_row_fields(t.unwrap(), s.unwrap())
+                names.push(f.name)
+        self.send(PgCopyOutResponse(u16(names.len())))
+        val c = self.copy.unwrap()
+        if c.format.header then self.send(PgCopyOutData(copy_header(names, c.format)))
+
+    /** The COPY's statement has completed: `COPY n`. */
+    private copy_complete(*self, counts: Buf[u64], now: u64)
+        val c = self.copy.unwrap()
+        self.copy = None
+        if c.into
+            // One count per row of the parameter batch.
+            self.copy_forget(now)
+            var n: u64 = 0
+            for k in counts
+                n += k
+            return self.send(PgCommandComplete(s"COPY $n"))
+        self.copy_out_header(self.result)
+        self.send(PgCopyOutDone)
+        self.send(PgCommandComplete(s"COPY ${self.rows}"))
 
     /** The portal has run, though it keeps no rows. */
     private mark_ran(*self, name: string)
@@ -1075,6 +1244,10 @@ struct PgSession
      * statement (§5.6), or one of TernDB's dialect, whose parse error is reported at its position.
      */
     private statement_of(self, piece: string, base: usize) -> Result[PgStmt, Buf[PgErrorField]]
+        copy_kind(piece) match
+            Some(Ok(k)) -> return Ok(PgStmt(base, base + piece.len, k))
+            Some(Err(fields)) -> return Err(fields)
+            None -> ()
         session_statement(piece) match
             Some(k) -> return Ok(PgStmt(base, base + piece.len, k))
             None -> ()
@@ -1126,6 +1299,7 @@ struct PgSession
             st.kind match
                 PgRun(_) -> self.run_sql(self.text[st.start..<st.end], now)
                 PgControl(c) -> self.control(c, now)
+                PgCopyFrom(_) | PgCopyTo(_, _) -> self.copy_start(now)
                 k -> self.session_kind(k)
             if self.failed then return self.fail_query(now)
     end run_loop
@@ -1250,7 +1424,8 @@ struct PgSession
                 val counts = m match
                     Complete(cs, _) -> cs
                     _ -> buf[u64]()
-                self.send(PgCommandComplete(self.tag(counts)))
+                if self.copy.is_some() then self.copy_complete(counts, now)
+                else self.send(PgCommandComplete(self.tag(counts)))
             WaitBegin ->
                 self.begun(m, false)
                 self.block = u8('T')
@@ -1271,9 +1446,14 @@ struct PgSession
                 self.end_txn(now)
                 return self.finish_query(now)
             WaitPrepare -> return self.prepared(m, now)
+            WaitCopyPrepare -> return self.copy_prepared(m, now)
             WaitExecute -> return self.executed(m)
             WaitExtBegin ->
                 self.begun(m, true)
+                val copying = self.current.map(st -> st.kind) match
+                    Some(PgCopyFrom(_)) | Some(PgCopyTo(_, _)) -> true
+                    _ -> false
+                if copying then return self.copy_start(now)
                 return self.ext_run(now)
             WaitExtCommit | WaitExtRollback ->
                 self.end_txn(now)
@@ -1324,6 +1504,10 @@ struct PgSession
 
     /** The `Query` stops at its first error (§5.1 rule 5): an implicit block is rolled back first. */
     private fail_query(*self, now: u64)
+        self.copy = None
+        self.copy_data = buf()
+        self.copy_rows = buf()
+        self.copy_forget(now)
         if self.extended then return self.ext_fail()
         self.failed = false
         self.next_stmt = self.stmts.len()
@@ -1353,6 +1537,9 @@ struct PgSession
 
     private header(*self, h: ResultHeader)
         self.result = h.result_type
+        if self.copy.is_some()
+            if !self.copy.unwrap().into then self.copy_out_header(h.result_type)
+            return
         val s = self.run_stmt()
         // An `Execute` sends no `RowDescription`: `Describe` does (§7 rule 3).
         if self.extended || s.is_none() || !returns_rows(s.unwrap()) then return
@@ -1361,6 +1548,7 @@ struct PgSession
             None -> ()
 
     private batch(*self, payload: Buf[u8])
+        if self.copy.is_some() then return self.copy_batch(payload)
         val s = self.run_stmt()
         if s.is_none() || !returns_rows(s.unwrap()) then return
         val t = self.result
@@ -1391,6 +1579,33 @@ struct PgSession
                             self.send(PgErrorResponse(pg_error("ERROR", e.code, e.message)))
                             self.batch_failed = true
                             return
+
+    /** A batch of `COPY … TO STDOUT`'s rows, each one `CopyData` line (§11 rule 5); an `INSERT` of
+     * `COPY … FROM STDIN` returns none.
+     */
+    private copy_batch(*self, payload: Buf[u8])
+        val c = self.copy.unwrap()
+        val t = self.result
+        if c.into || t.is_none() then return
+        val decoded = column_tree(t.unwrap()) match
+            Ok(tree) -> decode_batch(tree, payload.view())
+            Err(e) -> Err(e)
+        val b = decoded match
+            Ok(b) -> b
+            Err(e) ->
+                self.send(PgErrorResponse(pg_error("ERROR", e.code, e.message)))
+                self.batch_failed = true
+                return
+        val elem = elem_type(t.unwrap())
+        for r in b.rows()
+            row_values(elem, r, self.extra_float_digits, buf()) match
+                Ok(values) ->
+                    self.send(PgCopyOutData(copy_line(values, c.format)))
+                    self.rows += 1
+                Err(e) ->
+                    self.send(PgErrorResponse(pg_error("ERROR", e.code, e.message)))
+                    self.batch_failed = true
+                    return
 
     /** The format code of each result column of the portal an `Execute` runs; none, all text, else. */
     private result_formats(self) -> Buf[u16]
@@ -1531,7 +1746,7 @@ pg_session(config: PgConfig, exec: &Executor, authority: &Authority, now: u64) -
     PgSession(config, PgAwaitStartup, pg_framer(), exec, authority, server_session(config.native, exec, authority, now), now, "", "",
         "", "MDY", 1, 0, 0, None, "", None, u8('I'), 0, false, Serializable, "", buf(), 0, None, WaitNothing, 0, 0, 0, None, 0,
         false, false, buf(), false, no_params, buf(), false, None, None, buf(), false, false, false, false,
-        buf(), buf(), false, false, None, buf(), "", 0, buf(), false)
+        buf(), buf(), false, false, None, buf(), "", 0, buf(), false, None, buf(), false, buf(), 0)
 
 // -- parameters (§4) ---------------------------------------------------------------------------------
 
@@ -1595,6 +1810,24 @@ private duration_ms(text: string) -> Option[u64]
         "h" -> Some(n * 3600000)
         "d" -> Some(n * 86400000)
         _ -> None
+
+// -- COPY (§11) --------------------------------------------------------------------------------------
+
+/** The COPY statement `piece` is, if its first word is `COPY`; `TO STDOUT`'s query must be one
+ * statement returning rows.
+ */
+private copy_kind(piece: string) -> Option[Result[PgKind, Buf[PgErrorField]]]
+    val c = copy_statement(piece) match
+        Some(Ok(c)) -> c
+        Some(Err(fields)) -> return Some(Err(fields))
+        None -> return None
+    if c.into then return Some(Ok(PgCopyFrom(c)))
+    val parsed = sql_parse(c.query, SqlDefaultSchema) match
+        Ok(p) -> p
+        Err(e) -> return Some(Err(pg_error_of("ERROR", sql_failure(sql_located(c.query, e)).entries, c.query, 0)))
+    if parsed.len() != 1 || !returns_rows(parsed[0].stmt) then
+        return Some(Err(pg_error("ERROR", "W2025", "the query of COPY TO must be one statement returning rows")))
+    Some(Ok(PgCopyTo(c, parsed[0].stmt)))
 
 // -- session-parameter statements (§5.6) -------------------------------------------------------------
 
