@@ -161,7 +161,7 @@ In order: `AuthenticationOk`; one `ParameterStatus` per parameter of §4 marked 
 
 The role is the startup's `user`, looked up in the catalog exactly as a native login is (`ddl.md` §2.10 rule 1).
 The bootstrap role is `terndb`; a PostgreSQL client therefore connects with `-U terndb` unless other login roles
-exist. Statements run as that role, with its privileges.
+exist. Statements run as that role, with its privileges, until `SET ROLE` changes the current role (§5.7).
 
 ### 3.6 The native session
 
@@ -279,9 +279,37 @@ itself uses the code its rule names.
    `name`, `setting`, `description` for every parameter.
 3. A changed *reported* parameter is followed by its `ParameterStatus` before `CommandComplete`.
 4. `SET` inside a failed block is refused like every other statement there (§6 rule 2).
+5. `SET ROLE`, `SET LOCAL ROLE`, `RESET ROLE` and `SHOW role` are the role statements of §5.7, not parameters of
+   §4; `RESET ALL` leaves the current role as it is.
 
 *Rationale: drivers send these on connect (JDBC's `SET extra_float_digits = 3`, `SET application_name`), and they
 configure the PostgreSQL session, which TernDB's dialect has no business knowing about.*
+
+### 5.7 SET ROLE
+
+1. The listener recognises, case-insensitively, `SET [SESSION | LOCAL] ROLE { name | NONE | DEFAULT }` (with an
+   optional `TO` or `=` before the value), and `RESET ROLE`. The name is an identifier, folded to lower case
+   unless double-quoted, or a single-quoted string kept as written. `NONE`, `DEFAULT` and `RESET ROLE` return to
+   the session user. A missing name, or more than one, is a syntax error. The tag is `SET`, or `RESET` for
+   `RESET ROLE` and `SET ROLE NONE`.
+2. The native session checks the role (`ddl.md` §2.10 rule 11) against the catalog its open transaction sees:
+   an unknown role is `Q6003` (`42704`), one the session user may not set `Q6015` (`42501`); either changes
+   nothing and, in a block, makes the block failed (§6 rule 2). In a failed block `SET ROLE` is refused with
+   `25P02` like every other statement. In a multi-statement `Query` the role applies to the statements after it.
+3. A role set in a block is kept by its `COMMIT` and undone by its `ROLLBACK` (or a failed block's `COMMIT`),
+   which restores the role current when the block began. `SET LOCAL ROLE` lasts to the end of the block,
+   committed or not, after which the role is the one the block's plain `SET ROLE`s left. `SET LOCAL ROLE` outside
+   a block changes nothing and is answered with a `WARNING` notice, `25P01` `SET LOCAL can only be used in
+   transaction blocks`, and the tag `SET`, as in PostgreSQL.
+4. Each `SAVEPOINT` saves the current role and the role a commit would keep. `ROLLBACK TO` a savepoint restores
+   both (undoing every `SET ROLE` and `SET LOCAL ROLE` made after it) and keeps the savepoint; `RELEASE` keeps the
+   role as it is. A repeated savepoint name refers to the latest one.
+5. `SHOW role` answers the current role, or `none` when it is the session user; `SHOW session_authorization`
+   stays the session user. No `ParameterStatus` is sent for a role change (`role` is not a reported parameter).
+6. Membership is checked only when the role is set: a later revoke leaves the role in force. A current role
+   dropped by another connection makes each statement that needs a privilege fail with `42501` until the role is
+   reset.
+7. The native protocol does not yet offer role switching; a later item will add it.
 
 ## 6. Transaction status and transaction statements
 

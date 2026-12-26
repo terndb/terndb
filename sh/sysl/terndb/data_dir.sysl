@@ -239,21 +239,79 @@ struct DataDir
     shut: bool
     /** The WAL's segment size, as a power of two (`open_data_dir_sized`). */
     wal_shift: u64
+    /** What `recover` found, and the store it opened, which `snapshot` writes out. */
+    opened: Option[Recovered]
 
-    /** The store of this database, opened through recovery (§6.9, `recover_store`): analysis from
-     * the checkpoint's `redo_lsn`, redo, undo of the losers, the store rebuilt, its indexes
-     * reattached and any `build_index` job a crash cut short resumed. After a clean shutdown the
+    /** The store of this database, opened through recovery (§6.9, §8.3): the live generation loaded
+     * into frames (`load_generation`), then analysis from the checkpoint's `redo_lsn`, redo of what
+     * followed it, undo of the losers, the store rebuilt, its indexes reattached and any
+     * `build_index` job a crash cut short resumed (`recover_store_over`). After a clean shutdown the
      * same path finds no loser and undoes nothing; a database just created gets its bootstrap.
      */
-    recover(self) -> Result[Recovered, CodecError]
+    recover(*self) -> Result[Recovered, CodecError]
         val cfg = wal_config_sized(self.control.db_uuid.view(), self.control.timeline, self.wal_shift)
-        recover_store(file_wal_dir(s"${self.path}/wal"), cfg, self.wal, self.control.redo_lsn, self.control.checkpoint_lsn)
+        val pages = load_generation(self.path, self.control.generation)?
+        val r = recover_store_over(file_wal_dir(s"${self.path}/wal"), cfg, self.wal, self.control.redo_lsn, self.control.checkpoint_lsn, pages)?
+        self.opened = Some(r)
+        Ok(r)
+
+    /** Takes a snapshot of the store `recover` opened (§8.2, Q619): `snapshot_until(SnapAll)`. */
+    snapshot(*self) -> Result[SnapshotTaken, CodecError] = self.snapshot_until(SnapAll)
+
+    /** A snapshot as a checkpoint (§8.2), stopping after the step `stop` names (`SnapAll`: none):
+     *
+     * 1. Barrier: the snapshot runs synchronously, and its caller holds every writer off for its
+     *    length (Q620), so the capture instant is now: the active-transaction table (each active
+     *    transaction with undo, resuming at its chain's head), `next_txn_id`, `next_oid`, `undo_low`.
+     * 2. Every allocated page written into generation g + 1 and synced (`write_generation`).
+     * 3. Seal: `CHECKPOINT_END` appended and made durable; its LSN is `snapshot_lsn`, the redo start
+     *    (Q621).
+     * 4. `CONTROL` written with the new generation, `snapshot_lsn`, `checkpoint_lsn`, `redo_lsn`
+     *    and the counters: the moment the new generation is the database (D24).
+     * 5. Every other generation deleted (§2 rule 2).
+     * 6. The WAL below `snapshot_lsn` recycled (§8.2, §6.6).
+     *
+     * A crash before step 4 leaves `CONTROL` naming the old generation, whose log is all still
+     * there; the open deletes the new one. A crash after it opens the new one.
+     */
+    snapshot_until(*self, stop: u8) -> Result[SnapshotTaken, CodecError]
+        require self.opened.is_some(), "a snapshot is of the store `recover` opened"
+        val s = self.opened.unwrap().store
+        val rows = s.rows
+        val g = self.control.generation + 1
+        val actives = buf[WalActiveTxn]()
+
+        for i in 0..<rows.txns.len()
+            val t = rows.txns[i]
+            if t.state == UndoTxnActive && t.last != 0 then actives.push(WalActiveTxn(u64(i) + 1, t.last, 0))
+
+        val pages = write_generation(self.path, g, rows, stop == SnapAfterHalf)?
+        if stop == SnapAfterHalf || stop == SnapAfterWrite then return Ok(SnapshotTaken(g, 0, pages, 0))
+        val begin = self.wal.end_lsn()
+        val cp = WalCheckpoint(begin, begin, s.next_txid, s.cat.next_oid, rows.space.low, rows.space.end(), rows.last_commit, actives)
+        val lsn = self.wal.append(wal_record(0, WbCheckpointEnd(cp)))?.lsns[0]
+        self.wal.flush()?
+        if stop == SnapAfterSeal then return Ok(SnapshotTaken(g, lsn, pages, 0))
+        var c = self.control
+        c.generation = g
+        c.snapshot_lsn = lsn
+        c.checkpoint_lsn = lsn
+        c.redo_lsn = lsn
+        c.next_txn_id = s.next_txid
+        c.next_oid = s.cat.next_oid
+        c.undo_low = rows.space.low
+        self.write_control(c)?
+        if stop == SnapAfterControl then return Ok(SnapshotTaken(g, lsn, pages, 0))
+        remove_stale_generations(self.path, g)?
+        if stop == SnapAfterDelete then return Ok(SnapshotTaken(g, lsn, pages, 0))
+        val recycled = self.wal.recycle(lsn)?
+        Ok(SnapshotTaken(g, lsn, pages, recycled))
 
     /** The engine `terndb serve --data` serves (Q615): this database's store, opened through
      * `recover`, whose commits are durable in this directory's WAL as each transaction's
      * `synchronous` level says. Recovery has written what it undid before the first request.
      */
-    serve_engine(self, now: i64, clock: &Clock) -> Result[&Engine, CodecError]
+    serve_engine(*self, now: i64, clock: &Clock) -> Result[&Engine, CodecError]
         val r = self.recover()?
         self.wal.flush()?
         Ok(engine_over(r.store, now, clock))
@@ -274,12 +332,22 @@ struct DataDir
         self.slot = target
         Ok(())
 
-    /** A clean close (`c-api.md` §4.3): every WAL record appended is made durable, `CONTROL` is
-     * written with `state` 0 and synced, and the lock is released. A failure is `D4004`; the lock goes
-     * all the same, and the database is then as a crash at that moment would leave it.
+    /** A clean close (`c-api.md` §4.3): a snapshot of the store `recover` opened, if any (Q209),
+     * then every WAL record appended made durable, `CONTROL` written with `state` 0 and synced, and
+     * the lock released. A failure is `D4004`; the lock goes all the same, and the database is then
+     * as a crash at that moment would leave it.
      */
     close(*self) -> Result[unit, CodecError]
         if self.shut then return Ok(())
+
+        if self.opened.is_some()
+            self.snapshot() match
+                Ok(_) -> ()
+                Err(e) ->
+                    self.shut = true
+                    _ = self.file.close()
+                    return Err(e)
+
         self.shut = true
         val flushed = self.wal.flush()
 
@@ -409,7 +477,7 @@ private open_locked(path: string, f: File, create: CreateMode, wal_shift: u64) -
 
 /** The open directory, once `CONTROL` is written with `state` 1. */
 private opened_as(path: string, file: File, control: ControlData, slot: usize, wal: &Wal, created: bool, wal_shift: u64) -> Result[&DataDir, CodecError]
-    var d: &DataDir = DataDir(path, file, control, slot, wal, control.state == ControlStateClean, created, false, wal_shift)
+    var d: &DataDir = DataDir(path, file, control, slot, wal, control.state == ControlStateClean, created, false, wal_shift, None)
     var c = control
     c.state = ControlStateOpen
     d.write_control(c)?

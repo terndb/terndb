@@ -314,10 +314,12 @@ Every constraint has a name unique in the table's namespace, and is one of:
    it has one by the new), which is metadata-only and leaves a pending validation (below) pending under the
    new name. `AlterType` may add a
    check (`domain_add_check`), which is validated over every column declared with the domain — directly, through
-   a domain over it, or in a field or element — by one `validate_constraint` job per table, as §8.7 adds a check;
-   drop a check; set or drop the default (metadata-only, as §8.6); and set `not_null` (validated the same way) or
-   drop it. The added check or `not_null` is enforced on every write from the statement's commit; when a job
-   fails, with the failing row's key in its details, the check is dropped again or `not_null` cleared, as a
+   a domain over it, or in a field or element — by one `validate_domain` job (§7) whose object is the domain, over
+   every such table in catalog order and each table in key order, as §8.7 adds a check (Q630); a domain no column
+   uses has no job and its change holds at once; drop a check; set or drop the default (metadata-only, as §8.6);
+   and set `not_null` (validated the same way) or drop it. The added check or `not_null` is enforced on every write
+   from the statement's commit; when the job fails, on the first violating row (`T3002` for a check, `T3004` for
+   `not_null`, the row's key in its details), the check is dropped again or `not_null` cleared, as a
    failed `set_nullable` false drops its check (§8.6), and the stored values are unchanged. A transaction that
    wrote such a column and commits after the change is reconciled as for an added check (§6.4).
    Adding a check by a name the domain already has is `Q6002`, and dropping one it does not have `Q6003`.
@@ -382,8 +384,9 @@ Every constraint has a name unique in the table's namespace, and is one of:
    role. A login reads the newest committed catalog: a role it does not hold, or holds without `login`, fails
    authentication as an unknown user does (`W3001`), whatever its credentials. A connection runs every statement as
    the role it authenticated as; a later change to that role (losing `login`, being dropped) stops the next login,
-   not the connection, whose statements are checked against their own catalog snapshot (rule 4). There is no
-   statement that changes a connection's role.
+   not the connection, whose statements are checked against their own catalog snapshot (rule 4). The role
+   authenticated is the connection's **session user**; its **current role**, the one every statement runs as and
+   every check of rule 8 is made against, is the session user unless `SET ROLE` (rule 11) has changed it.
 2. Every object has an **owner** role, initially the role that created it. The owner, a member of the owner, and a
    superuser may alter or drop the object and grant privileges on it.
 3. The privileges are: on a table or view, `select`, `insert`, `update`, `delete`, `references` (needed to create a
@@ -421,8 +424,10 @@ Every constraint has a name unique in the table's namespace, and is one of:
 10. **Grantees.** A `Grant` or `Revoke` grantee is a role's name or one of four names no role may take
     (`CreateRole`, or `AlterRole` renaming to one, is `Q6025`): `public` is **PUBLIC**, the group every role
     belongs to, so a privilege granted to it is held by every role, present and future, and every check of
-    rule 8 consults it; `current_user`, `current_role` and `session_user` are the statement's role, resolved
-    when the statement is applied (no statement changes a connection's role, rule 1, so the three are one).
+    rule 8 consults it; `current_user`, `current_role` and `session_user` are the statement's role — the current
+    role (rule 1) — resolved when the statement is applied. *Open gap:* after `SET ROLE` (rule 11) a
+    `session_user` grantee resolves to the current role rather than to the session user, as it would in
+    PostgreSQL; and the dialect has no `current_user` expression to read the current role in a query.
     A grant to PUBLIC is stored with grantee oid 0, which no role has (PostgreSQL's aclitem grantee 0), and
     `catalog.grants` shows its grantee as `public`. Revoking from PUBLIC removes PUBLIC's grant only: a role's
     own grant of the same privilege stays.
@@ -430,6 +435,16 @@ Every constraint has a name unique in the table's namespace, and is one of:
     or to none, as in PostgreSQL: a missing role anywhere in the list (`Q6003`), or a check of rule 8 failing,
     applies nothing. A grantee named twice, or two names of one role (`alice` and `current_user` for alice),
     is one grantee: the grant is stored once, and a revoke removes it once.
+11. **`SET ROLE`.** A connection of the PostgreSQL listener changes its current role with `SET ROLE`
+    (`pg-wire.md` §5.7); the native protocol does not yet offer role switching (a later item will add it). The
+    session user may set itself, or a role it is a member of, directly or through others (rule 1); a superuser
+    may set any role. The check is made once, when the role is set, against the catalog the connection's open
+    transaction sees (the newest committed one outside a block): a later revoke of the membership leaves the set
+    role in force, as in PostgreSQL. A role it names that does not exist is `Q6003`; one it may not set is
+    `Q6015`; either changes nothing. Once set, the current role holds its own privileges and those of the roles
+    it belongs to, not the session user's: a superuser that sets a non-superuser role loses its rights. Objects
+    created after it belong to the current role (rule 2). A current role dropped by another connection makes
+    every statement that needs a privilege fail with `Q6015` until the role is reset.
 
 ### 2.11 Dependencies
 
@@ -979,7 +994,8 @@ uint32}?`. The current value is not reported, since it is not transactional.
 **`catalog.collations`** — `oid`, `name`, `owner` (a role name), `locale`, `deterministic: bool` (§2.14).
 
 **`catalog.jobs`** — `job: uint64`, `txid: uint64` (the transaction whose DDL started it), `kind: text` (one of
-`build_index`, `validate_constraint`, `fill_column`, `convert_column`, `rebuild_table`), `object_oid`, `table_oid`,
+`build_index`, `validate_constraint`, `fill_column`, `convert_column`, `rebuild_table`, `validate_domain`),
+`object_oid`, `table_oid` (null for a `validate_domain` job, whose object is a domain),
 `state: union<queued: {}, running: {}, succeeded: {}, failed: {code: text, message: text}, cancelled: {}>`,
 `progress: {done: uint64, total: uint64?}` (rows), `started: timestamptz?`, `finished: timestamptz?`. A finished job's
 row is kept for at least 7 days (`job_retention`).
@@ -1211,8 +1227,9 @@ updates with `UPDATE` undo records), so a crash before `T`'s commit record undoe
 6. **Cancellation.** `CancelJob`, or a `Drop` of the job's object, stops the job after its current batch and undoes
    its operation as for a failure, with state `cancelled`. A DDL on the job's table that conflicts with the job's
    operation (dropping the column being filled) cancels it in the same transaction. A commit cancels each queued
-   job its catalog no longer has due — the index, constraint, column or table dropped — rewriting its row
-   `cancelled` (Q574, Q602); a rolled-back commit cancels nothing.
+   job its catalog no longer has due — the index, constraint, column or table dropped, or every column declared
+   with a domain whose validation is queued (Q632) — rewriting its row `cancelled` (Q574, Q602); a rolled-back
+   commit cancels nothing.
 7. **Priority.** Jobs run at a priority below user work, and a server SHOULD bound their I/O (`job_io_limit`).
    Several jobs may run at once, on different tables or on one. An engine MAY instead run each job to its end, in
    one batch, after the commit that started it is published and before that commit returns; its final transaction
@@ -1223,9 +1240,12 @@ updates with `UPDATE` undo records), so a crash before `T`'s commit record undoe
    job ends before the commit that started it returns, in one batch. Its row is still written `queued` by that
    commit (rule 1) and rewritten with its end by the job's final transaction, so a crash between the two leaves the
    row `queued` and the object as the commit left it: an index `building` (§8.9 "Crash"), a constraint whose
-   validation is due (§8.7), a column `converting` (§8.5, §8.11) or `filling` (§8.2). This holds for every kind —
-   `build_index`, `validate_constraint`, `convert_column`, `fill_column` and `rebuild_table` (Q601) — except a
-   domain's validations (§2.8 rule 8), recorded only when they end (Q604). The final transaction rewrites the queued
+   validation is due (§8.7), a column `converting` (§8.5, §8.11) or `filling` (§8.2), a domain's check or
+   `not_null` due (§2.8 rule 8). This holds for every kind — `build_index`, `validate_constraint`,
+   `convert_column`, `fill_column`, `rebuild_table` (Q601) and `validate_domain` (Q630); a commit's rows follow
+   the order of the jobs it has due, each table's jobs and then the domains' (Q633). Opening a store resumes a
+   cut-off `build_index` (§8.9 "Crash") and `validate_domain` (Q631), which end the queued row as the job would
+   have. The final transaction rewrites the queued
    row, adding none (Q603); a queued job is found by its kind, object and column (`column_id`, Q600), so a later
    commit while a row is still queued queues no second one. A later commit that drops the object rewrites the row
    `cancelled` (rule 6, Q574).

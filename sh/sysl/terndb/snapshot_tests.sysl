@@ -1,0 +1,264 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.fs.{exists, make_dir, make_temp_dir, remove_dir_all}
+
+// Memory-mode snapshots as checkpoints (`on-disk-format.md` §8.2, §8.3, `durable-serve-plan.md`
+// stage 6, Q619-Q624), over a real data directory served as `terndb serve --data` serves it. A
+// crash is `abandon`; a crash in the middle of a snapshot is `snapshot_until` stopped after a step,
+// then `abandon`.
+
+/** The WAL segment size of these tests: 64 KiB. */
+private const SnShift: u64 = 16
+
+struct SnDb
+    dir: &DataDir
+    s: SqSession
+
+private sn_path(name: string) -> string = make_temp_dir(s"terndb-sn-$name").unwrap()
+
+private sn_open(path: string) -> SnDb
+    val d = open_data_dir_sized(path, CreateIfMissing, SnShift).unwrap()
+    val e = d.serve_engine(1700000000000000, ManualClock(0)).unwrap()
+    SnDb(d, SqSession(e, ew_duo(e, no_session_defaults()), 0))
+
+private sn_restart(db: *SnDb) -> SnDb
+    db.dir.abandon()
+    sn_open(db.dir.path)
+
+private sn_ok(s: *SqSession, sql: string, file: string = __FILE__, line: long = __LINE__)
+    val replies = s.run(sql)
+    assert(replies.len() > 0 && !sq_failed(replies[replies.len() - 1]), s"$sql succeeds", file, line)
+
+private sn_ids(s: *SqSession) -> string
+    var out = ""
+
+    for r in s.rows("SELECT id FROM t ORDER BY id")
+        val n = r match
+            Value.Record(fs) -> st_int(fs[0])
+            _ -> -1
+
+        out = s"$out $n"
+
+    out
+
+private sn_table(s: *SqSession)
+    sn_ok(s, "CREATE TABLE t (id int64 PRIMARY KEY, name text)")
+    sn_ok(s, "INSERT INTO t VALUES (1, 'a'), (2, 'b')")
+
+/** How many page records the last open redid. */
+private sn_redone(db: SnDb) -> u64 = db.dir.opened.unwrap().redo.seen
+
+private sn_gen_dirs(path: string) -> u64
+    var n: u64 = 0
+
+    for g in 0..16
+        if exists(s"$path/${generation_dir_name("data", u32(g))}") then n += 1
+        if exists(s"$path/${generation_dir_name("undo", u32(g))}") then n += 1
+
+    n
+
+// -- taking a snapshot ----------------------------------------------------------------------------
+
+@test
+a_snapshot_writes_the_next_generation_and_deletes_the_old_one()
+    val path = sn_path("gen")
+    var db = sn_open(path)
+    sn_table(&db.s)
+    val t = db.dir.snapshot().unwrap()
+    assert_eq(t.generation, u32(1))
+    assert(t.pages > 0, "pages written")
+    assert_eq(db.dir.control.generation, u32(1))
+    assert_eq(db.dir.control.redo_lsn, t.snapshot_lsn)
+    assert_eq(db.dir.control.checkpoint_lsn, t.snapshot_lsn)
+    assert_eq(db.dir.control.snapshot_lsn, t.snapshot_lsn)
+    assert(exists(s"$path/data.1") && exists(s"$path/undo.1"), "generation 1 written")
+    assert(!exists(s"$path/data.0") && !exists(s"$path/undo.0"), "generation 0 deleted")
+    db = sn_restart(&db)
+    assert_eq(sn_ids(&db.s), " 1 2")
+    db.dir.abandon()
+    remove_dir_all(path).unwrap()
+
+@test
+recovery_after_a_snapshot_replays_nothing_from_before_it()
+    val path = sn_path("noredo")
+    var db = sn_open(path)
+    sn_table(&db.s)
+    db = sn_restart(&db)
+    assert(sn_redone(db) > 0, "with no snapshot every page record is redone")
+    _ = db.dir.snapshot().unwrap()
+    db = sn_restart(&db)
+    assert_eq(sn_redone(db), u64(0))
+    assert_eq(sn_ids(&db.s), " 1 2")
+    db.dir.abandon()
+    remove_dir_all(path).unwrap()
+
+@test
+recovery_after_a_snapshot_replays_only_what_followed_it()
+    val path = sn_path("after")
+    var db = sn_open(path)
+    sn_table(&db.s)
+    _ = db.dir.snapshot().unwrap()
+    sn_ok(&db.s, "INSERT INTO t VALUES (3, 'c')")
+    db = sn_restart(&db)
+    val after = sn_redone(db)
+    assert(after > 0, "the insert after the snapshot is redone")
+    assert_eq(sn_ids(&db.s), " 1 2 3")
+
+    // The same history with no snapshot redoes more: the table's creation and the first rows too.
+    val other = sn_path("after-none")
+    var full = sn_open(other)
+    sn_table(&full.s)
+    sn_ok(&full.s, "INSERT INTO t VALUES (3, 'c')")
+    full = sn_restart(&full)
+    assert(sn_redone(full) > after, "a snapshot shortens redo")
+    db.dir.abandon()
+    full.dir.abandon()
+    remove_dir_all(path).unwrap()
+    remove_dir_all(other).unwrap()
+
+@test
+data_written_after_a_snapshot_survives_a_crash()
+    val path = sn_path("later")
+    var db = sn_open(path)
+    sn_table(&db.s)
+    _ = db.dir.snapshot().unwrap()
+    sn_ok(&db.s, "DELETE FROM t WHERE id = 1")
+    sn_ok(&db.s, "INSERT INTO t VALUES (5, 'e')")
+    sn_ok(&db.s, "CREATE TABLE u (k int64 PRIMARY KEY)")
+    sn_ok(&db.s, "INSERT INTO u VALUES (9)")
+    db = sn_restart(&db)
+    assert_eq(sn_ids(&db.s), " 2 5")
+    assert_eq(db.s.rows("SELECT k FROM u").len(), usize(1))
+    db.dir.abandon()
+    remove_dir_all(path).unwrap()
+
+@test
+wal_below_the_snapshot_is_recycled()
+    val path = sn_path("recycle")
+    var db = sn_open(path)
+    sn_ok(&db.s, "CREATE TABLE t (id int64 PRIMARY KEY, name text)")
+
+    for i in 0..<300
+        sn_ok(&db.s, s"INSERT INTO t VALUES ($i, 'a row long enough to fill the log segments of these tests quickly')")
+
+    val t = db.dir.snapshot().unwrap()
+    assert(t.recycled > 0, "segments wholly below snapshot_lsn are recycled")
+    db = sn_restart(&db)
+    assert_eq(db.s.rows("SELECT id FROM t").len(), usize(300))
+    assert_eq(sn_redone(db), u64(0))
+    db.dir.abandon()
+    remove_dir_all(path).unwrap()
+
+@test
+two_snapshots_in_a_row()
+    val path = sn_path("two")
+    var db = sn_open(path)
+    sn_table(&db.s)
+    assert_eq(db.dir.snapshot().unwrap().generation, u32(1))
+    sn_ok(&db.s, "INSERT INTO t VALUES (3, 'c')")
+    assert_eq(db.dir.snapshot().unwrap().generation, u32(2))
+    assert_eq(sn_gen_dirs(path), u64(2))
+    db = sn_restart(&db)
+    assert_eq(sn_redone(db), u64(0))
+    assert_eq(sn_ids(&db.s), " 1 2 3")
+    db.dir.abandon()
+    remove_dir_all(path).unwrap()
+
+@test
+a_snapshot_of_an_empty_database()
+    val path = sn_path("empty")
+    var db = sn_open(path)
+    assert_eq(db.dir.snapshot().unwrap().generation, u32(1))
+    db = sn_restart(&db)
+    sn_table(&db.s)
+    assert_eq(sn_ids(&db.s), " 1 2")
+    db = sn_restart(&db)
+    assert_eq(sn_ids(&db.s), " 1 2")
+    db.dir.abandon()
+    remove_dir_all(path).unwrap()
+
+@test
+a_snapshot_with_a_transaction_open_rolls_it_back_after_a_crash()
+    val path = sn_path("loser")
+    var db = sn_open(path)
+    sn_table(&db.s)
+    sn_ok(&db.s, "BEGIN")
+    sn_ok(&db.s, "INSERT INTO t VALUES (7, 'g')")
+    sn_ok(&db.s, "DELETE FROM t WHERE id = 1")
+    _ = db.dir.snapshot().unwrap()
+    db = sn_restart(&db)
+    assert_eq(sn_ids(&db.s), " 1 2")
+    db.dir.abandon()
+    remove_dir_all(path).unwrap()
+
+@test
+a_stale_generation_directory_is_deleted_at_open()
+    val path = sn_path("stale")
+    var db = sn_open(path)
+    sn_table(&db.s)
+    _ = db.dir.snapshot().unwrap()
+    db.dir.abandon()
+    make_dir(s"$path/data.0").unwrap()
+    make_dir(s"$path/undo.9").unwrap()
+    db = sn_open(path)
+    assert(!exists(s"$path/data.0") && !exists(s"$path/undo.9"), "stale generations deleted")
+    assert(exists(s"$path/data.1"), "the live generation kept")
+    assert_eq(sn_ids(&db.s), " 1 2")
+    db.dir.abandon()
+    remove_dir_all(path).unwrap()
+
+@test
+a_clean_close_snapshots_and_the_next_open_redoes_nothing()
+    val path = sn_path("close")
+    var db = sn_open(path)
+    sn_table(&db.s)
+    db.dir.close().unwrap()
+    assert_eq(db.dir.control.generation, u32(1))
+    db = sn_open(path)
+    assert_eq(sn_redone(db), u64(0))
+    assert_eq(sn_ids(&db.s), " 1 2")
+    db.dir.close().unwrap()
+    db = sn_open(path)
+    assert_eq(db.dir.control.generation, u32(2))
+    assert_eq(sn_ids(&db.s), " 1 2")
+    db.dir.abandon()
+    remove_dir_all(path).unwrap()
+
+// -- a crash at each step of a snapshot (D24) -----------------------------------------------------
+
+/** A crash just after step `stop` of a snapshot taken over a database already on generation 1,
+ * with a row written after that first snapshot: the open must find every committed row, on the
+ * generation `expect`, with only that generation's directories left.
+ */
+private sn_crash_at(stop: u8, expect: u32)
+    val path = sn_path(s"crash$stop")
+    var db = sn_open(path)
+    sn_table(&db.s)
+    _ = db.dir.snapshot().unwrap()
+    sn_ok(&db.s, "INSERT INTO t VALUES (3, 'c')")
+    _ = db.dir.snapshot_until(stop).unwrap()
+    db = sn_restart(&db)
+    assert_eq(db.dir.control.generation, expect)
+    assert_eq(sn_gen_dirs(path), u64(2))
+    assert_eq(sn_ids(&db.s), " 1 2 3")
+    sn_ok(&db.s, "INSERT INTO t VALUES (4, 'd')")
+    db = sn_restart(&db)
+    assert_eq(sn_ids(&db.s), " 1 2 3 4")
+    db.dir.abandon()
+    remove_dir_all(path).unwrap()
+
+@test
+a_crash_with_half_the_pages_written_recovers_from_the_previous_generation() = sn_crash_at(SnapAfterHalf, 1)
+
+@test
+a_crash_after_the_generation_is_written_recovers_from_the_previous_generation() = sn_crash_at(SnapAfterWrite, 1)
+
+@test
+a_crash_after_the_seal_before_control_recovers_from_the_previous_generation() = sn_crash_at(SnapAfterSeal, 1)
+
+@test
+a_crash_after_control_opens_the_new_generation() = sn_crash_at(SnapAfterControl, 2)
+
+@test
+a_crash_before_the_log_is_recycled_opens_the_new_generation() = sn_crash_at(SnapAfterDelete, 2)

@@ -76,6 +76,8 @@ private enum PgKind
     /** `SET name …` or `RESET name`; `None` is the default. */
     PgSet(name: string, value: Option[string])
     PgShow(name: string)
+    /** `SET [SESSION | LOCAL] ROLE name`, or `None` for `SET ROLE NONE` and `RESET ROLE` (§5.7). */
+    PgSetRole(role: Option[string], local: bool)
     PgResetAll
     PgShowAll
     /** `COPY … FROM STDIN` (§11). */
@@ -135,6 +137,14 @@ private struct PgPortal
     /** Each result column's format code, 0 text or 1 binary (§8.4). */
     formats: Buf[u16]
 
+/** A savepoint of the open block and the roles current when it was made, which `ROLLBACK TO` it restores
+ * (§5.7 rule 4).
+ */
+struct RoleMark
+    name: string
+    role: string
+    session_role: string
+
 struct PgSession
     config: PgConfig
     phase: PgPhase
@@ -160,6 +170,18 @@ struct PgSession
     /** The open transaction is the listener's implicit block of a multi-statement `Query` (§5.1 rule 4). */
     private implicit: bool
     private isolation: Isolation
+    /** The role `SET ROLE` made current (§5.7), `""` for none (the user); `SET LOCAL ROLE` changes only
+     * this one.
+     */
+    private role: string
+    /** The role a commit keeps: `role` less what `SET LOCAL ROLE` changed. */
+    private session_role: string
+    /** `session_role` when the open transaction began, which a rollback restores. */
+    private begin_role: string
+    /** The open block's savepoints, oldest first, each with the roles it saves. */
+    private savepoints: Buf[RoleMark]
+    /** The name of the savepoint statement awaiting its native reply. */
+    private savepoint_name: string
     private text: string
     private stmts: Buf[PgStmt]
     private next_stmt: usize
@@ -1309,6 +1331,7 @@ struct PgSession
         k match
             PgSet(name, value) -> self.do_set(name, value)
             PgShow(name) -> self.do_show(name)
+            PgSetRole(role, local) -> self.do_set_role(role, local)
             PgResetAll ->
                 for name in settable_parameters()
                     val _ = self.set_parameter(name, None)
@@ -1348,13 +1371,20 @@ struct PgSession
                     self.send(PgCommandComplete("ROLLBACK"))
                 else self.request(WaitRollback, Rollback(self.txn), now)
             SqlSavepoint(name) ->
-                if block == u8('I') then self.outside_block("SAVEPOINT") else self.request(WaitSavepoint, Savepoint(self.txn, name), now)
+                if block == u8('I') then self.outside_block("SAVEPOINT")
+                else
+                    self.savepoint_name = name
+                    self.request(WaitSavepoint, Savepoint(self.txn, name), now)
             SqlRelease(name) ->
                 if block == u8('I') then self.outside_block("RELEASE SAVEPOINT")
-                else self.request(WaitRelease, ReleaseSavepoint(self.txn, name), now)
+                else
+                    self.savepoint_name = name
+                    self.request(WaitRelease, ReleaseSavepoint(self.txn, name), now)
             SqlRollbackTo(name) ->
                 if block == u8('I') then self.outside_block("ROLLBACK TO SAVEPOINT")
-                else self.request(WaitRollbackTo, RollbackToSavepoint(self.txn, name), now)
+                else
+                    self.savepoint_name = name
+                    self.request(WaitRollbackTo, RollbackToSavepoint(self.txn, name), now)
 
     private outside_block(*self, what: string)
         self.send(PgErrorResponse(pg_fields("ERROR", "25P01", s"$what can only be used in transaction blocks", "terndb code W2001", None)))
@@ -1399,7 +1429,7 @@ struct PgSession
                 if !self.batch_failed then return self.native_error(w, e, now)
                 // The client has its error already; only the native transaction's state is taken.
                 e.txn_state match
-                    Closed -> self.end_txn(now)
+                    Closed -> self.end_txn(now, false)
                     _ -> ()
                 self.batch_error(now)
             _ ->
@@ -1432,18 +1462,34 @@ struct PgSession
                 self.send(PgCommandComplete("BEGIN"))
             WaitImplicitBegin -> self.begun(m, true)
             WaitCommit ->
-                self.end_txn(now)
+                self.end_txn(now, true)
                 self.send(PgCommandComplete("COMMIT"))
             WaitRollback ->
-                self.end_txn(now)
+                self.end_txn(now, false)
                 self.send(PgCommandComplete("ROLLBACK"))
-            WaitSavepoint -> self.send(PgCommandComplete("SAVEPOINT"))
-            WaitRelease -> self.send(PgCommandComplete("RELEASE"))
+            WaitSavepoint ->
+                self.savepoints.push(RoleMark(self.savepoint_name, self.role, self.session_role))
+                self.send(PgCommandComplete("SAVEPOINT"))
+            WaitRelease ->
+                // the released savepoint and every later one go; the roles they saved are not restored
+                self.last_savepoint() match
+                    Some(i) -> self.savepoints.truncate(i)
+                    None -> ()
+                self.send(PgCommandComplete("RELEASE"))
             WaitRollbackTo ->
+                self.last_savepoint() match
+                    Some(i) ->
+                        // the savepoint stays, every later one goes, and the roles it saved come back
+                        self.savepoints.truncate(i + 1)
+                        self.session_role = self.savepoints[i].session_role
+                        if self.role != self.savepoints[i].role
+                            self.role = self.savepoints[i].role
+                            self.exec.restore_role(if self.role == "" then None else Some(self.role))
+                    None -> ()
                 self.block = u8('T')
                 self.send(PgCommandComplete("ROLLBACK"))
             WaitImplicitCommit | WaitImplicitRollback ->
-                self.end_txn(now)
+                self.end_txn(now, w == WaitImplicitCommit)
                 return self.finish_query(now)
             WaitPrepare -> return self.prepared(m, now)
             WaitCopyPrepare -> return self.copy_prepared(m, now)
@@ -1456,7 +1502,7 @@ struct PgSession
                 if copying then return self.copy_start(now)
                 return self.ext_run(now)
             WaitExtCommit | WaitExtRollback ->
-                self.end_txn(now)
+                self.end_txn(now, w == WaitExtCommit)
                 return self.synced(now)
             WaitNothing -> ()
         self.run_next(now)
@@ -1464,16 +1510,32 @@ struct PgSession
     private begun(*self, m: Message, implicit: bool)
         self.txn = self.next_handle
         self.implicit = implicit
+        self.begin_role = self.session_role
         m match
             TxnBegun(_, _, iso) -> self.isolation = iso
             _ -> ()
 
-    /** The open transaction has ended; its portals end with it (§7 rule 9). */
-    private end_txn(*self, now: u64)
+    /** The open transaction has ended, committed or not; its portals end with it (§7 rule 9), and the
+     * current role becomes the one a commit keeps or a rollback restores (§5.7 rule 3).
+     */
+    private end_txn(*self, now: u64, committed: bool)
+        if !committed then self.session_role = self.begin_role
+        if self.role != self.session_role
+            self.role = self.session_role
+            self.exec.restore_role(if self.role == "" then None else Some(self.role))
+        self.savepoints.clear()
         self.txn = 0
         self.implicit = false
         self.block = u8('I')
         self.drop_portals(now)
+
+    /** The index of the latest savepoint named as the savepoint statement awaiting its reply names. */
+    private last_savepoint(self) -> Option[usize]
+        var i = self.savepoints.len()
+        while i > 0
+            i -= 1
+            if self.savepoints[i].name == self.savepoint_name then return Some(i)
+        None
 
     /** A native `Error` for the request of kind `w` (§5.1 rule 5, §6, §7). */
     private native_error(*self, w: PgWait, e: WireError, now: u64)
@@ -1491,11 +1553,11 @@ struct PgSession
         if w == WaitPrepare then self.pending = None
 
         w match
-            WaitCommit | WaitImplicitCommit | WaitRollback | WaitImplicitRollback | WaitExtCommit | WaitExtRollback -> self.end_txn(now)
+            WaitCommit | WaitImplicitCommit | WaitRollback | WaitImplicitRollback | WaitExtCommit | WaitExtRollback -> self.end_txn(now, false)
             WaitBegin | WaitImplicitBegin | WaitExtBegin -> ()
             _ ->
                 e.txn_state match
-                    Closed -> self.end_txn(now)
+                    Closed -> self.end_txn(now, false)
                     Aborted -> if !self.implicit then self.block = u8('E')
                     Unaffected -> ()
         if w == WaitImplicitCommit || w == WaitImplicitRollback then return self.finish_query(now)
@@ -1638,6 +1700,28 @@ struct PgSession
                 self.send(PgCommandComplete(if value.is_none() then "RESET" else "SET"))
             Err(why) -> self.set_error("22023", why)
 
+    /** `SET ROLE`, `SET LOCAL ROLE`, `SET ROLE NONE` or `RESET ROLE` (§5.7): the executor checks the
+     * role against the catalog the open transaction sees; a `SET LOCAL` outside a block changes
+     * nothing, with a warning, as in PostgreSQL.
+     */
+    private do_set_role(*self, role: Option[string], local: bool)
+        val tag = if role.is_none() && !local then "RESET" else "SET"
+        if local && self.txn == 0
+            self.send(PgNoticeResponse(pg_fields("WARNING", "25P01", "SET LOCAL can only be used in transaction blocks",
+                "terndb code W2011", None)))
+            return self.send(PgCommandComplete("SET"))
+        self.exec.set_role(role, self.inner.txid_of(self.txn)) match
+            Ok(_) ->
+                self.role = role.unwrap_or("")
+                if !local then self.session_role = self.role
+                self.send(PgCommandComplete(tag))
+            Err(f) ->
+                self.send(PgErrorResponse(pg_error_of("ERROR", f.entries, self.text, 0)))
+                // An error in a block makes it failed (§6 rule 2); the native transaction is untouched,
+                // and the block's `ROLLBACK` or `ROLLBACK TO` ends it as any failed block's does.
+                if self.txn != 0 && !self.implicit then self.block = u8('E')
+                self.failed = true
+
     private set_error(*self, sqlstate: string, message: string)
         self.send(PgErrorResponse(pg_fields("ERROR", sqlstate, message, "terndb code W2011", None)))
         self.failed = true
@@ -1676,6 +1760,7 @@ struct PgSession
         "integer_datetimes" | "standard_conforming_strings" -> "on"
         "is_superuser" -> if self.user == BootstrapRole then "on" else "off"
         "session_authorization" -> self.user
+        "role" -> if self.role == "" then "none" else self.role
         "default_transaction_read_only" -> "off"
         "in_hot_standby" -> self.config.native.role match
             Primary -> "off"
@@ -1744,7 +1829,7 @@ end PgSession
 pg_session(config: PgConfig, exec: &Executor, authority: &Authority, now: u64) -> PgSession
     val no_params = encode_params(buf[Type]().view(), no_params()).expect("the empty parameter block")
     PgSession(config, PgAwaitStartup, pg_framer(), exec, authority, server_session(config.native, exec, authority, now), now, "", "",
-        "", "MDY", 1, 0, 0, None, "", None, u8('I'), 0, false, Serializable, "", buf(), 0, None, WaitNothing, 0, 0, 0, None, 0,
+        "", "MDY", 1, 0, 0, None, "", None, u8('I'), 0, false, Serializable, "", "", "", buf(), "", "", buf(), 0, None, WaitNothing, 0, 0, 0, None, 0,
         false, false, buf(), false, no_params, buf(), false, None, None, buf(), false, false, false, false,
         buf(), buf(), false, false, None, buf(), "", 0, buf(), false, None, buf(), false, buf(), 0)
 
@@ -1764,7 +1849,7 @@ private all_parameters() -> Buf[string]
     val b = buf[string]()
     for n in reported_parameters()
         b.push(n.to_lower())
-    for n in ["extra_float_digits", "search_path", "statement_timeout", "lock_timeout", "lc_monetary", "transaction_isolation"]
+    for n in ["extra_float_digits", "search_path", "statement_timeout", "lock_timeout", "lc_monetary", "transaction_isolation", "role"]
         b.push(n)
     b
 
@@ -1851,10 +1936,19 @@ private session_statement(piece: string) -> Option[PgKind]
     if first == "reset"
         if words.len() != 2 then return None
         val name = words[1].to_lower()
+        if name == "role" then return Some(PgSetRole(None, false))
         return Some(if name == "all" then PgResetAll else PgSet(name, None))
 
     var i: usize = 1
-    if i < words.len() && (words[i].to_lower() == "session" || words[i].to_lower() == "local") then i += 1
+    var local = false
+    if i < words.len() && (words[i].to_lower() == "session" || words[i].to_lower() == "local")
+        local = words[i].to_lower() == "local"
+        i += 1
+    if i < words.len() && words[i].to_lower() == "role"
+        var at = i + 1
+        if at < words.len() && (words[at] == "=" || words[at].to_lower() == "to") then at += 1
+        if at + 1 != words.len() then return None
+        return Some(PgSetRole(role_name(words[at]), local))
     if i + 1 < words.len() && words[i].to_lower() == "time" && words[i + 1].to_lower() == "zone"
         return Some(PgSet("timezone", set_value(words, i + 2)))
     if i < words.len() && words[i].to_lower() == "names" then return Some(PgSet("client_encoding", set_value(words, i + 1)))
@@ -1863,6 +1957,14 @@ private session_statement(piece: string) -> Option[PgKind]
     val sep = words[i + 1].to_lower()
     if sep != "=" && sep != "to" then return None
     Some(PgSet(name, set_value(words, i + 2)))
+
+/** The role `SET ROLE w` names (§5.7 rule 1): `None` for unquoted `NONE` or `DEFAULT`; a quoted name
+ * as written; an unquoted one folded to lower case, as an identifier is.
+ */
+private role_name(w: string) -> Option[string]
+    if w.starts_with("'") || w.starts_with("\"") then return Some(unquote(w))
+    val lower = w.to_lower()
+    if lower == "none" || lower == "default" then None else Some(lower)
 
 /** The value words from `at` on, joined by `, ` (a list, as `DateStyle` takes one); `DEFAULT` is `None`. */
 private set_value(words: Buf[string], at: usize) -> Option[string]

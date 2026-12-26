@@ -157,8 +157,8 @@ log, a checkpoint begun and never ended, and a commit lost before its flush.
 **Built:** `serve --data`. `terndb serve --data <dir>` opens the directory (creating it when new) through
 `serve_engine`, which recovers the log and flushes what recovery wrote before serving (Q615); without `--data` the
 server stays the anonymous in-memory one (Q200, Q201). Each transaction commits at its session's `synchronous`
-(Q616), and a read-only commit waits for a sequence reservation it drew (Q618). Every page comes from the WAL;
-opening over a loaded generation's frames comes with snapshots in stage 6 (Q617). `serve_data_tests.sysl` covers
+(Q616), and a read-only commit waits for a sequence reservation it drew (Q618). Open loads the current snapshot
+generation's frames before redo (stage 6, Q622). `serve_data_tests.sysl` covers
 a committed INSERT surviving a restart and a clean shutdown; uncommitted and rolled-back transactions gone after
 one; a crash mid-commit simulated by truncating the WAL at every byte boundary of the last record (the commit
 present only when its record is whole); DDL and an empty database surviving a restart; sequences never repeating a
@@ -177,6 +177,23 @@ seal with `CHECKPOINT_END`, CONTROL, then delete the old generation and recycle 
 every `snapshot_interval_ms` (60 s) or after 1 GiB of WAL, and on close (Q209). Undo truncation and the purge
 horizon logged (`UNDO_TRUNCATE`, `PURGE_HORIZON`). **Tests:** a crash at each step of a snapshot recovers from the
 previous one (D24); recovery after a snapshot replays only what followed it; WAL below the bound is recycled.
+**Built:** the snapshot and the open over it. `DataDir.snapshot()` (`data_dir.sysl`) records the active-transaction
+table, writes the bitmaps and every allocated data and undo page, unswizzled and checksummed, into
+`data.<g+1>`/`undo.<g+1>`, syncs them, appends and flushes `CHECKPOINT_END`, writes CONTROL, deletes the other
+generations and recycles WAL below the snapshot (Q619). The caller holds writers off for the whole snapshot, a
+synchronous barrier (Q620); `snapshot_lsn`, `redo_lsn` and `checkpoint_lsn` are the `CHECKPOINT_END` LSN (Q621);
+pages go out in map order, each to its own slot (Q624). A clean close snapshots (Q209). Open loads the generation
+into frames (`load_generation`, `snapshot.sysl`) and `recover_store_over` redoes only from the snapshot (Q622).
+`snapshot_tests.sysl` covers the next generation written and the old one deleted; recovery replaying nothing from
+before a snapshot and only what followed it; writes after a snapshot surviving a crash; WAL recycled below it; two
+snapshots in a row; an empty database; a transaction open at the snapshot rolled back after a crash; a stale
+generation deleted at open; a clean close leaving nothing to redo; and a crash after each step
+(`snapshot_until`, abandoning the store on a real directory, Q623): half the pages written, the generation written,
+the seal, CONTROL, the deletion. `tests/acceptance/serve_data_sigkill.sh` also stops a real server with SIGTERM and
+checks the row is served after the restart.
+**To build:** copy-on-write by epoch, so a snapshot runs alongside writers; the `snapshot_interval_ms` timer and
+the 1 GiB-of-WAL trigger; `UNDO_TRUNCATE` and `PURGE_HORIZON` logging; the `snapshot` durability mode; torn page
+writes inside a snapshot step under sim-disk faults (Q623).
 
 ### Stage 7 — on-disk mode through the buffer pool
 

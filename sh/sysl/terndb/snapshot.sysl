@@ -1,0 +1,175 @@
+module sh.sysl.terndb
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{entries, exists, make_dir, remove_dir_all}
+
+// Memory-mode snapshots (`on-disk-format.md` §8.2, `durable-serve-plan.md` stage 6): every allocated
+// page of the data and undo spaces written, unswizzled and checksummed, into a new generation's
+// segments in the §2 layout, and a generation loaded back into frames on open, so that recovery
+// replays only the log that followed the snapshot (§8.3). The sealing steps (`CHECKPOINT_END`,
+// `CONTROL`, the old generation deleted, the log recycled) are `DataDir.snapshot`'s.
+
+/** Where a snapshot stops: `SnapAll` takes every step. The others stop just after the step they
+ * name, which is what a crash at that point leaves (the tests' fault points): half the pages
+ * written; the generation written and synced; `CHECKPOINT_END` durable; `CONTROL` written; the old
+ * generation deleted.
+ */
+const SnapAll: u8 = 0
+const SnapAfterHalf: u8 = 1
+const SnapAfterWrite: u8 = 2
+const SnapAfterSeal: u8 = 3
+const SnapAfterControl: u8 = 4
+const SnapAfterDelete: u8 = 5
+
+/** What a snapshot did: the generation it wrote, its `snapshot_lsn` (the `CHECKPOINT_END` record's
+ * LSN, 0 when it stopped before the seal), how many pages it wrote and how many WAL segments it
+ * recycled.
+ */
+struct SnapshotTaken derives Eq
+    generation: u32
+    snapshot_lsn: u64
+    pages: u64
+    recycled: u64
+
+/** The segment files of one generation being written, each opened once. */
+struct SnapSegments
+    dir: string
+    generation: u32
+    keys: Buf[u64]
+    ios: Buf[&PageIo]
+
+    /** The page I/O of the segment holding `pid`, its file created on first use. */
+    io_for(*self, pid: u64) -> Result[&PageIo, CodecError]
+        val key = segment_of(pid)?
+
+        for i in 0..<self.keys.len()
+            if self.keys[i] == key then return Ok(self.ios[i])
+
+        val file = s"${self.dir}/${segment_path(self.generation, segment_space(key), segment_number(key))}"
+
+        val dev: &BlockDevice = create_file_device(file) match
+            Ok(d) -> d
+            Err(e) -> return Err(wal_io_error("a create", file, e))
+
+        val io = page_io(dev)
+        self.keys.push(key)
+        self.ios.push(io)
+        Ok(io)
+
+private snap_fresh_dir(dir: string) -> Result[unit, CodecError]
+    if exists(dir)
+        remove_dir_all(dir) match
+            Err(e) -> return Err(wal_io_error("a removal", dir, e))
+            Ok(_) -> ()
+
+    make_dir(dir) match
+        Err(e) -> Err(wal_io_error("a create", dir, e))
+        Ok(_) -> Ok(())
+
+private snap_dir_sync(dir: string) -> Result[unit, CodecError] = dir_sync(dir) match
+    Err(e) -> Err(wal_io_error("a sync", dir, e))
+    Ok(_) -> Ok(())
+
+/** Writes generation `g` of the database in `path` from `rows` (§8.2 step 3): `data.<g>` and
+ * `undo.<g>` made afresh, then every segment's bitmap, every allocated data page and every resident
+ * undo page written as `page_image` gives it, checksummed, at its PID's place (§2.1); then every
+ * segment file, both generation directories and `path` synced. With `half` it stops after writing
+ * half the pages and syncs nothing, as a crash mid-stream would. Answers how many pages it wrote.
+ */
+write_generation(path: string, g: u32, rows: &UndoRows, half: bool) -> Result[u64, CodecError]
+    val data_dir = s"$path/${generation_dir_name("data", g)}"
+    val undo_dir = s"$path/${generation_dir_name("undo", g)}"
+    snap_fresh_dir(data_dir)?
+    snap_fresh_dir(undo_dir)?
+    val frames = buf[&PageFrame]()
+
+    for b in rows.data.bitmaps
+        frames.push(b)
+
+    var c = rows.data.map.iter()
+
+    loop
+        c.next() match
+            None -> break
+            Some((pid, f)) -> if pid % SegmentPages != 0 then frames.push(f)
+
+    for p in rows.space.pages
+        frames.push(p)
+
+    var segs = SnapSegments(path, g, buf(), buf())
+    val limit = if half then frames.len() / 2 else frames.len()
+
+    for i in 0..<limit
+        val f = frames[i]
+        val io = segs.io_for(f.pid)?
+        var img = page_image(&*f)
+        io.write(f.pid, img.view_mut())?
+
+    if half then return Ok(u64(limit))
+
+    for io in segs.ios
+        io.sync()?
+
+    snap_dir_sync(data_dir)?
+    snap_dir_sync(undo_dir)?
+    snap_dir_sync(path)?
+    Ok(u64(limit))
+
+/** Whether every byte of `page` is zero: a page allocated and never written (§2.3). */
+private zero_page(page: []const u8) -> bool
+    for b in page
+        if b != 0 then return false
+
+    true
+
+/** Loads every page of `dir`'s segments into `pages`: each file named `<n>.<ext>` with `digits`
+ * lowercase hex digits, its pages read in order, an all-zero page skipped (§2.3), and every other
+ * one checked (D11, D15) and kept under its PID, `tag | n × per + slot`. Any other name is ignored
+ * (§2 rule 2).
+ */
+private load_space(dir: string, ext: string, digits: usize, per: u64, tag: u64, pages: &RedoPages) -> Result[unit, CodecError]
+    val names = entries(dir) match
+        Ok(ns) -> ns
+        Err(e) -> return Err(wal_io_error("a listing", dir, e))
+
+    for name in names
+        val b = name.bytes
+        if b.len != digits + ext.bytes.len || !name.ends_with(ext) then continue
+
+        val n = parse_hex(b[0..<digits]) match
+            Some(x) -> x
+            None -> continue
+
+        val file = s"$dir/$name"
+
+        val dev: &BlockDevice = open_file_device(file) match
+            Ok(d) -> d
+            Err(e) -> return Err(wal_io_error("an open", file, e))
+
+        val count = dev.page_count() match
+            Ok(k) -> k
+            Err(e) -> return Err(wal_io_error("a size", file, e))
+
+        for slot in 0..<count
+            val pid = tag | (n * per + slot)
+            val f: &PageFrame = PageFrame(pid, 0, [0; 16384])
+
+            dev.read_page(slot, f.page[..]) match
+                Err(e) -> return Err(wal_io_error("a read", file, e))
+                Ok(_) -> ()
+
+            if zero_page(f.page[..]) then continue
+            check_page(pid, f.page[..])?
+            pages.map = pages.map.set(pid, f)
+
+    Ok(())
+
+/** Generation `g` of the database in `path` loaded into frames (§8.3): every written page of
+ * `data.<g>` and `undo.<g>`, ready for redo from the generation's `redo_lsn`. Generation 0 of a
+ * database never snapshotted is empty, and loads nothing.
+ */
+load_generation(path: string, g: u32) -> Result[&RedoPages, CodecError]
+    val pages = redo_pages()
+    load_space(s"$path/${generation_dir_name("data", g)}", ".tseg", 8, SegmentPages, 0, pages)?
+    load_space(s"$path/${generation_dir_name("undo", g)}", ".tund", 12, UndoSegmentPages, UndoSpaceTag, pages)?
+    Ok(pages)
