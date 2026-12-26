@@ -10,7 +10,7 @@ that depends on the package by path. It used to be called `server/`; it was rena
 than the server.
 
 - `terndb serve [--socket p] [--listen host:port --tls-cert p --tls-key p] [--database name] [--password-file p]
-  [--shutdown-grace ms]` is the server, with the flags and behaviour of `engine.md` § The server, unchanged.
+  [--shutdown-grace ms] [--data dir]` is the server, with the flags and behaviour of `engine.md` § The server, unchanged.
 - `terndb [options]` and `terndb shell [options]` run the shell:
   - `-h`/`--socket <path>`, or `TERNDB_SOCKET`: connect to the server on that Unix socket. The password is
     taken from `TERNDB_PASSWORD`, or else asked for on the terminal with echo off (`sysl.posix.tty.hidden`).

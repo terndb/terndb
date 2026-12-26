@@ -1,0 +1,151 @@
+#!/bin/sh
+# Acceptance check for `terndb serve --data <dir>`: a real server killed with SIGKILL
+# after an acknowledged commit serves the row on restart; a transaction open at the kill
+# is gone after restart; a second server on a directory in use is refused.
+#
+# Usage: sh tests/acceptance/serve_data_sigkill.sh <terndb binary> [scratch dir]
+# The scratch dir (default: a fresh one under $TMPDIR) is removed at exit.
+# Needs psql on PATH (for the transaction left open at the kill).
+
+set -eu
+
+bin=${1:?usage: serve_data_sigkill.sh <terndb binary> [scratch dir]}
+case $bin in
+    /*) ;;
+    *) bin=$(pwd)/$bin ;;
+esac
+scratch=${2:-$(mktemp -d "${TMPDIR:-/tmp}/terndb-acc.XXXXXX")}
+mkdir -p "$scratch"
+data=$scratch/data
+sock=$scratch/s
+mkdir -p "$sock"
+pg_port=$((50000 + $$ % 10000))
+TERNDB_PASSWORD=acceptance
+export TERNDB_PASSWORD
+
+srv_pid=
+second_pid=
+open_pid=
+
+cleanup() {
+    for p in $srv_pid $second_pid $open_pid; do
+        kill -9 "$p" 2>/dev/null || true
+    done
+    rm -rf "$scratch"
+}
+trap cleanup EXIT INT TERM
+
+failures=0
+report() {
+    echo "step: $1: $2"
+    if [ "$2" != ok ]; then
+        failures=$((failures + 1))
+    fi
+}
+
+native() {
+    "$bin" -h "$sock/terndb.sock" -c "$1"
+}
+
+start_server() {
+    log=$scratch/serve-$1.log
+    "$bin" serve --data "$data" --socket "$sock/terndb.sock" --pg-port "$pg_port" \
+        --pg-socket-dir "$sock" --pg-trust-local >"$log" 2>&1 &
+    srv_pid=$!
+    tries=0
+    while [ $tries -lt 100 ]; do
+        if ! kill -0 "$srv_pid" 2>/dev/null; then
+            echo "server exited early:"
+            cat "$log"
+            return 1
+        fi
+        if native "SELECT 1;" >/dev/null 2>&1; then
+            return 0
+        fi
+        tries=$((tries + 1))
+        sleep 0.1
+    done
+    echo "server not ready after 10 s:"
+    cat "$log"
+    return 1
+}
+
+kill_server() {
+    kill -9 "$srv_pid"
+    wait "$srv_pid" 2>/dev/null || true
+    srv_pid=
+}
+
+if start_server 1; then report "1 start serve --data on a new dir" ok
+else report "1 start serve --data on a new dir" FAIL; exit 1; fi
+
+out=$(native "CREATE TABLE t (id INT PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'kept');" 2>&1) && ok=yes || ok=no
+if [ $ok = yes ]; then report "2 CREATE TABLE + INSERT acknowledged ($(echo "$out" | tr '\n' ' '))" ok
+else report "2 CREATE TABLE + INSERT acknowledged: $out" FAIL; exit 1; fi
+
+"$bin" serve --data "$data" --socket "$sock/second.sock" >"$scratch/second.log" 2>&1 &
+second_pid=$!
+tries=0
+while kill -0 "$second_pid" 2>/dev/null && [ $tries -lt 50 ]; do
+    tries=$((tries + 1))
+    sleep 0.1
+done
+if kill -0 "$second_pid" 2>/dev/null; then
+    report "3 second server on the same dir refused (still running after 5 s)" FAIL
+    kill -9 "$second_pid"
+    wait "$second_pid" 2>/dev/null || true
+else
+    if wait "$second_pid"; then code=0; else code=$?; fi
+    if [ $code -ne 0 ]; then
+        report "3 second server on the same dir refused (exit $code: $(head -n 1 "$scratch/second.log"))" ok
+    else
+        report "3 second server on the same dir refused (exit 0)" FAIL
+    fi
+fi
+second_pid=
+
+open_out=$scratch/open.out
+{
+    echo "BEGIN;"
+    echo "INSERT INTO t VALUES (2, 'lost');"
+    echo "SELECT 'inserted-2';"
+    tries=0
+    while kill -0 "$srv_pid" 2>/dev/null && [ $tries -lt 300 ]; do
+        tries=$((tries + 1))
+        sleep 0.1
+    done
+} | psql -X -h "$sock" -p "$pg_port" -U terndb -d terndb -v ON_ERROR_STOP=1 >"$open_out" 2>&1 &
+open_pid=$!
+tries=0
+while ! grep -q inserted-2 "$open_out" 2>/dev/null && [ $tries -lt 100 ]; do
+    tries=$((tries + 1))
+    sleep 0.1
+done
+if grep -q inserted-2 "$open_out"; then report "4 BEGIN + INSERT left open (psql)" ok
+else report "4 BEGIN + INSERT left open (psql): $(tr '\n' ' ' <"$open_out")" FAIL; fi
+
+dead=$srv_pid
+kill_server
+report "5 kill -9 server pid $dead with a transaction open" ok
+kill -9 "$open_pid" 2>/dev/null || true
+wait "$open_pid" 2>/dev/null || true
+open_pid=
+
+if start_server 2; then report "6 restart serve --data on the same dir" ok
+else report "6 restart serve --data on the same dir" FAIL; exit 1; fi
+
+got=$(native "SELECT id, v FROM t ORDER BY id;" 2>&1) || true
+if echo "$got" | grep -q kept; then report "7 committed row 1 served after SIGKILL" ok
+else report "7 committed row 1 served after SIGKILL: $(echo "$got" | tr '\n' ' ')" FAIL; fi
+if echo "$got" | grep -q lost; then report "8 uncommitted row 2 gone after SIGKILL: $(echo "$got" | tr '\n' ' ')" FAIL
+elif echo "$got" | grep -q kept; then report "8 uncommitted row 2 gone after SIGKILL" ok
+else report "8 uncommitted row 2 gone after SIGKILL (no result to check)" FAIL; fi
+
+kill_server
+
+if [ $failures -eq 0 ]; then
+    echo "serve_data_sigkill: PASS"
+    exit 0
+fi
+echo "serve_data_sigkill: FAIL ($failures)"
+exit 1
