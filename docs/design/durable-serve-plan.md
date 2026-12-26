@@ -180,9 +180,12 @@ previous one (D24); recovery after a snapshot replays only what followed it; WAL
 **Built:** the snapshot and the open over it. `DataDir.snapshot()` (`data_dir.sysl`) records the active-transaction
 table, writes the bitmaps and every allocated data and undo page, unswizzled and checksummed, into
 `data.<g+1>`/`undo.<g+1>`, syncs them, appends and flushes `CHECKPOINT_END`, writes CONTROL, deletes the other
-generations and recycles WAL below the snapshot (Q619). The caller holds writers off for the whole snapshot, a
-synchronous barrier (Q620); `snapshot_lsn`, `redo_lsn` and `checkpoint_lsn` are the `CHECKPOINT_END` LSN (Q621);
-pages go out in map order, each to its own slot (Q624). A clean close snapshots (Q209). Open loads the generation
+generations and recycles WAL below the snapshot (Q619). A snapshot takes a brief barrier and then runs stepwise,
+copy-on-write by epoch, so writes happen between steps (Q650): `DataDir.snapshot_begin`, `snapshot_step(n)`,
+`snapshot_finish(stop)` and `snapshot_end()`, with `CowSink` (`snapshot_cow.sysl`) copying a page before its first
+change (Q651–Q653). `redo_lsn` and `snapshot_lsn` are the barrier's WAL end, `checkpoint_lsn` is the
+`CHECKPOINT_END` record, and WAL is recycled below the barrier (Q654); pages go out in map order, each to its own
+slot (Q624). A clean close snapshots (Q209). Open loads the generation
 into frames (`load_generation`, `snapshot.sysl`) and `recover_store_over` redoes only from the snapshot (Q622).
 `snapshot_tests.sysl` covers the next generation written and the old one deleted; recovery replaying nothing from
 before a snapshot and only what followed it; writes after a snapshot surviving a crash; WAL recycled below it; two
@@ -191,17 +194,41 @@ generation deleted at open; a clean close leaving nothing to redo; and a crash a
 (`snapshot_until`, abandoning the store on a real directory, Q623): half the pages written, the generation written,
 the seal, CONTROL, the deletion. `tests/acceptance/serve_data_sigkill.sh` also stops a real server with SIGTERM and
 checks the row is served after the restart.
-**To build:** copy-on-write by epoch, so a snapshot runs alongside writers; the `snapshot_interval_ms` timer and
-the 1 GiB-of-WAL trigger; `UNDO_TRUNCATE` and `PURGE_HORIZON` logging; the `snapshot` durability mode; torn page
+Undo truncation and the purge horizon are logged: `UndoSpace.truncate_to` appends `UNDO_TRUNCATE` before it drops
+a page, only when `undo_low` advances (Q645); purge appends `PURGE_HORIZON` when a round's horizon passes the last
+one, and `CHECKPOINT_END` carries it as `purge_horizon` (Q646). Analysis keeps the largest of each, a lower record
+ignored (Q648); the rebuilt undo space raises `undo_low` to it, drops the pages below, never lowers the high-water
+mark, and purge's horizon comes back (Q647; past the end is `D1001`, Q649). `undo_truncate_log_tests.sysl` covers
+the codec at 0 and the largest values, analysis over several records, lower ones and the checkpoint's, the order
+and values logged, truncation of nothing, below `undo_low` and of the whole log, a loser holding `undo_low` back,
+recovery with the pages redo rebuilt dropped again, a crash before the record was durable, deleted rows staying
+purged, snapshots after truncation (with an empty undo space, writes after, and a loser), and a property test
+against the state before the crash.
+**To build:** the `snapshot_interval_ms` timer and
+the 1 GiB-of-WAL trigger; the `snapshot` durability mode; torn page
 writes inside a snapshot step under sim-disk faults (Q623).
 
 ### Stage 7 — on-disk mode through the buffer pool
 
-The store's trees reached through `BufferPool.fix`/`unfix` with swizzling on fix (`buffer.md` § Swizzling), FPIs
-on the first change after `redo_lsn` (§6.5 rule 3, D7), `FILE_CREATE`/`FILE_EXTEND` for segments, the fuzzy
-checkpoint of §6.8, eviction honouring WAL-before-data (D5). `--mode disk|memory`; the default for `--data` becomes
-`disk`, matching CAPI §4.1 (Q201). **Tests:** promotion both ways (§8.3, D23); torn page writes restored from FPIs
-(D11); a pool far smaller than the data; every stage-5 restart test in both modes.
+Six slices, each landable with its tests:
+1. **FPIs.** A mini-transaction's first change to a page whose `page_lsn` is below the sink's `fpi_horizon` logs an
+   `FPI` of the page first (§6.5 rule 3, D7, Q655); the horizon is 0 in memory mode. **Tests:** the image exactly on
+   the first change and not the second, the boundary LSNs, a new horizon, `PAGE_INIT` pages, refused changes, inner
+   nodes imaged with PIDs, a torn page rebuilt from the image.
+2. **Pool-backed page space.** Pool frames are `PageFrame`s; the data and undo spaces reach pages through
+   `fix`/`unfix` with a pool that never evicts, swizzling a child reference on fix (`buffer.md` § Swizzling);
+   `FILE_CREATE`/`FILE_EXTEND` when allocation opens a segment. **Tests:** empty database, one page, splits and
+   merges through the pool, fix of an unloaded page, fix/unfix balance.
+3. **`--mode disk|memory`.** The disk-mode open reads CONTROL, redoes over the pool and sets the horizon; `--data`
+   defaults to `disk` (Q201). **Tests:** every stage-5 restart test in both modes.
+4. **The fuzzy checkpoint** of §6.8: the dirty page table from `rec_lsn`, `redo_lsn` its minimum, the horizon moved.
+   **Tests:** a crash at each checkpoint step; redo starting at `redo_lsn`.
+5. **Eviction.** Unswizzling on evict, WAL-before-data (D5). **Tests:** a pool far smaller than the data; torn page
+   writes restored from FPIs (D11).
+6. **Promotion both ways** (§8.3, D23). **Tests:** memory to disk and back, each followed by a restart.
+
+**Built:** slice 1. `Mtr.before` (`mtr.sysl`) logs the image; `RedoSink.fpi_horizon`/`set_fpi_horizon` carry the
+horizon (Q655). `fpi_tests.sysl` covers the cases above.
 
 ### Stage 8 — startup, shutdown and failure in the server
 
@@ -211,6 +238,25 @@ failed sync stops the server: in-flight commits answer `D4004`, nothing is retri
 (D14, Q217). Startup prints the directory, mode, recovered LSN range and time taken. **Tests:** the server-level
 suite (`server_tests.sysl`) over a data directory, a sync failure injected through `SimWalDir`, a clean stop
 followed by an open that runs no redo.
+**Built:** the stop and the start of `terndb serve --data`. `finish_serving` (`serve_data.sysl`) ends the process
+once `Server.run` has answered: after one signal it releases the server's signal handlers
+(`Server.release_signals`), so a signal during the close ends the process at once, then closes the directory
+cleanly (final snapshot, `state` 0, the lock released) and exits 0, or 1 with the close's error and `state` left
+as a crash would leave it. A second signal, during the grace or after `run`, abandons the directory with no final
+snapshot and exits 1 (Q635). A failed append or sync of the log stops the server at once with no grace: the
+failing commit answers `T2001`, other commits in that turn `D4004`, sessions close with reason `shutdown` and
+nothing is retried; `finish_serving` abandons the directory and exits 1 (Q636, `Server.log_failure`,
+`stop_count`). `startup_line` prints the directory, mode, how the open found it, the recovered LSN range with what
+was redone and rolled back, and the milliseconds taken (Q637). `cli/main.sysl` prints that line and ends through
+`finish_serving`. `serve_stop_tests.sysl` covers one signal closing cleanly with an open after it that redoes
+nothing, on an empty database too; a transaction open at the signal rolled back; a commit racing the signal
+durable exactly when it answered `committed`; a second signal and a late one after `run` leaving the directory to
+recovery; the handlers released after finishing; a failed sync answering the commit `T2001`, later commits
+`D4004`, none retried, the server stopped without a signal and the process exiting 1 without the final snapshot;
+a failed log during the grace; a final snapshot that fails (the directory refusing new entries) exiting 1 without
+`state` 0, with and without data; and each form of the startup line.
+**To build:** the server-level suite (`server_tests.sysl`) over a data directory rather than an in-memory store;
+the final checkpoint of disk mode, with stage 7.
 
 ## Open design questions (answered in `docs/decisions.md`)
 

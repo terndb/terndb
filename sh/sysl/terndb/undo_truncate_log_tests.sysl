@@ -1,0 +1,660 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_temp_dir, remove_dir_all}
+
+// Logging undo truncation and the purge horizon (`on-disk-format.md` §5.5, §5.6, §6.4 kinds 39 and
+// 44, §6.9; Q645-Q649): `UNDO_TRUNCATE` written before `undo_low` advances and `PURGE_HORIZON` before
+// purge acts past the last horizon, both carried through analysis, and recovery bringing back
+// `undo_low`, the pages below it dropped, the high-water mark, and purge's horizon, with or without a
+// snapshot (`CHECKPOINT_END`'s `purge_horizon`). Edge cases: the codec at 0 and at the largest values;
+// a lower truncation or horizon after a higher one (ignored); a crash after the record and before
+// the pages are dropped; a crash before the record reached the media; truncation of nothing, of
+// less than `undo_low`, and of the whole log; a loser holding `undo_low` back; a snapshot taken after
+// truncation, with an empty undo space and with writes after it; several in sequence; and a
+// property test against the state before the crash.
+
+// -- helpers ---------------------------------------------------------------------------------------
+
+/** A database in a simulated directory: its log and an SQL session over its store. */
+struct UlDb
+    dir: &SimWalDir
+    wal: &Wal
+    store: &Store
+    s: SqSession
+
+private ul_session(st: &Store) -> SqSession
+    val e = engine_over(st, 1700000000000000, ManualClock(0))
+    SqSession(e, ew_duo(e), 0)
+
+private ul_new(seed: u64) -> UlDb
+    val d = sim_wal_dir(seed)
+    val w = wal_create(d, rp_cfg()).unwrap()
+    val r = recover_store(d, rp_cfg(), w, 0, 0).unwrap()
+    UlDb(d, w, r.store, ul_session(r.store))
+
+/** A restart: the log flushed first when `flush`; otherwise the process dies and what the log wrote
+ * since its last sync never reaches the media.
+ */
+private ul_recover(db: UlDb, flush: bool = true) -> (Recovered, UlDb)
+    if flush
+        db.wal.flush().unwrap()
+    else
+        db.dir.crash(KeepNone)
+        db.dir.restart()
+
+    val w = wal_open(db.dir, rp_cfg(), WalFirstLsn, 0).unwrap()
+    val r = recover_store(db.dir, rp_cfg(), w, 0, 0).unwrap()
+    (r, UlDb(db.dir, w, r.store, ul_session(r.store)))
+
+private ul_reopen(db: UlDb, flush: bool = true) -> UlDb
+    val (_, o) = ul_recover(db, flush)
+    o
+
+private ul_records(db: UlDb) -> Buf[WalRecord]
+    db.wal.flush().unwrap()
+    wal_reader(db.dir, rp_cfg(), WalFirstLsn, 0).rest().unwrap()
+
+/** How many records of the log are `UNDO_TRUNCATE` (`truncates`) or `PURGE_HORIZON`. */
+private ul_count(db: UlDb, truncates: bool) -> usize
+    var n: usize = 0
+
+    for r in ul_records(db)
+        r.body match
+            WbUndoTruncate(_) -> if truncates then n += 1
+            WbPurgeHorizon(_) -> if !truncates then n += 1
+            _ -> ()
+
+    n
+
+private ul_ids(db: *UlDb) -> string
+    var out = ""
+
+    for r in db.s.rows("SELECT id FROM a ORDER BY id")
+        val n = r match
+            Value.Record(fs) -> st_int(fs[0])
+            _ -> -1
+
+        out = s"$out $n"
+
+    out
+
+private ul_with_rows(seed: u64) -> UlDb
+    var db = ul_new(seed)
+    db.s.ok("CREATE TABLE a (id int64 PRIMARY KEY, v text)")
+    db.s.ok("INSERT INTO a VALUES (1, 'one'), (2, 'two')")
+    db.s.ok("INSERT INTO a VALUES (3, 'three')")
+    db
+
+/** Begins a transaction in a second session and runs `script` in it, never committing. */
+private ul_loser(db: UlDb, script: string)
+    var other = SqSession(db.s.e, ew_duo(db.s.e), 0)
+    other.ok(s"BEGIN; $script")
+
+private ul_scan(cp: Option[WalCheckpoint], bodies: []const WalBody) -> RecoveryAnalysis
+    val s = recovery_scan(WalFirstLsn, cp)
+    var lsn = WalFirstLsn
+
+    for b in bodies
+        s.observe(WalRecord(lsn, 0, 0, 0, b))
+        lsn += 64
+
+    s.finish(lsn)
+
+private ul_cp(low: u64, ph: u64) -> WalCheckpoint = WalCheckpoint(WalFirstLsn, WalFirstLsn, 1, 1, low, low, ph, ph, buf[WalActiveTxn]())
+
+/** The 2 bytes of a record length `len`, as the lane writes a PAD. */
+private ul_len2(len: u64) -> Buf[u8]
+    val b = buf[u8]()
+    b.push(u8(len & 0xff))
+    b.push(u8(len >> 8))
+    b
+
+// -- the lane leaving its page ---------------------------------------------------------------------
+
+@test
+a_pad_ends_the_undo_log_at_the_end_of_its_page()
+    // `truncate_to` at the end of the log leaves the lane's page with a PAD of its 2-byte length;
+    // analysis must count the PAD as covering the page, or recovery puts the lane back inside it.
+    val a = ul_scan(None, [WbUndoAppend(UndoSpaceTag | 2, 1000, ul_len2(16384 - 1000))])
+    assert_eq(a.undo_high, u64(3 * 16384))
+
+@test
+two_bytes_that_do_not_reach_the_page_s_end_are_not_a_pad()
+    val a = ul_scan(None, [WbUndoAppend(UndoSpaceTag | 2, 1000, ul_len2(500))])
+    assert_eq(a.undo_high, u64(2 * 16384 + 1002))
+
+@test
+a_purge_to_the_end_of_the_log_reopens_with_the_lane_off_its_padded_page()
+    var db = ul_with_rows(33)
+    db.s.ok("DELETE FROM a WHERE id = 3")
+    _ = db.store.purge().unwrap()
+    val next = db.store.rows.space.next_page
+    var o = ul_reopen(db)
+    assert_eq(o.store.rows.space.lane, u64(0), "the lane is not put back on the padded page")
+    assert_eq(o.store.rows.space.next_page, next)
+    o.s.ok("INSERT INTO a VALUES (9, 'nine')")
+    var p = ul_reopen(o)
+    assert_eq(ul_ids(&p), " 1 2 9")
+
+// -- the codec -------------------------------------------------------------------------------------
+
+@test
+undo_truncate_round_trips_at_zero()
+    wr_roundtrips(wal_record(0, WbUndoTruncate(0)), 4096)
+
+@test
+undo_truncate_round_trips_at_the_largest_address_and_lsn()
+    wr_roundtrips(wal_record(0, WbUndoTruncate(0xFFFFFFFFFFFFFFFF)), 0xFFFFFFFF00001000)
+
+@test
+purge_horizon_round_trips_at_zero()
+    wr_roundtrips(wal_record(0, WbPurgeHorizon(0)), 4096)
+
+@test
+purge_horizon_round_trips_at_the_largest_sequence_and_lsn()
+    wr_roundtrips(wal_record(0, WbPurgeHorizon(0xFFFFFFFFFFFFFFFF)), 0xFFFFFFFF00001000)
+
+@test
+a_checkpoint_carries_the_purge_horizon_at_zero_and_at_the_largest()
+    wr_roundtrips(wal_record(0, WbCheckpointEnd(ul_cp(0, 0))), 4096)
+    wr_roundtrips(wal_record(0, WbCheckpointEnd(ul_cp(0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF))), 4096)
+
+@test
+an_undo_truncate_cut_short_is_corruption()
+    var b = wal_encoded(WalRecord(4096, 0, 0, 0, WbPurgeHorizon(7))).unwrap()
+    // The kind byte at 24 rewritten to a kind whose payload is longer than the record holds.
+    b[24] = WkCheckpointEnd
+    wr_reseal(b.view_mut())
+    assert(wal_decode(b.view()).is_err(), "a PURGE_HORIZON's 8 bytes do not parse as a CHECKPOINT_END")
+
+// -- analysis --------------------------------------------------------------------------------------
+
+@test
+analysis_with_no_truncation_finds_undo_low_and_horizon_zero()
+    val a = ul_scan(None, [WbTxnAbort])
+    assert_eq(a.undo_low, u64(0))
+    assert_eq(a.purge_horizon, u64(0))
+
+@test
+analysis_keeps_the_newest_of_several_truncations()
+    val a = ul_scan(None, [WbUndoTruncate(16424), WbUndoTruncate(32808), WbUndoTruncate(40000)])
+    assert_eq(a.undo_low, u64(40000))
+
+@test
+a_lower_truncation_after_a_higher_one_is_ignored()
+    val a = ul_scan(None, [WbUndoTruncate(40000), WbUndoTruncate(16424)])
+    assert_eq(a.undo_low, u64(40000))
+
+@test
+analysis_keeps_the_newest_of_several_horizons()
+    val a = ul_scan(None, [WbPurgeHorizon(3), WbPurgeHorizon(9), WbPurgeHorizon(12)])
+    assert_eq(a.purge_horizon, u64(12))
+
+@test
+a_horizon_moving_backwards_is_ignored_by_analysis()
+    val a = ul_scan(None, [WbPurgeHorizon(12), WbPurgeHorizon(5)])
+    assert_eq(a.purge_horizon, u64(12))
+
+@test
+the_checkpoint_seeds_undo_low_and_the_horizon()
+    val a = ul_scan(Some(ul_cp(50000, 30)), [WbTxnAbort])
+    assert_eq(a.undo_low, u64(50000))
+    assert_eq(a.purge_horizon, u64(30))
+
+@test
+records_below_the_checkpoint_s_values_do_not_lower_them()
+    val a = ul_scan(Some(ul_cp(50000, 30)), [WbUndoTruncate(16424), WbPurgeHorizon(2)])
+    assert_eq(a.undo_low, u64(50000))
+    assert_eq(a.purge_horizon, u64(30))
+
+@test
+records_above_the_checkpoint_s_values_raise_them()
+    val a = ul_scan(Some(ul_cp(50000, 30)), [WbUndoTruncate(60000), WbPurgeHorizon(31)])
+    assert_eq(a.undo_low, u64(60000))
+    assert_eq(a.purge_horizon, u64(31))
+
+@test
+truncation_and_horizon_records_name_no_transaction()
+    val a = ul_scan(None, [WbUndoTruncate(16424), WbPurgeHorizon(4)])
+    assert_eq(a.losers.len(), usize(0))
+    assert_eq(a.next_txn_id, u64(1))
+
+// -- logging ---------------------------------------------------------------------------------------
+
+@test
+purge_logs_the_horizon_before_the_truncation()
+    val db = ul_with_rows(1)
+    var ph: usize = 0
+    var ut: usize = 0
+    var first_ph_before_first_ut = false
+
+    for r in ul_records(db)
+        r.body match
+            WbPurgeHorizon(_) -> ph += 1
+            WbUndoTruncate(_) ->
+                if ut == 0 && ph > 0 then first_ph_before_first_ut = true
+                ut += 1
+            _ -> ()
+
+    assert(ph > 0, "purge logged its horizon")
+    assert(ut > 0, "purge logged its truncation")
+    assert(first_ph_before_first_ut, "the horizon precedes the first truncation")
+
+@test
+the_logged_values_are_the_store_s()
+    val db = ul_with_rows(2)
+    var low: u64 = 0
+    var ph: u64 = 0
+
+    for r in ul_records(db)
+        r.body match
+            WbPurgeHorizon(h) -> ph = h
+            WbUndoTruncate(l) -> low = l
+            _ -> ()
+
+    assert_eq(low, db.store.rows.space.low)
+    assert_eq(ph, db.store.rows.purge_horizon)
+
+@test
+logged_horizons_never_decrease()
+    val db = ul_with_rows(3)
+    var last: u64 = 0
+
+    for r in ul_records(db)
+        r.body match
+            WbPurgeHorizon(h) ->
+                assert(h > last, "each PURGE_HORIZON is past the last")
+                last = h
+            _ -> ()
+
+@test
+a_purge_with_nothing_new_logs_nothing()
+    val db = ul_with_rows(4)
+    val ph = ul_count(db, false)
+    val ut = ul_count(db, true)
+    _ = db.store.purge().unwrap()
+    assert_eq(ul_count(db, false), ph)
+    assert_eq(ul_count(db, true), ut)
+
+@test
+a_horizon_moving_backwards_is_ignored_by_purge()
+    val db = ul_with_rows(5)
+    val before = db.store.rows.purge_horizon
+    val ph = ul_count(db, false)
+    _ = db.store.rows.purge(0).unwrap()
+    assert_eq(db.store.rows.purge_horizon, before)
+    assert_eq(ul_count(db, false), ph, "a lower horizon is not logged")
+
+@test
+truncating_to_undo_low_itself_logs_nothing()
+    val db = ul_with_rows(6)
+    val sp = db.store.rows.space
+    val low = sp.low
+    val ut = ul_count(db, true)
+    sp.truncate_to(low)
+    assert_eq(sp.low, low)
+    assert_eq(ul_count(db, true), ut)
+
+@test
+truncating_below_undo_low_changes_and_logs_nothing()
+    val db = ul_with_rows(7)
+    val sp = db.store.rows.space
+    val low = sp.low
+    val ut = ul_count(db, true)
+    sp.truncate_to(undo_page_first(0))
+    assert_eq(sp.low, low, "undo_low never moves back")
+    assert_eq(ul_count(db, true), ut)
+
+@test
+a_loser_holds_undo_low_back_and_its_truncation_is_partial()
+    var db = ul_with_rows(8)
+    ul_loser(db, "INSERT INTO a VALUES (9, 'nine')")
+    val held = db.store.rows.space.low
+    db.s.ok("INSERT INTO a VALUES (4, 'four')")
+    assert_eq(db.store.rows.space.low, held, "nothing past the loser's record is truncated")
+    assert(db.store.rows.space.pages.len() > 0, "the loser's page is kept")
+
+// -- recovery --------------------------------------------------------------------------------------
+
+@test
+recovery_brings_back_undo_low_the_pages_and_the_horizon()
+    val db = ul_with_rows(10)
+    val sp = db.store.rows.space
+    val (low, base, next, ph) = (sp.low, sp.base, sp.next_page, db.store.rows.purge_horizon)
+    var o = ul_reopen(db)
+    val rp = o.store.rows.space
+    assert_eq(rp.low, low)
+    assert_eq(rp.base, base)
+    assert_eq(rp.next_page, next)
+    assert_eq(o.store.rows.purge_horizon, ph)
+    assert_eq(ul_ids(&o), " 1 2 3")
+
+@test
+truncating_the_whole_log_leaves_no_page_and_survives_recovery()
+    val db = ul_with_rows(11)
+    val sp = db.store.rows.space
+    assert_eq(sp.pages.len(), usize(0), "with no reader every record was purged")
+    assert_eq(sp.low, sp.end())
+    var o = ul_reopen(db)
+    assert_eq(o.store.rows.space.pages.len(), usize(0))
+    assert_eq(o.store.rows.space.low, sp.low)
+    assert_eq(o.store.rows.space.next_page, sp.next_page, "no undo address is handed out again")
+
+@test
+writes_after_recovering_a_truncated_log_take_new_addresses()
+    val db = ul_with_rows(12)
+    val low = db.store.rows.space.low
+    var o = ul_reopen(db)
+    ul_loser(o, "INSERT INTO a VALUES (5, 'five')")
+    assert(o.store.rows.space.end() > low, "the new record lies past undo_low")
+    o.s.ok("UPDATE a SET v = 'x' WHERE id = 1")
+    var p = ul_reopen(o)
+    assert_eq(ul_ids(&p), " 1 2 3")
+
+@test
+deleted_rows_stay_purged_after_recovery()
+    var db = ul_with_rows(13)
+    db.s.ok("DELETE FROM a WHERE id = 2")
+    db.s.ok("UPDATE a SET v = 'uno' WHERE id = 1")
+    val low = db.store.rows.space.low
+    var o = ul_reopen(db)
+    assert_eq(ul_ids(&o), " 1 3")
+    assert_eq(o.store.rows.space.low, low)
+    val st = o.store.purge().unwrap()
+    assert_eq(st.records, u64(0), "nothing below the recovered undo_low is purged again")
+
+@test
+a_crash_after_the_record_and_before_the_pages_drop_truncates_on_recovery()
+    // In memory mode the log is the media: every undo page's records are still in it after the
+    // truncation, so redo rebuilds the pages and only the `UNDO_TRUNCATE` drops them again.
+    val db = ul_with_rows(14)
+    var undo_inits: usize = 0
+
+    for r in ul_records(db)
+        r.body match
+            WbPageInit(pid, _, _, _, _, _, _, _) -> if pid & UndoSpaceTag != 0 then undo_inits += 1
+            _ -> ()
+
+    assert(undo_inits > 0, "the log still initializes undo pages")
+    val to = db.store.rows.space.low
+    val (r, o) = ul_recover(db)
+    assert_eq(r.analysis.undo_low, to)
+    assert_eq(o.store.rows.space.low, to)
+    assert_eq(o.store.rows.space.base, to / 16384, "the pages wholly below it are dropped")
+    assert_eq(o.store.rows.space.pages.len(), usize(0))
+
+@test
+a_crash_before_the_record_reached_the_media_purges_again()
+    var db = ul_with_rows(15)
+    db.wal.flush().unwrap()
+    db.s.ok("DELETE FROM a WHERE id = 3")
+    val low = db.store.rows.space.low
+    var o = ul_reopen(db, false)
+    assert(o.store.rows.space.low <= low, "a truncation that never reached the media is not applied")
+    _ = o.store.purge().unwrap()
+    assert(o.store.rows.space.low <= low, "purge again reaches no further than before the crash")
+    assert(ul_ids(&o) == " 1 2" || ul_ids(&o) == " 1 2 3", "the delete is either durable or gone")
+
+/** A table whose row 1 had an out-of-line value an UPDATE replaced, then a purge that freed the old
+ * value's overflow chain; with the log's records.
+ */
+private ul_freed_chain(seed: u64) -> (UlDb, Buf[WalRecord])
+    var db = ul_new(seed)
+    var big = ""
+
+    for _ in 0..<2000
+        big = s"${big}abcdefghijklmnopqrst"
+
+    db.s.ok("CREATE TABLE a (id int64 PRIMARY KEY, v text)")
+    db.s.ok(s"INSERT INTO a VALUES (1, '$big'), (2, 'two')")
+    db.s.ok("UPDATE a SET v = 'small' WHERE id = 1")
+    _ = db.store.purge().unwrap()
+    val recs = ul_records(db)
+    (db, recs)
+
+/** The index just past the mini-transaction holding the first `PAGE_FREE` of `recs`, and whether
+ * that mini-transaction also carries an `UNDO_TRUNCATE`.
+ */
+private ul_free_group(recs: []const WalRecord) -> (usize, bool)
+    var i: usize = 0
+    var freed = false
+    var truncates = false
+
+    while i < recs.len
+        val r = recs[i]
+        r.body match
+            WbPageFree(_, _) -> freed = true
+            WbUndoTruncate(_) -> truncates = true
+            _ -> ()
+
+        i += 1
+
+        if r.flags & WalMtrCont == 0
+            if freed then return (i, truncates)
+            truncates = false
+
+    (recs.len, false)
+
+/** A crash with exactly `recs[0..<n]` on the media: a fresh log holding those records, mini-
+ * transaction by mini-transaction, recovered.
+ */
+private ul_crash_at(seed: u64, recs: []const WalRecord, n: usize) -> UlDb
+    val d = sim_wal_dir(seed)
+    val w = wal_create(d, rp_cfg()).unwrap()
+    val group = buf[WalRecord]()
+
+    for i in 0..<n
+        group.push(recs[i])
+
+        if recs[i].flags & WalMtrCont == 0
+            _ = w.append_mtr(group.view()).unwrap()
+            group.clear()
+
+    w.flush().unwrap()
+    val o = wal_open(d, rp_cfg(), WalFirstLsn, 0).unwrap()
+    val r = recover_store(d, rp_cfg(), o, 0, 0).unwrap()
+    UlDb(d, o, r.store, ul_session(r.store))
+
+@test
+purge_frees_an_old_overflow_chain_and_advances_undo_low_in_one_mini_transaction()
+    val (_, recs) = ul_freed_chain(30)
+    val (n, truncates) = ul_free_group(recs.view())
+    assert(n > 0 && n <= recs.len(), "the purge freed the chain's pages")
+    assert(truncates, "the chain's PAGE_FREE records and the UNDO_TRUNCATE past its record are one mini-transaction")
+
+@test
+a_crash_right_after_an_overflow_chain_is_freed_never_frees_it_again()
+    // The crash point: the frees are on the media and nothing after them is, so purge's final
+    // UNDO_TRUNCATE is lost. The record that named the chain must already be below undo_low, or the
+    // next purge would free the chain a second time (a free page, D1001, or a live page reused).
+    val (_, recs) = ul_freed_chain(31)
+    val (n, _) = ul_free_group(recs.view())
+    var o = ul_crash_at(131, recs.view(), n)
+    val before = o.store.rows.space.low
+    _ = o.store.purge().unwrap()
+    assert(o.store.rows.space.low >= before, "purge after the crash goes on from where it was")
+    assert_eq(ul_ids(&o), " 1 2")
+    // A new out-of-line value takes pages again, and a second recovery agrees.
+    var big = ""
+
+    for _ in 0..<1000
+        big = s"${big}zyxwvutsrqponmlkjihg"
+
+    o.s.ok(s"UPDATE a SET v = '$big' WHERE id = 2")
+    var p = ul_reopen(o)
+    _ = p.store.purge().unwrap()
+    assert_eq(ul_ids(&p), " 1 2")
+
+@test
+a_crash_just_before_the_chain_is_freed_frees_it_once_on_the_next_purge()
+    val (_, recs) = ul_freed_chain(32)
+    val (n, _) = ul_free_group(recs.view())
+    var start = n - 1
+
+    while start > 0 && recs[start - 1].flags & WalMtrCont != 0
+        start -= 1
+
+    var o = ul_crash_at(132, recs.view(), start)
+    _ = o.store.purge().unwrap()
+    assert_eq(ul_ids(&o), " 1 2")
+    val again = ul_records(o)
+    var frees: usize = 0
+
+    for r in again
+        r.body match
+            WbPageFree(_, _) -> frees += 1
+            _ -> ()
+
+    assert(frees > 0, "the purge after the crash frees the chain")
+    var p = ul_reopen(o)
+    _ = p.store.purge().unwrap()
+    assert_eq(ul_ids(&p), " 1 2")
+
+@test
+an_undo_low_past_the_end_of_the_undo_log_is_corruption()
+    val db = ul_with_rows(16)
+    val far = undo_page_first(db.store.rows.space.next_page + 3) + 8
+    db.wal.append(WalRecord(0, 0, 0, 0, WbUndoTruncate(far))).unwrap()
+    db.wal.flush().unwrap()
+    val w = wal_open(db.dir, rp_cfg(), WalFirstLsn, 0).unwrap()
+    recover_store(db.dir, rp_cfg(), w, 0, 0) match
+        Ok(_) -> assert(false, "an undo_low past every undo page is refused")
+        Err(e) -> assert_eq(e.code, "D1001")
+
+@test
+recovery_replays_several_truncations_in_sequence()
+    var db = ul_with_rows(17)
+
+    for i in 4..9
+        db.s.ok(s"INSERT INTO a VALUES ($i, 'n')")
+        db.s.ok(s"DELETE FROM a WHERE id = $i")
+
+    assert(ul_count(db, true) >= 6, "each commit's purge truncated")
+    val low = db.store.rows.space.low
+    val ph = db.store.rows.purge_horizon
+    val (r, o) = ul_recover(db)
+    assert_eq(r.analysis.undo_low, low)
+    assert_eq(r.analysis.purge_horizon, ph)
+    assert_eq(o.store.rows.space.low, low)
+
+@test
+two_recoveries_in_a_row_give_the_same_undo_state()
+    val db = ul_with_rows(18)
+    val o = ul_reopen(db)
+    val p = ul_reopen(o)
+    assert_eq(p.store.rows.space.low, o.store.rows.space.low)
+    assert_eq(p.store.rows.space.next_page, o.store.rows.space.next_page)
+    assert_eq(p.store.rows.purge_horizon, o.store.rows.purge_horizon)
+
+@test
+undo_state_survives_recovery_against_the_state_before_the_crash()
+    for seed in 20..<28
+        var db = ul_with_rows(u64(seed))
+        var x = u64(seed) * 2654435761
+
+        for _ in 0..<8
+            x = x *% 6364136223846793005 +% 1442695040888963407
+            val k = 4 + (x >> 33) % 6
+
+            val op = (x >> 40) % 4
+
+            if op == 0
+                db.s.ok(s"DELETE FROM a WHERE id = $k")
+                db.s.ok(s"INSERT INTO a VALUES ($k, 'n')")
+            elif op == 1
+                db.s.ok(s"DELETE FROM a WHERE id = $k")
+            elif op == 2
+                db.s.ok(s"UPDATE a SET v = 'u' WHERE id = 1")
+            else
+                _ = db.store.purge().unwrap()
+
+        val ids = ul_ids(&db)
+        val sp = db.store.rows.space
+        val (low, next, ph) = (sp.low, sp.next_page, db.store.rows.purge_horizon)
+        var o = ul_reopen(db)
+        assert_eq(o.store.rows.space.low, low, s"seed $seed: undo_low")
+        assert_eq(o.store.rows.space.next_page, next, s"seed $seed: the high-water mark")
+        assert_eq(o.store.rows.purge_horizon, ph, s"seed $seed: purge's horizon")
+        assert_eq(ul_ids(&o), ids, s"seed $seed: the rows")
+
+// -- snapshots -------------------------------------------------------------------------------------
+
+private const UlShift: u64 = 16
+
+struct UlSn
+    dir: &DataDir
+    s: SqSession
+
+private ul_sn_open(path: string) -> UlSn
+    val d = open_data_dir_sized(path, CreateIfMissing, UlShift).unwrap()
+    val e = d.serve_engine(1700000000000000, ManualClock(0)).unwrap()
+    UlSn(d, SqSession(e, ew_duo(e, no_session_defaults()), 0))
+
+private ul_sn_restart(db: *UlSn) -> UlSn
+    db.dir.abandon()
+    ul_sn_open(db.dir.path)
+
+private ul_sn_rows(db: UlSn) -> &UndoRows = db.dir.opened.unwrap().store.rows
+
+private ul_sn_ok(s: *SqSession, sql: string)
+    val replies = s.run(sql)
+    assert(replies.len() > 0 && !sq_failed(replies[replies.len() - 1]), s"$sql succeeds")
+
+@test
+a_snapshot_after_truncation_keeps_undo_low_and_the_horizon()
+    val path = make_temp_dir("terndb-ul-snap").unwrap()
+    var db = ul_sn_open(path)
+    ul_sn_ok(&db.s, "CREATE TABLE t (id int64 PRIMARY KEY, name text)")
+    ul_sn_ok(&db.s, "INSERT INTO t VALUES (1, 'a'), (2, 'b')")
+    ul_sn_ok(&db.s, "DELETE FROM t WHERE id = 2")
+    val r = ul_sn_rows(db)
+    val (low, next, ph) = (r.space.low, r.space.next_page, r.purge_horizon)
+    assert(ph > 0, "purge has acted")
+    _ = db.dir.snapshot().unwrap()
+    db = ul_sn_restart(&db)
+    val o = ul_sn_rows(db)
+    assert_eq(o.space.low, low)
+    assert_eq(o.space.next_page, next, "an empty undo space after a snapshot hands out no old address")
+    assert_eq(o.purge_horizon, ph)
+    db.dir.abandon()
+    remove_dir_all(path).unwrap()
+
+@test
+writes_after_a_snapshot_truncate_past_it_and_recover()
+    val path = make_temp_dir("terndb-ul-after").unwrap()
+    var db = ul_sn_open(path)
+    ul_sn_ok(&db.s, "CREATE TABLE t (id int64 PRIMARY KEY, name text)")
+    ul_sn_ok(&db.s, "INSERT INTO t VALUES (1, 'a')")
+    _ = db.dir.snapshot().unwrap()
+    val at_snap = ul_sn_rows(db).space.low
+    ul_sn_ok(&db.s, "INSERT INTO t VALUES (2, 'b')")
+    ul_sn_ok(&db.s, "DELETE FROM t WHERE id = 1")
+    val r = ul_sn_rows(db)
+    val (low, ph) = (r.space.low, r.purge_horizon)
+    assert(low > at_snap, "the writes after the snapshot truncated further")
+    db = ul_sn_restart(&db)
+    val o = ul_sn_rows(db)
+    assert_eq(o.space.low, low, "the truncation after the snapshot is replayed")
+    assert_eq(o.purge_horizon, ph)
+    assert_eq(db.s.rows("SELECT id FROM t").len(), usize(1))
+    db.dir.abandon()
+    remove_dir_all(path).unwrap()
+
+@test
+a_snapshot_with_a_loser_holding_undo_recovers_its_partial_truncation()
+    val path = make_temp_dir("terndb-ul-loser").unwrap()
+    var db = ul_sn_open(path)
+    ul_sn_ok(&db.s, "CREATE TABLE t (id int64 PRIMARY KEY, name text)")
+    ul_sn_ok(&db.s, "INSERT INTO t VALUES (1, 'a')")
+    var other = SqSession(db.s.e, ew_duo(db.s.e, no_session_defaults()), 0)
+    ul_sn_ok(&other, "BEGIN; INSERT INTO t VALUES (9, 'z')")
+    ul_sn_ok(&db.s, "INSERT INTO t VALUES (2, 'b')")
+    val low = ul_sn_rows(db).space.low
+    _ = db.dir.snapshot().unwrap()
+    db = ul_sn_restart(&db)
+    assert(ul_sn_rows(db).space.low >= low, "undo_low never goes back across a snapshot")
+    assert_eq(db.s.rows("SELECT id FROM t").len(), usize(2), "the loser is rolled back")
+    db.dir.abandon()
+    remove_dir_all(path).unwrap()

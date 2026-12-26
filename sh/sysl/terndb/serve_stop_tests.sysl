@@ -1,0 +1,444 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_temp_dir, remove_dir_all, set_permissions}
+import sysl.path.join
+import sysl.process.pid
+import sysl.signal
+import sysl.time.millis
+
+// How `terndb serve --data` starts and stops (`serve_data.sysl`, `server.sysl` `run`,
+// `durable-serve-plan.md` stage 8): a real server over a data directory, stopped by one signal (the
+// final snapshot, `state` 0, an open after it that redoes nothing), by a second (no snapshot, the next
+// open recovers), by a signal arriving once `run` has answered, and by a failed sync of a simulated
+// log (the commit answers `T2001`, any commit begun after it `D4004`, the server stops with no grace
+// and the process exits non-zero); and the line printed at the start.
+
+private const SsShift: u64 = 16
+
+private ss_root(name: string) -> string = make_temp_dir(f"terndb-ss-${pid()}-${name}-").unwrap()
+
+/** The database in `root`/db, opened (created if absent). */
+private ss_open(root: string) -> &DataDir = open_data_dir_sized(join(root, "db"), CreateIfMissing, SsShift).unwrap()
+
+private ss_fields() -> Buf[Field]
+    val out = buf[Field]()
+    out.push(Field("id", Int64))
+    out.push(Field("on", Int64))
+    out
+
+/** A server on a socket in `root`, over `e`, with no grace at a signal. */
+private ss_server_over(root: string, e: &Engine) -> Server
+    var settings = server_settings("pencil")
+    settings.database = "app"
+    settings.unix_path = Some(join(root, "s.sock"))
+    settings.shutdown_grace_ms = 0
+    serve(e, settings).unwrap()
+
+/** A server over `d`'s store, recovered, holding `doc (id, on)` once `table` is set. */
+private ss_serve(root: string, d: &DataDir, table: bool) -> Server
+    val e = d.serve_engine(1700000000000000, ManualClock(0)).unwrap()
+    if table then ew_setup(e, [ew_app(), ew_table("doc", ss_fields().view(), "id")])
+    ss_server_over(root, e)
+
+/** `c` begins transaction 1 and inserts doctor `id` in it, over `srv`. */
+private ss_begin_insert(srv: *Server, c: &NetClient, id: i128)
+    val _ = c.send(Begin(1, no_txn_options()))
+    val s = c.send(ew_exec(1, ew_insert("doc", ss_fields().view(), [rec([Int(id), Int(1)])])))
+    sv_pump_until(srv, [c], _ -> ew_kinds(c.seen(s)).contains("complete"))
+    assert(ew_kinds(c.seen(s)).contains("complete"), "the insert is done")
+
+/** `c` commits transaction 1 over `srv`; the messages answering the commit. */
+private ss_commit(srv: *Server, c: &NetClient) -> Buf[Message]
+    val s = c.send(Commit(1))
+    sv_pump_until(srv, [c], _ -> c.seen(s).len() > 0)
+    c.seen(s)
+
+/** Whether the store `e` serves holds doctor `id`. */
+private ss_has(e: &Engine, id: i128) -> bool
+    var d = ew_duo(e)
+    val q = query([], project(filter(scan("app", "doc", "d"), eq(col("d", "id"), ew_lit(id))), "r", [item("on", col("d", "on"))]))
+    ew_rows(d.seen(d.send(ew_exec(0, q)))).len() == 1
+
+/** The database in `root`/db opened again and recovered: the directory and its engine. */
+private ss_reopen(root: string) -> (&DataDir, &Engine)
+    val d = ss_open(root)
+    (d, d.serve_engine(1700000000000000, ManualClock(0)).unwrap())
+
+/** What recovery redid at `d`'s open. */
+private ss_redone(d: &DataDir) -> u64 = d.opened.unwrap().redo.applied
+
+/** Makes every sync of the log segment `w` is writing fail from now on. */
+private ss_fail_syncs(d: &SimWalDir, w: &Wal)
+    val disk = wt_seg(d, w.end_lsn() / WtSeg)
+    disk.rates = FaultRates(0, 0, 0, 1000000, 0, 0)
+
+/** An engine holding `doc (id, on)` over a log of its own in a simulated directory. */
+private ss_sim_engine(seed: u64) -> (&SimWalDir, &Wal, &Engine)
+    val (d, w) = wt_new(seed)
+    val e = engine_over(mem_store_with(mem_catalog(), wal_sink(w)), 1700000000000000, ManualClock(0))
+    ew_setup(e, [ew_app(), ew_table("doc", ss_fields().view(), "id")])
+    (d, w, e)
+
+// -- one signal: the clean stop ---------------------------------------------------------------------
+
+@test
+one_signal_closes_cleanly_and_the_next_open_redoes_nothing()
+    val root = ss_root("one")
+    val d = ss_open(root)
+    var srv = ss_serve(root, d, true)
+    val c = sv_login(&srv)
+    ss_begin_insert(&srv, c, 1)
+    assert_eq(ew_kinds(ss_commit(&srv, c)), "committed")
+
+    srv.signalled()
+    srv.run(() -> false).unwrap()
+    val _ = c.drain()
+    assert(c.eof, "the connection was closed")
+    assert_eq(finish_serving(d, &srv), ServeEnd(0, "terndb: shut down"))
+
+    val (again, e) = ss_reopen(root)
+    assert(again.clean, "state 0 was written")
+    assert_eq(ss_redone(again), 0)
+    assert_eq(again.opened.unwrap().analysis.losers.len(), 0)
+    assert(ss_has(e, 1), "the committed row is in the snapshot")
+    again.close().unwrap()
+    remove_dir_all(root).unwrap()
+
+@test
+a_clean_stop_of_an_empty_database_reopens_clean_with_nothing_redone()
+    val root = ss_root("empty")
+    val d = ss_open(root)
+    var srv = ss_serve(root, d, false)
+    srv.signalled()
+    srv.run(() -> false).unwrap()
+    assert_eq(finish_serving(d, &srv).code, 0)
+
+    val (again, _) = ss_reopen(root)
+    assert(again.clean && !again.created, "reopened, clean")
+    assert_eq(ss_redone(again), 0)
+    again.close().unwrap()
+    remove_dir_all(root).unwrap()
+
+@test
+a_transaction_open_at_the_signal_is_rolled_back_and_gone_after_the_clean_stop()
+    val root = ss_root("open-txn")
+    val d = ss_open(root)
+    var srv = ss_serve(root, d, true)
+    val c = sv_login(&srv)
+    ss_begin_insert(&srv, c, 2)
+
+    srv.signalled()
+    srv.run(() -> false).unwrap()
+    assert_eq(finish_serving(d, &srv).code, 0)
+
+    val (again, e) = ss_reopen(root)
+    assert(again.clean, "a clean stop")
+    assert_eq(ss_redone(again), 0)
+    assert(!ss_has(e, 2), "the uncommitted row is gone")
+    again.close().unwrap()
+    remove_dir_all(root).unwrap()
+
+@test
+a_commit_that_arrives_with_the_signal_is_durable_exactly_when_it_answered_committed()
+    val root = ss_root("commit-signal")
+    val d = ss_open(root)
+    var srv = ss_serve(root, d, true)
+    val c = sv_login(&srv)
+    ss_begin_insert(&srv, c, 3)
+
+    // The commit is on the socket when the signal lands; the signal is read first.
+    val s = c.send(Commit(1))
+    srv.signalled()
+    srv.run(() -> false).unwrap()
+    val _ = c.drain()
+    val committed = ew_kinds(c.seen(s)) == "committed"
+    assert_eq(finish_serving(d, &srv).code, 0)
+
+    val (again, e) = ss_reopen(root)
+    assert(again.clean, "a clean stop")
+    assert_eq(ss_has(e, 3), committed)
+    again.close().unwrap()
+    remove_dir_all(root).unwrap()
+
+// -- a second signal: no final snapshot -------------------------------------------------------------
+
+@test
+a_second_signal_ends_without_the_final_snapshot_and_the_next_open_recovers()
+    val root = ss_root("second")
+    val d = ss_open(root)
+    var srv = ss_serve(root, d, true)
+    val c = sv_login(&srv)
+    ss_begin_insert(&srv, c, 4)
+    assert_eq(ew_kinds(ss_commit(&srv, c)), "committed")
+
+    srv.signalled()
+    srv.signalled()
+    srv.run(() -> false).unwrap()
+    assert_eq(srv.stop_count(), 2)
+    val end = finish_serving(d, &srv)
+    assert_eq(end.code, 1)
+    assert(end.line.contains("second signal"), end.line)
+
+    val (again, e) = ss_reopen(root)
+    assert(!again.clean, "state 0 was not written")
+    assert(ss_redone(again) > 0, "recovery redid the commit")
+    assert(ss_has(e, 4), "the commit survives as a crash would leave it")
+    again.close().unwrap()
+    remove_dir_all(root).unwrap()
+
+@test
+a_signal_that_arrives_once_run_has_answered_ends_without_the_final_snapshot()
+    val root = ss_root("late")
+    val d = ss_open(root)
+    var srv = ss_serve(root, d, false)
+    srv.stop_on(signal.listen(signal.USR1).unwrap()).unwrap()
+    srv.signalled()
+    srv.run(() -> false).unwrap()
+
+    // Still the server's: counted, not the end of the test process.
+    signal.raise(signal.USR1).unwrap()
+    val end = finish_serving(d, &srv)
+    assert_eq(end.code, 1)
+
+    val (again, _) = ss_reopen(root)
+    assert(!again.clean, "no clean close")
+    again.close().unwrap()
+    remove_dir_all(root).unwrap()
+
+@test
+finishing_lets_go_of_the_signals_so_their_default_action_is_back()
+    val root = ss_root("release")
+    val d = ss_open(root)
+    var srv = ss_serve(root, d, false)
+    srv.stop_on(signal.listen(signal.USR2).unwrap()).unwrap()
+    assert(signal.ignore(signal.USR2).is_err(), "a listened signal's action is the listener's")
+    srv.signalled()
+    srv.run(() -> false).unwrap()
+    assert_eq(finish_serving(d, &srv).code, 0)
+
+    assert_eq(srv.stop_signal_count(), 0)
+    assert(signal.ignore(signal.USR2).is_ok(), "the action is free again")
+    signal.restore_default(signal.USR2).unwrap()
+    remove_dir_all(root).unwrap()
+
+@test
+finish_serving_with_no_signal_arrived_since_the_stop_closes_cleanly()
+    val root = ss_root("no-late")
+    val d = ss_open(root)
+    var srv = ss_serve(root, d, false)
+    srv.run(() -> true).unwrap()
+    assert_eq(srv.stop_count(), 1)
+    assert_eq(finish_serving(d, &srv).code, 0)
+    val (again, _) = ss_reopen(root)
+    assert(again.clean, "clean")
+    again.close().unwrap()
+    remove_dir_all(root).unwrap()
+
+/** Stops `srv` with one signal and finishes it over `d`, whose directory refuses new entries, so the
+ * final snapshot cannot make its generation's directories; the directory is writable again after.
+ */
+private ss_finish_unwritable(root: string, d: &DataDir, srv: *Server) -> ServeEnd
+    srv.signalled()
+    srv.run(() -> false).unwrap()
+    set_permissions(join(root, "db"), 0o555).unwrap()
+    val end = finish_serving(d, srv)
+    set_permissions(join(root, "db"), 0o755).unwrap()
+    end
+
+@test
+a_final_snapshot_that_fails_exits_non_zero_without_writing_state_0()
+    val root = ss_root("snapfail")
+    val d = ss_open(root)
+    var srv = ss_serve(root, d, true)
+    val c = sv_login(&srv)
+    ss_begin_insert(&srv, c, 9)
+    assert_eq(ew_kinds(ss_commit(&srv, c)), "committed")
+
+    val end = ss_finish_unwritable(root, d, &srv)
+    assert_eq(end.code, 1)
+    assert(end.line.starts_with("terndb: error: D4004: "), end.line)
+    assert(end.line.ends_with("; the next start recovers"), end.line)
+
+    val (again, e) = ss_reopen(root)
+    assert(!again.clean, "state 0 was not written")
+    assert(ss_redone(again) > 0, "recovery redid the commit")
+    assert(ss_has(e, 9), "the commit survives the failed close")
+    again.close().unwrap()
+    val (third, _) = ss_reopen(root)
+    assert(third.clean, "once writable, the next close snapshots and writes state 0")
+    third.close().unwrap()
+    remove_dir_all(root).unwrap()
+
+@test
+a_final_snapshot_of_an_empty_database_that_fails_exits_non_zero()
+    val root = ss_root("snapfail-empty")
+    val d = ss_open(root)
+    var srv = ss_serve(root, d, false)
+    assert_eq(ss_finish_unwritable(root, d, &srv).code, 1)
+
+    val (again, _) = ss_reopen(root)
+    assert(!again.clean, "state 0 was not written")
+    again.close().unwrap()
+    remove_dir_all(root).unwrap()
+
+// -- a failed sync ----------------------------------------------------------------------------------
+
+@test
+a_failed_sync_answers_the_commit_unknown_and_stops_the_server_without_a_signal()
+    val root = ss_root("syncfail")
+    val (sd, w, e) = ss_sim_engine(31)
+    var srv = ss_server_over(root, e)
+    srv.settings.shutdown_grace_ms = 60000
+    val c = sv_login(&srv)
+    ss_begin_insert(&srv, c, 6)
+    ss_fail_syncs(sd, w)
+    assert_eq(ew_error(ss_commit(&srv, c)).entries[0].code, "T2001")
+    assert(srv.log_failure().is_some(), "the log has failed")
+    assert(!srv.shutting_down(), "nothing has stopped the server yet")
+
+    // No signal and no grace: the failed log alone ends the loop.
+    srv.run(() -> false).unwrap()
+    assert(srv.stopped_by_log(), "the log stopped the server")
+    assert_eq(srv.stop_count(), 0)
+    assert_eq(srv.log_failure().unwrap().code, "D4004")
+    val _ = c.drain()
+    assert(c.eof, "the connection was closed")
+    remove_dir_all(root).unwrap()
+
+@test
+commits_in_one_turn_on_a_failing_sync_answer_unknown_once_then_io_error_and_none_is_retried()
+    val root = ss_root("group")
+    val (sd, w, e) = ss_sim_engine(32)
+    var srv = ss_server_over(root, e)
+    val cs = buf[&NetClient]()
+    for i in 0..<3
+        val c = sv_login(&srv)
+        ss_begin_insert(&srv, c, i128(10 + i))
+        cs.push(c)
+    ss_fail_syncs(sd, w)
+    val streams = buf[u64]()
+    for c in cs
+        streams.push(c.send(Commit(1)))
+    sv_pump_until(&srv, cs.view(), _ -> cs[0].seen(streams[0]).len() > 0 && cs[1].seen(streams[1]).len() > 0 && cs[2].seen(streams[2]).len() > 0)
+
+    var unknown = 0
+    var io = 0
+    for i in 0..<3
+        val code = ew_error(cs[i].seen(streams[i])).entries[0].code
+        if code == "T2001" then unknown += 1
+        elif code == "D4004" then io += 1
+    assert_eq(unknown, 1)
+    assert_eq(io, 2)
+
+    srv.run(() -> false).unwrap()
+    assert(srv.stopped_by_log(), "the log stopped the server")
+    // Nothing was retried: no commit record reached the media after the failure.
+    assert(srv.log_failure().is_some(), "the log is still failed")
+    remove_dir_all(root).unwrap()
+
+@test
+a_failed_log_ends_the_process_non_zero_without_the_final_snapshot()
+    val root = ss_root("log-finish")
+    val (sd, w, e) = ss_sim_engine(33)
+    var srv = ss_server_over(root, e)
+    val c = sv_login(&srv)
+    ss_begin_insert(&srv, c, 7)
+    ss_fail_syncs(sd, w)
+    val _ = ss_commit(&srv, c)
+    srv.run(() -> false).unwrap()
+
+    // The directory `finish_serving` lets go is a real one; it is abandoned, not closed.
+    val d = ss_open(root)
+    val _ = d.serve_engine(1700000000000000, ManualClock(0)).unwrap()
+    val end = finish_serving(d, &srv)
+    assert_eq(end.code, 1)
+    assert(end.line.contains("D4004"), end.line)
+    val (again, _) = ss_reopen(root)
+    assert(!again.clean, "no state 0 after a failed log")
+    again.close().unwrap()
+    remove_dir_all(root).unwrap()
+
+@test
+a_log_that_never_failed_does_not_stop_the_server()
+    val root = ss_root("no-fail")
+    val (_, _, e) = ss_sim_engine(34)
+    var srv = ss_server_over(root, e)
+    srv.run(() -> true).unwrap()
+    assert(!srv.stopped_by_log(), "a stop flag stopped it")
+    assert(srv.log_failure().is_none(), "the log is fine")
+    remove_dir_all(root).unwrap()
+
+@test
+a_failed_log_during_the_grace_stops_the_server_at_once()
+    val root = ss_root("grace-fail")
+    val (sd, w, e) = ss_sim_engine(35)
+    var srv = ss_server_over(root, e)
+    srv.settings.shutdown_grace_ms = 60000
+    val c = sv_login(&srv)
+    ss_begin_insert(&srv, c, 8)
+    ss_fail_syncs(sd, w)
+    val _ = ss_commit(&srv, c)
+    // The signal came first, so the log's failure does not claim the stop; the run still ends.
+    srv.signalled()
+    srv.run(() -> false).unwrap()
+    assert(!srv.stopped_by_log(), "the signal began the stop")
+    assert(srv.log_failure().is_some(), "the log failed")
+    remove_dir_all(root).unwrap()
+
+// -- the startup line -------------------------------------------------------------------------------
+
+@test
+the_startup_line_of_a_new_directory_names_it_its_mode_and_the_time_taken()
+    val root = ss_root("line-new")
+    val d = ss_open(root)
+    val _ = d.serve_engine(1700000000000000, ManualClock(0)).unwrap()
+    val a = d.opened.unwrap().analysis
+    assert_eq(startup_line(d, 7),
+        s"terndb: database directory ${d.path}, memory mode, created, recovered LSN ${a.redo_lsn}..${a.end_lsn}, 0 redone, 0 rolled back, in 7 ms")
+    d.close().unwrap()
+    remove_dir_all(root).unwrap()
+
+@test
+the_startup_line_after_a_clean_shutdown_says_so_and_shows_nothing_redone()
+    val root = ss_root("line-clean")
+    val d = ss_open(root)
+    val e = d.serve_engine(1700000000000000, ManualClock(0)).unwrap()
+    ew_setup(e, [ew_app(), ew_table("doc", ss_fields().view(), "id")])
+    d.close().unwrap()
+    val (again, _) = ss_reopen(root)
+    val line = startup_line(again, 0)
+    assert(line.contains(", after a clean shutdown, "), line)
+    assert(line.contains(", 0 redone, 0 rolled back, in 0 ms"), line)
+    again.close().unwrap()
+    remove_dir_all(root).unwrap()
+
+@test
+the_startup_line_after_a_crash_counts_what_was_redone_and_rolled_back()
+    val root = ss_root("line-crash")
+    val d = ss_open(root)
+    val e = d.serve_engine(1700000000000000, ManualClock(0)).unwrap()
+    ew_setup(e, [ew_app(), ew_table("doc", ss_fields().view(), "id")])
+    var h = ew_duo(e)
+    h.send(Begin(1, no_txn_options()))
+    val _ = h.seen(h.send(ew_exec(1, ew_insert("doc", ss_fields().view(), [rec([Int(9), Int(1)])]))))
+    d.wal.flush().unwrap()
+    d.abandon()
+
+    val (again, _) = ss_reopen(root)
+    val r = again.opened.unwrap()
+    val line = startup_line(again, 12)
+    assert(line.contains(", after a crash, "), line)
+    assert(r.redo.applied > 0, "recovery redid the log")
+    assert(line.contains(s"recovered LSN ${r.analysis.redo_lsn}..${r.analysis.end_lsn}, ${r.redo.applied} redone, 1 rolled back, in 12 ms"), line)
+    again.close().unwrap()
+    remove_dir_all(root).unwrap()
+
+@test
+the_startup_line_of_a_directory_not_yet_recovered_says_so()
+    val root = ss_root("line-none")
+    val d = ss_open(root)
+    assert_eq(startup_line(d, 1), s"terndb: database directory ${d.path}, memory mode, created, not recovered, in 1 ms")
+    d.close().unwrap()
+    remove_dir_all(root).unwrap()
