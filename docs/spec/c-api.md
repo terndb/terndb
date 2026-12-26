@@ -173,7 +173,7 @@ without new symbols.*
 | `read_only` | `true`, `false` | `false` | open |
 | `threads` | integer ≥ 1 | online cores | open |
 | `memory_limit` | octets, integer | 0 (no limit) | open |
-| `snapshot_interval_ms` | integer ≥ 1 | 60000 | open (memory mode, `snapshot` or `log`) |
+| `snapshot_interval_ms` | integer ≥ 0; 0: no timer, only the 1 GiB-of-WAL and close snapshots ([DISK] §8.2) | 60000 | open (memory mode, `snapshot` or `log`) |
 | `max_snapshot_age_ms` | integer ≥ 0 | 3600000 | open ([ISO] §5.5) |
 | `isolation`, `synchronous`, `lock_timeout_ms`, `statement_timeout_ms` | as [WIRE] `SessionDefaults` | server defaults | session, connect |
 | `user`, `application` | text | `terndb`, empty | session, connect |

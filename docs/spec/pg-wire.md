@@ -272,9 +272,18 @@ itself uses the code its rule names.
 
 1. Before parsing a statement with TernDB's parser, the listener recognises, case-insensitively, `SET [SESSION]
    name { = | TO } value`, `SET TIME ZONE value`, `SET NAMES value` (`client_encoding`), `RESET name`, `RESET ALL`
-   and `SHOW name` (and `SHOW ALL`) for the parameters of §4. `SET LOCAL` is accepted and treated as `SET`. A
-   value is one word, number or single-quoted string, or a comma-separated list of them (`DateStyle`), or
-   `DEFAULT`.
+   and `SHOW name` (and `SHOW ALL`) for the parameters of §4, and `SET LOCAL` in place of `SET`. A value is one
+   word, number or single-quoted string, or a comma-separated list of them (`DateStyle`), or `DEFAULT`.
+   Parameters are transactional, as in PostgreSQL. In a transaction, explicit or implicit (§5.1 rule 4), a plain
+   `SET`, `RESET` or `RESET ALL` lasts past a commit, and a rollback (including the end of a failed block, ended
+   by `COMMIT` or `ROLLBACK`, and of a failed implicit block) restores every parameter to its value when the
+   transaction began. `SET LOCAL` lasts to the end of the transaction, committed or not, after which the
+   parameter has the value the transaction's plain `SET`s and `RESET`s left. `SET LOCAL` outside a transaction
+   checks its value, changes nothing and is answered with a `WARNING` notice, `25P01` `SET LOCAL can only be
+   used in transaction blocks`, then `SET`. `SAVEPOINT` saves every parameter, both its value now and the one a
+   commit keeps; `ROLLBACK TO` restores both and keeps the savepoint; `RELEASE` restores nothing. A reported
+   parameter whose value a commit, rollback or `ROLLBACK TO` changes is sent in a `ParameterStatus` before its
+   `CommandComplete`; one left unchanged is not.
 2. `SHOW name` answers one `text` column named after the parameter (lower case) and one row. `SHOW ALL` answers
    `name`, `setting`, `description` for every parameter.
 3. A changed *reported* parameter is followed by its `ParameterStatus` before `CommandComplete`.

@@ -194,6 +194,26 @@ generation deleted at open; a clean close leaving nothing to redo; and a crash a
 (`snapshot_until`, abandoning the store on a real directory, Q623): half the pages written, the generation written,
 the seal, CONTROL, the deletion. `tests/acceptance/serve_data_sigkill.sh` also stops a real server with SIGTERM and
 checks the row is served after the restart.
+**Built:** the triggers and the `snapshot` durability mode. `SnapshotTrigger` (`snapshot_trigger.sysl`) makes a
+snapshot due every `snapshot_interval_ms` (60 s; 0: no timer) if the WAL grew or a transaction committed since the
+last (Q642, Q643), and after 1 GiB of WAL since the last whatever the interval (Q641); any snapshot and the open
+restart both. `DataDir.snapshot_tick` takes a due one; the server calls it at the end of each turn
+(`Server.snapshots_of`), the Q620 barrier, and an open transaction does not delay it (Q644). Under `snapshot`
+durability (`DataDir.durability`, `serve --durability snapshot`) recovery's records are flushed and nothing after
+is logged (`UndoRows.log_into`), each snapshot writes the durability into CONTROL, and a crash keeps exactly the
+last snapshot (Q640). `serve --snapshot-interval <ms>` sets the interval. `snapshot_trigger_tests.sysl` covers the
+interval at and just before its end, no snapshot of an unchanged database, the interval restarted by an explicit,
+a size and a close-and-open snapshot, the WAL threshold exactly at, one octet under and over (1 GiB on the trigger,
+an insert's size on a directory), an interval of 0, a snapshot due with a transaction open, and `snapshot`
+durability logging no commit, losing exactly the commits after the last snapshot, keeping each snapshot's, rolling
+back a transaction open at the snapshot, keeping everything over a clean close, and switching to and from `log`.
+A due snapshot runs stepwise across turns (Q665–Q667): the tick that finds it due begins it and streams
+`step_pages` pages (256), each later turn streams the next 256 with writes landing in the WAL between them, the
+turn that leaves none finishes it, and no second begins while one runs; the triggers restart at the barrier
+(Q666). A failed begin, step or finish ends it and goes to `Server.data_failure`; a clean close finishes a running
+one. `snapshot_trigger_tests.sysl` also covers a snapshot spanning several ticks with writes between them that
+survive a crash mid-snapshot, the step bound per tick, no second snapshot begun while one runs, and an unwritable
+directory failing the tick, stopping the server and leaving `data_failure`.
 Undo truncation and the purge horizon are logged: `UndoSpace.truncate_to` appends `UNDO_TRUNCATE` before it drops
 a page, only when `undo_low` advances (Q645); purge appends `PURGE_HORIZON` when a round's horizon passes the last
 one, and `CHECKPOINT_END` carries it as `purge_horizon` (Q646). Analysis keeps the largest of each, a lower record
@@ -204,9 +224,7 @@ and values logged, truncation of nothing, below `undo_low` and of the whole log,
 recovery with the pages redo rebuilt dropped again, a crash before the record was durable, deleted rows staying
 purged, snapshots after truncation (with an empty undo space, writes after, and a loser), and a property test
 against the state before the crash.
-**To build:** the `snapshot_interval_ms` timer and
-the 1 GiB-of-WAL trigger; the `snapshot` durability mode; torn page
-writes inside a snapshot step under sim-disk faults (Q623).
+**To build:** torn page writes inside a snapshot step under sim-disk faults (Q623).
 
 ### Stage 7 — on-disk mode through the buffer pool
 
