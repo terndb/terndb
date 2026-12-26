@@ -52,6 +52,16 @@ trait RedoSink
      */
     compensate(*self, c: Option[Compensation])
 
+    /** The current checkpoint's `redo_lsn` as far as full-page images go (§6.5 rule 3): a
+     * mini-transaction's first change to a page whose `page_lsn` is below it logs an `FPI` of the page
+     * first. 0, so that no image is ever logged, where no page is written in place: no log, and the
+     * in-memory mode, whose generations go to fresh files (§8.2).
+     */
+    fpi_horizon(self) -> u64
+
+    /** Sets `fpi_horizon`: the on-disk mode moves it to each checkpoint's `redo_lsn` (§6.8). */
+    set_fpi_horizon(*self, lsn: u64)
+
 /** One step of a rollback (§6.9 undo, §6.10): transaction `txn` is undoing a record of its rollback
  * chain, and `undo_next` is the chain position still to be undone after it (0 when none is left).
  */
@@ -74,6 +84,8 @@ impl RedoSink for NullSink
     wait_durable(*self, lsn: u64) -> Result[unit, CodecError] = Ok(())
     compensating(self) -> Option[Compensation] = None
     compensate(*self, c: Option[Compensation]) = ()
+    fpi_horizon(self) -> u64 = 0
+    set_fpi_horizon(*self, lsn: u64) = ()
 
 /** A sink that keeps nothing. */
 null_sink() -> &RedoSink
@@ -85,6 +97,7 @@ struct WalSink
     wal: &Wal
     failed: Option[CodecError]
     step: Option[Compensation]
+    fpi_from: u64
 end WalSink
 
 impl RedoSink for WalSink
@@ -117,9 +130,14 @@ impl RedoSink for WalSink
     compensate(*self, c: Option[Compensation])
         self.step = c
 
-/** A sink appending to `wal`. */
+    fpi_horizon(self) -> u64 = self.fpi_from
+
+    set_fpi_horizon(*self, lsn: u64)
+        self.fpi_from = lsn
+
+/** A sink appending to `wal`, logging no full-page image until `set_fpi_horizon` is called. */
 wal_sink(wal: &Wal) -> &RedoSink
-    val s: &RedoSink = WalSink(wal, None, None)
+    val s: &RedoSink = WalSink(wal, None, None, 0)
     s
 
 /** A sink that appends to a log and checks it: each mini-transaction is made durable at once (so a
@@ -134,6 +152,7 @@ struct CheckedSink
     shadow: &RedoPages
     failed: Option[CodecError]
     step: Option[Compensation]
+    fpi_from: u64
 
     private checked_append(*self, recs: []const WalRecord) -> Result[WalAppended, CodecError]
         val a = self.wal.append_mtr(recs)?
@@ -181,11 +200,16 @@ impl RedoSink for CheckedSink
     compensate(*self, c: Option[Compensation])
         self.step = c
 
+    fpi_horizon(self) -> u64 = self.fpi_from
+
+    set_fpi_horizon(*self, lsn: u64)
+        self.fpi_from = lsn
+
 /** A checking sink over a log of its own in a simulated directory, in 1 MiB segments. */
 checked_sink() -> &RedoSink
     val uuid: [16]u8 = [0; 16]
     val dir: &WalDir = sim_wal_dir(0x52454430)
-    val s: &RedoSink = CheckedSink(wal_create(dir, wal_config_sized(uuid[..], 1, 20)).unwrap(), redo_pages(), None, None)
+    val s: &RedoSink = CheckedSink(wal_create(dir, wal_config_sized(uuid[..], 1, 20)).unwrap(), redo_pages(), None, None, 0)
     s
 
 /** The sink of a page space or undo space built without one: none, unless the package is built with
@@ -215,11 +239,26 @@ struct Mtr
     pids: Buf[u64]
     freed: Buf[u64]
     freed_in: Option[*PageSpace]
+    /** The sink's `fpi_horizon` when the mini-transaction began. */
+    fpi_from: u64
 
     private log(*self, p: *PageFrame, body: WalBody)
         self.recs.push(WalRecord(0, self.txn, 0, 0, body))
         self.pages.push(p)
         self.pids.push(p.pid)
+
+    /** Called before every change to a page that is not a `PAGE_INIT`: when the page's `page_lsn` is
+     * below the horizon and the mini-transaction has no record of it yet, logs an `FPI` of the page as
+     * it is, child references as PIDs (§6.5 rule 3, §3.8 rule 4). A page the mini-transaction already
+     * has a record of needs none: its first record was an `FPI` or a `PAGE_INIT`.
+     */
+    private before(*self, p: *PageFrame)
+        if !self.logging || rd64(p, 8) >= self.fpi_from then return
+
+        for x in self.pids
+            if x == p.pid then return
+
+        self.log(p, WbFpi(p.pid, 0, page_image(p)))
 
     /** Initializes `p` as a page of type `ty` that is not a node: an undo page (§5.1) or a bitmap
      * page (§3.7). `PAGE_INIT`.
@@ -274,12 +313,15 @@ struct Mtr
      * changed or logged, when it does not fit. `NODE_INSERT`.
      */
     insert(*self, p: *PageFrame, slot: usize, suffix: []const u8, value: []const u8) -> bool
-        if !node_try_insert(p, slot, suffix, value) then return false
+        if node_free(p) + node_frag(p) < SlotSize + suffix.len + value.len then return false
+        self.before(p)
+        if !node_try_insert(p, slot, suffix, value) then panic("an insert that fits is refused")
         if self.logging then self.log(p, WbNodeInsert(p.pid, self.entry(p, slot, 0, suffix, value)))
         true
 
     /** Removes slot `slot` of node `p`. `NODE_DELETE`. */
     remove(*self, p: *PageFrame, slot: usize)
+        self.before(p)
         node_remove(p, slot)
         if self.logging then self.log(p, WbNodeDelete(p.pid, u16(slot)))
 
@@ -311,6 +353,7 @@ struct Mtr
             i = end
 
         if patches.len() == 0 then return
+        self.before(p)
 
         for x in patches
             node_patch(p, slot, usize(x.offset), x.bytes.view())
@@ -321,6 +364,7 @@ struct Mtr
      * or `NODE_SET_EXTRA` for the upper child.
      */
     set_child(*self, p: *PageFrame, c: usize, r: u64)
+        self.before(p)
         set_node_child(p, c, r)
         if !self.logging then return
 
@@ -335,11 +379,13 @@ struct Mtr
 
     /** Sets the row header fields of leaf slot `slot` (§4.1). `ROW_HEADER`. */
     set_row_header(*self, p: *PageFrame, slot: usize, txn: u64, undo: u64, flags: u16)
+        self.before(p)
         node_row_header(p, slot, txn, undo, flags)
         if self.logging then self.log(p, WbRowHeader(p.pid, u16(slot), txn, undo, flags))
 
     /** Sets slot `slot`'s flags (§3.4: bit 0 delete-marks a secondary entry). `NODE_SLOT_FLAGS`. */
     set_slot_flags(*self, p: *PageFrame, slot: usize, flags: u16)
+        self.before(p)
         node_slot_flags(p, slot, flags)
         if self.logging then self.log(p, WbNodeSlotFlags(p.pid, u16(slot), flags))
 
@@ -348,6 +394,7 @@ struct Mtr
      */
     truncate(*self, p: *PageFrame, from: usize, upper: Buf[u8], extra: u64)
         val x = self.ref_of(p, extra)
+        self.before(p)
         node_truncate(p, from, upper, extra)
         if self.logging then self.log(p, WbNodeTruncate(p.pid, u16(from), upper, x))
 
@@ -356,6 +403,7 @@ struct Mtr
      */
     bulk(*self, p: *PageFrame, entries: []const BtEntry)
         val first = node_count(p)
+        self.before(p)
         node_bulk(p, entries)
         if !self.logging then return
         val plen = node_prefix_len(p)
@@ -369,16 +417,19 @@ struct Mtr
     /** Sets node `p`'s extra field (§3.3). `NODE_SET_EXTRA`. */
     set_extra(*self, p: *PageFrame, extra: u64)
         val x = self.ref_of(p, extra)
+        self.before(p)
         wr64(p, 56, extra)
         if self.logging then self.log(p, WbNodeSetExtra(p.pid, x))
 
     /** Rewrites node `p`'s heap with no fragmented space. `NODE_COMPACT`. */
     compact(*self, p: *PageFrame)
+        self.before(p)
         compact_node(p)
         if self.logging then self.log(p, WbNodeCompact(p.pid))
 
     /** Writes `bytes` at `offset` of undo page `p`. `UNDO_APPEND`. */
     undo_append(*self, p: *PageFrame, offset: usize, bytes: []const u8)
+        self.before(p)
         copy(p.page[offset..<offset + bytes.len], bytes)
         if self.logging then self.log(p, WbUndoAppend(p.pid, u16(offset), copy_bytes(bytes)))
 
@@ -408,6 +459,7 @@ struct Mtr
 
     /** A bit of bitmap page `bm` set or cleared, logged. */
     private[terndb] mark(*self, bm: *PageFrame, index: usize, allocated: bool)
+        self.before(bm)
         bitmap_mark(bm, index, allocated)
         if !self.logging then return
         if allocated then self.log(bm, WbPageAlloc(bm.pid, u16(index))) else self.log(bm, WbPageFree(bm.pid, u16(index)))
@@ -464,7 +516,7 @@ struct Mtr
         false
 
 /** A mini-transaction into `sink`, its records carrying transaction `txn` (0 for none). */
-mtr(sink: &RedoSink, txn: u64) -> Mtr = Mtr(sink, txn, sink.logging(), buf(), buf(), buf(), buf(), None)
+mtr(sink: &RedoSink, txn: u64) -> Mtr = Mtr(sink, txn, sink.logging(), buf(), buf(), buf(), buf(), None, sink.fpi_horizon())
 
 private copy_bytes(b: []const u8) -> Buf[u8]
     val out = buf[u8]()

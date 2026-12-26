@@ -197,11 +197,25 @@ writes inside a snapshot step under sim-disk faults (Q623).
 
 ### Stage 7 — on-disk mode through the buffer pool
 
-The store's trees reached through `BufferPool.fix`/`unfix` with swizzling on fix (`buffer.md` § Swizzling), FPIs
-on the first change after `redo_lsn` (§6.5 rule 3, D7), `FILE_CREATE`/`FILE_EXTEND` for segments, the fuzzy
-checkpoint of §6.8, eviction honouring WAL-before-data (D5). `--mode disk|memory`; the default for `--data` becomes
-`disk`, matching CAPI §4.1 (Q201). **Tests:** promotion both ways (§8.3, D23); torn page writes restored from FPIs
-(D11); a pool far smaller than the data; every stage-5 restart test in both modes.
+Six slices, each landable with its tests:
+1. **FPIs.** A mini-transaction's first change to a page whose `page_lsn` is below the sink's `fpi_horizon` logs an
+   `FPI` of the page first (§6.5 rule 3, D7, Q655); the horizon is 0 in memory mode. **Tests:** the image exactly on
+   the first change and not the second, the boundary LSNs, a new horizon, `PAGE_INIT` pages, refused changes, inner
+   nodes imaged with PIDs, a torn page rebuilt from the image.
+2. **Pool-backed page space.** Pool frames are `PageFrame`s; the data and undo spaces reach pages through
+   `fix`/`unfix` with a pool that never evicts, swizzling a child reference on fix (`buffer.md` § Swizzling);
+   `FILE_CREATE`/`FILE_EXTEND` when allocation opens a segment. **Tests:** empty database, one page, splits and
+   merges through the pool, fix of an unloaded page, fix/unfix balance.
+3. **`--mode disk|memory`.** The disk-mode open reads CONTROL, redoes over the pool and sets the horizon; `--data`
+   defaults to `disk` (Q201). **Tests:** every stage-5 restart test in both modes.
+4. **The fuzzy checkpoint** of §6.8: the dirty page table from `rec_lsn`, `redo_lsn` its minimum, the horizon moved.
+   **Tests:** a crash at each checkpoint step; redo starting at `redo_lsn`.
+5. **Eviction.** Unswizzling on evict, WAL-before-data (D5). **Tests:** a pool far smaller than the data; torn page
+   writes restored from FPIs (D11).
+6. **Promotion both ways** (§8.3, D23). **Tests:** memory to disk and back, each followed by a restart.
+
+**Built:** slice 1. `Mtr.before` (`mtr.sysl`) logs the image; `RedoSink.fpi_horizon`/`set_fpi_horizon` carry the
+horizon (Q655). `fpi_tests.sysl` covers the cases above.
 
 ### Stage 8 — startup, shutdown and failure in the server
 
