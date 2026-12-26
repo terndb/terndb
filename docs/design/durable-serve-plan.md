@@ -165,8 +165,10 @@ present only when its record is whole); DDL and an empty database surviving a re
 value; a second server on the same directory refused; `on` commits surviving a crash and `off` ones allowed to be
 lost; a crash during recovery's undo recovering again to the same state (D9); and the D-invariants of §9 that
 apply, under `SimWalDir` crashes at every flush point.
-**To build:** the two-process acceptance check: a `terndb serve --data` killed with SIGKILL after an
-acknowledged commit serves the row on restart.
+**Built:** the two-process acceptance check, `tests/acceptance/serve_data_sigkill.sh <terndb binary> [scratch
+dir]`: a real `terndb serve --data` killed with SIGKILL after an acknowledged commit serves the row on restart; a
+transaction left open over the PostgreSQL listener (psql) at the kill is gone after it; and a second server on the
+directory while the first runs is refused.
 
 ### Stage 6 — snapshots as checkpoints
 
