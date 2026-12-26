@@ -1,0 +1,125 @@
+module sh.sysl.terndb
+
+import sysl.buf.{Buf, buf}
+
+// Copy-on-write by epoch (`on-disk-format.md` §8.2 steps 1-3, Q650-Q654): the state that lets a
+// memory-mode snapshot stream its pages while writers go on changing them. The barrier fixes the
+// snapshot's pages and bumps the epoch; a mini-transaction about to change a page the stream has
+// not yet captured first copies its bytes here; the stream writes each page's copy where one exists
+// and the live frame where none does, and lets the copy go once written.
+
+/** The copy-on-write state of the database's snapshots (§8.2, Q650, Q651).
+ *
+ * `epoch` is the global snapshot epoch E, bumped at each barrier. A frame's captured epoch is kept
+ * here rather than in its descriptor: a frame of the running snapshot's `plan` is captured at E once
+ * it is out of `pending`, which happens when the stream writes it or when a writer copies it, and
+ * below E while it is still in `pending`. Frames outside the plan (allocated after the barrier) are
+ * never captured, because the snapshot does not hold them. Only one snapshot runs at a time.
+ *
+ * `copies` holds the pre-change copies not yet written, each released when the stream writes it;
+ * `copied` and `released` count, for the running snapshot (or the last one), the copies made and the
+ * copies let go, so after a snapshot ends they are equal and `copies` is empty.
+ */
+struct SnapCow
+    epoch: u64
+    active: bool
+    /** The frames the snapshot writes, in stream order (Q624), fixed at the barrier. */
+    plan: Buf[&PageFrame]
+    /** The index in `plan` of the next frame to write. */
+    next: usize
+    /** The frames of `plan` neither written nor copied yet: captured below E. */
+    pending: PageMap
+    /** Pre-change copies of frames of `plan`, by PID, until the stream writes them. */
+    copies: PageMap
+    copied: u64
+    released: u64
+
+    /** Step 1's end (§8.2): the barrier has fixed `plan`; the epoch goes up and copy-on-write begins. */
+    start(*self, plan: Buf[&PageFrame])
+        self.epoch += 1
+        self.active = true
+        self.plan = plan
+        self.next = 0
+        self.copies = page_map()
+        self.copied = 0
+        self.released = 0
+        var pending = page_map()
+
+        for f in plan
+            pending = pending.set(f.pid, f)
+
+        self.pending = pending
+
+    /** Called by a mini-transaction before it changes frame `p` (§8.2 step 2): when the running
+     * snapshot holds a frame for `p`'s PID still captured below E, its bytes are copied first and it
+     * is stamped E, so a second change of the same page copies nothing. The copy is of the frame the
+     * snapshot holds, which is `p` itself unless the page was freed and handed out again (Q652).
+     */
+    before_change(*self, p: *PageFrame)
+        if !self.active then return
+
+        self.pending.get(p.pid) match
+            None -> ()
+            Some(f) ->
+                val c: &PageFrame = PageFrame(f.pid, 0, f.page)
+                self.copies = self.copies.set(f.pid, c)
+                self.pending = self.pending.remove(f.pid)
+                self.copied += 1
+
+    /** Whether every frame of the plan has been handed to the stream. */
+    streamed(self) -> bool = self.next >= self.plan.len()
+
+    /** The next frame to write (§8.2 step 3): its pre-E copy, released here, or else the live frame,
+     * stamped E. None once the plan is done.
+     */
+    take(*self) -> Option[&PageFrame]
+        if self.streamed() then return None
+        val f = self.plan[self.next]
+        self.next += 1
+
+        self.copies.get(f.pid) match
+            Some(c) ->
+                self.copies = self.copies.remove(f.pid)
+                self.released += 1
+                Some(c)
+            None ->
+                self.pending = self.pending.remove(f.pid)
+                Some(f)
+
+    /** Ends the running snapshot, written in full or abandoned: copy-on-write stops, and every copy
+     * still held is let go (Q653).
+     */
+    stop(*self)
+        self.active = false
+        self.released += self.copies.len()
+        self.copies = page_map()
+        self.pending = page_map()
+        self.plan = buf()
+        self.next = 0
+
+/** No snapshot has run yet: epoch 0. */
+snap_cow() -> &SnapCow = SnapCow(0, false, buf(), 0, page_map(), page_map(), 0, 0)
+
+/** The sink a data directory's store logs through (Q651): `inner` for everything, and every change
+ * announced to `cow` first.
+ */
+struct CowSink
+    inner: &RedoSink
+    cow: &SnapCow
+end CowSink
+
+impl RedoSink for CowSink
+    logging(self) -> bool = self.inner.logging()
+    append(*self, recs: []const WalRecord) -> Result[WalAppended, CodecError] = self.inner.append(recs)
+    committed(*self, pages: []const *PageFrame) = self.inner.committed(pages)
+    durable_lsn(*self) -> u64 = self.inner.durable_lsn()
+    failure(*self) -> Option[CodecError] = self.inner.failure()
+    wait_durable(*self, lsn: u64) -> Result[unit, CodecError] = self.inner.wait_durable(lsn)
+    compensating(self) -> Option[Compensation] = self.inner.compensating()
+    compensate(*self, c: Option[Compensation]) = self.inner.compensate(c)
+    before_change(*self, p: *PageFrame) = self.cow.before_change(p)
+
+/** `inner`, with every change announced to `cow`. */
+cow_sink(inner: &RedoSink, cow: &SnapCow) -> &RedoSink
+    val s: &RedoSink = CowSink(inner, cow)
+    s

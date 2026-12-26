@@ -180,9 +180,12 @@ previous one (D24); recovery after a snapshot replays only what followed it; WAL
 **Built:** the snapshot and the open over it. `DataDir.snapshot()` (`data_dir.sysl`) records the active-transaction
 table, writes the bitmaps and every allocated data and undo page, unswizzled and checksummed, into
 `data.<g+1>`/`undo.<g+1>`, syncs them, appends and flushes `CHECKPOINT_END`, writes CONTROL, deletes the other
-generations and recycles WAL below the snapshot (Q619). The caller holds writers off for the whole snapshot, a
-synchronous barrier (Q620); `snapshot_lsn`, `redo_lsn` and `checkpoint_lsn` are the `CHECKPOINT_END` LSN (Q621);
-pages go out in map order, each to its own slot (Q624). A clean close snapshots (Q209). Open loads the generation
+generations and recycles WAL below the snapshot (Q619). A snapshot takes a brief barrier and then runs stepwise,
+copy-on-write by epoch, so writes happen between steps (Q650): `DataDir.snapshot_begin`, `snapshot_step(n)`,
+`snapshot_finish(stop)` and `snapshot_end()`, with `CowSink` (`snapshot_cow.sysl`) copying a page before its first
+change (Q651–Q653). `redo_lsn` and `snapshot_lsn` are the barrier's WAL end, `checkpoint_lsn` is the
+`CHECKPOINT_END` record, and WAL is recycled below the barrier (Q654); pages go out in map order, each to its own
+slot (Q624). A clean close snapshots (Q209). Open loads the generation
 into frames (`load_generation`, `snapshot.sysl`) and `recover_store_over` redoes only from the snapshot (Q622).
 `snapshot_tests.sysl` covers the next generation written and the old one deleted; recovery replaying nothing from
 before a snapshot and only what followed it; writes after a snapshot surviving a crash; WAL recycled below it; two
@@ -201,7 +204,7 @@ and values logged, truncation of nothing, below `undo_low` and of the whole log,
 recovery with the pages redo rebuilt dropped again, a crash before the record was durable, deleted rows staying
 purged, snapshots after truncation (with an empty undo space, writes after, and a loser), and a property test
 against the state before the crash.
-**To build:** copy-on-write by epoch, so a snapshot runs alongside writers; the `snapshot_interval_ms` timer and
+**To build:** the `snapshot_interval_ms` timer and
 the 1 GiB-of-WAL trigger; the `snapshot` durability mode; torn page
 writes inside a snapshot step under sim-disk faults (Q623).
 
