@@ -1309,6 +1309,17 @@ Per durability setting:
 | `snapshot` | CONTROL + periodic generations | the last complete snapshot |
 | `log` | CONTROL + generations + WAL | every acknowledged commit |
 
+Under `snapshot` durability recovery runs as in `log`, and what it undid is made durable; from then on no
+mini-transaction and no transaction end is logged, a commit is acknowledged at once at every `synchronous` level,
+and each snapshot writes `durability` 1 into CONTROL. A database switches between `snapshot` and `log` at any open:
+the log it holds is recovered first (Q640).
+
+A memory-mode database in `snapshot` or `log` durability snapshots itself every `snapshot_interval_ms` (`c-api.md`
+§4.1; 0: never) if it changed since the last snapshot — its WAL grew or a transaction committed — after 1 GiB of WAL
+written since the last snapshot whether or not the interval has passed, and on close. Any snapshot restarts both
+counts, and so does the open. A snapshot due while a transaction is open is taken; the image holds that
+transaction's changes with the undo that removes them (Q209, Q641-Q644).
+
 ### 8.2 The snapshot format
 
 **A snapshot is a data generation**: a `data.<g>` and an `undo.<g>` directory in exactly the on-disk layout of §2,
@@ -1327,8 +1338,8 @@ To take one, fork-free:
    each page's pre-E copy where one exists and the live frame (stamped E) where none does. The page is unswizzled
    and checksummed as in §3.8.
 4. **Seal.** It writes a `CHECKPOINT_END` record holding the barrier's active-transaction table and counters, with
-   `redo_lsn` = `snapshot_lsn`: appended to the WAL in `log` mode, or as the only record of a fresh WAL segment in
-   `snapshot` mode. It syncs every file of the generation, the WAL and the directories, and only then writes CONTROL
+   `redo_lsn` = `snapshot_lsn`, appended to the WAL. In `snapshot` mode nothing else is appended after recovery, so
+   the seal is the last record and redo from it finds nothing (Q640). It syncs every file of the generation, the WAL and the directories, and only then writes CONTROL
    with `generation` = g, `snapshot_lsn`, `checkpoint_lsn`, `redo_lsn`, the counters and `undo_low`. The previous
    generation is deleted after CONTROL is durable.
 

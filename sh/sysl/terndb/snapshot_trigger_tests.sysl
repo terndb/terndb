@@ -1,0 +1,420 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.fs.{make_temp_dir, remove_dir_all}
+
+// The snapshot triggers and the `snapshot` durability (`on-disk-format.md` §8.1, §8.2,
+// `durable-serve-plan.md` stage 6, Q209, Q640-Q644): `SnapshotTrigger` alone, then over a real data
+// directory served as `terndb serve --data` serves it, its interval measured on a `ManualClock`. A
+// crash is `abandon`.
+
+/** The WAL segment size of these tests: 64 KiB. */
+private const TgShift: u64 = 16
+
+struct TgDb
+    dir: &DataDir
+    s: SqSession
+
+private tg_path(name: string) -> string = make_temp_dir(s"terndb-tg-$name").unwrap()
+
+/** The database at `path` opened at `durability` with the interval `interval_ms` measured on `clock`. */
+private tg_open(path: string, durability: u8, interval_ms: u64, clock: &ManualClock) -> TgDb
+    var d = open_data_dir_sized(path, CreateIfMissing, TgShift).unwrap()
+    d.durability = durability
+    d.trigger.interval_ms = interval_ms
+    val e = d.serve_engine(1700000000000000, clock).unwrap()
+    TgDb(d, SqSession(e, ew_duo(e, no_session_defaults()), 0))
+
+private tg_restart(db: *TgDb, durability: u8, clock: &ManualClock) -> TgDb
+    db.dir.abandon()
+    tg_open(db.dir.path, durability, 1000, clock)
+
+private tg_ok(s: *SqSession, sql: string, file: string = __FILE__, line: long = __LINE__)
+    val replies = s.run(sql)
+    assert(replies.len() > 0 && !sq_failed(replies[replies.len() - 1]), s"$sql succeeds", file, line)
+
+private tg_ids(s: *SqSession) -> string
+    var out = ""
+
+    for r in s.rows("SELECT id FROM t ORDER BY id")
+        val n = r match
+            Value.Record(fs) -> st_int(fs[0])
+            _ -> -1
+
+        out = s"$out $n"
+
+    out
+
+private tg_table(s: *SqSession)
+    tg_ok(s, "CREATE TABLE t (id int64 PRIMARY KEY, name text)")
+    tg_ok(s, "INSERT INTO t VALUES (1, 'a'), (2, 'b')")
+
+private tg_done(db: *TgDb)
+    db.dir.abandon()
+    remove_dir_all(db.dir.path).unwrap()
+
+/** A trigger with `interval_ms` and `wal_bytes`, last taken at 0 ms, WAL end 0, commit 0. */
+private tg_trigger(interval_ms: u64, wal_bytes: u64) -> SnapshotTrigger = SnapshotTrigger(interval_ms, wal_bytes, 0, 0, 0)
+
+// -- the trigger alone ----------------------------------------------------------------------------
+
+@test
+the_defaults_are_a_minute_and_a_gibibyte()
+    val t = snapshot_trigger()
+    assert_eq(t.interval_ms, u64(60000))
+    assert_eq(t.wal_bytes, u64(1) << 30)
+
+@test
+the_interval_fires_exactly_when_it_has_passed_and_something_changed()
+    val t = tg_trigger(1000, 0)
+    assert_eq(t.due(999, 0, 1), SnapDueNone)
+    assert_eq(t.due(1000, 0, 1), SnapDueInterval)
+    assert_eq(t.due(5000, 0, 1), SnapDueInterval)
+    assert_eq(t.due(1000, 1, 0), SnapDueInterval)
+
+@test
+the_interval_does_not_fire_when_nothing_changed()
+    val t = tg_trigger(1000, 0)
+    assert_eq(t.due(1000, 0, 0), SnapDueNone)
+    assert_eq(t.due(1000000000, 0, 0), SnapDueNone)
+
+@test
+a_clock_reading_before_the_last_snapshot_is_no_time_passed()
+    var t = tg_trigger(1000, 0)
+    t.taken(5000, 0, 0)
+    assert_eq(t.due(10, 0, 1), SnapDueNone)
+
+@test
+a_wal_of_exactly_a_gibibyte_since_the_last_snapshot_fires()
+    var t = snapshot_trigger()
+    t.taken(0, 4096, 0)
+    assert_eq(t.due(0, 4096 + (u64(1) << 30), 0), SnapDueWal)
+
+@test
+a_wal_one_octet_under_a_gibibyte_does_not_fire()
+    var t = snapshot_trigger()
+    t.taken(0, 4096, 0)
+    assert_eq(t.due(0, 4096 + (u64(1) << 30) - 1, 0), SnapDueNone)
+
+@test
+a_wal_over_a_gibibyte_fires()
+    var t = snapshot_trigger()
+    t.taken(0, 4096, 0)
+    assert_eq(t.due(0, 4096 + (u64(1) << 30) + 1, 0), SnapDueWal)
+    assert_eq(t.due(0, u64(1) << 40, 0), SnapDueWal)
+
+@test
+the_wal_trigger_fires_before_the_interval_and_without_it()
+    val t = tg_trigger(1000, 100)
+    assert_eq(t.due(1000, 100, 1), SnapDueWal)
+    assert_eq(t.due(0, 100, 0), SnapDueWal)
+    assert_eq(t.due(1000, 99, 0), SnapDueInterval)
+
+@test
+an_interval_of_zero_never_fires()
+    val t = tg_trigger(0, 0)
+    assert_eq(t.due(0, 1, 1), SnapDueNone)
+    assert_eq(t.due(0xFFFFFFFFFFFFFFFF, 1, 1), SnapDueNone)
+
+@test
+a_wal_threshold_of_zero_never_fires()
+    val t = tg_trigger(0, 0)
+    assert_eq(t.due(0, 0xFFFFFFFFFFFFFFFF, 0), SnapDueNone)
+
+@test
+taking_a_snapshot_restarts_both_triggers()
+    var t = tg_trigger(1000, 100)
+    t.taken(700, 50, 3)
+    assert_eq(t.due(1699, 149, 4), SnapDueNone)
+    assert_eq(t.due(1700, 149, 4), SnapDueInterval)
+    assert_eq(t.due(1699, 150, 3), SnapDueWal)
+    assert_eq(t.due(1700, 50, 3), SnapDueNone)
+
+@test
+durability_names()
+    assert(durability_of("log") == Some(ControlDurabilityLog), "log")
+    assert(durability_of("snapshot") == Some(ControlDurabilitySnapshot), "snapshot")
+
+    for bad in ["none", "", "Log", "SNAPSHOT", "logs", " log"]
+        assert(durability_of(bad).is_none(), f"refused: '$bad'")
+
+// -- the triggers over a data directory -----------------------------------------------------------
+
+@test
+the_interval_takes_a_snapshot_of_a_changed_database()
+    val clock: &ManualClock = ManualClock(0)
+    var db = tg_open(tg_path("fires"), ControlDurabilityLog, 1000, clock)
+    tg_table(&db.s)
+    clock.ms = 999
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueNone)
+    assert_eq(db.dir.control.generation, u32(0))
+    clock.ms = 1000
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueInterval)
+    assert_eq(db.dir.control.generation, u32(1))
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueNone)
+    db = tg_restart(&db, ControlDurabilityLog, clock)
+    assert_eq(db.dir.opened.unwrap().redo.seen, u64(0))
+    assert_eq(tg_ids(&db.s), " 1 2")
+    tg_done(&db)
+
+@test
+no_snapshot_falls_due_when_nothing_changed()
+    val clock: &ManualClock = ManualClock(0)
+    var db = tg_open(tg_path("idle"), ControlDurabilityLog, 1000, clock)
+    tg_table(&db.s)
+    _ = db.dir.snapshot().unwrap()
+    assert_eq(tg_ids(&db.s), " 1 2")
+    clock.ms = 100000
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueNone)
+    assert_eq(db.dir.control.generation, u32(1))
+
+    // The timer stayed expired: the first change is snapshotted at the next tick.
+    tg_ok(&db.s, "INSERT INTO t VALUES (3, 'c')")
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueInterval)
+    assert_eq(db.dir.control.generation, u32(2))
+    tg_done(&db)
+
+@test
+an_explicit_snapshot_restarts_the_interval()
+    val clock: &ManualClock = ManualClock(0)
+    var db = tg_open(tg_path("reset"), ControlDurabilityLog, 1000, clock)
+    tg_table(&db.s)
+    clock.ms = 600
+    _ = db.dir.snapshot().unwrap()
+    tg_ok(&db.s, "INSERT INTO t VALUES (3, 'c')")
+    clock.ms = 1599
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueNone)
+    clock.ms = 1600
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueInterval)
+    assert_eq(db.dir.control.generation, u32(2))
+    tg_done(&db)
+
+@test
+an_open_after_a_close_restarts_the_interval()
+    val clock: &ManualClock = ManualClock(0)
+    var db = tg_open(tg_path("reopen"), ControlDurabilityLog, 1000, clock)
+    tg_table(&db.s)
+    clock.ms = 5000
+    db.dir.close().unwrap()
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueNone)
+    db = tg_open(db.dir.path, ControlDurabilityLog, 1000, clock)
+    tg_ok(&db.s, "INSERT INTO t VALUES (3, 'c')")
+    clock.ms = 5999
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueNone)
+    clock.ms = 6000
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueInterval)
+    tg_done(&db)
+
+@test
+a_size_snapshot_restarts_the_interval()
+    val clock: &ManualClock = ManualClock(0)
+    var db = tg_open(tg_path("sizereset"), ControlDurabilityLog, 1000, clock)
+    db.dir.trigger.wal_bytes = 1
+    clock.ms = 400
+    tg_table(&db.s)
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueWal)
+    db.dir.trigger.wal_bytes = 0
+    tg_ok(&db.s, "INSERT INTO t VALUES (3, 'c')")
+    clock.ms = 1399
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueNone)
+    clock.ms = 1400
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueInterval)
+    tg_done(&db)
+
+/** The WAL one insert writes, from the trigger's start: what the size threshold is set around. */
+private tg_grown(db: *TgDb) -> u64
+    tg_ok(&db.s, "INSERT INTO t VALUES (3, 'c')")
+    db.dir.wal.end_lsn() - db.dir.trigger.last_wal_end
+
+@test
+the_wal_threshold_exactly_reached_is_due()
+    val clock: &ManualClock = ManualClock(0)
+    var db = tg_open(tg_path("walat"), ControlDurabilityLog, 0, clock)
+    tg_table(&db.s)
+    _ = db.dir.snapshot().unwrap()
+    val g = tg_grown(&db)
+    assert(g > 0, "the insert is logged")
+    db.dir.trigger.wal_bytes = g
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueWal)
+    assert_eq(db.dir.control.generation, u32(2))
+    tg_done(&db)
+
+@test
+the_wal_threshold_one_octet_short_is_not_due()
+    val clock: &ManualClock = ManualClock(0)
+    var db = tg_open(tg_path("walunder"), ControlDurabilityLog, 0, clock)
+    tg_table(&db.s)
+    _ = db.dir.snapshot().unwrap()
+    val g = tg_grown(&db)
+    db.dir.trigger.wal_bytes = g + 1
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueNone)
+    assert_eq(db.dir.control.generation, u32(1))
+    tg_done(&db)
+
+@test
+the_wal_threshold_passed_is_due()
+    val clock: &ManualClock = ManualClock(0)
+    var db = tg_open(tg_path("walover"), ControlDurabilityLog, 0, clock)
+    tg_table(&db.s)
+    _ = db.dir.snapshot().unwrap()
+    val g = tg_grown(&db)
+    db.dir.trigger.wal_bytes = g - 1
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueWal)
+    tg_done(&db)
+
+@test
+an_interval_of_zero_takes_no_snapshot()
+    val clock: &ManualClock = ManualClock(0)
+    var db = tg_open(tg_path("zero"), ControlDurabilityLog, 0, clock)
+    tg_table(&db.s)
+    clock.ms = 0xFFFFFFFFFFFF
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueNone)
+    assert_eq(db.dir.control.generation, u32(0))
+    tg_done(&db)
+
+@test
+a_snapshot_due_with_a_transaction_open_is_taken_and_the_transaction_lost_in_a_crash()
+    val clock: &ManualClock = ManualClock(0)
+    var db = tg_open(tg_path("open"), ControlDurabilityLog, 1000, clock)
+    tg_table(&db.s)
+    _ = db.dir.snapshot().unwrap()
+    tg_ok(&db.s, "BEGIN")
+    tg_ok(&db.s, "INSERT INTO t VALUES (7, 'g')")
+    tg_ok(&db.s, "DELETE FROM t WHERE id = 1")
+    clock.ms = 1000
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueInterval)
+    assert_eq(db.dir.control.generation, u32(2))
+    db = tg_restart(&db, ControlDurabilityLog, clock)
+    assert_eq(tg_ids(&db.s), " 1 2")
+    tg_done(&db)
+
+@test
+no_snapshot_is_due_before_recovery_or_after_a_close()
+    val clock: &ManualClock = ManualClock(0)
+    var d = open_data_dir_sized(tg_path("unopened"), CreateIfMissing, TgShift).unwrap()
+    d.trigger.interval_ms = 1
+    d.trigger.wal_bytes = 1
+    assert_eq(d.snapshot_tick().unwrap(), SnapDueNone)
+    d.abandon()
+    remove_dir_all(d.path).unwrap()
+
+// -- `snapshot` durability ------------------------------------------------------------------------
+
+@test
+snapshot_durability_logs_no_commit()
+    val clock: &ManualClock = ManualClock(0)
+    var db = tg_open(tg_path("nolog"), ControlDurabilitySnapshot, 1000, clock)
+    val end = db.dir.wal.end_lsn()
+    tg_table(&db.s)
+    tg_ok(&db.s, "INSERT INTO t VALUES (3, 'c')")
+    assert_eq(db.dir.wal.end_lsn(), end)
+    tg_done(&db)
+
+@test
+snapshot_durability_loses_exactly_the_commits_after_the_last_snapshot()
+    val clock: &ManualClock = ManualClock(0)
+    var db = tg_open(tg_path("loses"), ControlDurabilitySnapshot, 1000, clock)
+    tg_table(&db.s)
+    clock.ms = 1000
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueInterval)
+    assert_eq(db.dir.control.durability, ControlDurabilitySnapshot)
+    tg_ok(&db.s, "INSERT INTO t VALUES (3, 'c')")
+    tg_ok(&db.s, "DELETE FROM t WHERE id = 1")
+    tg_ok(&db.s, "CREATE TABLE u (k int64 PRIMARY KEY)")
+    db = tg_restart(&db, ControlDurabilitySnapshot, clock)
+    assert_eq(db.dir.opened.unwrap().redo.seen, u64(0))
+    assert_eq(tg_ids(&db.s), " 1 2")
+    val replies = db.s.run("SELECT k FROM u")
+    assert(sq_failed(replies[replies.len() - 1]), "the table made after the snapshot is gone")
+    tg_done(&db)
+
+@test
+snapshot_durability_keeps_every_commit_of_each_snapshot()
+    val clock: &ManualClock = ManualClock(0)
+    var db = tg_open(tg_path("keeps"), ControlDurabilitySnapshot, 1000, clock)
+    tg_table(&db.s)
+    clock.ms = 1000
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueInterval)
+    tg_ok(&db.s, "INSERT INTO t VALUES (3, 'c')")
+    clock.ms = 2000
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueInterval)
+    tg_ok(&db.s, "INSERT INTO t VALUES (4, 'd')")
+    db = tg_restart(&db, ControlDurabilitySnapshot, clock)
+    assert_eq(tg_ids(&db.s), " 1 2 3")
+    tg_done(&db)
+
+@test
+snapshot_durability_counts_a_commit_as_a_change()
+    val clock: &ManualClock = ManualClock(0)
+    var db = tg_open(tg_path("commit"), ControlDurabilitySnapshot, 1000, clock)
+    tg_table(&db.s)
+    _ = db.dir.snapshot().unwrap()
+    clock.ms = 1000
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueNone)
+    tg_ok(&db.s, "INSERT INTO t VALUES (3, 'c')")
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueInterval)
+    tg_done(&db)
+
+@test
+snapshot_durability_with_no_snapshot_yet_keeps_the_new_database_only()
+    val clock: &ManualClock = ManualClock(0)
+    var db = tg_open(tg_path("first"), ControlDurabilitySnapshot, 1000, clock)
+    tg_table(&db.s)
+    db = tg_restart(&db, ControlDurabilitySnapshot, clock)
+    val replies = db.s.run("SELECT id FROM t")
+    assert(sq_failed(replies[replies.len() - 1]), "the table made before any snapshot is gone")
+    tg_ok(&db.s, "CREATE TABLE t (id int64 PRIMARY KEY, name text)")
+    tg_done(&db)
+
+@test
+snapshot_durability_rolls_back_a_transaction_open_at_the_snapshot()
+    val clock: &ManualClock = ManualClock(0)
+    var db = tg_open(tg_path("sloser"), ControlDurabilitySnapshot, 1000, clock)
+    tg_table(&db.s)
+    tg_ok(&db.s, "BEGIN")
+    tg_ok(&db.s, "INSERT INTO t VALUES (7, 'g')")
+    tg_ok(&db.s, "DELETE FROM t WHERE id = 1")
+    _ = db.dir.snapshot().unwrap()
+    db = tg_restart(&db, ControlDurabilitySnapshot, clock)
+    assert_eq(tg_ids(&db.s), " 1 2")
+    tg_done(&db)
+
+@test
+snapshot_durability_clean_close_keeps_everything()
+    val clock: &ManualClock = ManualClock(0)
+    var db = tg_open(tg_path("sclose"), ControlDurabilitySnapshot, 0, clock)
+    tg_table(&db.s)
+    tg_ok(&db.s, "INSERT INTO t VALUES (3, 'c')")
+    db.dir.close().unwrap()
+    assert_eq(db.dir.control.durability, ControlDurabilitySnapshot)
+    db = tg_open(db.dir.path, ControlDurabilitySnapshot, 0, clock)
+    assert_eq(tg_ids(&db.s), " 1 2 3")
+    tg_done(&db)
+
+@test
+a_log_database_opened_at_snapshot_durability_keeps_its_logged_commits()
+    val clock: &ManualClock = ManualClock(0)
+    var db = tg_open(tg_path("logtosnap"), ControlDurabilityLog, 0, clock)
+    tg_table(&db.s)
+    _ = db.dir.snapshot().unwrap()
+    tg_ok(&db.s, "INSERT INTO t VALUES (3, 'c')")
+    db = tg_restart(&db, ControlDurabilitySnapshot, clock)
+    assert_eq(tg_ids(&db.s), " 1 2 3")
+    tg_ok(&db.s, "INSERT INTO t VALUES (4, 'd')")
+    db = tg_restart(&db, ControlDurabilitySnapshot, clock)
+    assert_eq(tg_ids(&db.s), " 1 2 3")
+    tg_done(&db)
+
+@test
+a_snapshot_database_opened_at_log_durability_logs_again()
+    val clock: &ManualClock = ManualClock(0)
+    var db = tg_open(tg_path("snaptolog"), ControlDurabilitySnapshot, 0, clock)
+    tg_table(&db.s)
+    db.dir.close().unwrap()
+    db = tg_open(db.dir.path, ControlDurabilityLog, 0, clock)
+    tg_ok(&db.s, "INSERT INTO t VALUES (3, 'c')")
+    db = tg_restart(&db, ControlDurabilityLog, clock)
+    assert_eq(tg_ids(&db.s), " 1 2 3")
+    _ = db.dir.snapshot().unwrap()
+    assert_eq(db.dir.control.durability, ControlDurabilityLog)
+    tg_done(&db)

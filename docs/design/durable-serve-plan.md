@@ -191,9 +191,21 @@ generation deleted at open; a clean close leaving nothing to redo; and a crash a
 (`snapshot_until`, abandoning the store on a real directory, Q623): half the pages written, the generation written,
 the seal, CONTROL, the deletion. `tests/acceptance/serve_data_sigkill.sh` also stops a real server with SIGTERM and
 checks the row is served after the restart.
-**To build:** copy-on-write by epoch, so a snapshot runs alongside writers; the `snapshot_interval_ms` timer and
-the 1 GiB-of-WAL trigger; `UNDO_TRUNCATE` and `PURGE_HORIZON` logging; the `snapshot` durability mode; torn page
-writes inside a snapshot step under sim-disk faults (Q623).
+**Built:** the triggers and the `snapshot` durability mode. `SnapshotTrigger` (`snapshot_trigger.sysl`) makes a
+snapshot due every `snapshot_interval_ms` (60 s; 0: no timer) if the WAL grew or a transaction committed since the
+last (Q642, Q643), and after 1 GiB of WAL since the last whatever the interval (Q641); any snapshot and the open
+restart both. `DataDir.snapshot_tick` takes a due one; the server calls it at the end of each turn
+(`Server.snapshots_of`), the Q620 barrier, and an open transaction does not delay it (Q644). Under `snapshot`
+durability (`DataDir.durability`, `serve --durability snapshot`) recovery's records are flushed and nothing after
+is logged (`UndoRows.log_into`), each snapshot writes the durability into CONTROL, and a crash keeps exactly the
+last snapshot (Q640). `serve --snapshot-interval <ms>` sets the interval. `snapshot_trigger_tests.sysl` covers the
+interval at and just before its end, no snapshot of an unchanged database, the interval restarted by an explicit,
+a size and a close-and-open snapshot, the WAL threshold exactly at, one octet under and over (1 GiB on the trigger,
+an insert's size on a directory), an interval of 0, a snapshot due with a transaction open, and `snapshot`
+durability logging no commit, losing exactly the commits after the last snapshot, keeping each snapshot's, rolling
+back a transaction open at the snapshot, keeping everything over a clean close, and switching to and from `log`.
+**To build:** copy-on-write by epoch, so a snapshot runs alongside writers; `UNDO_TRUNCATE` and `PURGE_HORIZON`
+logging; torn page writes inside a snapshot step under sim-disk faults (Q623).
 
 ### Stage 7 — on-disk mode through the buffer pool
 
