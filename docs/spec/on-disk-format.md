@@ -1186,8 +1186,13 @@ applied, even if some of them would validate.
 
 **Redo** (parallel). The dispatcher reads records from `redo_lsn` to the end. A page record goes to worker
 `hash(pid) mod N`, so each page's records are applied in LSN order by one worker. File records (`FILE_*`) are
-applied by the dispatcher itself after a barrier, before any later page record is dispatched. For each page record
-the worker:
+applied by the dispatcher itself after a barrier, before any later page record is dispatched. A file record is
+logged before the file change it describes, and its redo is idempotent (Q660): `FILE_CREATE` creates the segment as
+an empty file when it is missing and leaves an existing one untouched; `FILE_EXTEND` grows the segment with zero
+pages to `new_page_count` and syncs it when it holds fewer pages, and changes nothing when it holds as many or more,
+since a segment never shrinks but by `FILE_DELETE` (Q661). A `FILE_EXTEND` of a segment that does not exist, a
+`space` other than 0 or 1, a `segment_no` no PID of the space can name, or a `new_page_count` of 0 or above the
+space's segment size (65,536 data, 4,096 undo pages) is `data_corrupted` (Q662). For each page record the worker:
 
 1. reads the page, or takes a zero page if the segment is shorter than it;
 2. if the page fails its checks (§3.1) — a torn or misdirected write — and the record is `FPI` or `PAGE_INIT`,

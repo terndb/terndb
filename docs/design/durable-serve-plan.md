@@ -230,6 +230,18 @@ Six slices, each landable with its tests:
 **Built:** slice 1. `Mtr.before` (`mtr.sysl`) logs the image; `RedoSink.fpi_horizon`/`set_fpi_horizon` carry the
 horizon (Q655). `fpi_tests.sysl` covers the cases above.
 
+Slice 2 is built in pieces, each landing with its tests:
+- **a. Segment files and the redo of `FILE_CREATE`/`FILE_EXTEND`** (built). `SegmentFiles` (`segment_files.sysl`)
+  creates a segment, says whether one exists and opens it, over the host's files (`FileSegments`) or simulated
+  disks (`SimSegments`); `segment_grow` extends a segment with zeros and syncs it; `redo_file_record` applies a
+  file record idempotently (Q660–Q662). `segment_files_tests.sysl` covers it.
+- **b.** Logging them at run time: allocation that opens a segment logs `FILE_CREATE`/`FILE_EXTEND` and then grows
+  the file; recovery's redo dispatches file records to `redo_file_record` after a barrier (§6.9).
+- **c.** Pool frames as `PageFrame`s behind the page-space interface, `fix`/`unfix` with no eviction, swizzling a
+  child reference on fix; the data and undo spaces reached through it.
+- **d.** The slice's tests through the pool: empty database, one page, splits and merges, fix of an unloaded page,
+  fix/unfix balance.
+
 ### Stage 8 — startup, shutdown and failure in the server
 
 SIGINT/SIGTERM close every session (`T1007`, reason `shutdown`), take the final snapshot or checkpoint, write
