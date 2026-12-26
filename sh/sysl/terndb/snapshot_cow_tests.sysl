@@ -1,0 +1,426 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{exists, make_temp_dir, remove_dir_all}
+import sysl.rand.{Rng, rng}
+
+// Snapshots running alongside writers (`on-disk-format.md` §8.2 steps 1-3, Q650-Q654): the barrier
+// fixes the pages and `snapshot_lsn`, writers go on between `snapshot_step`s, and the generation
+// written must be the image at the barrier, page for page. Each test keeps that image as its model:
+// a copy of every page the barrier fixed, taken at the barrier.
+
+private const ScShift: u64 = 16
+
+struct ScDb
+    dir: &DataDir
+    s: SqSession
+
+private sc_path(name: string) -> string = make_temp_dir(s"terndb-sc-$name").unwrap()
+
+private sc_open(path: string) -> ScDb
+    val d = open_data_dir_sized(path, CreateIfMissing, ScShift).unwrap()
+    val e = d.serve_engine(1700000000000000, ManualClock(0)).unwrap()
+    ScDb(d, SqSession(e, ew_duo(e, no_session_defaults()), 0))
+
+private sc_restart(db: *ScDb) -> ScDb
+    db.dir.abandon()
+    sc_open(db.dir.path)
+
+private sc_ok(s: *SqSession, sql: string, file: string = __FILE__, line: long = __LINE__)
+    val replies = s.run(sql)
+    assert(replies.len() > 0 && !sq_failed(replies[replies.len() - 1]), s"$sql succeeds", file, line)
+
+private sc_ids(s: *SqSession) -> string
+    var out = ""
+
+    for r in s.rows("SELECT id FROM t ORDER BY id")
+        val n = r match
+            Value.Record(fs) -> st_int(fs[0])
+            _ -> -1
+
+        out = s"$out $n"
+
+    out
+
+/** How many rows of `t` have `id` and `name`. */
+private sc_has(s: *SqSession, id: i64, name: string) -> usize = s.rows(s"SELECT id FROM t WHERE id = $id AND name = '$name'").len()
+
+private sc_table(s: *SqSession)
+    sc_ok(s, "CREATE TABLE t (id int64 PRIMARY KEY, name text)")
+    sc_ok(s, "INSERT INTO t VALUES (1, 'a'), (2, 'b')")
+
+/** The barrier's image: a copy of every page the running snapshot fixed. */
+private sc_model(d: &DataDir) -> PageMap
+    var m = page_map()
+
+    for f in d.cow.plan
+        val c: &PageFrame = PageFrame(f.pid, 0, f.page)
+        m = m.set(f.pid, c)
+
+    m
+
+private sc_zero(img: Buf[u8]) -> bool
+    for b in img
+        if b != 0 then return false
+
+    true
+
+/** Where generation `g` in `path` differs from `model`, or None: every page of the model written
+ * as it was at the barrier (past the checksum), an all-zero one absent, and no other page.
+ */
+private sc_image_difference(path: string, g: u32, model: PageMap) -> Option[string]
+    val pages = load_generation(path, g).unwrap()
+    var expected: u64 = 0
+    var c = model.iter()
+
+    loop
+        c.next() match
+            None -> break
+            Some((pid, f)) ->
+                val img = page_image(&*f)
+
+                if sc_zero(img)
+                    if pages.frame(pid).is_some() then return Some(s"page $pid was zero but is written")
+                    continue
+
+                expected += 1
+
+                val got = pages.frame(pid) match
+                    Some(x) -> x
+                    None -> return Some(s"page $pid is missing")
+
+                for i in 4..<DbPageSize
+                    if got.page[i] != img[i] then return Some(s"page $pid differs at byte $i")
+
+    if pages.map.len() != expected then return Some(s"${pages.map.len()} pages written, $expected expected")
+    None
+
+private sc_same_image(path: string, g: u32, model: PageMap, file: string = __FILE__, line: long = __LINE__)
+    sc_image_difference(path, g, model) match
+        Some(why) -> assert(false, why, file, line)
+        None -> ()
+
+// -- copy-on-write, page by page ------------------------------------------------------------------
+
+@test
+a_write_to_a_page_not_yet_written_is_copied_and_the_snapshot_keeps_the_old_image()
+    val path = sc_path("unwritten")
+    var db = sc_open(path)
+    sc_table(&db.s)
+    val g = db.dir.snapshot_begin().unwrap()
+    val model = sc_model(db.dir)
+    sc_ok(&db.s, "UPDATE t SET name = 'z' WHERE id = 1")
+    assert(db.dir.cow.copied > 0, "the changed pages were copied first")
+    assert_eq(db.dir.cow.copies.len(), db.dir.cow.copied)
+    val t = db.dir.snapshot_finish(SnapAll).unwrap()
+    assert_eq(t.copied, db.dir.cow.copied)
+    sc_same_image(path, g, model)
+    assert_eq(sc_has(&db.s, 1, "z"), usize(1))
+    db = sc_restart(&db)
+    assert_eq(sc_has(&db.s, 1, "z"), usize(1))
+    db.dir.abandon()
+    remove_dir_all(path).unwrap()
+
+@test
+a_write_to_a_page_already_written_needs_no_copy()
+    val path = sc_path("written")
+    var db = sc_open(path)
+    sc_table(&db.s)
+    val g = db.dir.snapshot_begin().unwrap()
+    val model = sc_model(db.dir)
+    assert_eq(db.dir.snapshot_step(1000000).unwrap(), u64(0))
+    sc_ok(&db.s, "UPDATE t SET name = 'z' WHERE id = 1")
+    assert_eq(db.dir.cow.copied, u64(0))
+    val t = db.dir.snapshot_finish(SnapAll).unwrap()
+    assert_eq(t.copied, u64(0))
+    sc_same_image(path, g, model)
+    assert_eq(sc_has(&db.s, 1, "z"), usize(1))
+    db.dir.abandon()
+    remove_dir_all(path).unwrap()
+
+@test
+the_same_page_written_twice_during_a_snapshot_is_copied_once()
+    val path = sc_path("twice")
+    var db = sc_open(path)
+    sc_table(&db.s)
+    val g = db.dir.snapshot_begin().unwrap()
+    val model = sc_model(db.dir)
+    sc_ok(&db.s, "UPDATE t SET name = 'y' WHERE id = 1")
+    val first = db.dir.cow.copied
+    sc_ok(&db.s, "UPDATE t SET name = 'x' WHERE id = 1")
+    assert_eq(db.dir.cow.copied, first)
+    _ = db.dir.snapshot_finish(SnapAll).unwrap()
+    sc_same_image(path, g, model)
+    assert_eq(sc_has(&db.s, 1, "x"), usize(1))
+    db.dir.abandon()
+    remove_dir_all(path).unwrap()
+
+@test
+a_page_allocated_during_a_snapshot_is_not_in_it()
+    val path = sc_path("alloc")
+    var db = sc_open(path)
+    sc_table(&db.s)
+    val g = db.dir.snapshot_begin().unwrap()
+    val model = sc_model(db.dir)
+    sc_ok(&db.s, "CREATE TABLE u (k int64 PRIMARY KEY, v text)")
+
+    for i in 0..<200
+        sc_ok(&db.s, s"INSERT INTO u VALUES ($i, 'a value long enough to need more than one page in all')")
+
+    val live = db.dir.opened.unwrap().store.rows.data.map.len()
+    _ = db.dir.snapshot_finish(SnapAll).unwrap()
+    sc_same_image(path, g, model)
+    assert(live > model.len(), "the writers allocated pages the snapshot does not hold")
+    db = sc_restart(&db)
+    assert_eq(db.s.rows("SELECT k FROM u").len(), usize(200))
+    assert_eq(sc_ids(&db.s), " 1 2")
+    db.dir.abandon()
+    remove_dir_all(path).unwrap()
+
+@test
+a_page_freed_during_a_snapshot_keeps_its_image_in_it()
+    val path = sc_path("freed")
+    var db = sc_open(path)
+    sc_table(&db.s)
+    val space = db.dir.opened.unwrap().store.rows.data
+    val pid = space.allocate()
+    var m = mtr(space.sink, 0)
+    m.overflow_page(&*space.new_frame(pid), 1, 0, [7, 8, 9])
+    m.commit()
+    val g = db.dir.snapshot_begin().unwrap()
+    val model = sc_model(db.dir)
+    assert(model.get(pid).is_some(), "the page is allocated at the barrier")
+    space.release(pid)
+    assert(space.frame(pid).is_none(), "the live page is gone")
+    _ = db.dir.snapshot_finish(SnapAll).unwrap()
+    sc_same_image(path, g, model)
+    assert(load_generation(path, g).unwrap().frame(pid).is_some(), "the freed page is in the snapshot")
+    db.dir.abandon()
+    remove_dir_all(path).unwrap()
+
+// -- crashes ---------------------------------------------------------------------------------------
+
+@test
+a_commit_during_a_snapshot_survives_a_crash_through_the_new_generation_and_the_log()
+    val path = sc_path("commit")
+    var db = sc_open(path)
+    sc_table(&db.s)
+    val g = db.dir.snapshot_begin().unwrap()
+    val model = sc_model(db.dir)
+    _ = db.dir.snapshot_step(1).unwrap()
+    sc_ok(&db.s, "INSERT INTO t VALUES (3, 'c')")
+    _ = db.dir.snapshot_step(2).unwrap()
+    sc_ok(&db.s, "DELETE FROM t WHERE id = 2")
+    val t = db.dir.snapshot_finish(SnapAll).unwrap()
+    sc_same_image(path, g, model)
+    assert(t.checkpoint_lsn > t.snapshot_lsn, "the writers logged between the barrier and the seal")
+    assert_eq(db.dir.control.redo_lsn, t.snapshot_lsn)
+    db = sc_restart(&db)
+    assert_eq(db.dir.control.generation, g)
+    assert(db.dir.opened.unwrap().redo.seen > 0, "what followed the barrier is redone")
+    assert_eq(sc_ids(&db.s), " 1 3")
+    db.dir.abandon()
+    remove_dir_all(path).unwrap()
+
+@test
+a_transaction_open_across_the_barrier_that_commits_during_the_snapshot_survives_a_crash()
+    val path = sc_path("across")
+    var db = sc_open(path)
+    sc_table(&db.s)
+    sc_ok(&db.s, "BEGIN")
+    sc_ok(&db.s, "INSERT INTO t VALUES (5, 'e')")
+    _ = db.dir.snapshot_begin().unwrap()
+    _ = db.dir.snapshot_step(1).unwrap()
+    sc_ok(&db.s, "INSERT INTO t VALUES (6, 'f')")
+    sc_ok(&db.s, "COMMIT")
+    _ = db.dir.snapshot_finish(SnapAll).unwrap()
+    db = sc_restart(&db)
+    assert_eq(sc_ids(&db.s), " 1 2 5 6")
+    db.dir.abandon()
+    remove_dir_all(path).unwrap()
+
+@test
+a_crash_mid_snapshot_with_copies_outstanding_recovers_from_the_previous_generation()
+    val path = sc_path("midcrash")
+    var db = sc_open(path)
+    sc_table(&db.s)
+    _ = db.dir.snapshot().unwrap()
+    sc_ok(&db.s, "INSERT INTO t VALUES (3, 'c')")
+    _ = db.dir.snapshot_until(SnapAfterHalf).unwrap()
+    sc_ok(&db.s, "UPDATE t SET name = 'q' WHERE id = 1")
+    sc_ok(&db.s, "DELETE FROM t WHERE id = 2")
+    assert(db.dir.cow.copies.len() > 0, "copies are outstanding at the crash")
+    db = sc_restart(&db)
+    assert_eq(db.dir.control.generation, u32(1))
+    assert(!exists(s"$path/data.2") && !exists(s"$path/undo.2"), "the unfinished generation deleted")
+    assert_eq(sc_ids(&db.s), " 1 3")
+    assert_eq(sc_has(&db.s, 1, "q"), usize(1))
+    db.dir.abandon()
+    remove_dir_all(path).unwrap()
+
+// -- copies released -------------------------------------------------------------------------------
+
+@test
+every_copy_is_released_once_the_snapshot_is_written()
+    val path = sc_path("release")
+    var db = sc_open(path)
+    sc_table(&db.s)
+    _ = db.dir.snapshot_begin().unwrap()
+    sc_ok(&db.s, "UPDATE t SET name = 'm' WHERE id = 1")
+    sc_ok(&db.s, "INSERT INTO t VALUES (3, 'c')")
+    val made = db.dir.cow.copied
+    assert(made > 0, "copies made")
+    assert_eq(db.dir.cow.copies.len(), made)
+    _ = db.dir.snapshot_finish(SnapAll).unwrap()
+    assert_eq(db.dir.cow.copies.len(), u64(0))
+    assert_eq(db.dir.cow.released, made)
+    assert(!db.dir.cow.active, "copy-on-write has stopped")
+
+    // With no snapshot running a write copies nothing.
+    sc_ok(&db.s, "UPDATE t SET name = 'n' WHERE id = 1")
+    assert_eq(db.dir.cow.copied, made)
+    assert_eq(db.dir.cow.copies.len(), u64(0))
+    db.dir.abandon()
+    remove_dir_all(path).unwrap()
+
+@test
+an_ended_unfinished_snapshot_releases_its_copies_and_the_next_one_runs()
+    val path = sc_path("ended")
+    var db = sc_open(path)
+    sc_table(&db.s)
+    val epoch = db.dir.cow.epoch
+    _ = db.dir.snapshot_begin().unwrap()
+    assert_eq(db.dir.cow.epoch, epoch + 1)
+    sc_ok(&db.s, "UPDATE t SET name = 'm' WHERE id = 1")
+    val made = db.dir.cow.copied
+    db.dir.snapshot_end()
+    assert_eq(db.dir.cow.copies.len(), u64(0))
+    assert_eq(db.dir.cow.released, made)
+    val t = db.dir.snapshot().unwrap()
+    assert_eq(t.generation, u32(1))
+    assert_eq(db.dir.cow.epoch, epoch + 2)
+    db = sc_restart(&db)
+    assert_eq(sc_has(&db.s, 1, "m"), usize(1))
+    db.dir.abandon()
+    remove_dir_all(path).unwrap()
+
+@test
+a_clean_close_finishes_a_running_snapshot()
+    val path = sc_path("close")
+    var db = sc_open(path)
+    sc_table(&db.s)
+    _ = db.dir.snapshot_begin().unwrap()
+    sc_ok(&db.s, "INSERT INTO t VALUES (3, 'c')")
+    db.dir.close().unwrap()
+    assert_eq(db.dir.control.generation, u32(1))
+    db = sc_open(path)
+    assert_eq(sc_ids(&db.s), " 1 2 3")
+    db.dir.abandon()
+    remove_dir_all(path).unwrap()
+
+// -- the copy-on-write table itself --------------------------------------------------------------
+
+private sc_frame(pid: u64) -> &PageFrame = PageFrame(pid, 0, [0; 16384])
+
+@test
+the_cow_table_copies_a_planned_page_once_and_an_unplanned_one_never()
+    val cow = snap_cow()
+    val a = sc_frame(1)
+    val b = sc_frame(2)
+    val other = sc_frame(3)
+    val plan = buf[&PageFrame]()
+    plan.push(a)
+    plan.push(b)
+    cow.start(plan)
+    var m = mtr(cow_sink(null_sink(), cow), 0)
+    m.set_extra(&*b, 5)
+    m.set_extra(&*b, 6)
+    m.set_extra(&*other, 7)
+    m.commit()
+    assert_eq(cow.copied, u64(1))
+    assert_eq(cow.take().unwrap().page[56], u8(0))
+    val c = cow.take().unwrap()
+    assert_eq(c.page[56], u8(0))
+    assert_eq(b.page[56], u8(6))
+    assert(cow.take().is_none(), "the plan is done")
+    assert_eq(cow.released, u64(1))
+
+@test
+the_cow_table_copies_the_frame_it_holds_when_a_freed_page_is_handed_out_again()
+    val cow = snap_cow()
+    val old = sc_frame(9)
+    old.page[100] = 4
+    val plan = buf[&PageFrame]()
+    plan.push(old)
+    cow.start(plan)
+    val reused = sc_frame(9)
+    var m = mtr(cow_sink(null_sink(), cow), 0)
+    m.set_extra(&*reused, 1)
+    m.commit()
+    assert_eq(cow.take().unwrap().page[100], u8(4))
+
+@test
+an_inactive_cow_table_copies_nothing()
+    val cow = snap_cow()
+    val a = sc_frame(1)
+    var m = mtr(cow_sink(null_sink(), cow), 0)
+    m.set_extra(&*a, 5)
+    m.commit()
+    assert_eq(cow.copied, u64(0))
+    assert(cow.take().is_none(), "no snapshot is running")
+
+// -- random interleavings against the barrier's image ------------------------------------------
+
+private sc_interleave(seed: u64)
+    val path = sc_path(s"rand$seed")
+    var db = sc_open(path)
+    var r = rng(seed, 1)
+    sc_ok(&db.s, "CREATE TABLE t (id int64 PRIMARY KEY, name text)")
+    var live = buf[bool]()
+
+    for i in 0..<120
+        live.push(false)
+
+    for i in 0..<40
+        sc_ok(&db.s, s"INSERT INTO t VALUES ($i, 'row $i with some padding to spread it over pages')")
+        live[i] = true
+
+    val g = db.dir.snapshot_begin().unwrap()
+    val model = sc_model(db.dir)
+
+    for step in 0..<60
+        val id = i64(r.below(120))
+        val i = usize(id)
+        val op = r.below(4)
+
+        if op == 0
+            _ = db.dir.snapshot_step(1 + r.below(3)).unwrap()
+        else if op == 1
+            if !live[i]
+                sc_ok(&db.s, s"INSERT INTO t VALUES ($id, 'new $id $step')")
+                live[i] = true
+        else if op == 2
+            if live[i] then sc_ok(&db.s, s"UPDATE t SET name = 'upd $step' WHERE id = $id")
+        else if live[i]
+            sc_ok(&db.s, s"DELETE FROM t WHERE id = $id")
+            live[i] = false
+
+    val t = db.dir.snapshot_finish(SnapAll).unwrap()
+    sc_same_image(path, g, model)
+    assert_eq(db.dir.cow.released, t.copied)
+    assert_eq(db.dir.cow.copies.len(), u64(0))
+    var want = ""
+
+    for i in 0..<120
+        if live[i] then want = s"$want $i"
+
+    db = sc_restart(&db)
+    assert_eq(sc_ids(&db.s), want)
+    db.dir.abandon()
+    remove_dir_all(path).unwrap()
+
+@test
+random_writes_during_a_snapshot_leave_the_barriers_image_and_recover_every_commit()
+    for seed in 1..6
+        sc_interleave(u64(0x5eedc000) + u64(seed))
