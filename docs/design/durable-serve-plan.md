@@ -211,6 +211,25 @@ failed sync stops the server: in-flight commits answer `D4004`, nothing is retri
 (D14, Q217). Startup prints the directory, mode, recovered LSN range and time taken. **Tests:** the server-level
 suite (`server_tests.sysl`) over a data directory, a sync failure injected through `SimWalDir`, a clean stop
 followed by an open that runs no redo.
+**Built:** the stop and the start of `terndb serve --data`. `finish_serving` (`serve_data.sysl`) ends the process
+once `Server.run` has answered: after one signal it releases the server's signal handlers
+(`Server.release_signals`), so a signal during the close ends the process at once, then closes the directory
+cleanly (final snapshot, `state` 0, the lock released) and exits 0, or 1 with the close's error and `state` left
+as a crash would leave it. A second signal, during the grace or after `run`, abandons the directory with no final
+snapshot and exits 1 (Q635). A failed append or sync of the log stops the server at once with no grace: the
+failing commit answers `T2001`, other commits in that turn `D4004`, sessions close with reason `shutdown` and
+nothing is retried; `finish_serving` abandons the directory and exits 1 (Q636, `Server.log_failure`,
+`stop_count`). `startup_line` prints the directory, mode, how the open found it, the recovered LSN range with what
+was redone and rolled back, and the milliseconds taken (Q637). `cli/main.sysl` prints that line and ends through
+`finish_serving`. `serve_stop_tests.sysl` covers one signal closing cleanly with an open after it that redoes
+nothing, on an empty database too; a transaction open at the signal rolled back; a commit racing the signal
+durable exactly when it answered `committed`; a second signal and a late one after `run` leaving the directory to
+recovery; the handlers released after finishing; a failed sync answering the commit `T2001`, later commits
+`D4004`, none retried, the server stopped without a signal and the process exiting 1 without the final snapshot;
+a failed log during the grace; a final snapshot that fails (the directory refusing new entries) exiting 1 without
+`state` 0, with and without data; and each form of the startup line.
+**To build:** the server-level suite (`server_tests.sysl`) over a data directory rather than an in-memory store;
+the final checkpoint of disk mode, with stage 7.
 
 ## Open design questions (answered in `docs/decisions.md`)
 
