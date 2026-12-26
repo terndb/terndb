@@ -1,0 +1,166 @@
+module sh.sysl.terndb
+
+import sysl.container.{Map, map}
+
+// The page pool of a database kept on disk (`on-disk-format.md` §2.3, §3.8, `docs/design/buffer.md`
+// § Swizzling): its frames are `PageFrame`s, the same frames the in-memory mode's trees run over, so a
+// tree reaches a pooled page exactly as it reaches an in-memory one. A page is fixed into its frame,
+// read from its segment when it is not resident, and unfixed; a new page's segment is created or
+// grown first, each change logged durably before the file changes (§6.9, Q660). The pool never
+// evicts (Q675): a frame, and every swizzled reference to it, stays valid while its page is resident.
+
+/** How far a data segment grows at a time: 4,096 pages, 64 MiB (§2.3, Q676). */
+const DataSegmentStep: u64 = 4096
+
+/** The frames of the pages resident from a database's segment files, found by PID through the frame
+ * table. Each frame counts its own fixes (`PageFrame.fixes`), so a fix through a swizzled reference
+ * and an unfix need no probe of the table. Build one with `page_pool`.
+ */
+struct PagePool
+    frames: Map[u64, &PageFrame]
+    /** The page count each segment touched so far is known to hold, by segment key (`segment_of`). */
+    sizes: Map[u64, u64]
+    devices: Map[u64, &BlockDevice]
+    files: &SegmentFiles
+    /** Where `FILE_CREATE` and `FILE_EXTEND` are logged, and the page spaces' changes. */
+    sink: &RedoSink
+    /** Pages read from their segments. */
+    loads: u64
+    /** Probes of the frame table. */
+    probes: u64
+
+    /** Whether page `pid` is resident. */
+    resident(self, pid: u64) -> bool = self.frames.has(pid)
+
+    /** How many pages are resident. */
+    size(self) -> usize = self.frames.len()
+
+    /** How many fixes hold page `pid`: 0 when it is not resident. */
+    fix_count(self, pid: u64) -> u32 = self.frames.get(pid) match
+        Some(f) -> f.fixes
+        None -> 0
+
+    /** How many resident pages are fixed at all. */
+    fixed_pages(self) -> usize
+        var n: usize = 0
+
+        for (_, f) in self.frames
+            if f.fixes > 0 then n += 1
+
+        n
+
+    /** Fixes page `pid`, reading it from its segment if it is not resident. A PID with the swizzle
+     * tag or of a reserved space, or a page that fails its checks (a page never written included), is
+     * `data_corrupted` (`D1001`); a segment that cannot be opened or read is `io_error` (`D4004`).
+     * Either leaves the page not resident.
+     */
+    fix(*self, pid: u64) -> Result[&PageFrame, CodecError]
+        self.probes += 1
+
+        self.frames.get(pid) match
+            Some(f) ->
+                f.fixes += 1
+                return Ok(f)
+            None -> ()
+
+        val key = segment_of(pid)?
+        val dev = self.device(key)?
+        val f: &PageFrame = PageFrame(pid, 0, 0, [0; 16384])
+        page_io(dev).read(pid, f.page[..])?
+        self.loads += 1
+        f.fixes = 1
+        self.frames.put(pid, f)
+        Ok(f)
+
+    /** Fixes child `c` of inner node `parent`. A swizzled reference names the child's frame, which is
+     * fixed with no probe of the frame table and no read (§3.8 rule 3). A PID is fixed as `fix` does,
+     * and the reference in `parent` is swizzled to the frame (§3.8 rule 2), so the next fix of it is
+     * the first case. A swizzle changes the frame's bytes and not the page, so it is not logged; a
+     * page written out has its references unswizzled in the copy (§3.8 rule 4).
+     */
+    fix_child(*self, parent: *PageFrame, c: usize) -> Result[*PageFrame, CodecError]
+        val r = node_child(parent, c)
+
+        if r & SwizzleTag != 0
+            val f = unswizzle(r)
+            f.fixes += 1
+            return Ok(f)
+
+        val f = self.fix(r)?
+        set_node_child(parent, c, swizzle(&*f))
+        Ok(&*f)
+
+    /** A zeroed frame for new page `pid`, fixed once, for its `PAGE_INIT`. First its segment is made
+     * to hold it: a missing segment is created, and a segment too short grown to the next multiple of
+     * `DataSegmentStep` pages (a new undo segment to its whole 4,096), each through
+     * `log_and_create_segment` / `log_and_grow_segment`, so its record is durable before the file
+     * changes (Q676). A failed log or file change is answered and leaves the page not resident. A page
+     * already resident stops the program.
+     */
+    fix_new(*self, pid: u64) -> Result[&PageFrame, CodecError]
+        if self.frames.has(pid) then panic(s"page $pid is new and is already resident")
+        self.make_room(pid)?
+        val f: &PageFrame = PageFrame(pid, 0, 1, [0; 16384])
+        self.frames.put(pid, f)
+        Ok(f)
+
+    /** Hands back one fix of frame `f`, with no probe of the frame table. A frame no fix holds is left
+     * as it is, and the answer is false (Q677).
+     */
+    unfix(*self, f: *PageFrame) -> bool
+        if f.fixes == 0 then return false
+        f.fixes -= 1
+        true
+
+    /** Drops page `pid`, freed or truncated away, from the pool; a page not resident is left alone.
+     * A fixed page stops the program, since a fix would be left naming a dropped frame.
+     */
+    drop(*self, pid: u64)
+        self.frames.get(pid) match
+            Some(f) -> if f.fixes != 0 then panic(s"page $pid is dropped while fixed")
+            None -> return
+
+        val _ = self.frames.remove(pid)
+
+    /** Makes the segment of `pid` hold it (`fix_new`). */
+    private make_room(*self, pid: u64) -> Result[unit, CodecError]
+        val key = segment_of(pid)?
+        val slot = pid_slot(pid)?
+
+        self.sizes.get(key) match
+            Some(n) -> if slot < n then return Ok(())
+            None -> ()
+
+        val space = segment_space(key)
+        val number = segment_number(key)
+        // Each space's segment size is a multiple of its step, so the page count never passes it.
+        val step = if space == UndoSpace then segment_max_pages(space) else DataSegmentStep
+        val pages = (slot / step + 1) * step
+        val _ = log_and_create_segment(self.sink, self.files, space, number)?
+        val _ = log_and_grow_segment(self.sink, self.files, space, number, pages)?
+        self.sizes.put(key, pages)
+        Ok(())
+
+    /** The device of segment `key`, opened once. */
+    private device(*self, key: u64) -> Result[&BlockDevice, CodecError]
+        self.devices.get(key) match
+            Some(d) -> return Ok(d)
+            None -> ()
+
+        val d = self.files.segment_device(segment_space(key), segment_number(key))?
+        self.devices.put(key, d)
+        Ok(d)
+end PagePool
+
+/** An empty pool over `files`, logging its file records into `sink`. */
+page_pool(files: &SegmentFiles, sink: &RedoSink) -> &PagePool = PagePool(map(), map(), map(), files, sink, 0, 0)
+
+/** A frame for new page `pid` from `pool`, fixed and handed straight back: with no eviction it stays
+ * resident, and the space that asked holds it in its own map. A failure to make room for it stops the
+ * program, since allocation answers no error yet (Q677).
+ */
+private[terndb] pooled_new_frame(pool: &PagePool, pid: u64) -> &PageFrame = pool.fix_new(pid) match
+    Ok(f) ->
+        val _ = pool.unfix(&*f)
+        f
+    Err(e) -> panic(s"page $pid: ${e.message}")
