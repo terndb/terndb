@@ -191,8 +191,18 @@ generation deleted at open; a clean close leaving nothing to redo; and a crash a
 (`snapshot_until`, abandoning the store on a real directory, Q623): half the pages written, the generation written,
 the seal, CONTROL, the deletion. `tests/acceptance/serve_data_sigkill.sh` also stops a real server with SIGTERM and
 checks the row is served after the restart.
+Undo truncation and the purge horizon are logged: `UndoSpace.truncate_to` appends `UNDO_TRUNCATE` before it drops
+a page, only when `undo_low` advances (Q645); purge appends `PURGE_HORIZON` when a round's horizon passes the last
+one, and `CHECKPOINT_END` carries it as `purge_horizon` (Q646). Analysis keeps the largest of each, a lower record
+ignored (Q648); the rebuilt undo space raises `undo_low` to it, drops the pages below, never lowers the high-water
+mark, and purge's horizon comes back (Q647; past the end is `D1001`, Q649). `undo_truncate_log_tests.sysl` covers
+the codec at 0 and the largest values, analysis over several records, lower ones and the checkpoint's, the order
+and values logged, truncation of nothing, below `undo_low` and of the whole log, a loser holding `undo_low` back,
+recovery with the pages redo rebuilt dropped again, a crash before the record was durable, deleted rows staying
+purged, snapshots after truncation (with an empty undo space, writes after, and a loser), and a property test
+against the state before the crash.
 **To build:** copy-on-write by epoch, so a snapshot runs alongside writers; the `snapshot_interval_ms` timer and
-the 1 GiB-of-WAL trigger; `UNDO_TRUNCATE` and `PURGE_HORIZON` logging; the `snapshot` durability mode; torn page
+the 1 GiB-of-WAL trigger; the `snapshot` durability mode; torn page
 writes inside a snapshot step under sim-disk faults (Q623).
 
 ### Stage 7 — on-disk mode through the buffer pool
