@@ -73,8 +73,10 @@ private enum PgKind
     /** A statement of TernDB's dialect, run as `ExecuteSql`. */
     PgRun(stmt: SqlStmt)
     PgControl(txn: SqlTxn)
-    /** `SET name …` or `RESET name`; `None` is the default. */
-    PgSet(name: string, value: Option[string])
+    /** `SET [SESSION | LOCAL] name …` or `RESET name`; `None` is the default, and `local` marks
+     * `SET LOCAL`, which lasts to the end of the open block (§5.6 rule 1).
+     */
+    PgSet(name: string, value: Option[string], local: bool)
     PgShow(name: string)
     /** `SET [SESSION | LOCAL] ROLE name`, or `None` for `SET ROLE NONE` and `RESET ROLE` (§5.7). */
     PgSetRole(role: Option[string], local: bool)
@@ -137,13 +139,37 @@ private struct PgPortal
     /** Each result column's format code, 0 text or 1 binary (§8.4). */
     formats: Buf[u16]
 
-/** A savepoint of the open block and the roles current when it was made, which `ROLLBACK TO` it restores
- * (§5.7 rule 4).
+/** A savepoint of the open block and the roles and parameters current when it was made, which
+ * `ROLLBACK TO` it restores (§5.6 rule 1, §5.7 rule 4).
  */
 struct RoleMark
     name: string
     role: string
     session_role: string
+    params: PgParams
+    session_params: PgParams
+
+/** The session parameters a transaction's end or a savepoint restores (§5.6 rule 1). */
+struct PgParams
+    application: string
+    date_order: string
+    extra_float_digits: int
+    statement_timeout_ms: u64
+    lock_timeout_ms: u64
+
+/** Each parameter at its default. */
+private default_params() -> PgParams = PgParams("", "MDY", 1, 0, 0)
+
+/** `p` with parameter `name` (lower case) taken from `from`; a parameter not held in `PgParams` leaves
+ * it as it is.
+ */
+private with_param(p: PgParams, name: string, from: PgParams) -> PgParams = name match
+    "application_name" -> PgParams(from.application, p.date_order, p.extra_float_digits, p.statement_timeout_ms, p.lock_timeout_ms)
+    "datestyle" -> PgParams(p.application, from.date_order, p.extra_float_digits, p.statement_timeout_ms, p.lock_timeout_ms)
+    "extra_float_digits" -> PgParams(p.application, p.date_order, from.extra_float_digits, p.statement_timeout_ms, p.lock_timeout_ms)
+    "statement_timeout" -> PgParams(p.application, p.date_order, p.extra_float_digits, from.statement_timeout_ms, p.lock_timeout_ms)
+    "lock_timeout" -> PgParams(p.application, p.date_order, p.extra_float_digits, p.statement_timeout_ms, from.lock_timeout_ms)
+    _ -> p
 
 struct PgSession
     config: PgConfig
@@ -178,7 +204,13 @@ struct PgSession
     private session_role: string
     /** `session_role` when the open transaction began, which a rollback restores. */
     private begin_role: string
-    /** The open block's savepoints, oldest first, each with the roles it saves. */
+    /** The parameters a commit of the open transaction keeps: their values now, less what `SET LOCAL`
+     * changed (§5.6 rule 1).
+     */
+    private session_params: PgParams
+    /** The parameters when the open transaction began, which a rollback restores. */
+    private begin_params: PgParams
+    /** The open block's savepoints, oldest first, each with the roles and parameters it saves. */
     private savepoints: Buf[RoleMark]
     /** The name of the savepoint statement awaiting its native reply. */
     private savepoint_name: string
@@ -1329,12 +1361,13 @@ struct PgSession
     /** `SET`, `SHOW` or `RESET` (§5.6), which the listener answers itself. */
     private session_kind(*self, k: PgKind)
         k match
-            PgSet(name, value) -> self.do_set(name, value)
+            PgSet(name, value, local) -> self.do_set(name, value, local)
             PgShow(name) -> self.do_show(name)
             PgSetRole(role, local) -> self.do_set_role(role, local)
             PgResetAll ->
                 for name in settable_parameters()
                     val _ = self.set_parameter(name, None)
+                    if self.txn != 0 then self.session_params = with_param(self.session_params, name, self.params())
                 self.send(PgCommandComplete("RESET"))
             PgShowAll -> self.do_show_all()
             _ -> ()
@@ -1468,10 +1501,12 @@ struct PgSession
                 self.end_txn(now, false)
                 self.send(PgCommandComplete("ROLLBACK"))
             WaitSavepoint ->
-                self.savepoints.push(RoleMark(self.savepoint_name, self.role, self.session_role))
+                self.savepoints.push(RoleMark(self.savepoint_name, self.role, self.session_role, self.params(),
+                    self.session_params))
                 self.send(PgCommandComplete("SAVEPOINT"))
             WaitRelease ->
-                // the released savepoint and every later one go; the roles they saved are not restored
+                // the released savepoint and every later one go; the roles and parameters they saved are
+                // not restored
                 self.last_savepoint() match
                     Some(i) -> self.savepoints.truncate(i)
                     None -> ()
@@ -1479,9 +1514,12 @@ struct PgSession
             WaitRollbackTo ->
                 self.last_savepoint() match
                     Some(i) ->
-                        // the savepoint stays, every later one goes, and the roles it saved come back
+                        // the savepoint stays, every later one goes, and the roles and parameters it saved
+                        // come back
                         self.savepoints.truncate(i + 1)
                         self.session_role = self.savepoints[i].session_role
+                        self.session_params = self.savepoints[i].session_params
+                        self.restore_params(self.savepoints[i].params)
                         if self.role != self.savepoints[i].role
                             self.role = self.savepoints[i].role
                             self.exec.restore_role(if self.role == "" then None else Some(self.role))
@@ -1511,14 +1549,18 @@ struct PgSession
         self.txn = self.next_handle
         self.implicit = implicit
         self.begin_role = self.session_role
+        self.begin_params = self.params()
+        self.session_params = self.begin_params
         m match
             TxnBegun(_, _, iso) -> self.isolation = iso
             _ -> ()
 
     /** The open transaction has ended, committed or not; its portals end with it (§7 rule 9), and the
-     * current role becomes the one a commit keeps or a rollback restores (§5.7 rule 3).
+     * current role and parameters become the ones a commit keeps or a rollback restores (§5.6 rule 1,
+     * §5.7 rule 3).
      */
     private end_txn(*self, now: u64, committed: bool)
+        if self.txn != 0 then self.restore_params(if committed then self.session_params else self.begin_params)
         if !committed then self.session_role = self.begin_role
         if self.role != self.session_role
             self.role = self.session_role
@@ -1687,18 +1729,48 @@ struct PgSession
 
     // -- SET, SHOW and RESET (§4, §5.6) --------------------------------------------------------------
 
-    private do_set(*self, name: string, value: Option[string])
+    /** `SET`, `SET LOCAL` or `RESET` of `name` (§5.6 rule 1): in an open transaction a plain `SET` or
+     * `RESET` also changes what a commit keeps, and `SET LOCAL` only the value until the transaction
+     * ends; a `SET LOCAL` outside a transaction is checked, then changes nothing, with a warning, as in
+     * PostgreSQL.
+     */
+    private do_set(*self, name: string, value: Option[string], local: bool)
         if !is_pg_parameter(name) then
             return self.set_error("42704", s"unrecognized configuration parameter \"$name\"")
         if !is_settable(name) then return self.set_error("55P02", s"parameter \"$name\" cannot be changed")
         val before = self.parameter(name)
+        val kept = self.params()
         self.set_parameter(name, value) match
             Ok(_) ->
+                if local && self.txn == 0
+                    self.restore_params(kept)
+                    self.send(PgNoticeResponse(pg_fields("WARNING", "25P01", "SET LOCAL can only be used in transaction blocks",
+                        "terndb code W2011", None)))
+                    return self.send(PgCommandComplete("SET"))
+                if self.txn != 0 && !local then self.session_params = with_param(self.session_params, name, self.params())
                 val after = self.parameter(name)
                 if after != before && reported_parameters().view().contains(display_name(name)) then
                     self.send(PgParameterStatus(display_name(name), after))
                 self.send(PgCommandComplete(if value.is_none() then "RESET" else "SET"))
             Err(why) -> self.set_error("22023", why)
+
+    /** The parameters `PgParams` holds, as they are now. */
+    private params(self) -> PgParams
+        PgParams(self.application, self.date_order, self.extra_float_digits, self.statement_timeout_ms, self.lock_timeout_ms)
+
+    /** Sets the parameters to `p`, with a `ParameterStatus` for each reported one whose value changes.
+     */
+    private restore_params(*self, p: PgParams)
+        val application = self.parameter("application_name")
+        val date_style = self.parameter("datestyle")
+        self.application = p.application
+        self.date_order = p.date_order
+        self.extra_float_digits = p.extra_float_digits
+        self.statement_timeout_ms = p.statement_timeout_ms
+        self.lock_timeout_ms = p.lock_timeout_ms
+        if self.parameter("application_name") != application then
+            self.send(PgParameterStatus("application_name", self.parameter("application_name")))
+        if self.parameter("datestyle") != date_style then self.send(PgParameterStatus("DateStyle", self.parameter("datestyle")))
 
     /** `SET ROLE`, `SET LOCAL ROLE`, `SET ROLE NONE` or `RESET ROLE` (§5.7): the executor checks the
      * role against the catalog the open transaction sees; a `SET LOCAL` outside a block changes
@@ -1831,7 +1903,7 @@ end PgSession
 pg_session(config: PgConfig, exec: &Executor, authority: &Authority, now: u64) -> PgSession
     val no_params = encode_params(buf[Type]().view(), no_params()).expect("the empty parameter block")
     PgSession(config, PgAwaitStartup, pg_framer(), exec, authority, server_session(config.native, exec, authority, now), now, "", "",
-        "", "MDY", 1, 0, 0, None, "", None, u8('I'), 0, false, Serializable, "", "", "", buf(), "", "", buf(), 0, None, WaitNothing, 0, 0, 0, None, 0,
+        "", "MDY", 1, 0, 0, None, "", None, u8('I'), 0, false, Serializable, "", "", "", default_params(), default_params(), buf(), "", "", buf(), 0, None, WaitNothing, 0, 0, 0, None, 0,
         false, false, buf(), false, no_params, buf(), false, None, None, buf(), false, false, false, false,
         buf(), buf(), false, false, None, buf(), "", 0, buf(), false, None, buf(), false, buf(), 0)
 
@@ -1939,7 +2011,7 @@ private session_statement(piece: string) -> Option[PgKind]
         if words.len() != 2 then return None
         val name = words[1].to_lower()
         if name == "role" then return Some(PgSetRole(None, false))
-        return Some(if name == "all" then PgResetAll else PgSet(name, None))
+        return Some(if name == "all" then PgResetAll else PgSet(name, None, false))
 
     var i: usize = 1
     var local = false
@@ -1952,13 +2024,13 @@ private session_statement(piece: string) -> Option[PgKind]
         if at + 1 != words.len() then return None
         return Some(PgSetRole(role_name(words[at]), local))
     if i + 1 < words.len() && words[i].to_lower() == "time" && words[i + 1].to_lower() == "zone"
-        return Some(PgSet("timezone", set_value(words, i + 2)))
-    if i < words.len() && words[i].to_lower() == "names" then return Some(PgSet("client_encoding", set_value(words, i + 1)))
+        return Some(PgSet("timezone", set_value(words, i + 2), local))
+    if i < words.len() && words[i].to_lower() == "names" then return Some(PgSet("client_encoding", set_value(words, i + 1), local))
     if i + 2 > words.len() then return None
     val name = words[i].to_lower()
     val sep = words[i + 1].to_lower()
     if sep != "=" && sep != "to" then return None
-    Some(PgSet(name, set_value(words, i + 2)))
+    Some(PgSet(name, set_value(words, i + 2), local))
 
 /** The role `SET ROLE w` names (§5.7 rule 1): `None` for unquoted `NONE` or `DEFAULT`; a quoted name
  * as written; an unquoted one folded to lower case, as an identifier is.
