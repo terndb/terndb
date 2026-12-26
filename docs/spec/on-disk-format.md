@@ -1320,17 +1320,19 @@ To take one, fork-free:
    mini-transaction; the snapshotter takes it exclusively), and record the capture instant: `snapshot_lsn` (the
    WAL end, in `log` mode), the active-transaction table, `next_txn_id`, `next_oid` and `undo_low`. Increment the
    global snapshot epoch E and release the barrier.
-2. **Copy-on-write.** Every frame records the epoch at which it was last captured. A writer about to modify a frame
-   whose captured epoch is below E, and which the snapshotter has not yet written, MUST first copy the frame's
-   bytes to the snapshotter (or write it itself) and stamp it E.
+2. **Copy-on-write.** The snapshot's page table records the epoch at which each page was last captured: a page still
+   waiting to be written is captured below E, and one written or copied is captured at E. A writer about to modify
+   a page whose captured epoch is below E MUST first copy the frame's bytes to the snapshotter (or write it itself),
+   which captures it at E.
 3. **Stream.** The snapshotter writes every allocated page in PID order into the new generation's segments, taking
-   each page's pre-E copy where one exists and the live frame (stamped E) where none does. The page is unswizzled
+   each page's pre-E copy where one exists and the live frame (then captured at E) where none does. The page is unswizzled
    and checksummed as in §3.8.
 4. **Seal.** It writes a `CHECKPOINT_END` record holding the barrier's active-transaction table and counters, with
    `redo_lsn` = `snapshot_lsn`: appended to the WAL in `log` mode, or as the only record of a fresh WAL segment in
    `snapshot` mode. It syncs every file of the generation, the WAL and the directories, and only then writes CONTROL
-   with `generation` = g, `snapshot_lsn`, `checkpoint_lsn`, `redo_lsn`, the counters and `undo_low`. The previous
-   generation is deleted after CONTROL is durable.
+   with `generation` = g, `snapshot_lsn`, `checkpoint_lsn`, `redo_lsn`, the counters and `undo_low`.
+   `checkpoint_lsn` is the LSN of the `CHECKPOINT_END` record, while `redo_lsn` stays the barrier's `snapshot_lsn`.
+   The previous generation is deleted after CONTROL is durable.
 
 The pages of one generation are therefore the state at a single instant, uncommitted changes included, along with
 the undo that can remove them. *Rationale:* a transaction-consistent dump would need a quiescent database; an
