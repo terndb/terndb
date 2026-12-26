@@ -934,7 +934,14 @@ is aborted with `replica_conflict` at the `PURGE_HORIZON` record that announced 
 `replication.md` §7.5).
 
 1. Truncation deletes whole undo segment files below `undo_low`. It is logged as `UNDO_TRUNCATE` and recorded in
-   CONTROL at the next checkpoint.
+   CONTROL at the next checkpoint. The record is appended before any page or file below the new `undo_low` is
+   dropped, and only when `undo_low` advances: a truncation to `undo_low` or below it logs nothing and changes
+   nothing (Q645). Truncating the whole log leaves `undo_low` at the first address of the page after the last,
+   with no undo page left; that page is the high-water mark, so no address below it is handed out again. The
+   lane leaves its page first with a PAD, and recovery counts that PAD as covering the rest of its page, so the
+   lane never comes back inside it. Purge frees an UPDATE's old overflow chains in a mini-transaction that also
+   carries an `UNDO_TRUNCATE` past that record (§5.6), so after a crash the chains are either still allocated with
+   the record above `undo_low`, or freed with it below: no purge frees a chain twice.
 2. A row whose `undo` is below `undo_low` is visible to every snapshot as it stands. The truncation of its undo
    never rewrites the row. *Rationale:* monotonic addresses make "too old to need history" a single comparison,
    with no per-row cleanup.
@@ -967,7 +974,10 @@ for each one:
 Before purge or truncation acts on any record of a transaction whose commit sequence number exceeds the
 `horizon` of the last `PURGE_HORIZON` record, it MUST log a new `PURGE_HORIZON` whose `horizon` covers that
 transaction and does not exceed the current horizon. `horizon` never decreases. A replica treats the record as the
-point at which its older snapshots conflict (`replication.md` §7.5); one record per purge round suffices.
+point at which its older snapshots conflict (`replication.md` §7.5); one record per purge round suffices. The
+engine logs it at the start of a round whose horizon is past the last one, before the walk acts on anything; a
+round whose horizon is not past it (one asked for a lower horizon included) uses the last one and logs nothing
+(Q646).
 
 Purge then advances `undo_low` past the records it has finished. Purge touches only the rows the log names: it is
 work proportional to writes, never a table scan.
@@ -1048,7 +1058,7 @@ Other records (no page):
 | 32 | `TXN_COMMIT` | `commit_time` i64 (µs since epoch, wall clock), `last_undo` u64, `commit_seq` u64 (the commit sequence number `c`, `isolation.md` §4.1; a transaction with an empty write set that wrote undo records, locks only, carries its snapshot, `isolation.md` §5.5), `commit_flags` u64 (bit 0 `CATALOG`: the transaction wrote a catalog tree; others zero) |
 | 33 | `TXN_ABORT` | none; written after a rollback completes |
 | 34 | `CHECKPOINT_BEGIN` | none |
-| 35 | `CHECKPOINT_END` | `begin_lsn` u64, `redo_lsn` u64, `next_txn_id` u64, `next_oid` u64, `undo_low` u64, `undo_high` u64, `last_commit_seq` u64, `n_txn` u32, n_txn × (`txn` u64, `last_undo` u64, `undo_next` u64) |
+| 35 | `CHECKPOINT_END` | `begin_lsn` u64, `redo_lsn` u64, `next_txn_id` u64, `next_oid` u64, `undo_low` u64, `undo_high` u64, `last_commit_seq` u64, `purge_horizon` u64 (the `horizon` of the last `PURGE_HORIZON` before it, 0 when none; Q646), `n_txn` u32, n_txn × (`txn` u64, `last_undo` u64, `undo_next` u64) |
 | 36 | `FILE_CREATE` | `space` u8, `segment_no` u64 |
 | 37 | `FILE_EXTEND` | `space` u8, `segment_no` u64, `new_page_count` u32 |
 | 38 | `FILE_DELETE` | `space` u8, `segment_no` u64 |
@@ -1157,6 +1167,9 @@ raising `next_txn_id`, `next_oid` and `undo_high` over every value seen. In deta
 - `last_commit_seq` is the **largest** commit sequence among the checkpoint's and every COMMIT scanned, not the
   last COMMIT's: a lock-only commit repeats an older sequence (Q450), so the newest record need not hold the
   largest (Q533).
+- `undo_low` is the largest among the checkpoint's and every `UNDO_TRUNCATE`'s `new_undo_low`, and purge's
+  horizon the largest among the checkpoint's `purge_horizon` and every `PURGE_HORIZON`'s `horizon`. A record
+  lower than the value already found changes nothing; neither ever moves back (Q647, Q648).
 
 **The end of the log** is the first
 position where any of these holds: the CRC fails; `lsn` ≠ the position; `len` is less than 32 (0 included), not
@@ -1202,10 +1215,12 @@ from being repeated (ARIES's CLRs).
 **Opening in memory mode** (§8.1) redoes onto zero pages, every page coming from the log. A log that redid no
 system tree (PID 1) and names no transaction holds no database, and a new one is made over it. Otherwise the store
 is rebuilt from the redone pages: the data space from each segment's bitmap and the pages it marks allocated; the
-undo space from every undo page redo met, `undo_low` at the lowest; the transaction table up to `next_txn_id`, each
+undo space from every undo page redo met, `undo_low` at the lowest, then raised to analysis' `undo_low` with
+every page wholly below it dropped and the high-water mark at least its page (an `undo_low` past the end of the
+undo log is `data_corrupted`; Q647, Q649); the transaction table up to `next_txn_id`, each
 winner committed at its sequence, each aborted transaction rolled back, each loser active at its resume point, and
 every transaction the log does not name committed at sequence 0 (it ended before `redo_lsn` or wrote nothing); the
-horizon at `last_commit_seq`, with purge's horizon 0 (Q537). The catalog is read back, `next_oid` at least
+horizon at `last_commit_seq`, with purge's horizon at analysis' (Q537, Q647). The catalog is read back, `next_oid` at least
 analysis', and every tree attached at its committed root before undo, since a rollback step finds a row only
 through its table's tree; after undo every secondary index is synced and every `build_index` job left `building`
 resumed under the transaction whose commit created its index (`ddl.md` §8.9, Q536).
