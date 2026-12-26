@@ -937,7 +937,11 @@ is aborted with `replica_conflict` at the `PURGE_HORIZON` record that announced 
    CONTROL at the next checkpoint. The record is appended before any page or file below the new `undo_low` is
    dropped, and only when `undo_low` advances: a truncation to `undo_low` or below it logs nothing and changes
    nothing (Q645). Truncating the whole log leaves `undo_low` at the first address of the page after the last,
-   with no undo page left; that page is the high-water mark, so no address below it is handed out again.
+   with no undo page left; that page is the high-water mark, so no address below it is handed out again. The
+   lane leaves its page first with a PAD, and recovery counts that PAD as covering the rest of its page, so the
+   lane never comes back inside it. Purge frees an UPDATE's old overflow chains in a mini-transaction that also
+   carries an `UNDO_TRUNCATE` past that record (§5.6), so after a crash the chains are either still allocated with
+   the record above `undo_low`, or freed with it below: no purge frees a chain twice.
 2. A row whose `undo` is below `undo_low` is visible to every snapshot as it stands. The truncation of its undo
    never rewrites the row. *Rationale:* monotonic addresses make "too old to need history" a single comparison,
    with no per-row cleanup.

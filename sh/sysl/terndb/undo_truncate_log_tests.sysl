@@ -104,6 +104,40 @@ private ul_scan(cp: Option[WalCheckpoint], bodies: []const WalBody) -> RecoveryA
 
 private ul_cp(low: u64, ph: u64) -> WalCheckpoint = WalCheckpoint(WalFirstLsn, WalFirstLsn, 1, 1, low, low, ph, ph, buf[WalActiveTxn]())
 
+/** The 2 bytes of a record length `len`, as the lane writes a PAD. */
+private ul_len2(len: u64) -> Buf[u8]
+    val b = buf[u8]()
+    b.push(u8(len & 0xff))
+    b.push(u8(len >> 8))
+    b
+
+// -- the lane leaving its page ---------------------------------------------------------------------
+
+@test
+a_pad_ends_the_undo_log_at_the_end_of_its_page()
+    // `truncate_to` at the end of the log leaves the lane's page with a PAD of its 2-byte length;
+    // analysis must count the PAD as covering the page, or recovery puts the lane back inside it.
+    val a = ul_scan(None, [WbUndoAppend(UndoSpaceTag | 2, 1000, ul_len2(16384 - 1000))])
+    assert_eq(a.undo_high, u64(3 * 16384))
+
+@test
+two_bytes_that_do_not_reach_the_page_s_end_are_not_a_pad()
+    val a = ul_scan(None, [WbUndoAppend(UndoSpaceTag | 2, 1000, ul_len2(500))])
+    assert_eq(a.undo_high, u64(2 * 16384 + 1002))
+
+@test
+a_purge_to_the_end_of_the_log_reopens_with_the_lane_off_its_padded_page()
+    var db = ul_with_rows(33)
+    db.s.ok("DELETE FROM a WHERE id = 3")
+    _ = db.store.purge().unwrap()
+    val next = db.store.rows.space.next_page
+    var o = ul_reopen(db)
+    assert_eq(o.store.rows.space.lane, u64(0), "the lane is not put back on the padded page")
+    assert_eq(o.store.rows.space.next_page, next)
+    o.s.ok("INSERT INTO a VALUES (9, 'nine')")
+    var p = ul_reopen(o)
+    assert_eq(ul_ids(&p), " 1 2 9")
+
 // -- the codec -------------------------------------------------------------------------------------
 
 @test
@@ -363,6 +397,121 @@ a_crash_before_the_record_reached_the_media_purges_again()
     assert(o.store.rows.space.low <= low, "purge again reaches no further than before the crash")
     assert(ul_ids(&o) == " 1 2" || ul_ids(&o) == " 1 2 3", "the delete is either durable or gone")
 
+/** A table whose row 1 had an out-of-line value an UPDATE replaced, then a purge that freed the old
+ * value's overflow chain; with the log's records.
+ */
+private ul_freed_chain(seed: u64) -> (UlDb, Buf[WalRecord])
+    var db = ul_new(seed)
+    var big = ""
+
+    for _ in 0..<2000
+        big = s"${big}abcdefghijklmnopqrst"
+
+    db.s.ok("CREATE TABLE a (id int64 PRIMARY KEY, v text)")
+    db.s.ok(s"INSERT INTO a VALUES (1, '$big'), (2, 'two')")
+    db.s.ok("UPDATE a SET v = 'small' WHERE id = 1")
+    _ = db.store.purge().unwrap()
+    val recs = ul_records(db)
+    (db, recs)
+
+/** The index just past the mini-transaction holding the first `PAGE_FREE` of `recs`, and whether
+ * that mini-transaction also carries an `UNDO_TRUNCATE`.
+ */
+private ul_free_group(recs: []const WalRecord) -> (usize, bool)
+    var i: usize = 0
+    var freed = false
+    var truncates = false
+
+    while i < recs.len
+        val r = recs[i]
+        r.body match
+            WbPageFree(_, _) -> freed = true
+            WbUndoTruncate(_) -> truncates = true
+            _ -> ()
+
+        i += 1
+
+        if r.flags & WalMtrCont == 0
+            if freed then return (i, truncates)
+            truncates = false
+
+    (recs.len, false)
+
+/** A crash with exactly `recs[0..<n]` on the media: a fresh log holding those records, mini-
+ * transaction by mini-transaction, recovered.
+ */
+private ul_crash_at(seed: u64, recs: []const WalRecord, n: usize) -> UlDb
+    val d = sim_wal_dir(seed)
+    val w = wal_create(d, rp_cfg()).unwrap()
+    val group = buf[WalRecord]()
+
+    for i in 0..<n
+        group.push(recs[i])
+
+        if recs[i].flags & WalMtrCont == 0
+            _ = w.append_mtr(group.view()).unwrap()
+            group.clear()
+
+    w.flush().unwrap()
+    val o = wal_open(d, rp_cfg(), WalFirstLsn, 0).unwrap()
+    val r = recover_store(d, rp_cfg(), o, 0, 0).unwrap()
+    UlDb(d, o, r.store, ul_session(r.store))
+
+@test
+purge_frees_an_old_overflow_chain_and_advances_undo_low_in_one_mini_transaction()
+    val (_, recs) = ul_freed_chain(30)
+    val (n, truncates) = ul_free_group(recs.view())
+    assert(n > 0 && n <= recs.len(), "the purge freed the chain's pages")
+    assert(truncates, "the chain's PAGE_FREE records and the UNDO_TRUNCATE past its record are one mini-transaction")
+
+@test
+a_crash_right_after_an_overflow_chain_is_freed_never_frees_it_again()
+    // The crash point: the frees are on the media and nothing after them is, so purge's final
+    // UNDO_TRUNCATE is lost. The record that named the chain must already be below undo_low, or the
+    // next purge would free the chain a second time (a free page, D1001, or a live page reused).
+    val (_, recs) = ul_freed_chain(31)
+    val (n, _) = ul_free_group(recs.view())
+    var o = ul_crash_at(131, recs.view(), n)
+    val before = o.store.rows.space.low
+    _ = o.store.purge().unwrap()
+    assert(o.store.rows.space.low >= before, "purge after the crash goes on from where it was")
+    assert_eq(ul_ids(&o), " 1 2")
+    // A new out-of-line value takes pages again, and a second recovery agrees.
+    var big = ""
+
+    for _ in 0..<1000
+        big = s"${big}zyxwvutsrqponmlkjihg"
+
+    o.s.ok(s"UPDATE a SET v = '$big' WHERE id = 2")
+    var p = ul_reopen(o)
+    _ = p.store.purge().unwrap()
+    assert_eq(ul_ids(&p), " 1 2")
+
+@test
+a_crash_just_before_the_chain_is_freed_frees_it_once_on_the_next_purge()
+    val (_, recs) = ul_freed_chain(32)
+    val (n, _) = ul_free_group(recs.view())
+    var start = n - 1
+
+    while start > 0 && recs[start - 1].flags & WalMtrCont != 0
+        start -= 1
+
+    var o = ul_crash_at(132, recs.view(), start)
+    _ = o.store.purge().unwrap()
+    assert_eq(ul_ids(&o), " 1 2")
+    val again = ul_records(o)
+    var frees: usize = 0
+
+    for r in again
+        r.body match
+            WbPageFree(_, _) -> frees += 1
+            _ -> ()
+
+    assert(frees > 0, "the purge after the crash frees the chain")
+    var p = ul_reopen(o)
+    _ = p.store.purge().unwrap()
+    assert_eq(ul_ids(&p), " 1 2")
+
 @test
 an_undo_low_past_the_end_of_the_undo_log_is_corruption()
     val db = ul_with_rows(16)
@@ -406,7 +555,7 @@ undo_state_survives_recovery_against_the_state_before_the_crash()
         var x = u64(seed) * 2654435761
 
         for _ in 0..<8
-            x = x * 6364136223846793005 + 1442695040888963407
+            x = x *% 6364136223846793005 +% 1442695040888963407
             val k = 4 + (x >> 33) % 6
 
             val op = (x >> 40) % 4
