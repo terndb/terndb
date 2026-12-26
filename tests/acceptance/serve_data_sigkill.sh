@@ -1,7 +1,9 @@
 #!/bin/sh
 # Acceptance check for `terndb serve --data <dir>`: a real server killed with SIGKILL
 # after an acknowledged commit serves the row on restart; a transaction open at the kill
-# is gone after restart; a second server on a directory in use is refused.
+# is gone after restart; a second server on a directory in use is refused; a server
+# stopped with SIGTERM closes cleanly, writing a snapshot generation, and serves its rows
+# from it on restart.
 #
 # Usage: sh tests/acceptance/serve_data_sigkill.sh <terndb binary> [scratch dir]
 # The scratch dir (default: a fresh one under $TMPDIR) is removed at exit.
@@ -140,6 +142,30 @@ else report "7 committed row 1 served after SIGKILL: $(echo "$got" | tr '\n' ' '
 if echo "$got" | grep -q lost; then report "8 uncommitted row 2 gone after SIGKILL: $(echo "$got" | tr '\n' ' ')" FAIL
 elif echo "$got" | grep -q kept; then report "8 uncommitted row 2 gone after SIGKILL" ok
 else report "8 uncommitted row 2 gone after SIGKILL (no result to check)" FAIL; fi
+
+out=$(native "INSERT INTO t VALUES (3, 'snapshotted');" 2>&1) && ok=yes || ok=no
+if [ $ok = yes ]; then report "9 INSERT row 3 acknowledged" ok
+else report "9 INSERT row 3 acknowledged: $out" FAIL; fi
+
+stopped=$srv_pid
+kill -TERM "$srv_pid"
+if wait "$srv_pid"; then code=0; else code=$?; fi
+srv_pid=
+if [ $code -eq 0 ] && grep -q "shut down" "$scratch/serve-2.log"; then
+    report "10 SIGTERM server pid $stopped: clean close (exit 0)" ok
+else report "10 SIGTERM server pid $stopped: clean close (exit $code: $(tail -n 2 "$scratch/serve-2.log" | tr '\n' ' '))" FAIL; fi
+
+files=$(ls "$data" | tr '\n' ' ')
+if ls "$data" | grep -q '^data\.[1-9]'; then report "11 clean close wrote a snapshot generation ($files)" ok
+else report "11 clean close wrote a snapshot generation ($files)" FAIL; fi
+
+if start_server 3; then report "12 restart serve --data after the clean close" ok
+else report "12 restart serve --data after the clean close" FAIL; exit 1; fi
+
+got=$(native "SELECT id, v FROM t ORDER BY id;" 2>&1) || true
+if echo "$got" | grep -q kept && echo "$got" | grep -q snapshotted && ! echo "$got" | grep -q lost; then
+    report "13 rows 1 and 3 served from the snapshot, row 2 still gone" ok
+else report "13 rows 1 and 3 served from the snapshot: $(echo "$got" | tr '\n' ' ')" FAIL; fi
 
 kill_server
 
