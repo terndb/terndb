@@ -230,6 +230,16 @@ private answered[T](r: Result[T, IoError], what: string, file: string) -> Result
     Ok(v) -> Ok(v)
     Err(e) -> Err(io_error(what, file, e))
 
+/** A snapshot running alongside writers (§8.2, Q650): the generation it writes, what its barrier
+ * captured (the `CHECKPOINT_END` it will seal with, whose `redo_lsn` is its `snapshot_lsn`), its
+ * segment files and how many pages it has written.
+ */
+struct SnapRun
+    generation: u32
+    cp: WalCheckpoint
+    segs: SnapSegments
+    pages: u64
+
 /** An open database directory: `CONTROL`, held under its exclusive lock for as long as this lives,
  * the control data last written, and the WAL, reopened at its end.
  *
@@ -258,6 +268,10 @@ struct DataDir
     trigger: SnapshotTrigger
     /** What the snapshot interval is measured on: the engine's clock once `serve_engine` has it. */
     clock: &Clock
+    /** The copy-on-write state every change to the opened store is announced to (§8.2, Q651). */
+    cow: &SnapCow
+    /** The snapshot running alongside writers, between `snapshot_begin` and its end. */
+    taking: Option[&SnapRun]
 
     /** The store of this database, opened through recovery (§6.9, §8.3): the live generation loaded
      * into frames (`load_generation`), then analysis from the checkpoint's `redo_lsn`, redo of what
@@ -276,6 +290,9 @@ struct DataDir
             self.wal.flush()?
             r.store.rows.log_into(null_sink())
 
+        val rows = r.store.rows
+        rows.data.sink = cow_sink(rows.data.sink, self.cow)
+        rows.space.sink = cow_sink(rows.space.sink, self.cow)
         self.opened = Some(r)
         self.trigger.taken(self.clock.now_ms(), self.wal.end_lsn(), r.store.rows.last_commit)
         Ok(r)
@@ -283,24 +300,31 @@ struct DataDir
     /** Takes a snapshot of the store `recover` opened (§8.2, Q619): `snapshot_until(SnapAll)`. */
     snapshot(*self) -> Result[SnapshotTaken, CodecError] = self.snapshot_until(SnapAll)
 
-    /** A snapshot as a checkpoint (§8.2), stopping after the step `stop` names (`SnapAll`: none):
-     *
-     * 1. Barrier: the snapshot runs synchronously, and its caller holds every writer off for its
-     *    length (Q620), so the capture instant is now: the active-transaction table (each active
-     *    transaction with undo, resuming at its chain's head), `next_txn_id`, `next_oid`, `undo_low`.
-     * 2. Every allocated page written into generation g + 1 and synced (`write_generation`).
-     * 3. Seal: `CHECKPOINT_END` appended and made durable; its LSN is `snapshot_lsn`, the redo start
-     *    (Q621).
-     * 4. `CONTROL` written with the new generation, `snapshot_lsn`, `checkpoint_lsn`, `redo_lsn`
-     *    and the counters: the moment the new generation is the database (D24).
-     * 5. Every other generation deleted (§2 rule 2).
-     * 6. The WAL below `snapshot_lsn` recycled (§8.2, §6.6).
-     *
-     * A crash before step 4 leaves `CONTROL` naming the old generation, whose log is all still
-     * there; the open deletes the new one. A crash after it opens the new one.
+    /** A whole snapshot as a checkpoint (§8.2), stopping after the step `stop` names (`SnapAll`:
+     * none): `snapshot_begin`, then `snapshot_finish(stop)`; with `SnapAfterHalf`, half the pages
+     * streamed and the snapshot left running, copies and all, as a crash mid-stream leaves it.
      */
     snapshot_until(*self, stop: u8) -> Result[SnapshotTaken, CodecError]
+        val g = self.snapshot_begin()?
+
+        if stop == SnapAfterHalf
+            _ = self.snapshot_step(u64(self.cow.plan.len() / 2))?
+            val r = self.taking.unwrap()
+            return Ok(SnapshotTaken(g, r.cp.redo_lsn, 0, r.pages, 0, self.cow.copied))
+
+        self.snapshot_finish(stop)
+
+    /** Step 1 of a snapshot (§8.2), the barrier, which writers wait out only for its length (Q650):
+     * the capture instant is recorded (`snapshot_lsn`, the WAL end, Q654; the active-transaction
+     * table, each active transaction with undo resuming at its chain's head; `next_txn_id`,
+     * `next_oid`, `undo_low` and the undo high-water mark), generation g + 1's directories are made
+     * afresh, the pages to write are fixed and the epoch goes up (`SnapCow.start`). From here writers
+     * go on, and the first change to a page not yet streamed copies it first. Answers g + 1. One
+     * snapshot runs at a time, and only between mini-transactions.
+     */
+    snapshot_begin(*self) -> Result[u32, CodecError]
         require self.opened.is_some(), "a snapshot is of the store `recover` opened"
+        require self.taking.is_none(), "one snapshot runs at a time"
         val s = self.opened.unwrap().store
         val rows = s.rows
         val g = self.control.generation + 1
@@ -310,29 +334,91 @@ struct DataDir
             val t = rows.txns[i]
             if t.state == UndoTxnActive && t.last != 0 then actives.push(WalActiveTxn(u64(i) + 1, t.last, 0))
 
-        val pages = write_generation(self.path, g, rows, stop == SnapAfterHalf)?
-        if stop == SnapAfterHalf || stop == SnapAfterWrite then return Ok(SnapshotTaken(g, 0, pages, 0))
         val begin = self.wal.end_lsn()
-        val cp = WalCheckpoint(begin, begin, s.next_txid, s.cat.next_oid, rows.space.low, rows.space.end(), rows.last_commit, actives)
-        val lsn = self.wal.append(wal_record(0, WbCheckpointEnd(cp)))?.lsns[0]
+        val cp = WalCheckpoint(begin, begin, s.next_txid, s.cat.next_oid, rows.space.low, rows.space.end(), rows.last_commit, rows.purge_horizon, actives)
+        val segs = generation_begin(self.path, g)?
+        self.cow.start(snapshot_plan(rows))
+        val r: &SnapRun = SnapRun(g, cp, segs, 0)
+        self.taking = Some(r)
+        Ok(g)
+
+    /** Part of step 3 (§8.2): up to `n` more pages of the running snapshot written. Answers how many
+     * are left. A failed write ends the snapshot (`snapshot_end`) and is answered.
+     */
+    snapshot_step(*self, n: u64) -> Result[u64, CodecError]
+        require self.taking.is_some(), "a step is of a running snapshot"
+        val r = self.taking.unwrap()
+
+        generation_stream(&r.segs, self.cow, n) match
+            Ok(k) -> r.pages += k
+            Err(e) ->
+                self.snapshot_end()
+                return Err(e)
+
+        Ok(u64(self.cow.plan.len() - self.cow.next))
+
+    /** Ends the running snapshot, streamed in full or not: copy-on-write stops and every copy still
+     * held is released (Q653). An unfinished generation's files stay until the next snapshot or open
+     * replaces them (§2 rule 2).
+     */
+    snapshot_end(*self)
+        self.cow.stop()
+        self.taking = None
+
+    /** The rest of the running snapshot (§8.2), stopping after the step `stop` names (`SnapAll`:
+     * none):
+     *
+     * 3. Every page not yet written streamed, then generation g synced; copy-on-write ends and the
+     *    last copies are released (Q653).
+     * 4. Seal: `CHECKPOINT_END` holding the barrier's table and counters, with `redo_lsn` the
+     *    barrier's `snapshot_lsn`, appended and made durable (Q654).
+     * 5. `CONTROL` written with the new generation, `snapshot_lsn` = `redo_lsn` (the barrier's),
+     *    `checkpoint_lsn` (the seal's) and the barrier's counters: the moment the new generation is
+     *    the database (D24).
+     * 6. Every other generation deleted (§2 rule 2).
+     * 7. The WAL below `snapshot_lsn` recycled (§8.2, §6.6); what writers logged while the
+     *    snapshot ran stays, for redo onto the generation.
+     *
+     * A crash before step 5 leaves `CONTROL` naming the old generation, whose log is all still
+     * there; the open deletes the new one. A crash after it opens the new one. A failure ends the
+     * snapshot (`snapshot_end`) and is answered.
+     */
+    snapshot_finish(*self, stop: u8) -> Result[SnapshotTaken, CodecError]
+        require self.taking.is_some(), "a snapshot to finish is running"
+        val r = self.taking.unwrap()
+
+        _ = self.snapshot_step(0xFFFFFFFFFFFFFFFF)?
+
+        val copied = self.cow.copied
+        self.snapshot_end()
+        generation_sync(&r.segs)?
+        val g = r.generation
+        val snap = r.cp.redo_lsn
+        if stop == SnapAfterWrite then return Ok(SnapshotTaken(g, snap, 0, r.pages, 0, copied))
+        val quiet = self.wal.end_lsn() == snap
+        val lsn = self.wal.append(wal_record(0, WbCheckpointEnd(r.cp)))?.lsns[0]
         self.wal.flush()?
-        if stop == SnapAfterSeal then return Ok(SnapshotTaken(g, lsn, pages, 0))
+        if stop == SnapAfterSeal then return Ok(SnapshotTaken(g, snap, lsn, r.pages, 0, copied))
         var c = self.control
         c.generation = g
-        c.snapshot_lsn = lsn
+        c.snapshot_lsn = snap
         c.checkpoint_lsn = lsn
-        c.redo_lsn = lsn
-        c.next_txn_id = s.next_txid
-        c.next_oid = s.cat.next_oid
-        c.undo_low = rows.space.low
+        c.redo_lsn = snap
+        c.next_txn_id = r.cp.next_txn_id
+        c.next_oid = r.cp.next_oid
+        c.undo_low = r.cp.undo_low
         c.durability = self.durability
         self.write_control(c)?
-        if stop == SnapAfterControl then return Ok(SnapshotTaken(g, lsn, pages, 0))
+        if stop == SnapAfterControl then return Ok(SnapshotTaken(g, snap, lsn, r.pages, 0, copied))
         remove_stale_generations(self.path, g)?
-        if stop == SnapAfterDelete then return Ok(SnapshotTaken(g, lsn, pages, 0))
-        val recycled = self.wal.recycle(lsn)?
-        self.trigger.taken(self.clock.now_ms(), self.wal.end_lsn(), rows.last_commit)
-        Ok(SnapshotTaken(g, lsn, pages, recycled))
+        if stop == SnapAfterDelete then return Ok(SnapshotTaken(g, snap, lsn, r.pages, 0, copied))
+        val recycled = self.wal.recycle(snap)?
+        // Measured from the barrier (Q666): what writers logged and committed while the snapshot ran
+        // is not in it, so it counts towards the next one. With nothing logged since the barrier,
+        // the seal alone is no change, and the triggers start after it.
+        val base = if quiet then self.wal.end_lsn() else snap
+        self.trigger.taken(self.clock.now_ms(), base, r.cp.last_commit_seq)
+        Ok(SnapshotTaken(g, snap, lsn, r.pages, recycled, copied))
 
     /** Whether a snapshot is due now (`SnapshotTrigger.due`), and why; `SnapDueNone` before
      * `recover` and after a close.
@@ -341,16 +427,27 @@ struct DataDir
         if self.shut || self.opened.is_none() then return SnapDueNone
         self.trigger.due(self.clock.now_ms(), self.wal.end_lsn(), self.opened.unwrap().store.rows.last_commit)
 
-    /** Takes a snapshot if one is due (`snapshot_due`) and answers why it was taken, `SnapDueNone`
-     * when none was. The server calls this between turns, on its one thread, so no writer is inside
-     * a mini-transaction: the synchronous barrier of Q620. A transaction left open across turns is
-     * no reason to wait; its changes go into the image with the undo that removes them (§8.2,
-     * Q644). A failure is the snapshot's (`D4004`).
+    /** One server turn's share of the snapshots (Q665): with one running, up to
+     * `trigger.step_pages` more of its pages streamed (0: all of them); with none running and one due
+     * (`snapshot_due`), one begun (`snapshot_begin`, the barrier) and its first `step_pages` streamed.
+     * Once no page is left the snapshot is finished in the same turn (`snapshot_finish`: sync, seal,
+     * `CONTROL`). Writers run between the turns, copy-on-write keeping the image at the barrier's
+     * instant, and their records land in the WAL above the barrier (§8.2). No second snapshot is
+     * begun while one runs. Answers why a snapshot was begun this turn, `SnapDueNone` when none was.
+     * The server calls this between turns, on its one thread, so no writer is inside a
+     * mini-transaction (Q620); a transaction left open across turns is no reason to wait (Q644). A
+     * failure ends the snapshot (`snapshot_end`) and is answered (`D4004`).
      */
     snapshot_tick(*self) -> Result[u8, CodecError]
-        val why = self.snapshot_due()
-        if why == SnapDueNone then return Ok(SnapDueNone)
-        self.snapshot()?
+        var why = SnapDueNone
+        if self.taking.is_none()
+            why = self.snapshot_due()
+            if why == SnapDueNone then return Ok(SnapDueNone)
+            _ = self.snapshot_begin()?
+
+        val n = if self.trigger.step_pages == 0 then 0xFFFFFFFFFFFFFFFF else self.trigger.step_pages
+        val left = self.snapshot_step(n)?
+        if left == 0 then _ = self.snapshot_finish(SnapAll)?
         Ok(why)
 
     /** The engine `terndb serve --data` serves (Q615): this database's store, opened through
@@ -389,7 +486,9 @@ struct DataDir
         if self.shut then return Ok(())
 
         if self.opened.is_some()
-            self.snapshot() match
+            val taken = if self.taking.is_some() then self.snapshot_finish(SnapAll) else self.snapshot()
+
+            taken match
                 Ok(_) -> ()
                 Err(e) ->
                     self.shut = true
@@ -526,7 +625,7 @@ private open_locked(path: string, f: File, create: CreateMode, wal_shift: u64) -
 /** The open directory, once `CONTROL` is written with `state` 1. */
 private opened_as(path: string, file: File, control: ControlData, slot: usize, wal: &Wal, created: bool, wal_shift: u64) -> Result[&DataDir, CodecError]
     var d: &DataDir = DataDir(path, file, control, slot, wal, control.state == ControlStateClean, created, false, wal_shift, None,
-        ControlDurabilityLog, snapshot_trigger(), MonotonicClock())
+        ControlDurabilityLog, snapshot_trigger(), MonotonicClock(), snap_cow(), None)
     var c = control
     c.state = ControlStateOpen
     d.write_control(c)?

@@ -1,7 +1,7 @@
 module sh.sysl.terndb
 @tests
 
-import sysl.fs.{make_temp_dir, remove_dir_all}
+import sysl.fs.{make_temp_dir, remove_dir_all, set_permissions}
 import sysl.path.join
 import sysl.process.pid
 import sysl.time.millis
@@ -57,7 +57,7 @@ private tg_done(db: *TgDb)
     remove_dir_all(db.dir.path).unwrap()
 
 /** A trigger with `interval_ms` and `wal_bytes`, last taken at 0 ms, WAL end 0, commit 0. */
-private tg_trigger(interval_ms: u64, wal_bytes: u64) -> SnapshotTrigger = SnapshotTrigger(interval_ms, wal_bytes, 0, 0, 0)
+private tg_trigger(interval_ms: u64, wal_bytes: u64) -> SnapshotTrigger = SnapshotTrigger(interval_ms, wal_bytes, SnapshotStepPages, 0, 0, 0)
 
 // -- the trigger alone ----------------------------------------------------------------------------
 
@@ -484,4 +484,180 @@ a_server_turn_takes_no_snapshot_with_the_interval_off()
     clock.ms = 1000000
     tg_turn(&srv)
     assert_eq(db.dir.control.generation, g)
+    tg_server_done(&srv, dir, &db)
+
+// -- a snapshot across ticks (Q665-Q667) ----------------------------------------------------------
+
+/** `db` with its table, a snapshot due by the interval and `step` pages streamed per tick. */
+private tg_due(name: string, step: u64, clock: &ManualClock) -> TgDb
+    var db = tg_open(tg_path(name), ControlDurabilityLog, 1000, clock)
+    db.dir.trigger.step_pages = step
+    tg_table(&db.s)
+    clock.ms = 1000
+    db
+
+/** The pages the running snapshot has streamed. */
+private tg_streamed(db: *TgDb) -> u64 = db.dir.taking.unwrap().pages
+
+@test
+a_due_snapshot_spans_several_ticks_and_writes_between_them_survive_a_crash_mid_snapshot()
+    val clock: &ManualClock = ManualClock(0)
+    var db = tg_due("span", 1, clock)
+    val g = db.dir.control.generation
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueInterval)
+    assert(db.dir.cow.plan.len() > 3, "the database has more pages than the ticks below stream")
+    assert(db.dir.taking.is_some(), "one page streamed, the snapshot still running")
+    tg_ok(&db.s, "INSERT INTO t VALUES (3, 'c')")
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueNone)
+    tg_ok(&db.s, "DELETE FROM t WHERE id = 1")
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueNone)
+    assert(db.dir.taking.is_some(), "still running after three ticks")
+    assert_eq(db.dir.control.generation, g)
+    db = tg_restart(&db, ControlDurabilityLog, clock)
+    assert_eq(db.dir.control.generation, g)
+    assert_eq(tg_ids(&db.s), " 2 3")
+    tg_done(&db)
+
+@test
+a_snapshot_finishes_in_the_tick_that_leaves_no_page_with_the_writes_between_ticks_in_the_wal()
+    val clock: &ManualClock = ManualClock(0)
+    var db = tg_due("finish", 1, clock)
+    val g = db.dir.control.generation
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueInterval)
+    val n = u64(db.dir.cow.plan.len())
+    var ticks: u64 = 1
+    var id: i64 = 10
+
+    while db.dir.taking.is_some()
+        tg_ok(&db.s, s"INSERT INTO t VALUES ($id, 'w')")
+        id += 1
+        assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueNone)
+        ticks += 1
+
+    assert_eq(ticks, n)
+    assert_eq(db.dir.control.generation, g + 1)
+    // What was written while it ran is not in it, so the next interval finds a change (Q666).
+    clock.ms = 2000
+    assert_eq(db.dir.snapshot_due(), SnapDueInterval)
+    db = tg_restart(&db, ControlDurabilityLog, clock)
+    assert_eq(db.dir.control.generation, g + 1)
+    assert(db.dir.opened.unwrap().redo.seen > 0, "the writes after the barrier are redone")
+    assert_eq(i64(db.s.rows("SELECT id FROM t").len()), 2 + id - 10)
+    tg_done(&db)
+
+@test
+each_tick_streams_at_most_step_pages()
+    val clock: &ManualClock = ManualClock(0)
+    var db = tg_due("bound", 2, clock)
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueInterval)
+    val n = u64(db.dir.cow.plan.len())
+    assert_eq(tg_streamed(&db), u64(2))
+    var last: u64 = 2
+
+    while db.dir.taking.is_some()
+        val before = last
+        val _ = db.dir.snapshot_tick().unwrap()
+        if db.dir.taking.is_some()
+            last = tg_streamed(&db)
+            assert_eq(last - before, u64(2))
+        else
+            assert(n - before <= 2, "the last tick streams what is left, at most 2")
+            last = n
+
+    tg_done(&db)
+
+@test
+a_step_size_of_zero_streams_the_whole_snapshot_in_one_tick()
+    val clock: &ManualClock = ManualClock(0)
+    var db = tg_due("zero", 0, clock)
+    val g = db.dir.control.generation
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueInterval)
+    assert(db.dir.taking.is_none(), "finished in the tick")
+    assert_eq(db.dir.control.generation, g + 1)
+    tg_done(&db)
+
+@test
+a_tick_while_a_snapshot_runs_begins_no_second()
+    val clock: &ManualClock = ManualClock(0)
+    var db = tg_due("second", 1, clock)
+    val g = db.dir.control.generation
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueInterval)
+    val first = db.dir.taking.unwrap().cp.redo_lsn
+    // Due again on both counts: the interval passed and 1 octet of WAL is the threshold.
+    db.dir.trigger.wal_bytes = 1
+    clock.ms = 1000000
+    tg_ok(&db.s, "INSERT INTO t VALUES (3, 'c')")
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueNone)
+    assert_eq(db.dir.taking.unwrap().generation, g + 1)
+    assert_eq(db.dir.taking.unwrap().cp.redo_lsn, first)
+    assert_eq(tg_streamed(&db), u64(2))
+    tg_done(&db)
+
+@test
+a_clean_close_finishes_a_running_snapshot()
+    val clock: &ManualClock = ManualClock(0)
+    var db = tg_due("close", 1, clock)
+    val g = db.dir.control.generation
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueInterval)
+    tg_ok(&db.s, "INSERT INTO t VALUES (3, 'c')")
+    db.dir.close().unwrap()
+    var again = tg_open(db.dir.path, ControlDurabilityLog, 1000, clock)
+    assert(again.dir.clean, "the close wrote state 0")
+    assert_eq(again.dir.control.generation, g + 1)
+    assert_eq(tg_ids(&again.s), " 1 2 3")
+    tg_done(&again)
+
+@test
+a_snapshot_that_cannot_begin_fails_the_tick_and_runs_none()
+    val clock: &ManualClock = ManualClock(0)
+    var db = tg_due("nobegin", 1, clock)
+    val g = db.dir.control.generation
+    set_permissions(db.dir.path, 0o555).unwrap()
+    val r = db.dir.snapshot_tick()
+    set_permissions(db.dir.path, 0o755).unwrap()
+    assert_eq(r.unwrap_err().code, "D4004")
+    assert(db.dir.taking.is_none(), "no snapshot is left running")
+    assert_eq(db.dir.control.generation, g)
+    // Once writable the next tick begins one again.
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueInterval)
+    tg_done(&db)
+
+@test
+a_snapshot_failing_in_a_server_turn_stops_the_server_with_data_failure()
+    val clock: &ManualClock = ManualClock(0)
+    var db = tg_open(tg_path("turnfail"), ControlDurabilityLog, 1000, clock)
+    var (srv, dir) = tg_server(&db, "fail")
+    tg_table(&db.s)
+    val g = db.dir.control.generation
+    clock.ms = 1000
+    set_permissions(db.dir.path, 0o555).unwrap()
+    tg_turn(&srv)
+    set_permissions(db.dir.path, 0o755).unwrap()
+    assert_eq(srv.data_failure.unwrap().code, "D4004")
+    assert(srv.shutting_down(), "the failure began the shutdown")
+    assert(db.dir.taking.is_none(), "the failed snapshot ended")
+    // No other is tried, though one is still due.
+    tg_turn(&srv)
+    assert(db.dir.taking.is_none(), "no snapshot was tried again")
+    assert_eq(db.dir.control.generation, g)
+    tg_server_done(&srv, dir, &db)
+
+@test
+a_server_turn_advances_a_running_snapshot_one_step()
+    val clock: &ManualClock = ManualClock(0)
+    var db = tg_open(tg_path("turnstep"), ControlDurabilityLog, 1000, clock)
+    db.dir.trigger.step_pages = 1
+    var (srv, dir) = tg_server(&db, "step")
+    tg_table(&db.s)
+    val g = db.dir.control.generation
+    clock.ms = 1000
+    tg_turn(&srv)
+    assert_eq(tg_streamed(&db), u64(1))
+    tg_turn(&srv)
+    assert_eq(tg_streamed(&db), u64(2))
+
+    while db.dir.taking.is_some()
+        tg_turn(&srv)
+
+    assert_eq(db.dir.control.generation, g + 1)
     tg_server_done(&srv, dir, &db)

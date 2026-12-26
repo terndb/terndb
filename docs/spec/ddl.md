@@ -384,8 +384,9 @@ Every constraint has a name unique in the table's namespace, and is one of:
    role. A login reads the newest committed catalog: a role it does not hold, or holds without `login`, fails
    authentication as an unknown user does (`W3001`), whatever its credentials. A connection runs every statement as
    the role it authenticated as; a later change to that role (losing `login`, being dropped) stops the next login,
-   not the connection, whose statements are checked against their own catalog snapshot (rule 4). There is no
-   statement that changes a connection's role.
+   not the connection, whose statements are checked against their own catalog snapshot (rule 4). The role
+   authenticated is the connection's **session user**; its **current role**, the one every statement runs as and
+   every check of rule 8 is made against, is the session user unless `SET ROLE` (rule 11) has changed it.
 2. Every object has an **owner** role, initially the role that created it. The owner, a member of the owner, and a
    superuser may alter or drop the object and grant privileges on it.
 3. The privileges are: on a table or view, `select`, `insert`, `update`, `delete`, `references` (needed to create a
@@ -423,8 +424,10 @@ Every constraint has a name unique in the table's namespace, and is one of:
 10. **Grantees.** A `Grant` or `Revoke` grantee is a role's name or one of four names no role may take
     (`CreateRole`, or `AlterRole` renaming to one, is `Q6025`): `public` is **PUBLIC**, the group every role
     belongs to, so a privilege granted to it is held by every role, present and future, and every check of
-    rule 8 consults it; `current_user`, `current_role` and `session_user` are the statement's role, resolved
-    when the statement is applied (no statement changes a connection's role, rule 1, so the three are one).
+    rule 8 consults it; `current_user`, `current_role` and `session_user` are the statement's role — the current
+    role (rule 1) — resolved when the statement is applied. *Open gap:* after `SET ROLE` (rule 11) a
+    `session_user` grantee resolves to the current role rather than to the session user, as it would in
+    PostgreSQL; and the dialect has no `current_user` expression to read the current role in a query.
     A grant to PUBLIC is stored with grantee oid 0, which no role has (PostgreSQL's aclitem grantee 0), and
     `catalog.grants` shows its grantee as `public`. Revoking from PUBLIC removes PUBLIC's grant only: a role's
     own grant of the same privilege stays.
@@ -432,6 +435,16 @@ Every constraint has a name unique in the table's namespace, and is one of:
     or to none, as in PostgreSQL: a missing role anywhere in the list (`Q6003`), or a check of rule 8 failing,
     applies nothing. A grantee named twice, or two names of one role (`alice` and `current_user` for alice),
     is one grantee: the grant is stored once, and a revoke removes it once.
+11. **`SET ROLE`.** A connection of the PostgreSQL listener changes its current role with `SET ROLE`
+    (`pg-wire.md` §5.7); the native protocol does not yet offer role switching (a later item will add it). The
+    session user may set itself, or a role it is a member of, directly or through others (rule 1); a superuser
+    may set any role. The check is made once, when the role is set, against the catalog the connection's open
+    transaction sees (the newest committed one outside a block): a later revoke of the membership leaves the set
+    role in force, as in PostgreSQL. A role it names that does not exist is `Q6003`; one it may not set is
+    `Q6015`; either changes nothing. Once set, the current role holds its own privileges and those of the roles
+    it belongs to, not the session user's: a superuser that sets a non-superuser role loses its rights. Objects
+    created after it belong to the current role (rule 2). A current role dropped by another connection makes
+    every statement that needs a privilege fail with `Q6015` until the role is reset.
 
 ### 2.11 Dependencies
 

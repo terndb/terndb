@@ -1,0 +1,275 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.encoding.{get_u64_le, push_u64_le}
+
+// Full-page images (`mtr.sysl`; `on-disk-format.md` §6.5 rule 3): a mini-transaction's first change to a
+// page whose `page_lsn` is below the sink's `fpi_horizon` logs an `FPI` of the page as it was, child
+// references as PIDs, and nothing else does: not a second change, not a later mini-transaction, not a
+// page the mini-transaction initialized, not a change refused or a change that changes nothing, and
+// never with the horizon at 0 (the in-memory mode, §8.2). The image and the records after it rebuild
+// the page from any bytes at all, which is what restores a torn write (§6.9, D11).
+
+/** A sink keeping every record in memory, at LSNs 4096, 4160, …, with a settable horizon. */
+struct FpCapture
+    recs: Buf[WalRecord]
+    next: u64
+    horizon: u64
+    step: Option[Compensation]
+end FpCapture
+
+impl RedoSink for FpCapture
+    logging(self) -> bool = true
+
+    append(*self, recs: []const WalRecord) -> Result[WalAppended, CodecError]
+        val lsns = buf[u64]()
+
+        for r in recs
+            lsns.push(self.next)
+            self.recs.push(WalRecord(self.next, r.txn, r.flags, r.undo_next, r.body))
+            self.next += 64
+
+        Ok(WalAppended(lsns, self.next))
+
+    committed(*self, pages: []const *PageFrame) = ()
+    durable_lsn(*self) -> u64 = 0xFFFFFFFFFFFFFFFF
+    failure(*self) -> Option[CodecError] = None
+    wait_durable(*self, lsn: u64) -> Result[unit, CodecError] = Ok(())
+    compensating(self) -> Option[Compensation] = self.step
+
+    compensate(*self, c: Option[Compensation])
+        self.step = c
+
+    before_change(*self, p: *PageFrame) = ()
+
+    fpi_horizon(self) -> u64 = self.horizon
+
+    set_fpi_horizon(*self, lsn: u64)
+        self.horizon = lsn
+
+private fp_capture(horizon: u64) -> &FpCapture = FpCapture(buf(), 4096, horizon, None)
+
+private fp_bytes(s: string) -> Buf[u8]
+    val b = buf[u8]()
+    b.extend(s.bytes)
+    b
+
+/** A leaf frame of page `pid` holding `keys`, its `page_lsn` set to `lsn`. */
+private fp_leaf(pid: u64, keys: []const string, lsn: u64) -> &PageFrame
+    val f: &PageFrame = PageFrame(pid, 0, [0; 16384])
+    val es = buf[BtEntry]()
+
+    for k in keys
+        es.push(BtEntry(fp_bytes(k), fp_bytes(s"value of $k")))
+
+    write_image(&*f, 7, NodeImage(0, None, None, es, 0))
+    wr64(&*f, 8, lsn)
+    f
+
+private fp_kinds(recs: Buf[WalRecord]) -> Buf[u8]
+    val out = buf[u8]()
+
+    for r in recs
+        out.push(wal_kind(r.body))
+
+    out
+
+/** Inserts key `k` at slot `slot` of `f` in its own mini-transaction into `cap`. */
+private fp_insert(cap: &FpCapture, f: &PageFrame, slot: usize, k: string)
+    val sink: &RedoSink = cap
+    var m = mtr(sink, 0)
+    assert(m.insert(&*f, slot, fp_bytes(k).view(), fp_bytes("v").view()))
+    m.commit()
+
+@test
+no_image_is_logged_with_the_horizon_at_zero()
+    val cap = fp_capture(0)
+    val f = fp_leaf(5, ["a"], 0)
+    fp_insert(cap, f, 1, "b")
+    assert(fp_kinds(cap.recs).view() == [WkNodeInsert])
+
+@test
+the_first_change_below_the_horizon_logs_an_image_of_the_page_before_it()
+    val cap = fp_capture(10000)
+    val f = fp_leaf(5, ["a"], 100)
+    val before = page_image(&*f)
+    fp_insert(cap, f, 1, "b")
+    assert(fp_kinds(cap.recs).view() == [WkFpi, WkNodeInsert])
+
+    cap.recs[0].body match
+        WbFpi(pid, codec, image) ->
+            assert_eq(pid, 5)
+            assert_eq(codec, 0)
+            assert(image.view() == before.view())
+        _ -> panic("the first record is not an image")
+
+@test
+a_second_change_in_the_same_mini_transaction_logs_no_second_image()
+    val cap = fp_capture(10000)
+    val f = fp_leaf(5, ["a"], 100)
+    val sink: &RedoSink = cap
+    var m = mtr(sink, 0)
+    assert(m.insert(&*f, 1, fp_bytes("b").view(), fp_bytes("v").view()))
+    m.set_slot_flags(&*f, 0, 1)
+    m.commit()
+    assert(fp_kinds(cap.recs).view() == [WkFpi, WkNodeInsert, WkNodeSlotFlags])
+
+@test
+the_next_mini_transaction_logs_no_image_once_the_page_is_stamped_past_the_horizon()
+    val cap = fp_capture(4000)
+    val f = fp_leaf(5, ["a"], 100)
+    fp_insert(cap, f, 1, "b")
+    fp_insert(cap, f, 2, "c")
+    assert(fp_kinds(cap.recs).view() == [WkFpi, WkNodeInsert, WkNodeInsert])
+
+@test
+a_page_lsn_equal_to_the_horizon_needs_no_image()
+    val cap = fp_capture(500)
+    val f = fp_leaf(5, ["a"], 500)
+    fp_insert(cap, f, 1, "b")
+    assert(fp_kinds(cap.recs).view() == [WkNodeInsert])
+
+@test
+a_page_lsn_one_below_the_horizon_needs_an_image()
+    val cap = fp_capture(500)
+    val f = fp_leaf(5, ["a"], 499)
+    fp_insert(cap, f, 1, "b")
+    assert(fp_kinds(cap.recs).view() == [WkFpi, WkNodeInsert])
+
+@test
+a_new_checkpoint_horizon_makes_the_next_change_log_an_image_again()
+    val cap = fp_capture(4000)
+    val f = fp_leaf(5, ["a"], 100)
+    fp_insert(cap, f, 1, "b")
+    cap.set_fpi_horizon(cap.next)
+    fp_insert(cap, f, 2, "c")
+    assert(fp_kinds(cap.recs).view() == [WkFpi, WkNodeInsert, WkFpi, WkNodeInsert])
+
+@test
+a_page_initialized_in_the_mini_transaction_needs_no_image()
+    val cap = fp_capture(10000)
+    val f = fp_leaf(5, [], 100)
+    val es = buf[BtEntry]()
+    es.push(BtEntry(fp_bytes("a"), fp_bytes("v")))
+    val sink: &RedoSink = cap
+    var m = mtr(sink, 0)
+    m.write_node(&*f, 7, NodeImage(0, None, None, es, 0))
+    assert(m.insert(&*f, 1, fp_bytes("b").view(), fp_bytes("v").view()))
+    m.commit()
+    assert(fp_kinds(cap.recs).view() == [WkPageInit, WkNodeBulk, WkNodeInsert])
+
+@test
+an_insert_that_does_not_fit_logs_no_image()
+    val cap = fp_capture(10000)
+    val f = fp_leaf(5, ["a"], 100)
+    val big = buf[u8]()
+
+    for _ in 0..<16384
+        big.push(1)
+
+    val sink: &RedoSink = cap
+    var m = mtr(sink, 0)
+    assert(!m.insert(&*f, 1, fp_bytes("b").view(), big.view()))
+    m.commit()
+    assert_eq(cap.recs.len(), 0)
+    assert_eq(rd64(&*f, 8), 100)
+
+@test
+a_patch_that_changes_nothing_logs_no_image()
+    val cap = fp_capture(10000)
+    val f = fp_leaf(5, ["a"], 100)
+    val same = buf[u8]()
+    same.extend(slot_value(&*f, 0))
+    val sink: &RedoSink = cap
+    var m = mtr(sink, 0)
+    m.patch_value(&*f, 0, same.view())
+    m.commit()
+    assert_eq(cap.recs.len(), 0)
+
+@test
+an_inner_node_image_carries_its_children_as_pids()
+    val left = fp_leaf(21, ["a"], 0)
+    val right = fp_leaf(22, ["m"], 0)
+    val node: &PageFrame = PageFrame(20, 0, [0; 16384])
+    val v = buf[u8]()
+    push_u64_le(v, swizzle(&*left))
+    val es = buf[BtEntry]()
+    es.push(BtEntry(fp_bytes("m"), v))
+    write_image(&*node, 7, NodeImage(1, None, None, es, swizzle(&*right)))
+    wr64(&*node, 8, 100)
+    val cap = fp_capture(10000)
+    val sink: &RedoSink = cap
+    var m = mtr(sink, 0)
+    m.set_slot_flags(&*node, 0, 0)
+    m.commit()
+
+    cap.recs[0].body match
+        WbFpi(_, _, image) ->
+            assert_eq(get_u64_le(image.view()[56..<64]).unwrap(), 22)
+            val at = slot_offset(&*node, 0) + slot_key_len(&*node, 0)
+            assert_eq(get_u64_le(image.view()[at..<at + 8]).unwrap(), 21)
+        _ -> panic("the first record is not an image")
+
+@test
+the_image_and_the_records_after_it_rebuild_a_torn_page()
+    val cap = fp_capture(10000)
+    val f = fp_leaf(5, ["a", "c"], 100)
+    val sink: &RedoSink = cap
+    var m = mtr(sink, 0)
+    assert(m.insert(&*f, 1, fp_bytes("b").view(), fp_bytes("v").view()))
+    m.remove(&*f, 0)
+    m.commit()
+    // Garbage under a header whose `page_lsn` predates the image, as a write torn after its first
+    // sector leaves it.
+    val torn: &PageFrame = PageFrame(5, 0, [0xA5; 16384])
+    wr64(&*torn, 8, 0)
+
+    for r in cap.recs
+        assert_eq(redo_apply(&*torn, r), Ok(true))
+
+    assert_eq(page_difference(&*f, &*torn), None)
+
+@test
+a_bitmap_page_below_the_horizon_is_imaged_before_an_allocation()
+    val cap = fp_capture(0)
+    val sink: &RedoSink = cap
+    val s = page_space_with(sink)
+    val _ = s.allocate()
+    cap.set_fpi_horizon(cap.next)
+    val n = cap.recs.len()
+    val _ = s.allocate()
+    assert_eq(cap.recs.len(), n + 2)
+    assert_eq(wal_kind(cap.recs[n].body), WkFpi)
+    assert_eq(wal_kind(cap.recs[n + 1].body), WkPageAlloc)
+
+@test
+the_horizon_is_read_when_the_mini_transaction_begins()
+    val cap = fp_capture(0)
+    val f = fp_leaf(5, ["a"], 100)
+    val sink: &RedoSink = cap
+    var m = mtr(sink, 0)
+    cap.set_fpi_horizon(10000)
+    assert(m.insert(&*f, 1, fp_bytes("b").view(), fp_bytes("v").view()))
+    m.commit()
+    assert(fp_kinds(cap.recs).view() == [WkNodeInsert])
+
+@test
+the_log_sinks_start_with_no_horizon_and_keep_the_one_set()
+    val s = checked_sink()
+    assert_eq(s.fpi_horizon(), 0)
+    s.set_fpi_horizon(777)
+    assert_eq(s.fpi_horizon(), 777)
+    val n = null_sink()
+    n.set_fpi_horizon(777)
+    assert_eq(n.fpi_horizon(), 0)
+
+@test
+an_image_survives_the_log_encoding_and_rebuilds_the_page_in_a_checked_sink()
+    val s = checked_sink()
+    s.set_fpi_horizon(0xFFFFFFFFFFFF)
+    val f = fp_leaf(5, ["a"], 100)
+    var m = mtr(s, 0)
+    assert(m.insert(&*f, 1, fp_bytes("b").view(), fp_bytes("v").view()))
+    m.commit()
+    assert_eq(s.failure(), None)
