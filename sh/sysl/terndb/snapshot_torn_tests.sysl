@@ -1,0 +1,373 @@
+module sh.sysl.terndb
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.fs.{create_update, exists, make_temp_dir, open_update, remove_dir_all}
+import sysl.rand.rng
+
+// Torn page writes inside a snapshot (`on-disk-format.md` §8.2, Q623, Q683): the snapshot's segment
+// files on simulated disks (`SimSnapDisks`), a torn write or a crash at a chosen page write or sync,
+// what the crash left on each disk's media written back to the real files, and then the open, which
+// must find exactly the committed rows, on the previous generation plus the log's redo, with the
+// unfinished generation deleted. A fresh complete snapshot and another open follow each crash.
+
+/** The WAL segment size of these tests: 64 KiB. */
+private const TwShift: u64 = 16
+
+/** One test's database, its directory and the simulated disks of its next snapshot. */
+struct TwRun
+    db: SnDb
+    path: string
+    sim: &SimSnapDisks
+
+private tw_open(path: string) -> SnDb
+    val d = open_data_dir_sized(path, CreateIfMissing, TwShift).unwrap()
+    val e = d.serve_engine(1700000000000000, ManualClock(0)).unwrap()
+    SnDb(d, SqSession(e, ew_duo(e, no_session_defaults()), 0))
+
+private tw_ok(s: *SqSession, sql: string, file: string = __FILE__, line: long = __LINE__)
+    val replies = s.run(sql)
+    assert(replies.len() > 0 && !sq_failed(replies[replies.len() - 1]), s"$sql succeeds", file, line)
+
+private tw_ids(s: *SqSession, sql: string = "SELECT id FROM t ORDER BY id") -> string
+    var out = ""
+
+    for r in s.rows(sql)
+        val n = r match
+            Value.Record(fs) -> st_int(fs[0])
+            _ -> -1
+
+        out = s"$out $n"
+
+    out
+
+private tw_gen_dirs(path: string) -> u64
+    var n: u64 = 0
+
+    for g in 0..16
+        if exists(s"$path/${generation_dir_name("data", u32(g))}") then n += 1
+        if exists(s"$path/${generation_dir_name("undo", u32(g))}") then n += 1
+
+    n
+
+/** A torn write: the page's sectors in the order 2, 0, 3, 1, the process dying after `cut` of them,
+ * the writes cached before it resolved by the generator.
+ */
+private tw_torn(cut: usize) -> DiskFault
+    val o = buf[u8]()
+    o.push(2)
+    o.push(0)
+    o.push(3)
+    o.push(1)
+    DkTornWrite(o, cut, KeepDrawn)
+
+/** A database on generation 1 holding rows 1 and 2, row 3 committed after that snapshot (so only in
+ * the log), and the next snapshot's segment files on simulated disks seeded from `seed`, with
+ * `write_fault` at page write `at_write` and `sync_fault` at segment sync `at_sync`.
+ */
+private tw_setup(name: string, seed: u64, at_write: u64, write_fault: DiskFault, at_sync: u64 = NoSnapFault, sync_fault: DiskFault = DkReadError) -> TwRun
+    val path = make_temp_dir(s"terndb-tw-$name").unwrap()
+    var db = tw_open(path)
+    tw_ok(&db.s, "CREATE TABLE t (id int64 PRIMARY KEY, name text)")
+    tw_ok(&db.s, "INSERT INTO t VALUES (1, 'a'), (2, 'b')")
+    _ = db.dir.snapshot().unwrap()
+    tw_ok(&db.s, "INSERT INTO t VALUES (3, 'c')")
+    val sim = sim_snap_disks(seed, at_write, write_fault, at_sync, sync_fault)
+    db.dir.snap_sim = Some(sim)
+    TwRun(db, path, sim)
+
+/** The process dies (each disk's unsynced writes resolved as `keep` says, the media written back to
+ * the files) and the database is opened again: it must be on generation `expect` with `ids`, only
+ * that generation's directories left. Then a complete snapshot, a row more and another open must
+ * keep every row on the generation after it.
+ */
+private tw_reopen(r: *TwRun, keep: CrashKeep, ids: string, expect: u32 = 1, file: string = __FILE__, line: long = __LINE__)
+    r.sim.crash_and_write_back(keep).unwrap()
+    r.db.dir.abandon()
+    r.db = tw_open(r.path)
+    assert_eq(r.db.dir.control.generation, expect, file, line)
+    assert_eq(tw_gen_dirs(r.path), u64(2), file, line)
+    assert_eq(tw_ids(&r.db.s), ids, file, line)
+    val t = r.db.dir.snapshot().unwrap()
+    assert_eq(t.generation, expect + 1, file, line)
+    tw_ok(&r.db.s, "INSERT INTO t VALUES (100, 'z')")
+    r.db.dir.abandon()
+    r.db = tw_open(r.path)
+    assert_eq(r.db.dir.control.generation, expect + 1, file, line)
+    assert_eq(tw_gen_dirs(r.path), u64(2), file, line)
+    assert_eq(tw_ids(&r.db.s), s"$ids 100", file, line)
+    r.db.dir.abandon()
+    remove_dir_all(r.path).unwrap()
+
+/** Begins the snapshot and answers how many pages it writes, at least `least`. */
+private tw_begin(r: *TwRun, least: u64) -> u64
+    _ = r.db.dir.snapshot_begin().unwrap()
+    val n = u64(r.db.dir.cow.plan.len())
+    assert(n >= least, s"the snapshot writes at least $least pages, not $n")
+    n
+
+
+// -- a torn write inside a step ------------------------------------------------------------------
+
+@test
+a_torn_write_in_the_middle_of_a_step_recovers_the_previous_generation()
+    var r = tw_setup("mid", 10, 4, tw_torn(2))
+    val n = tw_begin(&r, 6)
+    assert_eq(r.db.dir.snapshot_step(3).unwrap(), n - 3)
+    assert(r.db.dir.snapshot_step(3).is_err(), "the step with the torn write fails")
+    assert(r.db.dir.taking.is_none(), "the failed step ends the snapshot")
+    tw_reopen(&r, KeepDrawn, " 1 2 3")
+
+@test
+a_torn_write_at_the_first_page_of_the_snapshot_recovers_the_previous_generation()
+    var r = tw_setup("first", 20, 0, tw_torn(1))
+    _ = tw_begin(&r, 2)
+    assert(r.db.dir.snapshot_step(2).is_err(), "the first step fails")
+    tw_reopen(&r, KeepDrawn, " 1 2 3")
+
+@test
+a_torn_write_at_the_first_page_of_a_later_step_recovers_the_previous_generation()
+    var r = tw_setup("stepfirst", 30, 2, tw_torn(3))
+    _ = tw_begin(&r, 4)
+    _ = r.db.dir.snapshot_step(2).unwrap()
+    assert(r.db.dir.snapshot_step(2).is_err(), "the second step fails at its first page")
+    tw_reopen(&r, KeepDrawn, " 1 2 3")
+
+@test
+a_torn_write_at_the_last_page_of_a_step_recovers_the_previous_generation()
+    var r = tw_setup("steplast", 40, 3, tw_torn(2))
+    _ = tw_begin(&r, 5)
+    _ = r.db.dir.snapshot_step(2).unwrap()
+    assert(r.db.dir.snapshot_step(2).is_err(), "the second step fails at its last page")
+    tw_reopen(&r, KeepAll, " 1 2 3")
+
+@test
+a_torn_write_at_the_last_page_of_the_snapshot_in_the_finish_recovers_the_previous_generation()
+    var r = tw_setup("last", 50, NoSnapFault, tw_torn(2))
+    val n = tw_begin(&r, 3)
+    r.sim.at_write = n - 1
+    _ = r.db.dir.snapshot_step(1).unwrap()
+    assert(r.db.dir.snapshot_finish(SnapAll).is_err(), "the finish fails at the last page")
+    assert(r.db.dir.taking.is_none(), "the failed finish ends the snapshot")
+    tw_reopen(&r, KeepDrawn, " 1 2 3")
+
+@test
+a_torn_write_keeping_no_sector_recovers_the_previous_generation()
+    var r = tw_setup("cut0", 60, 2, tw_torn(0))
+    _ = tw_begin(&r, 4)
+    assert(r.db.dir.snapshot_step(4).is_err(), "the step fails")
+    tw_reopen(&r, KeepNone, " 1 2 3")
+
+@test
+a_write_reaching_every_sector_before_the_crash_recovers_the_previous_generation()
+    var r = tw_setup("cut4", 70, 2, tw_torn(4))
+    _ = tw_begin(&r, 4)
+    assert(r.db.dir.snapshot_step(4).is_err(), "the step fails")
+    tw_reopen(&r, KeepAll, " 1 2 3")
+
+@test
+a_crash_before_a_page_write_of_a_step_recovers_the_previous_generation()
+    var r = tw_setup("crash", 80, 3, DkCrash(KeepDrawn))
+    _ = tw_begin(&r, 5)
+    assert(r.db.dir.snapshot_step(8).is_err(), "the step fails")
+    tw_reopen(&r, KeepDrawn, " 1 2 3")
+
+
+// -- copy-on-write: writes between steps, then a torn write ---------------------------------------
+
+@test
+writes_between_steps_then_a_torn_write_keep_every_commit()
+    var r = tw_setup("cow", 90, 4, tw_torn(2))
+    _ = tw_begin(&r, 6)
+    _ = r.db.dir.snapshot_step(2).unwrap()
+    tw_ok(&r.db.s, "INSERT INTO t VALUES (4, 'd')")
+    tw_ok(&r.db.s, "DELETE FROM t WHERE id = 2")
+    tw_ok(&r.db.s, "UPDATE t SET name = 'q' WHERE id = 1")
+    assert(r.db.dir.cow.copied > 0, "the writes copied a page not yet streamed")
+    _ = r.db.dir.snapshot_step(2).unwrap()
+    assert(r.db.dir.snapshot_step(2).is_err(), "the third step fails")
+    tw_reopen(&r, KeepDrawn, " 1 3 4")
+
+@test
+an_update_between_steps_survives_a_torn_write_with_its_new_value()
+    var r = tw_setup("cowval", 100, 3, tw_torn(1))
+    _ = tw_begin(&r, 5)
+    _ = r.db.dir.snapshot_step(1).unwrap()
+    tw_ok(&r.db.s, "UPDATE t SET name = 'q' WHERE id = 3")
+    assert(r.db.dir.snapshot_step(4).is_err(), "the step fails")
+    r.sim.crash_and_write_back(KeepDrawn).unwrap()
+    r.db.dir.abandon()
+    r.db = tw_open(r.path)
+    assert_eq(r.db.dir.control.generation, u32(1))
+    assert_eq(tw_ids(&r.db.s, "SELECT id FROM t WHERE name = 'q'"), " 3")
+    assert_eq(tw_ids(&r.db.s, "SELECT id FROM t WHERE name = 'c'"), "")
+    r.db.dir.abandon()
+    remove_dir_all(r.path).unwrap()
+
+
+// -- the finish's sync, the seal and CONTROL -------------------------------------------------------
+
+@test
+a_crash_at_the_finish_s_first_sync_recovers_the_previous_generation()
+    var r = tw_setup("sync0", 110, NoSnapFault, DkReadError, 0, DkCrash(KeepDrawn))
+    _ = tw_begin(&r, 2)
+    assert(r.db.dir.snapshot_finish(SnapAll).is_err(), "the finish fails at its sync")
+    tw_reopen(&r, KeepDrawn, " 1 2 3")
+
+@test
+a_crash_at_the_finish_s_last_sync_recovers_the_previous_generation()
+    var r = tw_setup("sync1", 120, NoSnapFault, DkReadError, 1, DkCrash(KeepAll))
+    _ = tw_begin(&r, 2)
+    assert(r.db.dir.snapshot_finish(SnapAll).is_err(), "the finish fails at its second sync")
+    tw_reopen(&r, KeepNone, " 1 2 3")
+
+@test
+a_failed_sync_ends_the_snapshot_and_the_next_one_succeeds()
+    var r = tw_setup("syncfail", 130, NoSnapFault, DkReadError, 0, DkSyncFail(KeepDrawn))
+    _ = tw_begin(&r, 2)
+    assert(r.db.dir.snapshot_finish(SnapAll).is_err(), "the finish fails at its sync")
+    assert(r.db.dir.taking.is_none(), "the failed sync ends the snapshot")
+    assert_eq(r.db.dir.control.generation, u32(1))
+    r.db.dir.snap_sim = None
+    val t = r.db.dir.snapshot().unwrap()
+    assert_eq(t.generation, u32(2))
+    r.db.dir.abandon()
+    r.db = tw_open(r.path)
+    assert_eq(r.db.dir.control.generation, u32(2))
+    assert_eq(tw_gen_dirs(r.path), u64(2))
+    assert_eq(tw_ids(&r.db.s), " 1 2 3")
+    r.db.dir.abandon()
+    remove_dir_all(r.path).unwrap()
+
+@test
+a_crash_at_the_seal_with_the_generation_on_disk_recovers_the_previous_generation()
+    var r = tw_setup("seal", 140, NoSnapFault, DkReadError)
+    _ = tw_begin(&r, 2)
+    val t = r.db.dir.snapshot_finish(SnapAfterWrite).unwrap()
+    assert_eq(t.checkpoint_lsn, u64(0))
+    tw_reopen(&r, KeepNone, " 1 2 3")
+
+private tw_read(file: string) -> Buf[u8]
+    var f = open_update(file).unwrap()
+    val n = usize(f.extent().unwrap())
+    var bytes = buf_filled(n, u8(0))
+    var done: usize = 0
+
+    while done < n
+        done += f.read_at(u64(done), bytes.view_mut()[done..<n]).unwrap().len
+
+    f.close().unwrap()
+    bytes
+
+private tw_write(file: string, bytes: []const u8)
+    var f = create_update(file).unwrap()
+    var done: usize = 0
+
+    while done < bytes.len
+        done += f.write_at(u64(done), bytes[done..<bytes.len]).unwrap()
+
+    f.close().unwrap()
+
+/** A crash tearing the `CONTROL` write that names generation 2: of its slot, the 512-octet sectors
+ * whose bits are set in `mask` hold the new bytes and the others what was there before. The open
+ * takes generation 2 only when the torn slot still checks, and keeps every row either way.
+ */
+private tw_torn_control(name: string, mask: u8)
+    var r = tw_setup(name, 150 + u64(mask), NoSnapFault, DkReadError)
+    val control = r.db.dir.control_path()
+    val before = tw_read(control)
+    _ = r.db.dir.snapshot_until(SnapAfterControl).unwrap()
+    val after = tw_read(control)
+    val slot = r.db.dir.slot
+    var torn = buf_filled(after.len(), u8(0))
+
+    for i in 0..<after.len()
+        val sector = (i % ControlSlotSize) / 512
+        val fresh = i / ControlSlotSize == slot && (mask & (u8(1) << u8(sector))) != 0
+        torn[i] = if fresh || i / ControlSlotSize != slot then after[i] else before[i]
+
+    tw_write(control, torn.view())
+    val lo = slot * ControlSlotSize
+    val expect: u32 = if control_decode(torn.view()[lo..<lo + ControlSlotSize]).is_some() then 2 else 1
+    r.sim.crash_and_write_back(KeepNone).unwrap()
+    r.db.dir.abandon()
+    r.db = tw_open(r.path)
+    assert_eq(r.db.dir.control.generation, expect)
+    assert_eq(tw_gen_dirs(r.path), u64(2))
+    assert_eq(tw_ids(&r.db.s), " 1 2 3")
+    r.db.dir.abandon()
+    remove_dir_all(r.path).unwrap()
+
+@test
+a_control_write_torn_before_its_first_sector_keeps_the_previous_generation()
+    tw_torn_control("ctl-nofirst", 0xFE)
+
+@test
+a_control_write_torn_after_its_first_sector_keeps_every_row() = tw_torn_control("ctl-first", 0x01)
+
+@test
+a_control_write_torn_before_its_last_sector_keeps_every_row() = tw_torn_control("ctl-nolast", 0x7F)
+
+@test
+a_control_write_with_no_sector_written_keeps_the_previous_generation()
+    tw_torn_control("ctl-none", 0x00)
+
+
+// -- property: random writes, random steps, a torn write anywhere ----------------------------------
+
+/** One seed: random inserts, deletes and updates between steps of random sizes, a torn write (or a
+ * crash at a sync) at a random point of the snapshot, then the open checked against the model of
+ * committed rows, a complete snapshot and another open.
+ */
+private tw_property(seed: u64)
+    var g = rng(seed)
+    var r = tw_setup(s"prop$seed", seed * 1000, NoSnapFault, DkReadError)
+    var model = buf_filled(64, false)
+    model[1] = true
+    model[2] = true
+    model[3] = true
+    _ = r.db.dir.snapshot_begin().unwrap()
+    val n = u64(r.db.dir.cow.plan.len())
+
+    if g.below(5) == 0
+        r.sim.at_sync = g.below(2)
+        r.sim.sync_fault = DkCrash(KeepDrawn)
+    else
+        r.sim.at_write = g.below(n)
+        r.sim.write_fault = tw_torn(usize(g.below(5)))
+
+    var failed = false
+
+    while !failed
+        for _ in 0..<g.below(4)
+            val id = usize(4 + g.below(60))
+            if model[id]
+                if g.below(2) == 0
+                    tw_ok(&r.db.s, s"DELETE FROM t WHERE id = $id")
+                    model[id] = false
+                else
+                    tw_ok(&r.db.s, s"UPDATE t SET name = 'u' WHERE id = $id")
+            else
+                tw_ok(&r.db.s, s"INSERT INTO t VALUES ($id, 'n')")
+                model[id] = true
+
+        r.db.dir.snapshot_step(1 + g.below(4)) match
+            Err(_) -> failed = true
+            Ok(left) ->
+                if left == 0
+                    _ = r.db.dir.snapshot_finish(SnapAll)
+                    failed = true
+
+    var ids = ""
+
+    for i in 0..<64
+        if model[i] then ids = s"$ids $i"
+
+    // A sync fault past the last segment is never reached: the snapshot then completes, and the open
+    // finds generation 2.
+    val expect: u32 = if r.db.dir.control.generation == 2 then 2 else 1
+    tw_reopen(&r, KeepDrawn, ids, expect)
+
+@test
+a_torn_write_at_a_random_point_of_a_snapshot_keeps_exactly_the_committed_rows()
+    for seed in 1..12
+        tw_property(u64(seed))

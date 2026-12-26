@@ -1,7 +1,8 @@
 module sh.sysl.terndb
 
-import sysl.buf.{Buf, buf}
+import sysl.buf.{Buf, buf, buf_filled}
 import sysl.fs.{entries, exists, make_dir, remove_dir_all}
+import sysl.fs.IoError
 
 // Memory-mode snapshots (`on-disk-format.md` §8.2, `durable-serve-plan.md` stage 6): every allocated
 // page of the data and undo spaces written, unswizzled and checksummed, into a new generation's
@@ -40,6 +41,11 @@ struct SnapSegments
     generation: u32
     keys: Buf[u64]
     ios: Buf[&PageIo]
+    /** Simulated disks in place of the segment files, for the tests of crashes inside a step. */
+    sim: Option[&SimSnapDisks]
+
+    /** The file of the segment `key` (`segment_of`) names. */
+    file_of(self, key: u64) -> string = s"${self.dir}/${segment_path(self.generation, segment_space(key), segment_number(key))}"
 
     /** The page I/O of the segment holding `pid`, its file created on first use. */
     io_for(*self, pid: u64) -> Result[&PageIo, CodecError]
@@ -48,16 +54,93 @@ struct SnapSegments
         for i in 0..<self.keys.len()
             if self.keys[i] == key then return Ok(self.ios[i])
 
-        val file = s"${self.dir}/${segment_path(self.generation, segment_space(key), segment_number(key))}"
+        val file = self.file_of(key)
 
-        val dev: &BlockDevice = create_file_device(file) match
-            Ok(d) -> d
-            Err(e) -> return Err(wal_io_error("a create", file, e))
+        val dev: &BlockDevice = self.sim match
+            Some(s) -> s.disk_of(file)
+            None -> create_file_device(file) match
+                Ok(d) -> d
+                Err(e) -> return Err(wal_io_error("a create", file, e))
 
         val io = page_io(dev)
         self.keys.push(key)
         self.ios.push(io)
         Ok(io)
+
+    /** Before an I/O of the segment `key` names: the fault a test scheduled at it, if any. */
+    before(*self, key: u64, op: DiskOp)
+        self.sim match
+            None -> ()
+            Some(s) -> s.before(s.disk_of(self.file_of(key)), op)
+
+/** Simulated disks under a snapshot's segment files (Q683), for the tests of a crash inside a step:
+ * each segment file a `SimDisk`, a fault scheduled at the snapshot's `at_write`th page write or
+ * `at_sync`th segment sync (each counted from 0 across all its files; `NoSnapFault`: none), and
+ * what a crash leaves on each disk's media written back to the real file, as a reopen finds it.
+ */
+struct SimSnapDisks
+    files: Buf[string]
+    disks: Buf[&SimDisk]
+    seed: u64
+    writes: u64
+    syncs: u64
+    at_write: u64
+    write_fault: DiskFault
+    at_sync: u64
+    sync_fault: DiskFault
+
+    /** The disk of `file`, made on first use. */
+    disk_of(*self, file: string) -> &SimDisk
+        for i in 0..<self.files.len()
+            if self.files[i] == file then return self.disks[i]
+
+        val d = sim_disk(self.seed + u64(self.files.len()))
+        d.label = file
+        self.files.push(file)
+        self.disks.push(d)
+        d
+
+    /** Counts an I/O about to run on `d`, scheduling the test's fault at it when its number comes. */
+    before(*self, d: &SimDisk, op: DiskOp)
+        op match
+            DiskWrite ->
+                if self.writes == self.at_write then d.schedule(d.next_op(), self.write_fault)
+                self.writes += 1
+            DiskSync ->
+                if self.syncs == self.at_sync then d.schedule(d.next_op(), self.sync_fault)
+                self.syncs += 1
+            DiskRead -> ()
+
+    /** The process dies now: every disk's unsynced writes resolved as `keep` says (a disk the fault
+     * already took down is left as it is), every disk restarted, and each one's media written to its
+     * real file and synced.
+     */
+    crash_and_write_back(*self, keep: CrashKeep) -> Result[unit, IoError]
+        for i in 0..<self.disks.len()
+            val d = self.disks[i]
+            d.crash_now(keep)
+            d.restart()
+            val f = create_file_device(self.files[i])?
+            val page: Buf[u8] = buf_filled(DbPageSize, u8(0))
+
+            for n in 0..<d.page_count()?
+                d.read_page(n, page.view_mut())?
+                f.write_page(n, page.view())?
+
+            f.sync()?
+            f.close()?
+
+        Ok(())
+end SimSnapDisks
+
+/** No fault at this I/O: `SimSnapDisks.at_write` and `at_sync` when none is scheduled. */
+const NoSnapFault: u64 = 0xFFFFFFFFFFFFFFFF
+
+/** Simulated snapshot disks with seeds from `seed`, `write_fault` at page write `at_write` and
+ * `sync_fault` at segment sync `at_sync`.
+ */
+sim_snap_disks(seed: u64, at_write: u64, write_fault: DiskFault, at_sync: u64, sync_fault: DiskFault) -> &SimSnapDisks =
+    SimSnapDisks(buf(), buf(), seed, 0, 0, at_write, write_fault, at_sync, sync_fault)
 
 private snap_fresh_dir(dir: string) -> Result[unit, CodecError]
     if exists(dir)
@@ -97,10 +180,10 @@ snapshot_plan(rows: &UndoRows) -> Buf[&PageFrame]
 /** Generation `g` of the database in `path` begun: `data.<g>` and `undo.<g>` made afresh, and no
  * segment file opened yet.
  */
-generation_begin(path: string, g: u32) -> Result[SnapSegments, CodecError]
+generation_begin(path: string, g: u32, sim: Option[&SimSnapDisks] = None) -> Result[SnapSegments, CodecError]
     snap_fresh_dir(s"$path/${generation_dir_name("data", g)}")?
     snap_fresh_dir(s"$path/${generation_dir_name("undo", g)}")?
-    Ok(SnapSegments(path, g, buf(), buf()))
+    Ok(SnapSegments(path, g, buf(), buf(), sim))
 
 /** Writes up to `n` more pages of the running snapshot `cow` into `segs` (§8.2 step 3), each as
  * `page_image` gives it, checksummed, at its PID's place (§2.1): a page's pre-E copy where a writer
@@ -115,6 +198,7 @@ generation_stream(segs: *SnapSegments, cow: &SnapCow, n: u64) -> Result[u64, Cod
             None -> break
 
         val io = segs.io_for(f.pid)?
+        segs.before(segment_of(f.pid)?, DiskWrite)
         var img = page_image(&*f)
         io.write(f.pid, img.view_mut())?
         done += 1
@@ -123,8 +207,9 @@ generation_stream(segs: *SnapSegments, cow: &SnapCow, n: u64) -> Result[u64, Cod
 
 /** Every segment file of `segs`, both generation directories and the database directory synced. */
 generation_sync(segs: *SnapSegments) -> Result[unit, CodecError]
-    for io in segs.ios
-        io.sync()?
+    for i in 0..<segs.ios.len()
+        segs.before(segs.keys[i], DiskSync)
+        segs.ios[i].sync()?
 
     snap_dir_sync(s"${segs.dir}/${generation_dir_name("data", segs.generation)}")?
     snap_dir_sync(s"${segs.dir}/${generation_dir_name("undo", segs.generation)}")?
