@@ -274,8 +274,12 @@ Slice 2 is built in pieces, each landing with its tests:
   `PageFrame`s with a fix count and never evicts (Q675): `fix`, `unfix`, `fix_child` swizzling a child reference on
   fix, `fix_new` creating and growing the page's segment through piece b (Q676), `drop` (Q677). `page_space_pooled`
   and `undo_space_pooled` take every frame of the data and undo spaces from it. `page_pool_tests.sysl` covers it.
-- **d.** The slice's tests through the pool: empty database, one page, splits and merges, fix of an unloaded page,
-  fix/unfix balance.
+- **d. Trees through the pool** (built, and so slice 2). `open_page_space_pooled` opens the data space of existing
+  segments, and a descent loads the root and each child it reaches (`PageSpace.page_frame`, `child_frame`, Q690,
+  Q691). `pool_tree_tests.sysl` covers the empty tree, one page, splits and merges at every level, scans both ways,
+  trees read back from their segments, fix/unfix balance, and a randomized run against a model and memory mode.
+  Open: a page that cannot be loaded stops the program where D15 has it fail the operation; two ignored tests hold
+  the answers owed.
 
 ### Stage 8 — startup, shutdown and failure in the server
 

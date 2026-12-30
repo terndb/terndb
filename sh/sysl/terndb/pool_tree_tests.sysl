@@ -1,0 +1,749 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.rand.{Rng, rng}
+
+// B+trees over a pooled data space (`btree.sysl`, `page_pool.sysl`) on simulated segment files: every
+// shape change through the pool's frames, a tree written out and read back by fixing unloaded pages
+// from its root, no fix left behind by any operation, and a randomized run in which the pooled tree,
+// reopened as it goes, must agree with a model and with the same operations on a memory-mode space.
+
+/** A sink that logs, at LSNs 4096, 4160, …, keeping the records when `keep`; all are durable. */
+struct PtLog
+    recs: Buf[WalRecord]
+    keep: bool
+    next: u64
+
+impl RedoSink for PtLog
+    logging(self) -> bool = true
+
+    append(*self, recs: []const WalRecord) -> Result[WalAppended, CodecError]
+        val lsns = buf[u64]()
+
+        for r in recs
+            lsns.push(self.next)
+            if self.keep then self.recs.push(WalRecord(self.next, r.txn, r.flags, r.undo_next, r.body))
+            self.next += 64
+
+        Ok(WalAppended(lsns, self.next))
+
+    committed(*self, pages: []const *PageFrame) = ()
+    durable_lsn(*self) -> u64 = self.next
+    failure(*self) -> Option[CodecError] = None
+    wait_durable(*self, lsn: u64) -> Result[unit, CodecError] = Ok(())
+    compensating(self) -> Option[Compensation] = None
+    compensate(*self, c: Option[Compensation]) = ()
+    before_change(*self, p: *PageFrame) = ()
+    fpi_horizon(self) -> u64 = 0
+    set_fpi_horizon(*self, lsn: u64) = ()
+
+/** A tree over a pooled space, with the pool, segments and log below it. */
+struct PtDb
+    tree: BTree
+    pool: &PagePool
+    files: &SimSegmentFiles
+    log: &PtLog
+
+/** An empty tree in a new database. */
+private pt_new(keep: bool = false) -> PtDb
+    val files = sim_segment_files(0x7074)
+    val log: &PtLog = PtLog(buf(), keep, 4096)
+    val pool = page_pool(files, log)
+    PtDb(btree(page_space_pooled(pool), 42), pool, files, log)
+
+private pt_code(r: Result[bool, CodecError]) -> string = r match
+    Ok(_) -> "ok"
+    Err(e) -> e.code
+
+private pt_no_events() -> BtEvents = BtEvents(0, 0, 0, 0, 0, 0, 0, 0)
+
+/** Writes every resident page of the data space to its segment, child references as PIDs. */
+private pt_write_out(d: PtDb)
+    for (pid, f) in d.tree.space.map.iter()
+        var img = page_image(&*f)
+        val key = segment_of(pid).unwrap()
+        val dev = d.files.segment_device(segment_space(key), segment_number(key)).unwrap()
+        page_io(dev).write(pid, img.view_mut()).unwrap()
+
+/** The same database through a fresh pool, with nothing loaded but its bitmap page. */
+private pt_open(d: PtDb) -> PtDb
+    val pool = page_pool(d.files, d.log)
+    val space = open_page_space_pooled(pool).unwrap()
+    PtDb(BTree(space, d.tree.root, d.tree.owner, pt_no_events()), pool, d.files, d.log)
+
+private pt_reopen(d: PtDb) -> PtDb
+    pt_write_out(d)
+    pt_open(d)
+
+/** Key `x` of 0..1023, 900 bytes: its ten binary digits, each 90 times. Keys order as their numbers,
+ * and few fit a page, so a few hundred make a tree of three levels.
+ */
+private pt_wide(x: usize) -> Buf[u8]
+    val k = buf[u8]()
+    var bit: usize = 10
+
+    while bit > 0
+        bit -= 1
+
+        for _ in 0..<90
+            k.push(if (x >> bit) & 1 == 1 then 0x62 else 0x61)
+
+    k
+
+/** Key `x` in two bytes, ordering as its number. */
+private pt_short(x: usize) -> Buf[u8]
+    val k = buf[u8]()
+    k.push(u8(x / 256))
+    k.push(u8(x % 256))
+    k
+
+private pt_value(len: usize, b: usize) -> Buf[u8]
+    val v = buf[u8]()
+
+    for _ in 0..<len
+        v.push(u8(b % 256))
+
+    v
+
+/** Every operation hands back each fix it took. */
+private pt_none_fixed(d: PtDb, what: string) = assert_eq(d.pool.fixed_pages(), 0, what)
+
+/** The structure of the whole tree, loaded by a scan first. */
+private pt_check(d: PtDb) -> BtStats
+    val _ = d.tree.scan(KeyAny, KeyAny, true)
+    pt_none_fixed(d, "the scan before the check")
+    check_btree(d.tree) match
+        Ok(s) -> s
+        Err(e) -> panic(e.message)
+
+/** Inserts keys 0..<n in a scrambled order (`n` a power of two). */
+private pt_fill(d: PtDb, n: usize)
+    for i in 0..<n
+        val x = i * 389 % n
+        assert_eq(d.tree.insert(pt_wide(x).view(), pt_value(700, x).view()), Ok(true))
+        pt_none_fixed(d, s"insert $x")
+
+/** A tree of 512 wide keys, three levels deep, in a new database. */
+private pt_deep(keep: bool = false) -> PtDb
+    val d = pt_new(keep)
+    pt_fill(d, 512)
+    d
+
+/** The scan `got` is keys `from`..<`to`, in the given direction. */
+private pt_is_range(got: Buf[BtEntry], from: usize, to: usize, forward: bool)
+    assert_eq(got.len(), to - from)
+
+    for i in 0..<got.len()
+        val x = if forward then from + i else to - 1 - i
+        assert(got[i].key == pt_wide(x), s"entry $i is key $x")
+        assert(got[i].value == pt_value(700, x), s"entry $i holds the value of $x")
+
+/** Page `p` as written out but for its LSN. */
+private pt_bytes(p: *PageFrame) -> Buf[u8]
+    var out = page_image(p)
+
+    for i in 8..<16
+        out[i] = 0
+
+    out
+
+/** Spaces `a` and `b` hold the same pages, byte for byte but for their LSNs. */
+private pt_same_pages(a: &PageSpace, b: &PageSpace, what: string)
+    assert_eq(a.allocated(), b.allocated(), what)
+    var n: u64 = 0
+
+    for (pid, f) in a.map.iter()
+        b.frame(pid) match
+            Some(g) -> assert(pt_bytes(&*f) == pt_bytes(&*g), s"$what: page $pid differs")
+            None -> assert(false, s"$what: page $pid has no frame")
+
+        n += 1
+
+    assert_eq(n, a.allocated(), what)
+
+// -- through one pool -------------------------------------------------------------------------------
+
+@test
+an_empty_pooled_tree_answers_nothing_and_holds_no_fix()
+    val d = pt_new()
+    assert(d.tree.get(pt_wide(1).view()).is_none())
+    assert(d.tree.entry(pt_wide(1).view()).is_none())
+    assert(!d.tree.delete(pt_wide(1).view()))
+    assert_eq(d.tree.update(pt_wide(1).view(), []), Ok(false))
+    assert_eq(d.tree.scan(KeyAny, KeyAny, true).len(), 0)
+    assert_eq(d.tree.scan(KeyAny, KeyAny, false).len(), 0)
+    pt_none_fixed(d, "the empty tree")
+    assert_eq(pt_check(d), BtStats(1, 1, 1, 0))
+    assert_eq(d.pool.size(), 2)
+    assert_eq(d.pool.loads, 0)
+
+@test
+a_pooled_tree_of_one_page_inserts_updates_and_deletes_in_its_root()
+    val d = pt_new()
+    val t = d.tree
+
+    for x in [2, 0, 1]
+        assert_eq(t.insert(pt_short(usize(x)).view(), pt_value(10, usize(x)).view()), Ok(true))
+
+    assert_eq(t.update(pt_short(1).view(), pt_value(10, 9).view()), Ok(true))
+    assert_eq(t.update(pt_short(2).view(), pt_value(30, 8).view()), Ok(true))
+    assert_eq(t.update(pt_short(0).view(), []), Ok(true))
+    assert_eq(t.get(pt_short(1).view()), Some(pt_value(10, 9)))
+    assert_eq(t.get(pt_short(2).view()), Some(pt_value(30, 8)))
+    assert_eq(t.get(pt_short(0).view()), Some(buf[u8]()))
+    assert(t.delete(pt_short(1).view()))
+    assert(t.get(pt_short(1).view()).is_none())
+    pt_none_fixed(d, "one page")
+    assert_eq(pt_check(d), BtStats(1, 1, 1, 2))
+    assert_eq(d.pool.size(), 2)
+
+@test
+the_root_split_takes_two_new_pages_from_the_pool_and_keeps_the_root()
+    val d = pt_new()
+    val root = d.tree.root
+    var x: usize = 0
+
+    while d.tree.events.root_splits == 0
+        assert_eq(d.tree.insert(pt_wide(x).view(), pt_value(700, x).view()), Ok(true))
+        x += 1
+
+    pt_none_fixed(d, "the root split")
+    assert_eq(d.tree.root, root)
+    assert_eq(pt_check(d), BtStats(2, 3, 2, x))
+    assert_eq(d.pool.size(), 4)
+
+@test
+inserts_split_leaves_and_inner_nodes_and_grow_the_root_through_the_pool()
+    val d = pt_deep()
+    assert(d.tree.events.leaf_splits > 0)
+    assert(d.tree.events.inner_splits > 0)
+    assert(d.tree.events.root_splits >= 2)
+    val s = pt_check(d)
+    assert(s.depth >= 3)
+    assert_eq(s.entries, 512)
+    assert_eq(u64(d.pool.size()), d.tree.space.allocated())
+    assert_eq(d.pool.loads, 0)
+
+    for x in 0..<512
+        assert_eq(d.tree.get(pt_wide(x).view()), Some(pt_value(700, x)))
+
+    assert(d.tree.get(pt_wide(512).view()).is_none())
+    pt_none_fixed(d, "the reads")
+
+@test
+deletes_merge_every_level_down_to_an_empty_pooled_tree_that_grows_again()
+    val d = pt_deep()
+
+    for i in 0..<512
+        val x = i * 205 % 512
+        assert(d.tree.delete(pt_wide(x).view()))
+        pt_none_fixed(d, s"delete $x")
+        if i % 64 == 63 then assert_eq(pt_check(d).entries, 511 - i)
+
+    assert(d.tree.events.leaf_merges > 0)
+    assert(d.tree.events.inner_merges > 0)
+    assert(d.tree.events.root_collapses >= 2)
+    assert_eq(pt_check(d), BtStats(1, 1, 1, 0))
+    // Every freed page left the pool with its frame.
+    assert_eq(d.pool.size(), 2)
+    assert_eq(d.tree.space.allocated(), 2)
+
+    pt_fill(d, 256)
+    assert_eq(pt_check(d).entries, 256)
+    pt_is_range(d.tree.scan(KeyAny, KeyAny, true), 0, 256, true)
+
+@test
+an_update_to_a_longer_value_splits_and_to_a_shorter_one_merges_through_the_pool()
+    val d = pt_new()
+
+    for x in 0..<64
+        assert_eq(d.tree.insert(pt_wide(x).view(), []), Ok(true))
+
+    val before = pt_check(d).leaves
+
+    for x in 0..<64
+        assert_eq(d.tree.update(pt_wide(x).view(), pt_value(3000, x).view()), Ok(true))
+        pt_none_fixed(d, s"longer $x")
+
+    assert(pt_check(d).leaves > before)
+
+    for x in 0..<64
+        assert_eq(d.tree.update(pt_wide(x).view(), []), Ok(true))
+        pt_none_fixed(d, s"shorter $x")
+
+    assert(d.tree.events.leaf_merges > 0)
+    assert_eq(pt_check(d).entries, 64)
+
+@test
+scans_run_both_ways_over_a_pooled_tree_with_every_kind_of_bound()
+    val d = pt_deep()
+
+    for forward in [true, false]
+        pt_is_range(d.tree.scan(KeyAny, KeyAny, forward), 0, 512, forward)
+        pt_is_range(d.tree.scan(KeyIncl(pt_wide(100)), KeyIncl(pt_wide(300)), forward), 100, 301, forward)
+        pt_is_range(d.tree.scan(KeyExcl(pt_wide(100)), KeyExcl(pt_wide(300)), forward), 101, 300, forward)
+        pt_is_range(d.tree.scan(KeyIncl(pt_wide(7)), KeyIncl(pt_wide(7)), forward), 7, 8, forward)
+        assert_eq(d.tree.scan(KeyExcl(pt_wide(511)), KeyAny, forward).len(), 0)
+        assert_eq(d.tree.scan(KeyAny, KeyExcl(pt_wide(0)), forward).len(), 0)
+        pt_none_fixed(d, "the scans")
+
+// -- read back through a fresh pool -------------------------------------------------------------------
+
+@test
+an_empty_tree_written_out_opens_empty_and_takes_inserts()
+    val d = pt_reopen(pt_new())
+    assert_eq(d.pool.size(), 1)
+    assert(d.tree.get([]).is_none())
+    assert_eq(d.pool.loads, 2)
+    assert_eq(pt_check(d), BtStats(1, 1, 1, 0))
+    assert_eq(d.tree.insert([], pt_value(3, 1).view()), Ok(true))
+    assert_eq(d.tree.get([]), Some(pt_value(3, 1)))
+    pt_none_fixed(d, "the reopened empty tree")
+
+@test
+a_lookup_in_a_reopened_tree_loads_only_its_own_path_and_only_once()
+    val first = pt_deep()
+    val depth = u64(pt_check(first).depth)
+    val d = pt_reopen(first)
+    assert_eq(d.pool.loads, 1)
+    assert_eq(d.tree.get(pt_wide(300).view()), Some(pt_value(700, 300)))
+    assert_eq(d.pool.loads, 1 + depth)
+    pt_none_fixed(d, "the first lookup")
+    val probes = d.pool.probes
+    assert_eq(d.tree.get(pt_wide(300).view()), Some(pt_value(700, 300)))
+    assert_eq(d.pool.loads, 1 + depth)
+    assert_eq(d.pool.probes, probes)
+
+@test
+a_lookup_that_misses_in_a_reopened_tree_loads_its_path_and_answers_none()
+    val d = pt_reopen(pt_deep())
+    assert(d.tree.get(pt_wide(1000).view()).is_none())
+    assert(d.pool.loads > 2)
+    pt_none_fixed(d, "the miss")
+
+@test
+a_reopened_tree_scanned_forward_loads_each_page_once_and_equals_the_tree_written()
+    val first = pt_deep()
+    val d = pt_reopen(first)
+    pt_is_range(d.tree.scan(KeyAny, KeyAny, true), 0, 512, true)
+    assert_eq(d.pool.loads, d.tree.space.allocated())
+    pt_none_fixed(d, "the scan")
+    assert_eq(pt_check(d), pt_check(first))
+    pt_same_pages(first.tree.space, d.tree.space, "read back")
+    val probes = d.pool.probes
+    pt_is_range(d.tree.scan(KeyAny, KeyAny, true), 0, 512, true)
+    assert_eq(d.pool.probes, probes)
+
+@test
+a_reopened_tree_scanned_backward_first_loads_each_page_once()
+    val d = pt_reopen(pt_deep())
+    pt_is_range(d.tree.scan(KeyAny, KeyAny, false), 0, 512, false)
+    assert_eq(d.pool.loads, d.tree.space.allocated())
+    pt_none_fixed(d, "the backward scan")
+    assert_eq(pt_check(d).entries, 512)
+
+@test
+a_range_scan_of_a_reopened_tree_leaves_the_pages_outside_it_unloaded()
+    for forward in [true, false]
+        val d = pt_reopen(pt_deep())
+        pt_is_range(d.tree.scan(KeyIncl(pt_wide(200)), KeyExcl(pt_wide(210)), forward), 200, 210, forward)
+        assert(d.pool.loads < d.tree.space.allocated() / 4)
+        pt_none_fixed(d, "the range scan")
+
+@test
+a_cursor_left_part_way_through_a_reopened_tree_holds_no_fix()
+    val d = pt_reopen(pt_deep())
+    var c = d.tree.cursor(KeyAny, KeyAny, true)
+
+    for x in 0..<40
+        assert_eq(c.next().unwrap().key, pt_wide(x))
+        pt_none_fixed(d, s"the cursor at $x")
+
+    assert(d.pool.loads < d.tree.space.allocated())
+
+@test
+inserts_into_a_reopened_tree_split_loaded_nodes_as_in_a_tree_never_closed()
+    val whole = pt_deep()
+    val d = pt_reopen(pt_deep())
+
+    for i in 0..<512
+        val x: usize = 512 + i * 389 % 512
+        assert_eq(whole.tree.insert(pt_wide(x).view(), pt_value(700, x).view()), Ok(true))
+        assert_eq(d.tree.insert(pt_wide(x).view(), pt_value(700, x).view()), Ok(true))
+        pt_none_fixed(d, s"insert $x")
+
+    assert(d.tree.events.leaf_splits > 0)
+    assert(d.tree.events.inner_splits > 0)
+    assert_eq(pt_check(d), pt_check(whole))
+    pt_same_pages(whole.tree.space, d.tree.space, "after the inserts")
+
+@test
+deletes_in_a_reopened_tree_load_the_siblings_they_merge_with()
+    val whole = pt_deep()
+    val d = pt_reopen(pt_deep())
+
+    // Descending order takes each merge's left sibling before any lookup has loaded it.
+    for i in 0..<512
+        val x: usize = 511 - i
+        assert(whole.tree.delete(pt_wide(x).view()))
+        assert(d.tree.delete(pt_wide(x).view()))
+        pt_none_fixed(d, s"delete $x")
+
+        if i == 255
+            val _ = pt_check(d)
+            pt_same_pages(whole.tree.space, d.tree.space, "half deleted")
+
+    assert(d.tree.events.leaf_merges > 0)
+    assert(d.tree.events.inner_merges > 0)
+    assert(d.tree.events.root_collapses >= 2)
+    assert_eq(pt_check(d), BtStats(1, 1, 1, 0))
+    assert_eq(d.tree.space.allocated(), 2)
+    assert_eq(d.pool.size(), 2)
+
+@test
+a_merge_with_an_unloaded_right_sibling_loads_it()
+    val d = pt_new()
+    var x: usize = 0
+
+    while d.tree.events.root_splits == 0
+        assert_eq(d.tree.insert(pt_wide(x).view(), pt_value(700, x).view()), Ok(true))
+        x += 1
+
+    val r = pt_reopen(d)
+    var gone: usize = 0
+
+    // The first leaf has no left sibling, so its merge takes the right one.
+    while r.tree.events.leaf_merges == 0
+        assert_eq(r.pool.loads, if gone == 0 then 1 else 3)
+        assert(r.tree.delete(pt_wide(gone).view()))
+        gone += 1
+
+    assert_eq(r.pool.loads, 4)
+    assert_eq(r.tree.events.root_collapses, 1)
+    pt_none_fixed(r, "the merge")
+    assert_eq(pt_check(r), BtStats(1, 1, 1, x - gone))
+
+@test
+a_reopened_tree_changed_and_written_again_reads_back_with_the_changes()
+    var d = pt_reopen(pt_deep())
+
+    for x in 0..<128
+        assert(d.tree.delete(pt_wide(x).view()))
+
+    assert_eq(d.tree.update(pt_wide(200).view(), pt_value(700, 77).view()), Ok(true))
+    // Only the pages resident are written: the rest are on their segment as they were.
+    d = pt_reopen(d)
+    assert_eq(d.tree.get(pt_wide(200).view()), Some(pt_value(700, 77)))
+    assert_eq(d.tree.update(pt_wide(200).view(), pt_value(700, 200).view()), Ok(true))
+    pt_is_range(d.tree.scan(KeyAny, KeyAny, true), 128, 512, true)
+    assert_eq(pt_check(d).entries, 384)
+
+@test
+two_trees_of_one_reopened_space_load_only_their_own_pages()
+    val first = pt_deep()
+    val other = btree(first.tree.space, 43)
+    assert_eq(other.insert(pt_short(5).view(), pt_value(4, 5).view()), Ok(true))
+    val d = pt_reopen(first)
+    val b = BTree(d.tree.space, other.root, 43, pt_no_events())
+    assert_eq(b.get(pt_short(5).view()), Some(pt_value(4, 5)))
+    assert_eq(d.pool.loads, 2)
+    assert_eq(d.tree.get(pt_wide(5).view()), Some(pt_value(700, 5)))
+    val _ = d.tree.scan(KeyAny, KeyAny, true)
+    check_btrees(d.tree.space, [d.tree, b]).unwrap()
+    pt_none_fixed(d, "both trees")
+
+@test
+a_secondary_tree_keeps_its_flags_and_stamps_through_a_reopen()
+    val first = pt_new()
+    val t = secondary_btree(first.tree.space, 50)
+
+    for x in 0..<128
+        assert_eq(t.insert_stamped(pt_wide(x).view(), pt_value(8, x).view(), u64(x + 1)), Ok(true))
+
+    assert(t.restamp(pt_wide(9).view(), SlotDeleteMarked, pt_value(8, 200).view(), 500))
+    val d = pt_reopen(first)
+    val s = BTree(d.tree.space, t.root, 50, pt_no_events())
+    assert_eq(s.entry(pt_wide(9).view()), Some(BtEntry(pt_wide(9), pt_value(8, 200), SlotDeleteMarked)))
+    assert(s.restamp(pt_wide(100).view(), SlotDeleteMarked, pt_value(8, 201).view(), 600))
+    assert(!s.restamp(pt_wide(700).view(), SlotDeleteMarked, pt_value(8, 201).view(), 600))
+    assert_eq(s.insert_stamped(pt_wide(300).view(), pt_value(8, 1).view(), 700), Ok(true))
+    assert_eq(s.scan(KeyAny, KeyAny, true).len(), 129)
+    val _ = d.tree.get([])
+    assert_eq(check_btrees(d.tree.space, [d.tree, s]).unwrap()[1].entries, 129)
+    pt_none_fixed(d, "the secondary tree")
+
+@test
+freeing_a_reopened_tree_loads_its_inner_nodes_and_frees_every_page()
+    val d = pt_reopen(pt_deep())
+    var m = mtr(d.log, 0)
+    free_tree_pages(d.tree.space, &m, d.tree.root_frame())
+    m.commit()
+    assert_eq(d.tree.space.allocated(), 1)
+    assert_eq(d.pool.size(), 1)
+    pt_none_fixed(d, "the freed tree")
+
+@test
+the_log_of_a_pooled_tree_rebuilds_its_pages_across_a_reopen()
+    var d = pt_deep(true)
+    d = pt_reopen(d)
+
+    for x in 0..<300
+        assert(d.tree.delete(pt_wide(x).view()))
+
+    for x in 512..<600
+        assert_eq(d.tree.insert(pt_wide(x).view(), pt_value(700, x).view()), Ok(true))
+
+    val _ = pt_check(d)
+    val replay = redo_pages()
+
+    for r in d.log.recs
+        val _ = replay.apply(r).unwrap()
+
+    for (pid, f) in d.tree.space.map.iter()
+        val g = replay.frame(pid).unwrap()
+        assert_eq(page_difference(&*f, &*g), None, s"page $pid")
+
+        // No record carries a frame's address (§3.8 rule 4).
+        if g.page[6] == PageTypeInner
+            for c in 0..<node_count(&*g) + 1
+                assert(node_child(&*g, c) & SwizzleTag == 0, s"child $c of page $pid is a PID")
+
+// -- opening a space ----------------------------------------------------------------------------------
+
+private pt_open_code(files: &SimSegmentFiles) -> string
+    val log: &PtLog = PtLog(buf(), false, 4096)
+    val pool = page_pool(files, log)
+
+    open_page_space_pooled(pool) match
+        Ok(_) -> "ok"
+        Err(e) ->
+            assert_eq(pool.fixed_pages(), 0)
+            e.code
+
+/** Writes a page of type `ty` as page 0 of data segment `seg`. */
+private pt_put_first(files: &SimSegmentFiles, seg: u64, ty: u8)
+    val pid = seg * SegmentPages
+    val f: &PageFrame = PageFrame(pid, 0, 0, [0; 16384])
+    var m = mtr(default_redo_sink(), 0)
+    m.init_page(&*f, ty, 0)
+    page_io(files.segment_device(DataSpace, seg).unwrap()).write(pid, f.page[..]).unwrap()
+
+@test
+opening_a_space_with_no_segment_is_io_error()
+    assert_eq(pt_open_code(sim_segment_files(1)), "D4004")
+
+@test
+opening_a_space_whose_bitmap_was_never_written_is_corrupt()
+    val files = sim_segment_files(1)
+    files.create_segment(DataSpace, 0).unwrap()
+    val _ = segment_grow(files, DataSpace, 0, 8).unwrap()
+    assert_eq(pt_open_code(files), "D1001")
+
+@test
+opening_a_space_whose_first_page_is_not_a_bitmap_is_corrupt()
+    val files = sim_segment_files(1)
+    files.create_segment(DataSpace, 0).unwrap()
+    pt_put_first(files, 0, PageTypeLeaf)
+    assert_eq(pt_open_code(files), "D1001")
+
+@test
+opening_a_space_loads_the_bitmap_of_every_segment()
+    val d = pt_new()
+    pt_write_out(d)
+    d.files.create_segment(DataSpace, 1).unwrap()
+    pt_put_first(d.files, 1, PageTypeBitmap)
+    val r = pt_open(d)
+    assert_eq(r.tree.space.bitmaps.len(), 2)
+    assert_eq(r.pool.loads, 2)
+    assert(r.tree.space.is_allocated(r.tree.root))
+    assert_eq(r.tree.space.allocate(), 2)
+
+@test
+opening_a_space_whose_second_segment_is_empty_is_io_error()
+    val d = pt_new()
+    pt_write_out(d)
+    d.files.create_segment(DataSpace, 1).unwrap()
+    assert_eq(pt_open_code(d.files), "D4004")
+
+@test
+a_page_freed_before_the_reopen_is_allocated_again_zeroed()
+    val first = pt_new()
+    val pid = first.tree.space.allocate()
+    val _ = first.tree.space.new_frame(pid)
+    first.tree.space.release(pid)
+    val d = pt_reopen(first)
+    // The first split takes the lowest free pages, the freed one among them.
+    pt_fill(d, 64)
+    assert(d.tree.space.is_allocated(pid))
+    assert_eq(pt_check(d).entries, 64)
+
+// -- failures -----------------------------------------------------------------------------------------
+
+@test
+refused_operations_hold_no_fix_and_change_nothing_in_a_reopened_tree()
+    val first = pt_deep()
+    val d = pt_reopen(first)
+    val long = pt_value(MaxKeyLen + 1, 1)
+    assert_eq(pt_code(d.tree.insert(long.view(), [])), "D2001")
+    assert_eq(pt_code(d.tree.update(long.view(), [])), "D2001")
+    assert_eq(pt_code(d.tree.insert(pt_wide(600).view(), pt_value(MaxLeafEntry, 1).view())), "D2002")
+    assert_eq(pt_code(d.tree.update(pt_wide(5).view(), pt_value(MaxLeafEntry, 1).view())), "D2002")
+    // A refused entry is refused before any page is loaded.
+    assert_eq(d.pool.loads, 1)
+    pt_none_fixed(d, "the refusals")
+    assert_eq(d.tree.insert(pt_wide(5).view(), []), Ok(false))
+    assert_eq(d.tree.update(pt_wide(600).view(), []), Ok(false))
+    assert(!d.tree.delete(pt_wide(600).view()))
+    assert(!d.tree.restamp(pt_wide(5).view(), 0, [], 1))
+    pt_none_fixed(d, "the operations that change nothing")
+    val _ = pt_check(d)
+    pt_same_pages(first.tree.space, d.tree.space, "after the refusals")
+
+/** The PID of the leaf holding wide key `x`. */
+private pt_leaf_of(d: PtDb, x: usize) -> u64
+    val path = buf[BtStep]()
+    d.tree.descend(pt_wide(x).view(), false, path).pid
+
+/** A reopened tree whose leaf holding wide key 300 has a flipped bit on its segment. */
+private pt_damaged() -> PtDb
+    val first = pt_deep()
+    pt_write_out(first)
+    val pid = pt_leaf_of(first, 300)
+    var img = page_image(&*first.tree.space.frame(pid).unwrap())
+    seal_page(img.view_mut())
+    img[9000] = img[9000] ^ 1
+    first.files.disk(DataSpace, 0).unwrap().write_page(pid, img.view()).unwrap()
+    pt_open(first)
+
+@test(should_trap: "does not match the page's")
+a_lookup_that_reaches_a_damaged_page_stops_and_never_answers()
+    val d = pt_damaged()
+    val _ = d.tree.get(pt_wide(300).view())
+
+@test
+a_damaged_leaf_leaves_the_other_leaves_of_a_reopened_tree_readable()
+    val d = pt_damaged()
+    assert_eq(d.tree.get(pt_wide(10).view()), Some(pt_value(700, 10)))
+    assert_eq(d.tree.get(pt_wide(500).view()), Some(pt_value(700, 500)))
+    pt_none_fixed(d, "the reads beside the damage")
+
+// TODO: un-ignore when a descent answers the error of a page it cannot load (D15).
+@test(ignore: "a descent has no error to answer, so a page that cannot be loaded stops the program")
+an_insert_that_reaches_a_damaged_page_answers_data_corrupted_and_holds_no_fix()
+    val d = pt_damaged()
+    assert_eq(pt_code(d.tree.insert(pt_wide(300).view(), [])), "D1001")
+    pt_none_fixed(d, "the failed insert")
+    assert_eq(d.tree.get(pt_wide(10).view()), Some(pt_value(700, 10)))
+
+// TODO: un-ignore when a descent answers the error of a page it cannot load (D15).
+@test(ignore: "a descent has no error to answer, so a page that cannot be loaded stops the program")
+an_update_whose_page_read_fails_answers_io_error_and_the_next_one_succeeds()
+    val d = pt_reopen(pt_deep())
+    val disk = d.files.disk(DataSpace, 0).unwrap()
+    disk.schedule(disk.next_op(), DkReadError)
+    assert_eq(pt_code(d.tree.update(pt_wide(300).view(), [])), "D4004")
+    pt_none_fixed(d, "the failed update")
+    assert_eq(d.tree.update(pt_wide(300).view(), []), Ok(true))
+    assert_eq(d.tree.get(pt_wide(300).view()), Some(buf[u8]()))
+
+// -- against a model ----------------------------------------------------------------------------------
+
+const PtKeys: usize = 400
+
+private pt_model_count(m: Buf[Option[Buf[u8]]]) -> usize
+    var n: usize = 0
+
+    for v in m
+        if v.is_some() then n += 1
+
+    n
+
+/** `ops` random operations on a pooled tree, a memory-mode tree and a model of the value of each of
+ * `PtKeys` keys, `wide` ones or short ones with values up to 3,500 bytes. Every answer must agree, no
+ * operation may leave a page fixed, every 100 operations the two spaces must hold the same pages,
+ * and every 170 the pooled database is written out and opened again.
+ */
+private pt_run(seed: u64, wide: bool, ops: usize) -> BtEvents
+    var d = pt_new()
+    val mem = btree(page_space(), 42)
+    val m = buf[Option[Buf[u8]]]()
+    var g = rng(seed, 7)
+    val key = (x: usize) -> if wide then pt_wide(x) else pt_short(x)
+
+    for _ in 0..<PtKeys
+        m.push(None)
+
+    for i in 0..<ops
+        val what = s"seed $seed, op $i"
+        val x = usize(g.below(u64(PtKeys)))
+        val k = key(x)
+        val v = pt_value(usize(g.below(if wide then 900 else 3501)), i)
+        val r = g.below(100)
+        // Growing, then shrinking.
+        val inserts: u64 = if i < ops / 2 then 60 else 15
+
+        if r < inserts
+            val fresh = m[x].is_none()
+            assert_eq(d.tree.insert(k.view(), v.view()), Ok(fresh), what)
+            assert_eq(mem.insert(k.view(), v.view()), Ok(fresh), what)
+            if fresh then m[x] = Some(v)
+        elif r < inserts + 10
+            val held = m[x].is_some()
+            assert_eq(d.tree.update(k.view(), v.view()), Ok(held), what)
+            assert_eq(mem.update(k.view(), v.view()), Ok(held), what)
+            if held then m[x] = Some(v)
+        elif r < 80
+            val held = m[x].is_some()
+            assert_eq(d.tree.delete(k.view()), held, what)
+            assert_eq(mem.delete(k.view()), held, what)
+            m[x] = None
+        elif r < 95
+            assert_eq(d.tree.get(k.view()), m[x], what)
+        else
+            val y = x + usize(g.below(u64(PtKeys - x)))
+            val forward = g.below(2) == 0
+            val got = d.tree.scan(KeyIncl(k), KeyExcl(key(y)), forward)
+            val want = buf[BtEntry]()
+
+            for j in 0..<y - x
+                val at = if forward then x + j else y - 1 - j
+                m[at] match
+                    Some(w) -> want.push(BtEntry(key(at), w))
+                    None -> ()
+
+            assert(got == want, s"$what: the scan differs")
+
+        pt_none_fixed(d, what)
+
+        if i % 100 == 99
+            val s = pt_check(d)
+            assert_eq(s.entries, pt_model_count(m), what)
+            assert_eq(s, check_btree(mem).unwrap(), what)
+            pt_same_pages(mem.space, d.tree.space, what)
+
+        if i % 170 == 169 then d = pt_reopen(d)
+
+    for x in 0..<PtKeys
+        assert_eq(d.tree.delete(key(x).view()), m[x].is_some(), s"seed $seed, drain $x")
+
+    assert_eq(pt_check(d), BtStats(1, 1, 1, 0))
+    assert_eq(d.tree.space.allocated(), 2)
+    pt_none_fixed(d, "the drain")
+    *mem.events
+
+@test
+a_reopened_pooled_tree_agrees_with_a_model_and_with_memory_mode_on_wide_keys()
+    for seed in [1, 2]
+        val e = pt_run(u64(seed), true, 1500)
+        assert(e.leaf_splits > 0)
+        assert(e.root_splits > 0)
+        assert(e.leaf_merges > 0)
+
+@test
+a_reopened_pooled_tree_agrees_with_a_model_and_with_memory_mode_on_large_values()
+    for seed in [3, 4]
+        val e = pt_run(u64(seed), false, 1500)
+        assert(e.leaf_splits > 0)
+        assert(e.root_splits > 0)
+        assert(e.leaf_merges > 0)
