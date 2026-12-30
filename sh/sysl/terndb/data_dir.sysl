@@ -35,6 +35,14 @@ const ControlDurabilityNone: u8 = 0
 const ControlDurabilitySnapshot: u8 = 1
 const ControlDurabilityLog: u8 = 2
 
+/** The durability a database directory runs at, by its `c-api.md` §4.1 name: `log` or `snapshot`.
+ * `none` has no directory to run in (§4.2 rule 3), so it is no answer here, nor is any other word.
+ */
+durability_of(word: string) -> Option[u8] = word match
+    "log" -> Some(ControlDurabilityLog)
+    "snapshot" -> Some(ControlDurabilitySnapshot)
+    _ -> None
+
 /** The `state` byte (§2.2). */
 const ControlStateClean: u8 = 0
 const ControlStateOpen: u8 = 1
@@ -251,6 +259,15 @@ struct DataDir
     wal_shift: u64
     /** What `recover` found, and the store it opened, which `snapshot` writes out. */
     opened: Option[Recovered]
+    /** The durability this open runs at (§8.1), `ControlDurabilityLog` unless set before
+     * `recover`: under `ControlDurabilitySnapshot` nothing after recovery is logged, a crash keeps
+     * the last snapshot, and each snapshot writes this into `CONTROL` (Q640).
+     */
+    durability: u8
+    /** When the next snapshot is due (Q209); its settings may be changed before `recover`. */
+    trigger: SnapshotTrigger
+    /** What the snapshot interval is measured on: the engine's clock once `serve_engine` has it. */
+    clock: &Clock
     /** The copy-on-write state every change to the opened store is announced to (§8.2, Q651). */
     cow: &SnapCow
     /** The snapshot running alongside writers, between `snapshot_begin` and its end. */
@@ -266,10 +283,18 @@ struct DataDir
         val cfg = wal_config_sized(self.control.db_uuid.view(), self.control.timeline, self.wal_shift)
         val pages = load_generation(self.path, self.control.generation)?
         val r = recover_store_over(file_wal_dir(s"${self.path}/wal"), cfg, self.wal, self.control.redo_lsn, self.control.checkpoint_lsn, pages)?
+
+        // What recovery undid (and a new database's bootstrap) is made durable before the log is
+        // let go: a crash before the first snapshot recovers to this same state again.
+        if self.durability == ControlDurabilitySnapshot
+            self.wal.flush()?
+            r.store.rows.log_into(null_sink())
+
         val rows = r.store.rows
         rows.data.sink = cow_sink(rows.data.sink, self.cow)
         rows.space.sink = cow_sink(rows.space.sink, self.cow)
         self.opened = Some(r)
+        self.trigger.taken(self.clock.now_ms(), self.wal.end_lsn(), r.store.rows.last_commit)
         Ok(r)
 
     /** Takes a snapshot of the store `recover` opened (§8.2, Q619): `snapshot_until(SnapAll)`. */
@@ -370,6 +395,7 @@ struct DataDir
         val g = r.generation
         val snap = r.cp.redo_lsn
         if stop == SnapAfterWrite then return Ok(SnapshotTaken(g, snap, 0, r.pages, 0, copied))
+        val quiet = self.wal.end_lsn() == snap
         val lsn = self.wal.append(wal_record(0, WbCheckpointEnd(r.cp)))?.lsns[0]
         self.wal.flush()?
         if stop == SnapAfterSeal then return Ok(SnapshotTaken(g, snap, lsn, r.pages, 0, copied))
@@ -381,18 +407,56 @@ struct DataDir
         c.next_txn_id = r.cp.next_txn_id
         c.next_oid = r.cp.next_oid
         c.undo_low = r.cp.undo_low
+        c.durability = self.durability
         self.write_control(c)?
         if stop == SnapAfterControl then return Ok(SnapshotTaken(g, snap, lsn, r.pages, 0, copied))
         remove_stale_generations(self.path, g)?
         if stop == SnapAfterDelete then return Ok(SnapshotTaken(g, snap, lsn, r.pages, 0, copied))
         val recycled = self.wal.recycle(snap)?
+        // Measured from the barrier (Q666): what writers logged and committed while the snapshot ran
+        // is not in it, so it counts towards the next one. With nothing logged since the barrier,
+        // the seal alone is no change, and the triggers start after it.
+        val base = if quiet then self.wal.end_lsn() else snap
+        self.trigger.taken(self.clock.now_ms(), base, r.cp.last_commit_seq)
         Ok(SnapshotTaken(g, snap, lsn, r.pages, recycled, copied))
+
+    /** Whether a snapshot is due now (`SnapshotTrigger.due`), and why; `SnapDueNone` before
+     * `recover` and after a close.
+     */
+    snapshot_due(self) -> u8
+        if self.shut || self.opened.is_none() then return SnapDueNone
+        self.trigger.due(self.clock.now_ms(), self.wal.end_lsn(), self.opened.unwrap().store.rows.last_commit)
+
+    /** One server turn's share of the snapshots (Q665): with one running, up to
+     * `trigger.step_pages` more of its pages streamed (0: all of them); with none running and one due
+     * (`snapshot_due`), one begun (`snapshot_begin`, the barrier) and its first `step_pages` streamed.
+     * Once no page is left the snapshot is finished in the same turn (`snapshot_finish`: sync, seal,
+     * `CONTROL`). Writers run between the turns, copy-on-write keeping the image at the barrier's
+     * instant, and their records land in the WAL above the barrier (§8.2). No second snapshot is
+     * begun while one runs. Answers why a snapshot was begun this turn, `SnapDueNone` when none was.
+     * The server calls this between turns, on its one thread, so no writer is inside a
+     * mini-transaction (Q620); a transaction left open across turns is no reason to wait (Q644). A
+     * failure ends the snapshot (`snapshot_end`) and is answered (`D4004`).
+     */
+    snapshot_tick(*self) -> Result[u8, CodecError]
+        var why = SnapDueNone
+        if self.taking.is_none()
+            why = self.snapshot_due()
+            if why == SnapDueNone then return Ok(SnapDueNone)
+            _ = self.snapshot_begin()?
+
+        val n = if self.trigger.step_pages == 0 then 0xFFFFFFFFFFFFFFFF else self.trigger.step_pages
+        val left = self.snapshot_step(n)?
+        if left == 0 then _ = self.snapshot_finish(SnapAll)?
+        Ok(why)
 
     /** The engine `terndb serve --data` serves (Q615): this database's store, opened through
      * `recover`, whose commits are durable in this directory's WAL as each transaction's
-     * `synchronous` level says. Recovery has written what it undid before the first request.
+     * `synchronous` level says, or, under `snapshot` durability, at the next snapshot. Recovery has
+     * written what it undid before the first request. The snapshot interval is measured on `clock`.
      */
     serve_engine(*self, now: i64, clock: &Clock) -> Result[&Engine, CodecError]
+        self.clock = clock
         val r = self.recover()?
         self.wal.flush()?
         Ok(engine_over(r.store, now, clock))
@@ -560,7 +624,8 @@ private open_locked(path: string, f: File, create: CreateMode, wal_shift: u64) -
 
 /** The open directory, once `CONTROL` is written with `state` 1. */
 private opened_as(path: string, file: File, control: ControlData, slot: usize, wal: &Wal, created: bool, wal_shift: u64) -> Result[&DataDir, CodecError]
-    var d: &DataDir = DataDir(path, file, control, slot, wal, control.state == ControlStateClean, created, false, wal_shift, None, snap_cow(), None)
+    var d: &DataDir = DataDir(path, file, control, slot, wal, control.state == ControlStateClean, created, false, wal_shift, None,
+        ControlDurabilityLog, snapshot_trigger(), MonotonicClock(), snap_cow(), None)
     var c = control
     c.state = ControlStateOpen
     d.write_control(c)?
