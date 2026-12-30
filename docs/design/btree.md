@@ -52,6 +52,11 @@ and `btree_model_tests.sysl` (a seeded model test).
   the pair is cut again as a split would cut it, and the new separator replaces the old in the parent, which may
   split the parent (only growth follows, so the walk up stops). A root left with no separator absorbs its one child
   and frees it, dropping a level and keeping its PID; an empty tree is an empty root leaf.
+- **Pages reserved first.** Before an insert or update changes a node, it reserves the most pages its splits can
+  take (`split_pages`): one for the leaf, one for each inner node above without room for the longest separator, two
+  for the root. One that cannot be made is `io_error` (`D4004`) with the tree unchanged (§6.3 rule 4, Q677). A
+  redistribution that would split the parent for a page that cannot be made is left undone, so a delete never fails
+  (Q687).
 - **Scans** are a cursor: forward from the first key at or above the lower bound, backward from the last at or
   below the upper. At a leaf's end the next leaf is found by descending again with the leaf's upper fence; going
   backward, by descending with its lower fence towards the keys just below it (§3.3, fence keys, not sibling

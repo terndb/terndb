@@ -1031,6 +1031,14 @@ each segment are its header, so records start at offset 4,096 and the first LSN 
    remains of a segment starts the next, after a PAD (§6.2 rule 2), so a mini-transaction is at most 2²⁶ − 4,096
    bytes. A PAD inside a mini-transaction is corruption (`data_corrupted`).
 3. Latches held for a mini-transaction are released only after its records are in the WAL buffer.
+4. **A page that cannot be made is refused before the change begins.** Making room for a new page (creating or
+   growing its segment, §2.3) can fail, as on a full disk, and a mini-transaction has no way back once it has
+   changed a page. So a change that takes new pages MUST first make room for every page it can take: the right
+   half of each node it can split, both halves of a root, a new tree's root, every page of its overflow chains,
+   the bitmap page of a segment it opens, and the undo page of the record it logs. If that fails, the change is
+   refused with `io_error` (`D4004`), and the pages, the allocation bitmaps, the undo log and the WAL's page
+   records are as if it had not begun; only a file record already durable, and a segment longer than it was, can
+   remain (Q677). A write of a row makes room for its undo record and its row change together, before either.
 
 *Rationale:* the one-page rule is what makes redo partitionable by page (§6.9). Grouping is what makes a structure
 change atomic without logical redo. The scheme is InnoDB's mini-transaction.
@@ -1197,9 +1205,9 @@ applied, even if some of them would validate.
 applied by the dispatcher itself after a barrier, before any later page record is dispatched. A file record is
 logged before the file change it describes, and the change starts only once the log is durable through the record,
 so a failed append or log sync changes no file and a failed change is `io_error` (`D4004`) that redo later completes
-(Q671, Q672); a segment that already exists, or already holds the pages asked for, logs nothing and is left untouched
-(Q670). With no segment files (the in-memory mode) redo skips file records (Q673). Its redo is idempotent (Q660):
-`FILE_CREATE` creates the segment as
+(Q671, Q672), the page change that needed it being refused whole (§6.3 rule 4); a segment that already exists, or
+already holds the pages asked for, logs nothing and is left untouched (Q670). With no segment files (the
+in-memory mode) redo skips file records (Q673). Its redo is idempotent (Q660): `FILE_CREATE` creates the segment as
 an empty file when it is missing and leaves an existing one untouched; `FILE_EXTEND` grows the segment with zero
 pages to `new_page_count` and syncs it when it holds fewer pages, and changes nothing when it holds as many or more,
 since a segment never shrinks but by `FILE_DELETE` (Q661). A `FILE_EXTEND` of a segment that does not exist, a
@@ -1257,6 +1265,12 @@ ignored. When the end's segment is itself missing or not this log's, it is delet
 
 A rollback at run time is the undo phase for one transaction: the same chain walk, the same COMPENSATION records,
 and then `TXN_ABORT`.
+
+A step that gives a row back a longer version may split its leaf. When a page for that cannot be made (§6.3 rule 4),
+the rollback ends before the step, and the engine MUST NOT append another record or acknowledge another commit: it
+stops as after a failed sync (D14), and the next recovery takes the steps that are left (Q686). Removing an entry
+never needs a page: where evening out two nodes would split their parent and its page cannot be made, the nodes are
+left as they are (Q687).
 
 ### 6.11 Backup, PITR and replication
 

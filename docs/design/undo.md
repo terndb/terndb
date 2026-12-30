@@ -54,7 +54,9 @@ layouts and rollback to a record) and `undo_model_tests.sysl` (a seeded model te
   `UndoLocked(holder)` and changes nothing (§4.1, the write lock is the `txn` field); deciding to wait,
   or `serialization_failure` for a version newer than the snapshot (`isolation.md` §4.2), stays the
   store's. A transaction that writes a row twice writes two records, so the rollback chain can undo
-  either, as savepoints will need.
+  either, as savepoints will need. Every page the record and the row change can take is reserved before
+  the record is appended (`write_row`), so a page that cannot be made is `io_error` (`D4004`) with no
+  record on T's chain and the row as it was (§6.3 rule 4, Q677).
 - **Locks** (`lock`, Q49). A transaction that neither wrote nor locked a live row takes its write lock
   with a LOCK record: the row then carries `txn = T`, the record's address and `LOCK_ONLY`, its columns
   untouched. A LOCK, UPDATE or DELETE over a row with `LOCK_ONLY` sets record flag bit 2, "the old
@@ -82,7 +84,9 @@ layouts and rollback to a record) and `undo_model_tests.sysl` (a seeded model te
   **Restoring a ghost whose DELETE is already below `undo_low` removes the row instead**: purge passed
   that DELETE while the rolled-back insert owned the row, so it left the row, and no later purge would
   reach it again. The ghost is invisible to every snapshot, since its DELETE committed at or before the
-  purge horizon. The model test found this case.
+  purge horizon. The model test found this case. A step whose page cannot be made ends the rollback,
+  whole or to a record, with `D4004` and stops the log (`stop_log`), so nothing half rolled back can
+  commit; recovery takes the steps left (§6.10, Q686).
 - **Rollback to a record** (`rollback_to(T, stop)`, for a statement that must wait part-way and for a
   savepoint): the records above `stop`, an earlier head of T's chain (`last_record`), are applied
   backward as rollback applies them, and `stop` becomes the head again. T stays active. The records
