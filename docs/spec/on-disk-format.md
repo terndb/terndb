@@ -125,6 +125,11 @@ leaves slot 1 all zeros. Neither slot valid is `data_corrupted`, as is a valid s
 release's (§7.2), a `feature_flags` bit the release does not know, or a `page_size` other than 16,384 is
 `format_unsupported`.
 
+An open MUST write the slot it reads again, the same bytes at the same offset, and sync it before it relies on it:
+before it deletes the generation the other slot may name (§2 rule 2) and before it writes the other slot. The slot
+may otherwise only read back, its own sync having failed (D14), and a power loss would then leave the older slot
+naming a generation that is gone (Q705).
+
 *Rationale:* the two alternating slots give an atomic control update without a rename, as in InnoDB's doublewritten
 header and SQLite's two-step journal header.
 
@@ -1135,7 +1140,8 @@ Segment files are named `<timeline:08x>-<first lsn:016x>.twal` and are exactly 6
 record of a newer `rec_format`, is `format_unsupported`, not the end of the log.
 
 A segment MAY be recycled (renamed and rewritten) only once it is below every retention bound: the checkpoint's
-`redo_lsn`, the archiver, every replication slot and any running backup.
+`redo_lsn`, the archiver, every replication slot and any running backup. Before a record goes into a segment, new or
+recycled, its header, its preallocation and its name in the directory MUST all be synced.
 
 ### 6.7 Group commit and the flush rule
 
@@ -1149,7 +1155,8 @@ A segment MAY be recycled (renamed and rewritten) only once it is below every re
    block boundary with a PAD record, and the next flush starts in a fresh block. Where fewer than 32 bytes
    remain before the boundary, the PAD runs through the following block as well. *Rationale:* a torn rewrite of a
    partly durable block would destroy commits already acknowledged, which Postgres and InnoDB risk by rewriting
-   their last log page. Padding costs at most 4 KiB per sync, which a group amortizes.
+   their last log page. Padding costs at most 4 KiB per sync, which a group amortizes. An open, before its first
+   flush, writes the last flush again, byte for byte (§6.9): a torn rewrite of equal bytes changes none of them.
 4. Several in-flight writes of one flush MAY complete in any order. `durable_lsn` advances only over a prefix whose
    every block has been written and synced.
 
@@ -1214,10 +1221,14 @@ applied by the dispatcher itself after a barrier, before any later page record i
 logged before the file change it describes, and the change starts only once the log is durable through the record,
 so a failed append or log sync changes no file and a failed change is `io_error` (`D4004`) that redo later completes
 (Q671, Q672), the page change that needed it being refused whole (§6.3 rule 4); a segment that already exists, or
-already holds the pages asked for, logs nothing and is left untouched (Q670). With no segment files (the
+already holds the pages asked for, logs nothing and keeps its bytes (Q670). That a segment is there, or is long
+enough, may only read back, the sync of its creation or growth having failed (D14). So before either is relied on,
+at run time and in redo alike, the directory of an existing segment MUST be synced, and page `new_page_count` − 1 of
+one already long enough MUST be written again as it is and the segment synced (Q704); the page pool does so once for
+each segment and each growth. With no segment files (the
 in-memory mode) redo skips file records (Q673). Its redo is idempotent (Q660): `FILE_CREATE` creates the segment as
-an empty file when it is missing and leaves an existing one untouched; `FILE_EXTEND` grows the segment with zero
-pages to `new_page_count` and syncs it when it holds fewer pages, and changes nothing when it holds as many or more,
+an empty file when it is missing and leaves an existing one's bytes untouched; `FILE_EXTEND` grows the segment with zero
+pages to `new_page_count` and syncs it when it holds fewer pages, and changes no byte when it holds as many or more,
 since a segment never shrinks but by `FILE_DELETE` (Q661). A `FILE_EXTEND` of a segment that does not exist, a
 `space` other than 0 or 1, a `segment_no` no PID of the space can name, or a `new_page_count` of 0 or above the
 space's segment size (65,536 data, 4,096 undo pages) is `data_corrupted` (Q662). For each page record the worker:
@@ -1270,6 +1281,26 @@ a crashed flush wrote can survive past one it lost, whole and at its own LSN; a 
 boundary would leave it to be read as the log's once new records reach it, and one to the segment's end
 overwrites every such block. A later segment may hold such records too, which is why it is deleted rather than
 ignored. When the end's segment is itself missing or not this log's, it is deleted and made afresh instead.
+
+**What an open reads is not yet durable.** After a failed sync the operating system may go on serving blocks that
+never reached the disk, and count them as written, so that a later sync succeeds without writing them (D14). A
+process that starts again without a machine crash reads them as part of the log. So before anything depends on the
+log, the open MUST (Q703):
+
+1. delete the later segments, and then sync the log's directory, whether or not it deleted any: a creation, a
+   renaming or a removal whose own sync failed only reads back too. This comes before the PAD, after which the log
+   leads into the next segment;
+2. write the log's **last flush** again, the same bytes at the same offsets as the scan read them, up to the end of
+   the log, with the header of every segment that flush began, then the PAD, and sync every segment written.
+
+An earlier flush needs nothing: a flush starts only once every one before it is synced (§6.7), and a log that was
+reopened takes a record only once these steps are done. The last flush starts, at the latest, at the end of the last
+PAD that has a record other than a PAD after it and that does not reach its segment's end; a PAD to the segment's
+end may lie inside a flush, and a PAD followed by nothing but PADs may be what an open whose own sync failed
+wrote. Nothing before `redo_lsn`, or before the block holding the checkpoint record CONTROL names, is written again.
+The cost is thus one directory sync and about one flush, after a clean close the checkpoint record's own.
+The steps may be cut short anywhere and are then done again: a block they were writing holds either what it held or
+the same bytes made durable, a torn write mixes equal bytes, and a record that was durable stays so.
 
 ### 6.10 Rollback at run time
 
@@ -1471,7 +1502,8 @@ sync, and reorder writes issued before one sync. "Recover" means run §6.9 (or �
 **Logging**
 
 - **D5.** No page reaches its segment with a `page_lsn` above the durable WAL end at the time of the write.
-- **D6.** `durable_lsn` never decreases, and no block wholly below it is ever written again.
+- **D6.** `durable_lsn` never decreases, and no block wholly below it is ever written again, but
+  by an open, with the bytes it already holds (§6.9).
 - **D7.** For every page modified after a checkpoint's `redo_lsn`, the first record touching it at or after
   `redo_lsn` is an `FPI` or a `PAGE_INIT`.
 - **D8.** Every page record touches exactly one page and depends on no other page's contents.
@@ -1491,7 +1523,12 @@ sync, and reorder writes issued before one sync. "Recover" means run §6.9 (or �
 - **D13.** A torn CONTROL write leaves the other slot valid, and the open uses the newest valid slot.
 - **D14.** **A failed sync is fatal.** After any sync of the WAL, a segment or CONTROL returns an error, the engine
   MUST NOT acknowledge any commit that the sync covered, and MUST stop and recover from storage rather than retry
-  the sync. (A retried sync may report success over pages the kernel has already dropped.)
+  the sync. (A retried sync may report success over pages the kernel has already dropped.) Those pages may still
+  read back, to this process and to the next, so what a file is read to hold MUST NOT be taken as durable after a
+  failed sync until it has been written again and synced: the log's last flush and CONTROL's slot at an open (§6.9,
+  §2.2), a segment's length before it is relied on (§6.9). A directory's entries have nothing to write again; they
+  go through the file system's journal, which stops at a failed write rather than drop it, so a later sync of the
+  directory that succeeds covers them.
 - **D15.** A read error or checksum failure during normal operation fails the operation that needed the page, with
   an error naming the PID (`io_error`, `D4004`, or `data_corrupted`, `D1001`), and never returns wrong data: a scan
   that fails part way answers the error and not the rows before it as if they were all. Operations that do not need

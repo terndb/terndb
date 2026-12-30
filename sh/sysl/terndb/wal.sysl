@@ -1,7 +1,6 @@
 module sh.sysl.terndb
 
 import sysl.buf.{Buf, buf, buf_filled}
-import sysl.slices.copy
 import sysl.threads.Mutex
 
 // The WAL writer (`on-disk-format.md` §6.3, §6.6, §6.7, §9 D6, D12, D14): it assigns LSNs, keeps a
@@ -80,10 +79,12 @@ struct WalIo
     dev: Option[&BlockDevice]
     header_crc: u32
 
-    /** The device of segment `k`, creating it if it is not open: a spare left by recycling under
-     * its name is taken over, or else a new file is made, then its header is written, the rest of
-     * the segment preallocated as zeros where the file does not reach, and all of it synced before a
-     * record goes in.
+    /** The device of segment `k`, creating it if it is not open: a file under its name, a spare left
+     * by recycling or a segment being written again (`wal_open`), is taken over, or else a new file
+     * is made, then its header is written, the rest of the segment preallocated as zeros where the
+     * file does not reach, and all of it, its name in the directory included, synced before a record
+     * goes in. A file that has the segment's header keeps it byte for byte. The name is synced for a
+     * file that was there too: the renaming that made it a spare may not have been.
      */
     segment(*self, k: u64) -> Result[&BlockDevice, CodecError]
         if self.dev.is_some() && self.seg_no == k then return Ok(self.dev.unwrap())
@@ -103,7 +104,11 @@ struct WalIo
             Ok(d) -> d
             Err(e) -> return Err(wal_io_error(if spare then "an open" else "a create", name, e))
 
-        val header = wal_segment_header(self.cfg, first, prev)
+        val held = if spare then held_header(dev, name, self.cfg, first)? else None
+
+        val header = held match
+            Some(h) -> h
+            None -> wal_segment_header(self.cfg, first, prev)
 
         dev.write_blocks(0, header.view()) match
             Err(e) -> return Err(wal_io_error("a write", name, e))
@@ -128,15 +133,53 @@ struct WalIo
             Err(e) -> return Err(wal_io_error("a sync", name, e))
             Ok(_) -> ()
 
-        if !spare
-            self.dir.sync() match
-                Err(e) -> return Err(wal_io_error("a sync", self.dir.name(), e))
-                Ok(_) -> ()
-
+        self.sync_dir()?
         self.seg_no = k
         self.dev = Some(dev)
         self.header_crc = wal_header_crc(header.view())
         Ok(dev)
+
+    /** Opens segment `k`, which is this log's, to be written on after what it holds, its header and
+     * its preallocation left as they are.
+     */
+    resume(*self, k: u64) -> Result[unit, CodecError]
+        val name = self.name_of(k)
+
+        val dev = self.dir.open(name) match
+            Ok(d) -> d
+            Err(e) -> return Err(wal_io_error("an open", name, e))
+
+        self.header_crc = self.header_crc_of(k + 1)?
+        self.seg_no = k
+        self.dev = Some(dev)
+        Ok(())
+
+    /** The bytes from the start of the 4 KiB block LSN `lsn` lies in up to `lsn`, as its segment
+     * holds them; zeros where its file does not reach.
+     */
+    block_start(*self, lsn: u64) -> Result[Buf[u8], CodecError]
+        val shift = self.cfg.shift
+        val name = self.name_of(wal_segment_of(lsn, shift))
+        val off = wal_segment_offset(wal_block_floor(lsn), shift)
+        var page = buf_filled(DbPageSize, u8(0))
+
+        val dev = self.dir.open(name) match
+            Ok(d) -> d
+            Err(e) -> return Err(wal_io_error("an open", name, e))
+
+        val held = dev.page_count() match
+            Ok(n) -> n
+            Err(e) -> return Err(wal_io_error("a read", name, e))
+
+        if off / u64(DbPageSize) < held
+            dev.read_page(off / u64(DbPageSize), page.view_mut()) match
+                Err(e) -> return Err(wal_io_error("a read", name, e))
+                Ok(_) -> ()
+
+        val at = usize(off % u64(DbPageSize))
+        val out = buf[u8]()
+        out.extend(page.view()[at..<at + usize(lsn - wal_block_floor(lsn))])
+        Ok(out)
 
     /** The header CRC a segment after `k - 1` names as its predecessor's: segment `k - 1`'s, read
      * from its file, or 0 when there is none or it is not this log's (§6.6 `prev_segment_crc`).
@@ -258,6 +301,27 @@ struct WalIo
         Ok(_) -> Ok(())
         Err(e) -> Err(wal_io_error("a remove", self.name_of(k), e))
 end WalIo
+
+/** The header block `dev` holds when it is that of the segment of `cfg` starting at `first`; `None`
+ * when it is another's, as a spare's is, or none.
+ */
+private held_header(dev: &BlockDevice, name: string, cfg: WalConfig, first: u64) -> Result[Option[Buf[u8]], CodecError]
+    val pages = dev.page_count() match
+        Ok(n) -> n
+        Err(e) -> return Err(wal_io_error("a read", name, e))
+
+    if pages == 0 then return Ok(None)
+    var page = buf_filled(DbPageSize, u8(0))
+
+    dev.read_page(0, page.view_mut()) match
+        Err(e) -> return Err(wal_io_error("a read", name, e))
+        Ok(_) -> ()
+
+    page.truncate(usize(WalSegmentHeaderSize))
+
+    wal_check_segment_header(page.view(), cfg, first) match
+        Ok(true) -> Ok(Some(page))
+        _ -> Ok(None)
 
 /** The write-ahead log, open for appending. Build one with `wal_create` or `wal_open`. Every method
  * may be called from any thread.
@@ -457,22 +521,25 @@ wal_create(dir: &WalDir, cfg: WalConfig) -> Result[&Wal, CodecError]
  * (§6.9: "MUST write a PAD from the end of the log … MUST delete or ignore every later segment").
  * When the end's segment is itself missing or not this log's, it is removed and made afresh when the
  * log reaches it.
+ *
+ * What the scan read may be only readable: after a sync fails the system can go on serving what it
+ * did not write, and call it clean (D14). So the directory is synced, and with the pad, in the same
+ * flush, the log's last flush before the end (`WalReader.tail`) is written again from the bytes the
+ * scan read. Everything the log holds is then durable, and only then is the log answered. The bytes
+ * are the same at the same place, so a crash partway leaves each block as it was or as it is to be.
  */
 wal_open(dir: &WalDir, cfg: WalConfig, from: u64, must_reach: u64) -> Result[&Wal, CodecError]
     val r = wal_reader(dir, cfg, from, must_reach)
+    r.keep_tail = true
     r.rest()?
     val e = r.end()
     val shift = cfg.shift
     val k = wal_segment_of(e, shift)
     var io = WalIo(dir, cfg, k, None, 0)
-    var removed = false
 
     for s in io.segments()?
-        if s > k
-            io.remove(s)?
-            removed = true
+        if s > k then io.remove(s)?
 
-    if removed then io.sync_dir()?
     val name = io.name_of(k)
 
     val there = dir.has(name) match
@@ -480,9 +547,7 @@ wal_open(dir: &WalDir, cfg: WalConfig, from: u64, must_reach: u64) -> Result[&Wa
         Err(x) -> return Err(wal_io_error("a lookup", name, x))
 
     var header_ok = false
-    var dev: Option[&BlockDevice] = None
     var first_page = buf_filled(DbPageSize, u8(0))
-    var block = buf_filled(usize(WalBlock), u8(0))
 
     if there
         val d = dir.open(name) match
@@ -500,41 +565,35 @@ wal_open(dir: &WalDir, cfg: WalConfig, from: u64, must_reach: u64) -> Result[&Wa
 
             header_ok = wal_check_segment_header(first_page.view(), cfg, wal_segment_lsn(k, shift))?
 
-        dev = Some(d)
+    if !header_ok && there then io.remove(k)?
 
-    if !header_ok
-        if there
-            io.remove(k)?
-            io.sync_dir()?
+    // Always, since a removal, a creation or a renaming whose own sync failed only reads back too;
+    // and before the pad, which would lead the log on into a removed segment that came back.
+    io.sync_dir()?
+    val tail = r.tail()
 
+    if !header_ok && tail.len() == 0
         val st = WalState(shift, e, buf[u8](), e, e, None, 0)
         return Ok(Wal(Mutex.new(st), Mutex.new(io)))
 
-    // The block the end lies in is written again whole, its bytes before the end as they are.
-    val d = dev.unwrap()
-    val floor = wal_block_floor(e)
-    val off = wal_segment_offset(floor, shift)
-    var page = buf_filled(DbPageSize, u8(0))
+    // What is written again starts at a block: the last flush's first, or the one `must_reach` lies
+    // in, everything before which is durable.
+    val known = wal_block_floor(must_reach)
+    val base = if known > r.tail_base then known else wal_block_floor(r.tail_base)
+    val again = buf[u8]()
 
-    // A segment cut short can end exactly where its file does, at a page it does not hold; that
-    // block is all to be written, and nothing of it is kept.
-    val held = d.page_count() match
-        Ok(n) -> n
-        Err(x) -> return Err(wal_io_error("a read", name, x))
+    if base < r.tail_base
+        val start = io.block_start(r.tail_base)?
+        again.extend(start.view())
+        again.extend(tail.view())
+    else
+        again.extend(tail.view()[usize(base - r.tail_base)..<tail.len()])
 
-    if off / u64(DbPageSize) < held
-        d.read_page(off / u64(DbPageSize), page.view_mut()) match
-            Err(x) -> return Err(wal_io_error("a read", name, x))
-            Ok(_) -> ()
-
-    val in_page = usize(off % u64(DbPageSize))
-    copy(block.view_mut(), page.view()[in_page..<in_page + usize(WalBlock)])
-    val prefix = buf[u8]()
-    prefix.extend(block.view()[0..<usize(e - floor)])
-    io.dev = dev
-    io.header_crc = wal_header_crc(first_page.view())
-    var st = WalState(shift, floor, prefix, e, e, None, 0)
-    st.fill_segment()
+    // A flush that began inside a segment found its header durable; at a segment's start the header
+    // is written again with it (`WalIo.segment`).
+    if wal_segment_offset(base, shift) > WalSegmentHeaderSize then io.resume(wal_segment_of(base, shift))?
+    var st = WalState(shift, base, again, e, base, None, 0)
+    if header_ok then st.fill_segment()
     val target = st.end
     val w: &Wal = Wal(Mutex.new(st), Mutex.new(io))
     w.wait_durable(target)?
