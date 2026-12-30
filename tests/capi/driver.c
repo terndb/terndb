@@ -11,9 +11,11 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <sys/event.h>
 #include <sys/time.h>
 #include <sys/wait.h>
@@ -551,16 +553,24 @@ static void abort_null_getter(void) {
 
 /* ---- §2.3 threads ----------------------------------------------------------------------------- */
 
-struct hammer { terndb_conn *c; int ok, busy, other; };
+struct hammer { terndb_conn *c; int ok, busy, other, calls; atomic_int *refused; };
 
+/* At least 300 calls. With `refused`, which two threads share, it goes on until this thread has had a
+ * call run and either thread one refused, however the threads are scheduled; 30 s without that ends it. */
 static void *hammer_main(void *arg) {
     struct hammer *h = arg;
-    for (int i = 0; i < 300; i++) {
+    time_t end = time(NULL) + 30;
+    while (h->calls < 300 ||
+           (h->refused != NULL && (h->ok == 0 || atomic_load(h->refused) == 0) && time(NULL) < end)) {
+        h->calls++;
         terndb_error *e = NULL;
         int32_t st = 0;
         int r = terndb_transaction_status(h->c, 1, &st, NULL, &e);
         if (r == 0) h->ok++;
-        else if (strcmp(code_of(e), "C1004") == 0) h->busy++;
+        else if (strcmp(code_of(e), "C1004") == 0) {
+            h->busy++;
+            if (h->refused != NULL) atomic_fetch_add(h->refused, 1);
+        }
         else h->other++;
         terndb_error_free(e);
     }
@@ -571,7 +581,8 @@ static void test_conn_concurrent_use(void) {
     init();
     terndb_db *db = NULL;
     terndb_conn *c = with_table(&db);
-    struct hammer a = {c, 0, 0, 0}, b = {c, 0, 0, 0};
+    atomic_int refused = 0;
+    struct hammer a = {c, 0, 0, 0, 0, &refused}, b = {c, 0, 0, 0, 0, &refused};
     pthread_t ta, tb;
     pthread_create(&ta, NULL, hammer_main, &a);
     pthread_create(&tb, NULL, hammer_main, &b);
@@ -579,7 +590,7 @@ static void test_conn_concurrent_use(void) {
     pthread_join(tb, NULL);
     /* Every call either ran or was refused with C1004; some were refused, and all ran alone. */
     CHECK(a.other == 0 && b.other == 0);
-    CHECK(a.ok + a.busy == 300 && b.ok + b.busy == 300);
+    CHECK(a.ok + a.busy == a.calls && b.ok + b.busy == b.calls);
     CHECK(a.ok > 0 && b.ok > 0);
     CHECK(a.busy + b.busy > 0);
     /* The connection still serves afterwards. */
@@ -590,7 +601,7 @@ static void test_conn_moves_between_threads(void) {
     init();
     terndb_db *db = NULL;
     terndb_conn *c = with_table(&db);
-    struct hammer a = {c, 0, 0, 0};
+    struct hammer a = {c, 0, 0, 0, 0, NULL};
     pthread_t ta;
     pthread_create(&ta, NULL, hammer_main, &a);
     pthread_join(ta, NULL);
