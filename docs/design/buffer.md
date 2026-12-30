@@ -89,10 +89,28 @@ recover from storage.
 
 ## Swizzling
 
-Left out at this level. §3.8 makes swizzling a MAY: the buffer manager *may* replace a child reference by its
-frame's address. The pool never does, so every page in a frame holds PIDs and rule 4 holds trivially; a tree on top
+`BufferPool` does not swizzle; the page pool below does. §3.8 makes swizzling a MAY: the buffer manager *may* replace
+a child reference by its frame's address. `BufferPool` never does, so every page in a frame holds PIDs and rule 4 holds trivially; a tree on top
 of the pool finds its children through `fix`. Adding it later is local: the write already goes through a copy,
 which is where unswizzling happens, and the descriptor already records its PID (§3.8 rule 3).
+
+## The page pool
+
+`PagePool` (`page_pool.sysl`) serves the trees and the undo log of a database kept on disk. Its frames are
+`PageFrame`s, the ones the in-memory mode uses, so a tree reaches a pooled page exactly as an in-memory one. It never
+evicts (Q675). Its tests are `page_pool_tests.sysl`.
+
+- `fix(pid)` reads the page from its segment on its first fix, checks it as `PageIo.read` does, and counts the fix in
+  `PageFrame.fixes`. The errors are those of the table above; a page never written reads as zeros and is `D1001`,
+  and one past its segment's end is `D4004`. Either leaves the page not resident.
+- `fix_child(parent, c)` follows a swizzled reference with no probe of the frame table; a PID is fixed and the
+  reference swizzled (§3.8 rule 2). A fix that fails leaves the PID in place.
+- `fix_new(pid)` makes the page's segment hold it, logging each file change first (§2.3, Q676), and answers a zeroed
+  frame.
+- `unfix(f)` hands back one fix; a frame no fix holds is left alone and answered false (Q677). `drop(pid)` removes a
+  page freed or truncated away; a fixed one stops the program.
+- `page_space_pooled` and `undo_space_pooled` build a data and an undo space whose frames come from a pool. A space
+  keeps each frame in its own map and holds no fix on it.
 
 ## Deferred
 

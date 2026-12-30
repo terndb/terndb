@@ -224,7 +224,18 @@ and values logged, truncation of nothing, below `undo_low` and of the whole log,
 recovery with the pages redo rebuilt dropped again, a crash before the record was durable, deleted rows staying
 purged, snapshots after truncation (with an empty undo space, writes after, and a loser), and a property test
 against the state before the crash.
-**To build:** torn page writes inside a snapshot step under sim-disk faults (Q623).
+**Built:** torn page writes inside a snapshot step. `DataDir.snap_sim` puts a snapshot's segment files on simulated
+disks (`SimSnapDisks`, `snapshot.sysl`) that tear a chosen page write or crash at a chosen sync; what the crash left
+on the media is written back to the real files and the directory is opened again (Q683). `snapshot_torn_tests.sysl`
+covers a tear at the first, a middle and the last page of a step and of the snapshot, in an undo page, with no
+sector and every sector written; a tear after writes between steps, with commits after it, with a transaction open
+across it, in a database's first snapshot, in two snapshots in a row and under `snapshot` durability; a crash and a
+failed sync at the first and the last segment sync; a crash at the seal with the generation on disk; a torn
+`CONTROL` write; a complete snapshot leaving nothing unsynced; a torn page in the live generation refused by the
+open; and a property test of random writes and steps with a fault at a random point. A torn `CHECKPOINT_END` is a
+torn WAL tail: the log ends before it and `CONTROL` still names the previous generation, as `wal_tests.sysl`
+(`a_torn_final_record_is_not_read`), `wal_crash_tests.sysl` and
+`a_crash_at_the_seal_with_the_generation_on_disk_recovers_the_previous_generation` cover.
 
 ### Stage 7 — on-disk mode through the buffer pool
 
@@ -257,10 +268,12 @@ Slice 2 is built in pieces, each landing with its tests:
   append `FILE_CREATE`/`FILE_EXTEND` through a `RedoSink`, wait until it is durable, then change the file; an
   existing segment or one long enough logs nothing (Q670–Q672). Recovery's redo (`recovery_redo`,
   `recovery_redo_records`, `recover_store_over`) applies file records through `redo_file_record` in log order
-  among the page records onto the given `SegmentFiles` (Q673). Piece c calls the entry points when allocation opens
-  a segment. `segment_logging_tests.sysl` covers it.
-- **c.** Pool frames as `PageFrame`s behind the page-space interface, `fix`/`unfix` with no eviction, swizzling a
-  child reference on fix; the data and undo spaces reached through it.
+  among the page records onto the given `SegmentFiles` (Q673). `PagePool.fix_new` calls them when a new page needs
+  room. `segment_logging_tests.sysl` covers it.
+- **c. Pool frames behind the page space** (built). `PagePool` (`page_pool.sysl`, `buffer.md` § The page pool) holds
+  `PageFrame`s with a fix count and never evicts (Q675): `fix`, `unfix`, `fix_child` swizzling a child reference on
+  fix, `fix_new` creating and growing the page's segment through piece b (Q676), `drop` (Q677). `page_space_pooled`
+  and `undo_space_pooled` take every frame of the data and undo spaces from it. `page_pool_tests.sysl` covers it.
 - **d.** The slice's tests through the pool: empty database, one page, splits and merges, fix of an unloaded page,
   fix/unfix balance.
 
@@ -289,8 +302,19 @@ recovery; the handlers released after finishing; a failed sync answering the com
 `D4004`, none retried, the server stopped without a signal and the process exiting 1 without the final snapshot;
 a failed log during the grace; a final snapshot that fails (the directory refusing new entries) exiting 1 without
 `state` 0, with and without data; and each form of the startup line.
-**To build:** the server-level suite (`server_tests.sysl`) over a data directory rather than an in-memory store;
-the final checkpoint of disk mode, with stage 7.
+**Built:** the server-level suite. `server_tests.sysl` runs its login, query, lock-wait, lock-timeout and
+dropped-connection cases over both an in-memory store and a data directory (`SvStore`); over a data directory
+each ends by letting go of it as a crash would (`DataDir.abandon`), opening it again and comparing the doctors'
+rows with what the server held. Cases over a data directory alone crash and reopen it: a commit survives, the
+reopened directory serves it and keeps a later commit through a second crash; a rolled-back transaction and one
+open at the crash are absent; interleaved sessions recover exactly what committed; an open transaction's writes
+that another session's commit made durable are undone, and a second crash changes nothing; a committed delete
+stays and an uncommitted one is undone; a rollback to a savepoint holds whether the transaction then commits or
+is open at the crash; a statement that fails part way, and one parked on a lock, are not applied. The plaintext
+TCP case runs in memory only, since it reads nothing from the store.
+**Not built:** a sync failure over a real `DataDir` is untested, because it needs a simulated WAL directory
+under `DataDir`.
+**To build:** the final checkpoint of disk mode, with stage 7.
 
 ## Open design questions (answered in `docs/decisions.md`)
 

@@ -132,9 +132,13 @@ header and SQLite's two-step journal header.
 
 A data segment is up to 65,536 pages (1 GiB). Page 0 of every data segment is its **allocation bitmap page**
 (§3.7). A segment MAY be shorter than 1 GiB; it grows by `FILE_EXTEND` (§6.4) in steps of at least 64 MiB, which
-SHOULD be preallocated with `fallocate`/`F_PREALLOCATE`.
+SHOULD be preallocated with `fallocate`/`F_PREALLOCATE`. A new page needs its segment to hold at
+least the smallest multiple of 4,096 pages (64 MiB) that includes it: a missing segment is created, and a shorter one
+grown to that size by one `FILE_EXTEND` (Q676). Both changes are logged and made (§6.9) before the page's own
+`PAGE_INIT` is logged.
 
-An undo segment is exactly 4,096 pages (64 MiB) and has no bitmap, because the undo space is append-only.
+An undo segment is exactly 4,096 pages (64 MiB) and has no bitmap, because the undo space is append-only. It is
+grown to that whole size when its first page is taken.
 
 A page that has been allocated but never written reads as all zeros. A zero page is **only** valid where it is
 unallocated, or where the next redo record for it is a `PAGE_INIT` or `FPI` (§6.9).
@@ -170,6 +174,10 @@ Every page in either space begins with this header.
 eviction state live in the in-memory **frame descriptor** beside the page, never in the page's bytes. *Rationale:*
 the version is meaningful only to threads of one process, and persisting it would make every latch acquisition
 dirty a page. LeanStore keeps the latch in the buffer frame for the same reason.
+
+The descriptor also counts the page's **fixes** (`PageFrame.fixes`): a fix adds one, an unfix takes one away, and a
+page MUST NOT leave memory while its count is above 0. The count is in-memory state only, and is always 0 in the
+in-memory mode, which fixes nothing (Q675).
 
 ### 3.2 Page types
 

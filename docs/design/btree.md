@@ -10,7 +10,8 @@ and `btree_model_tests.sysl` (a seeded model test).
 ## Structure
 
 - **`PageFrame`** is a page's frame and descriptor (§3.1, §8.1 rule 1): the page's own PID, the optimistic latch
-  word, and the 16,384 bytes. The latch word is kept and never advanced (§ Concurrency).
+  word, the count of fixes a page pool holds on it (0 in memory mode), and the 16,384 bytes. The latch word is kept
+  and never advanced (§ Concurrency).
 - **`PageSpace`** is the data space of one database: a bitmap page per segment (§3.7), the page map from PID to frame
   (`page-map.md`), and the lowest page number that may be free. `allocate` answers the lowest free page, opening a segment (whose
   page 0 is its bitmap and marks itself) when every one is full; `release` clears the bit and drops the frame.
