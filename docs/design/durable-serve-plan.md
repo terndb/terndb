@@ -257,10 +257,12 @@ Slice 2 is built in pieces, each landing with its tests:
   append `FILE_CREATE`/`FILE_EXTEND` through a `RedoSink`, wait until it is durable, then change the file; an
   existing segment or one long enough logs nothing (Q670–Q672). Recovery's redo (`recovery_redo`,
   `recovery_redo_records`, `recover_store_over`) applies file records through `redo_file_record` in log order
-  among the page records onto the given `SegmentFiles` (Q673). Piece c calls the entry points when allocation opens
-  a segment. `segment_logging_tests.sysl` covers it.
-- **c.** Pool frames as `PageFrame`s behind the page-space interface, `fix`/`unfix` with no eviction, swizzling a
-  child reference on fix; the data and undo spaces reached through it.
+  among the page records onto the given `SegmentFiles` (Q673). `PagePool.fix_new` calls them when a new page needs
+  room. `segment_logging_tests.sysl` covers it.
+- **c. Pool frames behind the page space** (built). `PagePool` (`page_pool.sysl`, `buffer.md` § The page pool) holds
+  `PageFrame`s with a fix count and never evicts (Q675): `fix`, `unfix`, `fix_child` swizzling a child reference on
+  fix, `fix_new` creating and growing the page's segment through piece b (Q676), `drop` (Q677). `page_space_pooled`
+  and `undo_space_pooled` take every frame of the data and undo spaces from it. `page_pool_tests.sysl` covers it.
 - **d.** The slice's tests through the pool: empty database, one page, splits and merges, fix of an unloaded page,
   fix/unfix balance.
 

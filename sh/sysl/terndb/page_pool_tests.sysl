@@ -3,7 +3,7 @@ module sh.sysl.terndb
 
 import sysl.buf.{Buf, buf}
 import sysl.container.{Map, map}
-import sysl.fs.Other
+import sysl.fs.{IoError, Other}
 import sysl.rand.rng
 
 // The page pool (`page_pool.sysl`): fix and unfix, a page loaded on its first fix, swizzled child
@@ -17,7 +17,7 @@ struct PplSeen derives Eq
 
 /** A sink keeping every record, at LSNs 4096, 4160, …, that notes for each file record whether its
  * segment existed and how many pages it held at the moment of the append, and can fail its next
- * append once. A record kept is durable.
+ * append, or its next wait for the log to be durable, once. Any other record kept is durable.
  */
 struct PplCapture
     recs: Buf[WalRecord]
@@ -25,6 +25,7 @@ struct PplCapture
     next: u64
     files: &SimSegmentFiles
     fail_append: bool
+    fail_wait: bool
 
     /** How many file records were appended. */
     file_records(self) -> usize
@@ -70,7 +71,12 @@ impl RedoSink for PplCapture
     committed(*self, pages: []const *PageFrame) = ()
     durable_lsn(*self) -> u64 = self.next
     failure(*self) -> Option[CodecError] = None
-    wait_durable(*self, lsn: u64) -> Result[unit, CodecError] = Ok(())
+
+    wait_durable(*self, lsn: u64) -> Result[unit, CodecError]
+        if !self.fail_wait then return Ok(())
+        self.fail_wait = false
+        Err(wal_io_error("a sync", "the log", Other(ErrnoIo)))
+
     compensating(self) -> Option[Compensation] = None
     compensate(*self, c: Option[Compensation]) = ()
     before_change(*self, p: *PageFrame) = ()
@@ -80,7 +86,7 @@ impl RedoSink for PplCapture
 /** A pool over fresh simulated segments, and its sink. */
 private ppl_pool() -> (&PagePool, &PplCapture, &SimSegmentFiles)
     val files = sim_segment_files(0x5050)
-    val cap: &PplCapture = PplCapture(buf(), buf(), 4096, files, false)
+    val cap: &PplCapture = PplCapture(buf(), buf(), 4096, files, false, false)
     (page_pool(files, cap), cap, files)
 
 private ppl_code[T](r: Result[T, CodecError]) -> string = r match
@@ -167,6 +173,7 @@ an_unfix_of_a_frame_no_fix_holds_is_refused_and_changes_nothing()
 a_page_never_written_or_a_bad_pid_is_corrupt_and_left_not_resident()
     val (pool, _, files) = ppl_pool()
     files.create_segment(DataSpace, 0).unwrap()
+    val _ = segment_grow(files, DataSpace, 0, 7).unwrap()
     assert_eq(ppl_code(pool.fix(6)), "D1001")
     assert(!pool.resident(6))
     assert_eq(ppl_code(pool.fix(SwizzleTag | 6)), "D1001")
@@ -236,6 +243,7 @@ a_child_that_fails_its_fix_leaves_the_reference_a_pid()
     val (pool, _, files) = ppl_pool()
     files.create_segment(DataSpace, 0).unwrap()
     val parent: &PageFrame = PageFrame(3, 0, 0, [0; 16384])
+    val _ = segment_grow(files, DataSpace, 0, 10).unwrap()
     set_node_extra(&*parent, 9)
     assert_eq(ppl_code(pool.fix_child(&*parent, 0)), "D1001")
     assert_eq(node_child(&*parent, 0), 9)
@@ -315,8 +323,10 @@ the_data_space_takes_every_frame_from_the_pool_and_holds_no_fix()
 
     val pid = space.allocate()
     assert_eq(pid, 1)
+    assert(!pool.resident(1))
+    val f = space.new_frame(pid)
     assert(pool.resident(1))
-    val f = space.frame(1).unwrap()
+    assert(ppl_same(&*f, &*space.frame(1).unwrap()))
     val g = pool.fix(1).unwrap()
     assert(ppl_same(&*f, &*g))
     assert(pool.unfix(&*g))
@@ -348,9 +358,249 @@ the_undo_space_takes_its_pages_from_the_pool_and_drops_them_on_truncation()
 @test
 a_memory_mode_space_has_no_pool_and_never_fixes_a_frame()
     val space = page_space()
-    val pid = space.allocate()
+    val f = space.new_frame(space.allocate())
     assert(space.pool.is_none())
-    assert_eq(space.frame(pid).unwrap().fixes, 0)
+    assert_eq(f.fixes, 0)
+    assert_eq(space.frame(0).unwrap().fixes, 0)
+
+/** Segment files whose every segment is one device that only counts its pages, so a segment near its
+ * full size costs no memory.
+ */
+struct PplCounted
+    pages: Map[u64, u64]
+
+struct PplCountedDevice
+    of: &PplCounted
+    key: u64
+
+impl BlockDevice for PplCountedDevice
+    name(self) -> string = "counted"
+    page_count(*self) -> Result[u64, IoError] = Ok(self.of.pages.get(self.key).unwrap())
+    byte_len(*self) -> Result[u64, IoError] = Ok(self.of.pages.get(self.key).unwrap() * u64(DbPageSize))
+    read_page(*self, n: u64, into: []u8) -> Result[unit, IoError] = Err(Other(ErrnoIo))
+
+    write_page(*self, n: u64, bytes: []const u8) -> Result[unit, IoError]
+        if n >= self.of.pages.get(self.key).unwrap() then self.of.pages.put(self.key, n + 1)
+        Ok(())
+
+    write_blocks(*self, n: u64, bytes: []const u8) -> Result[unit, IoError] = Err(Other(ErrnoIo))
+    sync(*self) -> Result[unit, IoError] = Ok(())
+
+struct PplCountedFiles
+    of: &PplCounted
+
+impl SegmentFiles for PplCountedFiles
+    segment_exists(*self, space: u64, number: u64) -> Result[bool, CodecError] = Ok(self.of.pages.has((space << 60) | number))
+
+    create_segment(*self, space: u64, number: u64) -> Result[unit, CodecError]
+        self.of.pages.put((space << 60) | number, 0)
+        Ok(())
+
+    segment_device(*self, space: u64, number: u64) -> Result[&BlockDevice, CodecError]
+        val d: &PplCountedDevice = PplCountedDevice(self.of, (space << 60) | number)
+        Ok(d)
+
+@test
+the_last_page_of_a_data_segment_fills_it_and_the_next_opens_another()
+    val (_, cap, _) = ppl_pool()
+    val counted: &PplCounted = PplCounted(map())
+    counted.pages.put(0, SegmentPages - DataSegmentStep)
+    val files: &PplCountedFiles = PplCountedFiles(counted)
+    val pool = page_pool(files, cap)
+    val _ = pool.fix_new(SegmentPages - 1).unwrap()
+    assert_eq(cap.recs.len(), 1)
+    assert_eq(cap.recs[0].body, WbFileExtend(0, 0, 65536))
+    val _ = pool.fix_new(SegmentPages).unwrap()
+    assert_eq(cap.recs.len(), 3)
+    assert_eq(cap.recs[1].body, WbFileCreate(0, 1))
+    assert_eq(cap.recs[2].body, WbFileExtend(0, 1, 4096))
+    assert_eq(counted.pages.get(0).unwrap(), 65536)
+    assert_eq(counted.pages.get(1).unwrap(), 4096)
+
+@test
+a_page_past_the_end_of_its_segment_is_io_error_and_left_not_resident()
+    val (pool, _, files) = ppl_pool()
+    files.create_segment(DataSpace, 0).unwrap()
+    assert_eq(ppl_code(pool.fix(0)), "D4004")
+    val _ = segment_grow(files, DataSpace, 0, 7).unwrap()
+    assert_eq(ppl_code(pool.fix(7)), "D4004")
+    assert_eq(pool.size(), 0)
+    assert_eq(pool.loads, 0)
+
+@test
+a_page_whose_read_fails_is_not_resident_and_the_next_fix_reads_it()
+    val (pool, _, files) = ppl_pool()
+    files.create_segment(DataSpace, 0).unwrap()
+    ppl_put(files, 5, 0x5A)
+    val d = files.disk(DataSpace, 0).unwrap()
+    d.schedule(d.next_op(), DkReadError)
+    assert_eq(ppl_code(pool.fix(5)), "D4004")
+    assert(!pool.resident(5))
+    assert_eq(pool.fix(5).unwrap().page[200], 0x5A)
+    assert_eq(pool.loads, 1)
+    assert_eq(pool.fix_count(5), 1)
+
+@test
+a_fix_after_its_missing_segment_is_created_succeeds()
+    val (pool, _, files) = ppl_pool()
+    assert_eq(ppl_code(pool.fix(5)), "D4004")
+    files.create_segment(DataSpace, 0).unwrap()
+    ppl_put(files, 5, 0x5A)
+    assert_eq(pool.fix(5).unwrap().page[200], 0x5A)
+
+@test
+a_child_already_resident_is_swizzled_with_no_second_read()
+    val (pool, _, files) = ppl_pool()
+    files.create_segment(DataSpace, 0).unwrap()
+    ppl_put(files, 7, 0x77)
+    val f = pool.fix(7).unwrap()
+    val parent: &PageFrame = PageFrame(3, 0, 0, [0; 16384])
+    set_node_extra(&*parent, 7)
+    val c = pool.fix_child(&*parent, 0).unwrap()
+    assert(ppl_same(&*f, c))
+    assert(node_child(&*parent, 0) & SwizzleTag != 0)
+    assert_eq(pool.loads, 1)
+    assert_eq(pool.fix_count(7), 2)
+
+@test
+a_swizzled_child_that_no_fix_holds_is_fixed_again_through_its_reference()
+    val (pool, _, files) = ppl_pool()
+    files.create_segment(DataSpace, 0).unwrap()
+    ppl_put(files, 7, 0x77)
+    val parent: &PageFrame = PageFrame(3, 0, 0, [0; 16384])
+    set_node_extra(&*parent, 7)
+    assert(pool.unfix(pool.fix_child(&*parent, 0).unwrap()))
+    assert_eq(pool.fix_count(7), 0)
+    assert_eq(pool.fix_child(&*parent, 0).unwrap().page[200], 0x77)
+    assert_eq(pool.fix_count(7), 1)
+    assert_eq(pool.loads, 1)
+
+@test
+a_dropped_page_is_not_resident_and_its_next_fix_reads_it_again()
+    val (pool, _, files) = ppl_pool()
+    files.create_segment(DataSpace, 0).unwrap()
+    ppl_put(files, 5, 0x5A)
+    assert(pool.unfix(&*pool.fix(5).unwrap()))
+    pool.drop(5)
+    assert(!pool.resident(5))
+    assert_eq(pool.fix(5).unwrap().page[200], 0x5A)
+    assert_eq(pool.loads, 2)
+
+@test
+a_drop_of_a_page_not_resident_changes_nothing()
+    val (pool, cap, _) = ppl_pool()
+    pool.drop(5)
+    assert_eq(pool.size(), 0)
+    assert_eq(cap.recs.len(), 0)
+
+@test(should_trap: "page 3 is dropped while fixed")
+a_drop_of_a_fixed_page_stops_the_program()
+    val (pool, _, _) = ppl_pool()
+    val _ = pool.fix_new(3).unwrap()
+    pool.drop(3)
+
+@test(should_trap: "page 3 is new and is already resident")
+a_new_page_already_resident_stops_the_program()
+    val (pool, _, _) = ppl_pool()
+    val _ = pool.fix_new(3).unwrap()
+    val _ = pool.fix_new(3)
+
+@test
+a_new_page_of_a_bad_pid_is_corrupt_and_logs_nothing()
+    val (pool, cap, files) = ppl_pool()
+    assert_eq(ppl_code(pool.fix_new(SwizzleTag | 6)), "D1001")
+    assert_eq(ppl_code(pool.fix_new(0x2000000000000006)), "D1001")
+    assert_eq(pool.size(), 0)
+    assert_eq(cap.recs.len(), 0)
+    assert_eq(files.count(), 0)
+
+@test
+a_new_page_in_a_segment_already_long_enough_on_disk_logs_nothing()
+    val (pool, cap, files) = ppl_pool()
+    files.create_segment(DataSpace, 0).unwrap()
+    val _ = segment_grow(files, DataSpace, 0, 8192).unwrap()
+    val _ = pool.fix_new(3).unwrap()
+    val _ = pool.fix_new(8191).unwrap()
+    assert_eq(cap.recs.len(), 0)
+    assert_eq(files.disk(DataSpace, 0).unwrap().page_count().unwrap(), 8192)
+
+@test
+a_new_page_in_a_segment_shorter_than_a_step_grows_it_to_the_step()
+    val (pool, cap, files) = ppl_pool()
+    files.create_segment(DataSpace, 0).unwrap()
+    val _ = segment_grow(files, DataSpace, 0, 10).unwrap()
+    val _ = pool.fix_new(3).unwrap()
+    assert_eq(cap.recs.len(), 1)
+    assert_eq(cap.recs[0].body, WbFileExtend(0, 0, 4096))
+    assert_eq(cap.seen[0], PplSeen(true, 10))
+
+@test
+an_undo_segment_created_but_never_grown_is_grown_whole()
+    val (pool, cap, files) = ppl_pool()
+    files.create_segment(UndoSpace, 0).unwrap()
+    val _ = pool.fix_new(UndoSpaceTag | 1).unwrap()
+    assert_eq(cap.recs.len(), 1)
+    assert_eq(cap.recs[0].body, WbFileExtend(1, 0, 4096))
+
+@test
+a_new_page_several_steps_past_the_end_grows_the_segment_once()
+    val (pool, cap, _) = ppl_pool()
+    val _ = pool.fix_new(9000).unwrap()
+    assert_eq(cap.recs.len(), 2)
+    assert_eq(cap.recs[1].body, WbFileExtend(0, 0, 12288))
+
+@test
+a_new_page_whose_log_sync_fails_is_not_made_and_changes_no_file()
+    val (pool, cap, files) = ppl_pool()
+    cap.fail_wait = true
+    assert_eq(ppl_code(pool.fix_new(3)), "D4004")
+    assert(!pool.resident(3))
+    assert_eq(files.count(), 0)
+
+@test
+a_new_page_whose_segment_growth_fails_is_not_made_and_the_next_try_grows_it()
+    val (pool, cap, files) = ppl_pool()
+    files.create_segment(DataSpace, 0).unwrap()
+    val d = files.disk(DataSpace, 0).unwrap()
+    d.schedule(d.next_op() + 1, DkSyncFail(KeepNone))
+    assert_eq(ppl_code(pool.fix_new(3)), "D4004")
+    assert(!pool.resident(3))
+    assert_eq(cap.recs.len(), 1)
+    val _ = pool.fix_new(3).unwrap()
+    assert_eq(cap.recs.len(), 2)
+    assert_eq(d.page_count().unwrap(), 4096)
+
+@test
+a_freed_data_page_allocated_again_gets_a_zeroed_frame()
+    val (pool, _, _) = ppl_pool()
+    val space = page_space_pooled(pool)
+    val f = space.new_frame(space.allocate())
+    assert_eq(f.pid, 1)
+    f.page[200] = 0x5A
+    space.release(1)
+    val g = space.new_frame(space.allocate())
+    assert_eq(g.pid, 1)
+    assert_eq(g.page[200], 0)
+    assert_eq(pool.size(), 2)
+
+@test
+the_data_and_undo_spaces_share_one_pool()
+    val (pool, cap, _) = ppl_pool()
+    val space = page_space_pooled(pool)
+    val undo = undo_space_pooled(pool)
+    val rec: [4]u8 = [4, 0, 0, 0]
+    val _ = undo.append(rec[..]).unwrap()
+    assert(pool.resident(0))
+    assert(pool.resident(UndoSpaceTag | 0))
+    assert(!ppl_same(&*space.frame(0).unwrap(), &*undo.frame(0).unwrap()))
+    assert_eq(pool.size(), 2)
+    assert_eq(cap.file_records(), 4)
+
+@test(should_trap: "page 0: ")
+a_data_space_whose_segment_cannot_be_logged_stops_the_program()
+    val (pool, cap, _) = ppl_pool()
+    cap.fail_append = true
+    val _ = page_space_pooled(pool)
 
 /** The model: each page's fix count, for every page resident. */
 private ppl_model_fixed(m: Map[u64, u32]) -> usize
@@ -362,10 +612,11 @@ private ppl_model_fixed(m: Map[u64, u32]) -> usize
     n
 
 @test
-fix_unfix_and_new_pages_match_a_model_of_counts()
+fix_unfix_drop_and_new_pages_match_a_model_of_counts()
     for seed in 1..20
         val (pool, _, files) = ppl_pool()
         files.create_segment(DataSpace, 0).unwrap()
+        val _ = segment_grow(files, DataSpace, 0, 21).unwrap()
 
         for pid in 1..10
             ppl_put(files, pid, u8(pid))
@@ -377,7 +628,7 @@ fix_unfix_and_new_pages_match_a_model_of_counts()
         for _ in 0..<200
             val pid = 1 + r.below(20)
 
-            r.below(3) match
+            r.below(4) match
                 0 ->
                     val got = pool.fix(pid)
 
@@ -390,6 +641,10 @@ fix_unfix_and_new_pages_match_a_model_of_counts()
                     if !model.has(pid)
                         held.push(pool.fix_new(pid).unwrap())
                         model.put(pid, 1)
+                2 ->
+                    if model.get(pid).unwrap_or(0) == 0
+                        pool.drop(pid)
+                        val _ = model.remove(pid)
                 _ ->
                     if held.len() > 0
                         val i = usize(r.below(u64(held.len())))
