@@ -1,0 +1,373 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.fs.Other
+import sysl.rand.rng
+
+// Segment files changed at run time (`segment_files.sysl`; `on-disk-format.md` §6.9, Q660, Q670–Q673):
+// `FILE_CREATE` or `FILE_EXTEND` is logged and made durable before the file changes, so a crash or a
+// failure at any step leaves a log whose redo brings the segments to what it describes; a failed log
+// changes no file; an existing segment or one already long enough logs nothing; and recovery's redo
+// applies file records in log order among the page records, once or many times.
+
+/** A sink keeping every record in memory, at LSNs 4096, 4160, …, that can fail its next append or
+ * its next wait for durability, once. A record kept is durable.
+ */
+struct FlgCapture
+    recs: Buf[WalRecord]
+    next: u64
+    fail_append: bool
+    fail_sync: bool
+    step: Option[Compensation]
+end FlgCapture
+
+impl RedoSink for FlgCapture
+    logging(self) -> bool = true
+
+    append(*self, recs: []const WalRecord) -> Result[WalAppended, CodecError]
+        if self.fail_append
+            self.fail_append = false
+            return Err(wal_io_error("a write", "the log", Other(ErrnoIo)))
+
+        val lsns = buf[u64]()
+
+        for r in recs
+            lsns.push(self.next)
+            self.recs.push(WalRecord(self.next, r.txn, r.flags, r.undo_next, r.body))
+            self.next += 64
+
+        Ok(WalAppended(lsns, self.next))
+
+    committed(*self, pages: []const *PageFrame) = ()
+    durable_lsn(*self) -> u64 = self.next
+    failure(*self) -> Option[CodecError] = None
+
+    wait_durable(*self, lsn: u64) -> Result[unit, CodecError]
+        if self.fail_sync
+            self.fail_sync = false
+            return Err(wal_io_error("a sync", "the log", Other(ErrnoIo)))
+        Ok(())
+
+    compensating(self) -> Option[Compensation] = self.step
+
+    compensate(*self, c: Option[Compensation])
+        self.step = c
+
+    before_change(*self, p: *PageFrame) = ()
+    fpi_horizon(self) -> u64 = 0
+    set_fpi_horizon(*self, lsn: u64) = ()
+
+private flg_capture() -> &FlgCapture = FlgCapture(buf(), 4096, false, false, None)
+
+private flg_code[T](r: Result[T, CodecError]) -> string = r match
+    Ok(_) -> "ok"
+    Err(e) -> e.code
+
+private flg_pages(files: &SegmentFiles, space: u64, number: u64) -> u64 = files.segment_device(space, number).unwrap().page_count().unwrap()
+
+/** Recovery's redo of the captured log onto `files`, with no page records to speak of. */
+private flg_redo(c: &FlgCapture, files: &SegmentFiles) -> RedoCount = recovery_redo_records(c.recs.view(), redo_pages(), Some(files)).unwrap()
+
+private flg_leaf(lsn: u64, pid: u64, level: u16) -> WalRecord = WalRecord(lsn, 0, 0, 0, WbPageInit(pid, PageTypeLeaf, 0, 0, 1, level, buf(), buf()))
+
+// -- logging ---------------------------------------------------------------------------------------
+
+@test
+a_logged_create_is_recorded_and_then_applied()
+    val c = flg_capture()
+    val s = sim_segment_files(1)
+    assert_eq(log_and_create_segment(c, s, 0, 2), Ok(Some(u64(4096))))
+    assert_eq(c.recs.len(), 1)
+    assert_eq(c.recs[0].body, WbFileCreate(0, 2))
+    assert(s.segment_exists(0, 2).unwrap())
+    assert_eq(flg_pages(s, 0, 2), 0)
+
+@test
+a_logged_create_in_the_undo_space_names_space_1()
+    val c = flg_capture()
+    val s = sim_segment_files(1)
+    assert_eq(log_and_create_segment(c, s, 1, segment_max_number(1)), Ok(Some(u64(4096))))
+    assert_eq(c.recs[0].body, WbFileCreate(1, segment_max_number(1)))
+    assert(s.segment_exists(1, segment_max_number(1)).unwrap())
+
+@test
+a_logged_extension_is_recorded_and_then_applied()
+    val c = flg_capture()
+    val s = sim_segment_files(1)
+    log_and_create_segment(c, s, 0, 0).unwrap()
+    assert_eq(log_and_grow_segment(c, s, 0, 0, 5), Ok(Some(u64(4160))))
+    assert_eq(c.recs[1].body, WbFileExtend(0, 0, 5))
+    assert_eq(flg_pages(s, 0, 0), 5)
+    assert_eq(s.disk(0, 0).unwrap().durable_count(), 5)
+
+@test
+an_extension_to_the_full_segment_size_is_logged()
+    val c = flg_capture()
+    val s = sim_segment_files(1)
+    log_and_create_segment(c, s, 1, 0).unwrap()
+    assert(log_and_grow_segment(c, s, 1, 0, segment_max_pages(1)).unwrap().is_some())
+    assert_eq(c.recs[1].body, WbFileExtend(1, 0, u32(segment_max_pages(1))))
+    assert_eq(flg_pages(s, 1, 0), segment_max_pages(1))
+
+@test
+creating_an_existing_segment_logs_nothing_and_leaves_it_untouched()
+    val c = flg_capture()
+    val s = sim_segment_files(1)
+    log_and_create_segment(c, s, 0, 0).unwrap()
+    log_and_grow_segment(c, s, 0, 0, 3).unwrap()
+    assert_eq(log_and_create_segment(c, s, 0, 0), Ok(None))
+    assert_eq(c.recs.len(), 2)
+    assert_eq(flg_pages(s, 0, 0), 3)
+
+@test
+growing_to_the_size_held_or_less_logs_nothing()
+    val c = flg_capture()
+    val s = sim_segment_files(1)
+    log_and_create_segment(c, s, 0, 0).unwrap()
+    log_and_grow_segment(c, s, 0, 0, 4).unwrap()
+    assert_eq(log_and_grow_segment(c, s, 0, 0, 4), Ok(None))
+    assert_eq(log_and_grow_segment(c, s, 0, 0, 1), Ok(None))
+    assert_eq(c.recs.len(), 2)
+    assert_eq(flg_pages(s, 0, 0), 4)
+
+@test
+growing_a_missing_segment_is_io_error_and_logs_nothing()
+    val c = flg_capture()
+    val s = sim_segment_files(1)
+    assert_eq(flg_code(log_and_grow_segment(c, s, 0, 7, 2)), "D4004")
+    assert_eq(c.recs.len(), 0)
+    assert_eq(s.count(), 0)
+
+// -- failures and crashes --------------------------------------------------------------------------
+
+@test
+a_failed_log_append_creates_no_segment()
+    val c = flg_capture()
+    c.fail_append = true
+    val s = sim_segment_files(1)
+    assert_eq(flg_code(log_and_create_segment(c, s, 0, 0)), "D4004")
+    assert_eq(s.count(), 0)
+    assert_eq(c.recs.len(), 0)
+
+@test
+a_failed_log_append_grows_no_segment()
+    val c = flg_capture()
+    val s = sim_segment_files(1)
+    log_and_create_segment(c, s, 0, 0).unwrap()
+    log_and_grow_segment(c, s, 0, 0, 2).unwrap()
+    c.fail_append = true
+    assert_eq(flg_code(log_and_grow_segment(c, s, 0, 0, 9)), "D4004")
+    assert_eq(flg_pages(s, 0, 0), 2)
+    assert_eq(c.recs.len(), 2)
+
+@test
+a_failed_log_sync_changes_no_file()
+    val c = flg_capture()
+    c.fail_sync = true
+    val s = sim_segment_files(1)
+    assert_eq(flg_code(log_and_create_segment(c, s, 0, 0)), "D4004")
+    assert_eq(s.count(), 0)
+    log_and_create_segment(c, s, 0, 0).unwrap()
+    c.fail_sync = true
+    assert_eq(flg_code(log_and_grow_segment(c, s, 0, 0, 6)), "D4004")
+    assert_eq(flg_pages(s, 0, 0), 0)
+
+@test
+a_failed_create_after_its_record_is_reported_and_redo_completes_it()
+    val c = flg_capture()
+    val s = sim_segment_files(1)
+    s.fail_create = true
+    assert_eq(flg_code(log_and_create_segment(c, s, 0, 3)), "D4004")
+    assert_eq(c.recs.len(), 1)
+    assert_eq(s.count(), 0)
+    assert_eq(flg_redo(c, s), RedoCount(1, 1))
+    assert(s.segment_exists(0, 3).unwrap())
+
+@test
+a_failed_extension_after_its_record_is_reported_and_redo_completes_it()
+    val c = flg_capture()
+    val s = sim_segment_files(1)
+    log_and_create_segment(c, s, 0, 0).unwrap()
+    log_and_grow_segment(c, s, 0, 0, 2).unwrap()
+    val d = s.disk(0, 0).unwrap()
+    d.schedule(d.next_op() + 1, DkSyncFail(KeepNone))
+    assert_eq(flg_code(log_and_grow_segment(c, s, 0, 0, 8)), "D4004")
+    assert_eq(c.recs.len(), 3)
+    s.crash_and_restart(KeepNone)
+    assert_eq(flg_pages(s, 0, 0), 2)
+    val n = flg_redo(c, s)
+    assert_eq(n.seen, 3)
+    assert_eq(flg_pages(s, 0, 0), 8)
+    assert_eq(d.durable_count(), 8)
+
+@test
+a_crash_after_the_create_record_before_the_file_is_redone()
+    val c = flg_capture()
+    val s = sim_segment_files(1)
+    s.fail_create = true
+    val _ = log_and_create_segment(c, s, 1, 4)
+    s.crash_and_restart(KeepNone)
+    assert_eq(s.count(), 0)
+    flg_redo(c, s)
+    assert(s.segment_exists(1, 4).unwrap())
+
+@test
+a_crash_after_the_extend_record_before_the_write_is_redone()
+    val c = flg_capture()
+    val s = sim_segment_files(1)
+    log_and_create_segment(c, s, 0, 0).unwrap()
+    val d = s.disk(0, 0).unwrap()
+    d.schedule(d.next_op(), DkCrash(KeepAll))
+    assert_eq(flg_code(log_and_grow_segment(c, s, 0, 0, 7)), "D4004")
+    s.crash_and_restart(KeepAll)
+    assert_eq(flg_pages(s, 0, 0), 0)
+    flg_redo(c, s)
+    assert_eq(flg_pages(s, 0, 0), 7)
+
+@test
+a_crash_after_the_extend_write_before_its_sync_losing_it_is_redone()
+    val c = flg_capture()
+    val s = sim_segment_files(1)
+    log_and_create_segment(c, s, 0, 0).unwrap()
+    val d = s.disk(0, 0).unwrap()
+    d.schedule(d.next_op() + 1, DkCrash(KeepNone))
+    assert_eq(flg_code(log_and_grow_segment(c, s, 0, 0, 7)), "D4004")
+    s.crash_and_restart(KeepNone)
+    flg_redo(c, s)
+    assert_eq(flg_pages(s, 0, 0), 7)
+    assert_eq(d.durable_count(), 7)
+
+@test
+a_crash_after_every_file_change_makes_redo_a_no_op()
+    val c = flg_capture()
+    val s = sim_segment_files(1)
+    log_and_create_segment(c, s, 0, 0).unwrap()
+    log_and_grow_segment(c, s, 0, 0, 5).unwrap()
+    log_and_create_segment(c, s, 1, 0).unwrap()
+    s.crash_and_restart(KeepNone)
+    assert_eq(flg_redo(c, s), RedoCount(3, 0))
+    assert_eq(flg_pages(s, 0, 0), 5)
+    assert_eq(flg_pages(s, 1, 0), 0)
+    assert_eq(s.count(), 2)
+
+@test
+replaying_the_file_log_twice_changes_nothing_the_second_time()
+    val c = flg_capture()
+    val s = sim_segment_files(1)
+    log_and_create_segment(c, s, 0, 1).unwrap()
+    log_and_grow_segment(c, s, 0, 1, 3).unwrap()
+    log_and_grow_segment(c, s, 0, 1, 6).unwrap()
+    val t = sim_segment_files(50)
+    assert_eq(flg_redo(c, t), RedoCount(3, 3))
+    assert_eq(flg_redo(c, t), RedoCount(3, 0))
+    assert_eq(flg_pages(t, 0, 1), 6)
+
+// -- recovery --------------------------------------------------------------------------------------
+
+@test
+redo_applies_file_and_page_records_in_log_order()
+    val s = sim_segment_files(1)
+    val recs = buf[WalRecord]()
+    recs.push(WalRecord(4096, 0, 0, 0, WbFileCreate(0, 0)))
+    recs.push(flg_leaf(4160, 5, 0))
+    recs.push(WalRecord(4224, 0, 0, 0, WbFileExtend(0, 0, 4)))
+    recs.push(WalRecord(4288, 0, 0, 0, WbTxnAbort))
+    recs.push(flg_leaf(4352, 6, 0))
+    val pages = redo_pages()
+    val f: &SegmentFiles = s
+    assert_eq(recovery_redo_records(recs.view(), pages, Some(f)), Ok(RedoCount(4, 4)))
+    assert_eq(flg_pages(s, 0, 0), 4)
+    assert(pages.frame(5).is_some())
+    assert(pages.frame(6).is_some())
+
+@test
+redo_stops_at_a_refused_page_record_before_the_file_records_after_it()
+    val s = sim_segment_files(1)
+    val recs = buf[WalRecord]()
+    recs.push(WalRecord(4096, 0, 0, 0, WbFileCreate(0, 0)))
+    recs.push(flg_leaf(4160, 5, 3))
+    recs.push(WalRecord(4224, 0, 0, 0, WbFileExtend(0, 0, 4)))
+    val f: &SegmentFiles = s
+    assert_eq(flg_code(recovery_redo_records(recs.view(), redo_pages(), Some(f))), "D1001")
+    assert(s.segment_exists(0, 0).unwrap())
+    assert_eq(flg_pages(s, 0, 0), 0)
+
+@test
+redo_refuses_an_extension_logged_before_its_create()
+    val s = sim_segment_files(1)
+    val recs = buf[WalRecord]()
+    recs.push(WalRecord(4096, 0, 0, 0, WbFileExtend(0, 0, 4)))
+    recs.push(WalRecord(4160, 0, 0, 0, WbFileCreate(0, 0)))
+    val f: &SegmentFiles = s
+    assert_eq(flg_code(recovery_redo_records(recs.view(), redo_pages(), Some(f))), "D1001")
+    assert_eq(s.count(), 0)
+
+@test
+redo_without_segment_files_skips_the_file_records()
+    val recs = buf[WalRecord]()
+    recs.push(WalRecord(4096, 0, 0, 0, WbFileCreate(0, 0)))
+    recs.push(flg_leaf(4160, 5, 0))
+    recs.push(WalRecord(4224, 0, 0, 0, WbFileExtend(0, 0, 4)))
+    assert_eq(recovery_redo_records(recs.view(), redo_pages()), Ok(RedoCount(1, 1)))
+
+// -- property --------------------------------------------------------------------------------------
+
+/** The segment sizes the log `recs` describes: each `FILE_CREATE` makes a segment of 0 pages where
+ * none is, each `FILE_EXTEND` raises one to its page count.
+ */
+private flg_model(recs: Buf[WalRecord]) -> Map[u64, u64]
+    val m = map[u64, u64]()
+
+    for r in recs
+        r.body match
+            WbFileCreate(space, number) ->
+                val key = (u64(space) << 60) | number
+                if !m.has(key) then m.put(key, 0)
+            WbFileExtend(space, number, pages) ->
+                val key = (u64(space) << 60) | number
+                if m.get(key).unwrap() < u64(pages) then m.put(key, u64(pages))
+            _ -> ()
+
+    m
+
+private flg_matches(s: &SimSegmentFiles, m: Map[u64, u64], what: string)
+    assert_eq(s.count(), m.len(), what)
+
+    for (key, pages) in m
+        assert_eq(flg_pages(s, key >> 60, key & 0xFFFFFFFFFFFF), pages, what)
+
+@test
+random_creates_extends_and_crashes_recover_to_the_logged_sizes()
+    for seed in 1..40
+        var r = rng(seed, 0x464c4f47)
+        val c = flg_capture()
+        val s = sim_segment_files(seed * 1000)
+
+        for step in 0..<30
+            val space = r.below(2)
+            val number = r.below(3)
+            val crash = r.below(4) == 0
+            val keep = if r.below(2) == 0 then KeepAll else KeepNone
+
+            if !s.segment_exists(space, number).unwrap() || r.below(3) == 0
+                if crash then s.fail_create = !s.segment_exists(space, number).unwrap()
+                val _ = log_and_create_segment(c, s, space, number)
+                s.fail_create = false
+            else
+                val pages = 1 + r.below(12)
+                if crash && pages > flg_pages(s, space, number)
+                    val d = s.disk(space, number).unwrap()
+                    d.schedule(d.next_op() + r.below(2), DkCrash(keep))
+                val _ = log_and_grow_segment(c, s, space, number, pages)
+
+            if crash
+                s.crash_and_restart(keep)
+                val _ = flg_redo(c, s)
+                flg_matches(s, flg_model(c.recs), s"seed $seed step $step after a crash")
+
+        s.crash_and_restart(KeepNone)
+        val _ = flg_redo(c, s)
+        flg_matches(s, flg_model(c.recs), s"seed $seed at the end")
+        assert_eq(flg_redo(c, s).applied, 0)
