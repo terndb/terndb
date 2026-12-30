@@ -956,7 +956,8 @@ is aborted with `replica_conflict` at the `PURGE_HORIZON` record that announced 
    lane leaves its page first with a PAD, and recovery counts that PAD as covering the rest of its page, so the
    lane never comes back inside it. Purge frees an UPDATE's old overflow chains in a mini-transaction that also
    carries an `UNDO_TRUNCATE` past that record (§5.6), so after a crash the chains are either still allocated with
-   the record above `undo_low`, or freed with it below: no purge frees a chain twice.
+   the record above `undo_low`, or freed with it below: no purge frees a chain twice. When the lane's page cannot be
+   loaded for its PAD (D15), the page stays, with the lane on it and `undo_low` at the lane's position (Q706).
 2. A row whose `undo` is below `undo_low` is visible to every snapshot as it stands. The truncation of its undo
    never rewrites the row. *Rationale:* monotonic addresses make "too old to need history" a single comparison,
    with no per-row cleanup.
@@ -986,9 +987,10 @@ for each one:
   after a crash skips what it already freed. No snapshot can still read the tree, because the record is below the
   horizon.
 
-A record whose page cannot be loaded (D15) ends the walk as a record above the horizon does: `undo_low` advances to it
-and no further, and the next purge begins there (Q696). A tree is freed only once every page naming another can be
-loaded, and is kept whole until then (Q697).
+A record whose page cannot be loaded (D15), its own undo page or a page of the row, entry or overflow chain it names,
+ends the walk as a record above the horizon does: `undo_low` advances to it and no further, and the next purge begins
+there (Q696, Q707). A tree is freed only once every page naming another can be loaded, the chains its rows name
+included, and is kept whole until then (Q697, Q707).
 
 Before purge or truncation acts on any record of a transaction whose commit sequence number exceeds the
 `horizon` of the last `PURGE_HORIZON` record, it MUST log a new `PURGE_HORIZON` whose `horizon` covers that
@@ -1312,8 +1314,9 @@ the rollback ends before the step, and the engine MUST NOT append another record
 stops as after a failed sync (D14), and the next recovery takes the steps that are left (Q686). Removing an entry
 never needs a page: where evening out two nodes would split their parent and its page cannot be made, the nodes are
 left as they are (Q687). They are left so too when a rollback or a purge cannot load the sibling it would merge
-with. A step whose own row or entry cannot be read ends the rollback the same way as a page that cannot be made
-(Q696).
+with. A step whose own undo record, row or entry cannot be read ends the rollback the same way as a page that cannot
+be made (Q696). A step that removes a ghost whose DELETE purge has passed goes on when a chain the ghost names cannot
+be loaded: the ghost goes, and a later purge frees the chain (Q708).
 
 ### 6.11 Backup, PITR and replication
 
@@ -1533,7 +1536,8 @@ sync, and reorder writes issued before one sync. "Recover" means run §6.9 (or �
   an error naming the PID (`io_error`, `D4004`, or `data_corrupted`, `D1001`), and never returns wrong data: a scan
   that fails part way answers the error and not the rows before it as if they were all. Operations that do not need
   the page go on, and one asked again reads the page again (Q690). A page whose checks pass but which is not the
-  B+tree node its parent names is `data_corrupted` as well.
+  B+tree node its parent names, not an overflow page of the chain's table, or not an undo page, is `data_corrupted` as
+  well (Q706).
 
 **MVCC and undo**
 

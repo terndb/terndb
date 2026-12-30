@@ -25,9 +25,10 @@ layouts and rollback to a record) and `undo_model_tests.sysl` (a seeded model te
   before any record is written (`admit`) when its column count or a fixed width is not the layout's
   (`type_mismatch`), its key is over 1,024 bytes (`key_too_long`) or key and row exceed 4,000 bytes
   (`entry_too_large`: no column goes out of line until overflow chains exist).
-- **`UndoSpace`** is the undo space (§2.1 space 1, §5.1): the resident pages, which are always the
+- **`UndoSpace`** is the undo space (§2.1 space 1, §5.1): the live pages, which are always the
   consecutive page numbers from `base` to the high-water mark `next_page`; the one lane's write
-  position, 0 when it holds no page; and `low`, which is `undo_low`. A page's PID is
+  position, 0 when it holds no page; and `low`, which is `undo_low`. In memory every live page is
+  resident; over a page pool one is loaded on its first use (`page`, Q706). A page's PID is
   `0x1000000000000000 | n`, its header `type` 0x05 and `owner` 0, and its first record is at byte 32,
   so page 0's first address is 32 and 0 stays "none" (§1 rule 8). Checksums, LSNs and key versions
   stay 0 in memory (§3.1 rule 3, §8.1 rule 3).
@@ -104,8 +105,8 @@ layouts and rollback to a record) and `undo_model_tests.sysl` (a seeded model te
 ## The invariant checker
 
 `check_undo(rows)` fails with `data_corrupted` (`D1001`) naming the page, record, transaction or row at
-the first broken rule: the resident pages exactly `base` up to the high-water mark with `undo_low` on
-the first (or, with none resident, at the next page's first address), and the lane on the newest; each
+the first broken rule: the live pages exactly `base` up to the high-water mark with `undo_low` on
+the first (or, with none live, at the next page's first address), and the lane on the newest; each
 page's header (type, format, own PID, owner 0, no checksum, LSN or key version); every record decoding,
 the records packing each page to its end (or to the lane's position, with zero bytes after it), and
 `undo_low` a record boundary; each record's transaction known and its links running backward; each

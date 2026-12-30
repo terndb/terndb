@@ -289,14 +289,17 @@ undo_next(a: u64, len: usize) -> u64
     val n = a + u64(len)
     if n % 16384 == 0 then n + u64(UndoPageStart) else n
 
-/** The undo space of one in-memory database (§5.1, §8.1): its resident pages, which are always the
- * consecutive page numbers `base` up to `next_page`, the high-water mark; the one lane's write
- * position (0 when it holds no page); and `low`, which is `undo_low`. Pages are taken at the
- * high-water mark and dropped below `undo_low`, and addresses are never reused, so no bitmap is
- * needed: the page range is the whole allocation state (`docs/design/undo.md` § Spec gaps).
+/** The undo space of one database (§5.1, §8.1): its live pages, which are always the consecutive page
+ * numbers `base` up to `next_page`, the high-water mark; the one lane's write position (0 when it
+ * holds no page); and `low`, which is `undo_low`. Pages are taken at the high-water mark and dropped
+ * below `undo_low`, and addresses are never reused, so no bitmap is needed: the page range is the
+ * whole allocation state (`docs/design/undo.md` § Spec gaps).
  */
 struct UndoSpace
-    pages: Buf[&PageFrame]
+    /** The frame of each live page, page `base` first; `None` for one not loaded from its segment yet,
+     * which only a space over a page pool has (`page`).
+     */
+    pages: Buf[Option[&PageFrame]]
     base: u64
     next_page: u64
     lane: u64
@@ -311,9 +314,40 @@ struct UndoSpace
     /** Where the log ends: the lane's position, or the first address of the next page. */
     end(self) -> u64 = if self.lane != 0 then self.lane else undo_page_first(self.next_page)
 
-    /** The frame of resident undo page `n`. */
+    /** The frame of undo page `n`, if it is live and resident. */
     frame(self, n: u64) -> Option[&PageFrame] =
-        if n >= self.base && n < self.next_page then Some(self.pages[usize(n - self.base)]) else None
+        if n >= self.base && n < self.next_page then self.pages[usize(n - self.base)] else None
+
+    /** The frame of live undo page `n`, to read or change: the one it has, or, with a pool, the page
+     * read from its segment. The pool never evicts, so its fix is handed straight back. A page that
+     * cannot be loaded answers `PagePool.fix`'s error (`io_error` or `data_corrupted`), and one that
+     * loads and is no undo page of owner 0 is `data_corrupted`; either is left not resident with no fix
+     * on it, so the next use reads it again (D15, Q706). A page that is not live is `data_corrupted`.
+     */
+    private[terndb] page(*self, n: u64) -> Result[*PageFrame, CodecError]
+        if n < self.base || n >= self.next_page then return corrupt("an undo address on a page that is not live")
+
+        self.pages[usize(n - self.base)] match
+            Some(f) -> Ok(&*f)
+            None -> self.load(n)
+
+    private load(*self, n: u64) -> Result[*PageFrame, CodecError]
+        val pid = UndoSpaceTag | n
+
+        val pool = self.pool match
+            Some(p) -> p
+            None -> panic(s"undo page $n has no frame")
+
+        val resident = pool.resident(pid)
+        val f = pool.fix(pid)?
+        val _ = pool.unfix(&*f)
+
+        if f.page[6] != PageTypeUndo || page_owner(&*f) != 0
+            if !resident then pool.drop(pid)
+            return Err(corrupted(pid, "not an undo page"))
+
+        self.pages[usize(n - self.base)] = Some(f)
+        Ok(&*f)
 
     /** Appends record `rec` and answers its address. A record goes on the lane's page when it fills
      * the page exactly or leaves at least a PAD's room; otherwise the lane covers the tail with PAD
@@ -324,7 +358,8 @@ struct UndoSpace
 
     /** `append`, in one mini-transaction whose `UNDO_APPEND` carries transaction `txn`, which is
      * how recovery's analysis learns each transaction's `last_undo` (§6.9). A record whose new page
-     * the pool cannot make is `io_error` (`D4004`), refused before the lane leaves its page.
+     * the pool cannot make, or whose lane's page it cannot load, is refused before the lane leaves its
+     * page (`reserve`).
      */
     append_for(*self, txn: u64, rec: []const u8) -> Result[u64, CodecError]
         val n = rec.len
@@ -349,16 +384,22 @@ struct UndoSpace
         val room = DbPageSize - usize(self.lane % 16384)
         n == room || n + UndoPadMin <= room
 
-    /** Makes room for the page a record of `n` bytes would take, if it takes one, changing no page:
-     * after it, appending that record cannot fail for want of a page (Q677). A refusal is the pool's
-     * `io_error` (`D4004`). In memory mode there is nothing to reserve.
+    /** Loads the lane's page, which a record of `n` bytes or the PAD before it goes on, and makes room
+     * for the page the record would take, if it takes one, changing no page: after it, appending that
+     * record cannot fail for want of a page (Q677, Q706). A refusal is the pool's error. In memory mode
+     * there is nothing to reserve.
      */
-    reserve(*self, n: usize) -> Result[unit, CodecError] = self.pool match
-        None -> Ok(())
-        Some(p) -> if self.lane_holds(n) then Ok(()) else p.make_room(UndoSpaceTag | self.next_page)
+    reserve(*self, n: usize) -> Result[unit, CodecError]
+        val pool = self.pool match
+            None -> return Ok(())
+            Some(p) -> p
 
-    /** The lane leaves its page, covering the unused tail with one PAD record (§5.1 rule 2), in a
-     * mini-transaction of its own.
+        if self.lane != 0 then val _ = self.page(self.lane / 16384)?
+        if self.lane_holds(n) then return Ok(())
+        pool.make_room(UndoSpaceTag | self.next_page)
+
+    /** The lane leaves its page, which is resident, covering the unused tail with one PAD record (§5.1
+     * rule 2), in a mini-transaction of its own.
      */
     leave_page(*self)
         var m = mtr(self.sink, 0)
@@ -383,36 +424,38 @@ struct UndoSpace
             None -> PageFrame(UndoSpaceTag | n, 0, 0, [0; 16384])
             Some(p) -> pooled_new_frame(p, UndoSpaceTag | n)
         m.init_page(&*f, PageTypeUndo, 0)
-        self.pages.push(f)
+        self.pages.push(Some(f))
         self.next_page = n + 1
         self.lane = undo_page_first(n)
 
-    /** The record at address `a`, PAD included. An address that is 0, names a page header, lies
-     * below `undo_low` (rule D17) or at or past the end of the log is `data_corrupted`, as is a
-     * malformed record.
+    /** The record at address `a`, PAD included, its page loaded if it is not resident. An address that
+     * is 0, names a page header, lies below `undo_low` (rule D17) or at or past the end of the log is
+     * `data_corrupted`, as is a malformed record; a page that cannot be loaded is `page`'s error.
      */
-    read(self, a: u64) -> Result[UndoRecord, CodecError]
+    read(*self, a: u64) -> Result[UndoRecord, CodecError]
         if !undo_address_ok(a) || a == 0 then return corrupt("an invalid undo address")
         if a < self.low then return corrupt("an undo address below undo_low (rule D17)")
         if a >= self.end() then return corrupt("an undo address past the end of the undo log")
         val n = a / 16384
 
-        self.frame(n) match
-            None -> corrupt("an undo address on a page that is not resident")
-            Some(f) ->
-                val stop = if self.lane != 0 && self.lane / 16384 == n then usize(self.lane % 16384) else DbPageSize
-                decode_undo_record(f.page[usize(a % 16384)..<stop])
+        val f = self.page(n)?
+        val stop = if self.lane != 0 && self.lane / 16384 == n then usize(self.lane % 16384) else DbPageSize
+        decode_undo_record(f.page[usize(a % 16384)..<stop])
+
+    // Whether the lane's page, if it has one, is resident or can be loaded.
+    private lane_loads(*self) -> bool = self.lane == 0 || self.page(self.lane / 16384).is_ok()
 
     /** Advances `undo_low` to `a`, a record boundary at or past it, and drops every page wholly below
-     * it (§5.5). When `a` is the end of the log, the lane leaves its page first, so that a log with
-     * nothing left in it holds no page at all. An advance is logged as `UNDO_TRUNCATE` before any
-     * page is dropped (Q645); a call that does not advance `undo_low` logs nothing and changes
-     * nothing.
+     * it (§5.5), which need not be resident. When `a` is the end of the log, the lane leaves its page
+     * first, so that a log with nothing left in it holds no page at all; a lane's page that cannot be
+     * loaded for its PAD is kept, with the lane on it (Q706). An advance is logged as `UNDO_TRUNCATE`
+     * before any page is dropped (Q645); a call that does not advance `undo_low` logs nothing and
+     * changes nothing.
      */
     truncate_to(*self, a: u64)
         var to = a
 
-        if to == self.end() && to > self.low
+        if to == self.end() && to > self.low && self.lane_loads()
             self.leave_page()
             to = undo_page_first(self.next_page)
 
@@ -437,12 +480,35 @@ struct UndoSpace
 undo_space() -> &UndoSpace = undo_space_with(default_redo_sink())
 
 /** An empty undo space logging into `sink`. */
-undo_space_with(sink: &RedoSink) -> &UndoSpace = UndoSpace(buf[&PageFrame](), 0, 0, 0, undo_page_first(0), 0, sink, None)
+undo_space_with(sink: &RedoSink) -> &UndoSpace = UndoSpace(buf[Option[&PageFrame]](), 0, 0, 0, undo_page_first(0), 0, sink, None)
 
 /** An empty undo space whose pages come from `pool`, logging into the pool's sink (Q675): each page
  * the lane takes is the pool's, its segment created whole first.
  */
-undo_space_pooled(pool: &PagePool) -> &UndoSpace = UndoSpace(buf[&PageFrame](), 0, 0, 0, undo_page_first(0), 0, pool.sink, Some(pool))
+undo_space_pooled(pool: &PagePool) -> &UndoSpace = UndoSpace(buf[Option[&PageFrame]](), 0, 0, 0, undo_page_first(0), 0, pool.sink, Some(pool))
+
+/** The undo space `pool`'s segment files already hold, whose log runs from `low`, which is `undo_low`,
+ * to `end`: the address after its last record, as `UndoSpace.end`, a checkpoint and recovery's analysis
+ * (`undo_high`) give it. The two addresses are all the state there is (Q706). The live pages are those
+ * from `low`'s to the last one below `end`; the next page follows them; and the lane is at `end`, or on
+ * no page when the last record filled its page. No page is loaded, each on its first use (`page`). An
+ * address in a page header, or a `low` past `end`, is `data_corrupted`.
+ */
+open_undo_space_pooled(pool: &PagePool, low: u64, end: u64) -> Result[&UndoSpace, CodecError]
+    // A record that fills its page ends where the page does, and the log at the next page's first address.
+    val high = if end % 16384 == 0 then end + u64(UndoPageStart) else end
+
+    if !undo_address_ok(low) || low == 0 then return corrupt(s"undo_low $low is no undo address")
+    if !undo_address_ok(high) then return corrupt(s"the undo log's end $end is no undo address")
+    if low > high then return corrupt(s"undo_low $low is past the end of the undo log")
+    val lane = if high % 16384 == u64(UndoPageStart) then 0 else high
+    val next = if lane == 0 then high / 16384 else high / 16384 + 1
+    val pages = buf[Option[&PageFrame]]()
+
+    for _ in low / 16384..<next
+        pages.push(None)
+
+    Ok(UndoSpace(pages, low / 16384, next, lane, low, 0, pool.sink, Some(pool)))
 
 // -- rows over the undo log -------------------------------------------------------------------------
 
@@ -537,6 +603,10 @@ struct UndoRows
      * that names the others could not be loaded: each keeps its tree, and `purge` drops it again (Q697).
      */
     unfreed: Buf[u64]
+    /** The overflow chains a rollback left to free, named by nothing else, since a page of each could
+     * not be loaded: `purge` tries each again (Q708).
+     */
+    unfreed_chains: Buf[ChainRoot]
 
     /** Starts a transaction and answers its id. */
     begin(*self) -> u64
@@ -690,17 +760,32 @@ struct UndoRows
     /** One change to the row of `oid` and `key`, in one mini-transaction (§6.3 rule 2): the chain of
      * each column `plan` moves out of line and `img` holds as its value is written, `img` then
      * replaces whatever row is there (none removes it), and the chains of the out-of-line columns
-     * `gone` are freed. Every page it can take is reserved, and every page of the tree it reaches
-     * loaded, first (`reserve_row`), so one the pool cannot make or load refuses the change before
-     * anything is changed or logged. It is what a rollback and a purge change a row with, so a leaf's
-     * sibling that cannot be loaded is not a reason to refuse it (`BTree.delete_in`, Q696).
+     * `gone` are freed. Every page it can take is reserved, and every page of the tree it reaches and
+     * of the chains it frees loaded, first (`pages_of_chains`, `reserve_row`), so one the pool cannot
+     * make or load refuses the change before anything is changed or logged. It is what a rollback and a
+     * purge change a row with, so a leaf's sibling that cannot be loaded is not a reason to refuse it
+     * (`BTree.delete_in`, Q696).
      */
     private change_row(*self, oid: u64, key: []const u8, img: Option[RowImage], plan: []const bool, gone: []const ColumnImage) -> Result[unit, CodecError]
+        val freed = self.pages_of_chains(oid, gone)?
+
         img match
             Some(im) -> self.reserve_row(oid, key, im, plan, false)?
             None -> if self.data.pool.is_some() then val _ = self.current(oid, key)?
 
-        self.apply_row(oid, key, img, plan, gone, false)
+        self.apply_row(oid, key, img, plan, freed.view(), false)
+
+    /** The pages of the chains that the out-of-line columns among `cols`, of a row of `oid`, name, each
+     * chain checked as `chain_pages` does and its pages loaded: all that a change which frees them can
+     * fail on, found before it begins.
+     */
+    private pages_of_chains(*self, oid: u64, cols: []const ColumnImage) -> Result[Buf[u64], CodecError]
+        val out = buf[u64]()
+
+        for c in cols
+            if c.external then out.extend(chain_pages(self.data, oid, stub_of(c)?)?.view())
+
+        Ok(out)
 
     /** Reserves the data pages storing `img` can take: the table's tree when it has none, each chain
      * `plan` calls for, and the leaf's split (Q677); and loads every page of the tree the change
@@ -725,9 +810,10 @@ struct UndoRows
 
     /** Appends `rec`, transaction `txn`'s record of a write to the row of its table and key, and
      * stores the row's new version `img`, its header given the record's address: every write of a row
-     * but a rollback's. The undo page and the data pages the two can take are reserved, and the pages of
-     * the tree they reach loaded, before the record is appended, so a page that cannot be made or
-     * loaded refuses the write with no record on the rollback chain and no row changed (Q677, Q690).
+     * but a rollback's. The undo page and the data pages the two can take are reserved, and the lane's
+     * page and the pages of the tree they reach loaded, before the record is appended, so a page that
+     * cannot be made or loaded refuses the write with no record on the rollback chain and no row changed
+     * (Q677, Q690, Q706).
      */
     private write_row(*self, txn: u64, rec: UndoRecord, img: RowImage, plan: []const bool) -> Result[UndoWrite, CodecError]
         val key = rec.key.view()
@@ -735,11 +821,11 @@ struct UndoRows
         self.reserve_row(rec.oid, key, img, plan, true)?
         val addr = self.log(txn, rec)?
         val hd = RowHeader(txn, addr, img.header.flags, img.header.schema_version)
-        self.apply_row(rec.oid, key, Some(RowImage(hd, img.cols)), plan, buf[ColumnImage]().view(), true)?
+        self.apply_row(rec.oid, key, Some(RowImage(hd, img.cols)), plan, buf[u64]().view(), true)?
         Ok(UndoDone(addr))
 
-    /** `change_row` once its pages are reserved and loaded. */
-    private apply_row(*self, oid: u64, key: []const u8, img: Option[RowImage], plan: []const bool, gone: []const ColumnImage, strict: bool) -> Result[unit, CodecError]
+    /** `change_row` once its pages are reserved and loaded, `freed` the pages of the chains it frees. */
+    private apply_row(*self, oid: u64, key: []const u8, img: Option[RowImage], plan: []const bool, freed: []const u64, strict: bool) -> Result[unit, CodecError]
         val stored = img match
             None -> None
             Some(im) ->
@@ -750,8 +836,7 @@ struct UndoRows
         val t = self.tree_for(oid)?
         var m = mtr(self.data.sink, 0)
 
-        for c in gone
-            free_chain(self.data, &m, oid, stub_of(c)?)?
+        free_pages(self.data, &m, freed)
 
         stored match
             None ->
@@ -782,14 +867,13 @@ struct UndoRows
      * of `oid`, logging `undo_low` at `past` (the record that named them, and every record before
      * it, being finished) in the same record group: after a crash the chains are either still
      * allocated and the record still above `undo_low`, or freed and the record below it, so no
-     * purge ever frees them twice (§5.6).
+     * purge ever frees them twice (§5.6). A page of any of them that cannot be loaded is answered
+     * before the first is freed.
      */
     private free_columns(*self, oid: u64, cols: []const ColumnImage, past: u64) -> Result[unit, CodecError]
+        val freed = self.pages_of_chains(oid, cols)?
         var m = mtr(self.data.sink, 0)
-
-        for c in cols
-            if c.external then free_chain(self.data, &m, oid, stub_of(c)?)?
-
+        free_pages(self.data, &m, freed.view())
         m.undo_truncate(past)
         m.commit()
         Ok(())
@@ -857,8 +941,9 @@ struct UndoRows
 
     /** Forgets table `oid`: its tree's pages are freed and its layouts dropped. Its undo records
      * stay until purge passes them, and name no row any more. Every page of the tree is loaded first,
-     * its leaves too, whose rows name the overflow chains that go with them: one that cannot be loaded
-     * is answered, with the table whole and nothing freed, and each `purge` drops it again (Q697).
+     * its leaves too, whose rows name the overflow chains that go with them, and every page of those
+     * chains: one that cannot be loaded, or a chain that is not sound, is answered, with the table whole
+     * and nothing freed, and each `purge` drops it again (Q697, Q707).
      */
     drop_table(*self, oid: u64) -> Result[unit, CodecError]
         val r = self.free_table(oid)
@@ -882,16 +967,29 @@ struct UndoRows
         for oid in self.unfreed.copy()
             val _ = if self.tree_of(oid).is_some() then self.drop_table(oid) else self.drop_index(oid)
 
+    // Frees each chain a rollback could not (`unfreed_chains`) whose pages can all be loaded now.
+    private free_left_chains(*self)
+        if self.unfreed_chains.len() == 0 then return
+        val left = buf[ChainRoot]()
+
+        for c in self.unfreed_chains
+            var m = mtr(self.data.sink, 0)
+            if free_chain(self.data, &m, c.owner, c.stub).is_err() then left.push(c)
+            m.commit()
+
+        self.unfreed_chains = left
+
     private free_table(*self, oid: u64) -> Result[unit, CodecError]
         for i in 0..<self.trees.len()
             if self.trees[i].oid == oid
                 val t = self.trees[i].tree
                 val rows = t.scan(KeyAny, KeyAny, true)?
                 val pids = tree_pages(t)?
-                var m = mtr(self.data.sink, 0)
+                val chained = buf[u64]()
 
                 // The chains its rows name, ghosts' included, go with the tree. A row that does not
-                // decode keeps its chains, which the reachability check then reports as leaked.
+                // decode keeps its chains, which the reachability check then reports as leaked, and so
+                // in memory mode does a damaged chain, which no later try could find sound.
                 for e in rows
                     self.decode_leaf(oid, e.value.view()) match
                         Ok(row) ->
@@ -899,10 +997,14 @@ struct UndoRows
                                 if c.external
                                     stub_of(c) match
                                         Ok(s) ->
-                                            val _ = free_chain(self.data, &m, oid, s)
+                                            chain_pages(self.data, oid, s) match
+                                                Ok(ps) -> chained.extend(ps.view())
+                                                Err(e) -> if self.data.pool.is_some() then return Err(e)
                                         Err(_) -> ()
                         Err(_) -> ()
 
+                var m = mtr(self.data.sink, 0)
+                free_pages(self.data, &m, chained.view())
                 free_pages(self.data, &m, pids.view())
                 m.commit()
                 self.trees.remove(i)
@@ -1502,8 +1604,18 @@ struct UndoRows
                     // and its chains with it.
                     if prev.header.flags & RowDeleted != 0 && prev.header.undo < self.space.low
                         val gone = external_columns(row.cols.view(), prev.cols.view())
-                        gone.extend(external_columns(prev.cols.view(), buf[ColumnImage]().view()).view())
+                        val left = buf[ChainRoot]()
+
+                        // The ghost's chains are an earlier transaction's, on pages this one need not
+                        // have read: one that cannot be loaded stops no rollback, and is freed once it
+                        // can be (Q708).
+                        for c in external_columns(prev.cols.view(), buf[ColumnImage]().view())
+                            val stub = stub_of(c)?
+                            val lost = self.data.pool.is_some() && chain_pages(self.data, rec.oid, stub).is_err()
+                            if lost then left.push(ChainRoot(rec.oid, stub, s"a rolled back row of table ${rec.oid}")) else gone.push(c)
+
                         self.drop_row(rec.oid, rec.key.view(), gone.view())?
+                        self.unfreed_chains.extend(left.view())
                     else
                         val gone = external_columns(row.cols.view(), prev.cols.view())
                         self.change_row(rec.oid, rec.key.view(), Some(prev), buf[bool]().view(), gone.view())?
@@ -1664,12 +1776,14 @@ struct UndoRows
      * PAD always is. The walk stops at the first record that is not finished, and `undo_low`
      * advances to it, dropping the pages below. A horizon past the last one is logged as
      * `PURGE_HORIZON` before the walk acts on any record (§5.6, Q646); a lower one is ignored. A record
-     * whose row or entry cannot be read ends the walk as an unfinished one does: what was purged
-     * before it stays purged, the error is answered, and the next purge begins at that record (Q696).
-     * The drops of tables and indexes that failed are tried again first (Q697).
+     * that cannot be read, or whose row, entry or old chain cannot be, ends the walk as an unfinished
+     * one does: what was purged before it stays purged, the error is answered, and the next purge begins
+     * at that record (Q696, Q707). The drops of tables and indexes that failed, and the chains a
+     * rollback left, are tried again first (Q697, Q708).
      */
     purge(*self, upto: u64) -> Result[PurgeStats, CodecError]
         self.drop_unfreed()
+        self.free_left_chains()
         var hz = self.horizon()
         if upto < hz then hz = upto
         if hz < self.purge_horizon then hz = self.purge_horizon
@@ -1683,12 +1797,18 @@ struct UndoRows
         var failed: Option[CodecError] = None
 
         while a < end
-            val rec = self.space.read(a)?
+            val rec = self.space.read(a) match
+                Ok(r) -> r
+                Err(e) ->
+                    failed = Some(e)
+                    break
 
             if rec.kind != UndoPad
                 val t = self.txn_of(rec.txn) match
                     Some(t) -> t
-                    None -> return corrupt("an undo record of a transaction that never began")
+                    None ->
+                        failed = Some(refusal("D1001", "an undo record of a transaction that never began", buf[Detail]().view()))
+                        break
                 if t.state == UndoTxnActive || (t.state == UndoTxnCommitted && t.commit > hz) then break
 
                 if t.state == UndoTxnCommitted && rec.kind == UndoDelete
@@ -1713,7 +1833,11 @@ struct UndoRows
                     for c in rec.cols
                         olds.push(c.col)
 
-                    self.free_columns(rec.oid, olds.view(), undo_next(a, rec.len))?
+                    self.free_columns(rec.oid, olds.view(), undo_next(a, rec.len)) match
+                        Ok(_) -> ()
+                        Err(e) ->
+                            failed = Some(e)
+                            break
 
                 records += 1
 
@@ -1834,7 +1958,7 @@ undo_rows() -> &UndoRows = undo_rows_with(default_redo_sink())
 
 /** `undo_rows` with both spaces logging into `sink`, one log for the database. */
 undo_rows_with(sink: &RedoSink) -> &UndoRows =
-    UndoRows(undo_space_with(sink), page_space_with(sink), buf[LeafTree](), buf[RowLayout](), buf[UndoTxn](), 0, buf[u64](), 0, buf[u64](), buf[LeafTree](), buf[bool](), 0, buf[u64]())
+    UndoRows(undo_space_with(sink), page_space_with(sink), buf[LeafTree](), buf[RowLayout](), buf[UndoTxn](), 0, buf[u64](), 0, buf[u64](), buf[LeafTree](), buf[bool](), 0, buf[u64](), buf[ChainRoot]())
 
 // -- the leaf row ------------------------------------------------------------------------------------
 
@@ -2057,6 +2181,7 @@ private pages_below(space: &PageSpace, p: *PageFrame, out: Buf[u64]) -> Result[u
 
     Ok(())
 
+/** Frees each of `pids` through `m`: once, though a damaged stub may name another chain's page. */
 private free_pages(space: &PageSpace, m: *Mtr, pids: []const u64)
     for pid in pids
-        m.free(&*space, pid)
+        if space.is_allocated(pid) then m.free(&*space, pid)

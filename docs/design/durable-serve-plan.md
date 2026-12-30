@@ -280,7 +280,9 @@ Slice 2 is built in pieces, each landing with its tests:
   Q691). `pool_tree_tests.sysl` covers the empty tree, one page, splits and merges at every level, scans both ways,
   trees read back from their segments, fix/unfix balance, and a randomized run against a model and memory mode.
   A page that cannot be loaded fails the operation that reached it, with nothing changed (D15, Q690); what a rollback,
-  a purge and a drop do is Q696 and Q697 (`page_load_rows_tests.sysl`).
+  a purge and a drop do is Q696 and Q697 (`page_load_rows_tests.sysl`). Overflow chains and undo pages are loaded on
+  demand too, and `open_undo_space_pooled` opens the undo space of existing segments (Q706–Q708,
+  `pool_chain_tests.sysl`, `pool_undo_tests.sysl`, `pool_rows_model_tests.sysl`).
 
 ### Stage 8 — startup, shutdown and failure in the server
 

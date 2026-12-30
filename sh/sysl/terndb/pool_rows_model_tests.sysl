@@ -1,0 +1,258 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.rand.{Rng, rng}
+
+// A random run of rows, chains and undo over a page pool (`undo.sysl`) against a reference model that
+// keeps every committed version: the database is reopened from its segments as it goes, reads fail and
+// pages are damaged at random, and every operation must either do what the model does or answer an
+// error and change nothing. No read may ever give a wrong or a missing row. The helpers are
+// `pool_chain_tests.sysl`'s.
+
+private const Keys: usize = 24
+
+/** What a key held from commit `commit` on: a value, or nothing. */
+private struct Version
+    commit: u64
+    val_of: Option[Buf[u8]]
+
+/** A page damaged on its segment, and its sound image. */
+private struct Damage
+    pid: u64
+    img: Buf[u8]
+
+private struct Run
+    db: PcDb
+    g: Rng
+    hist: Buf[Buf[Version]]
+    /** What each key holds for the active transaction. */
+    now: Buf[Option[Buf[u8]]]
+    snaps: Buf[u64]
+    damaged: Buf[Damage]
+    faults: usize
+    label: string
+
+    draw(*self, n: usize) -> usize = usize(self.g.below(u64(n)))
+
+    /** Forgets every read that was to fail. */
+    calm(*self)
+        for (_, d) in self.db.files.disks
+            d.plan.clear()
+
+    /** Makes every page readable again. */
+    mend(*self)
+        self.calm()
+
+        for d in self.damaged
+            pc_write(self.db, d.pid, d.img)
+
+        self.damaged.clear()
+
+    /** Finds the room of both spaces' first segments, so that no write comes where a read is to fail. */
+    settle(*self)
+        self.db.pool.make_room(1).unwrap()
+        self.db.pool.make_room(UndoSpaceTag).unwrap()
+
+    /** Every page sound, and the database opened again over its segments. */
+    reopen(*self)
+        self.mend()
+        self.db = pc_reopen(self.db)
+        self.settle()
+
+    /** Runs `act` until it answers something, mending the pages whenever it fails: an error must be one
+     * of the two a page can cause, must leave no fix, and must be gone once the pages are sound.
+     */
+    persist[T](*self, act: (&UndoRows) -> Result[T, CodecError], what: string) -> T
+        loop
+            act(self.db.u) match
+                Ok(x) -> return x
+                Err(e) ->
+                    assert(e.code == "D1001" || e.code == "D4004", s"${self.label}: $what: ${e.message}")
+                    assert(self.damaged.len() > 0 || e.code == "D4004", s"${self.label}: $what: corrupt with no damage: ${e.message}")
+                    assert_eq(self.db.pool.fixed_pages(), 0, what)
+                    self.faults += 1
+                    self.mend()
+
+    /** What key `k` held at snapshot `s`. */
+    at(*self, k: usize, s: u64) -> Option[Buf[u8]]
+        var got: Option[Buf[u8]] = None
+
+        for v in self.hist[k]
+            if v.commit <= s then got = v.val_of
+
+        got
+
+    /** Row `k` read by transaction `own` at snapshot `s` is `want`. */
+    reads(*self, k: usize, s: u64, own: u64, want: Option[Buf[u8]], what: string)
+        val got = self.persist(u -> row_of(u, k, s, own), what)
+        assert(got == want, s"${self.label}: $what: key $k at $s")
+
+    value(*self) -> Buf[u8]
+        val sizes: [6]usize = [5, 300, 3000, 5000, 20000, 40000]
+        pc_value(sizes[self.draw(6)] + self.draw(50), self.draw(1000))
+
+    /** Damages a page the pool does not hold, or lets a coming read fail. */
+    disturb(*self)
+        val db = self.db
+
+        if self.draw(2) == 0
+            for (_, d) in db.files.disks
+                d.schedule(d.next_op() + u64(self.draw(4)), DkReadError)
+
+            return
+
+        // An undo page, or any allocated page of the data space but its bitmap.
+        val sp = db.u.space
+        val live = sp.next_page - sp.base
+        val undo = live > 0 && self.draw(2) == 0
+        val pid = if undo then UndoSpaceTag | (sp.base + self.g.below(live)) else 1 + self.g.below(db.u.data.allocated() + 5)
+        if !undo && !db.u.data.is_allocated(pid) || db.pool.resident(pid) then return
+
+        for d in self.damaged
+            if d.pid == pid then return
+
+        self.calm()
+        val img = buf_page(db, pid)
+        val bad = img.copy()
+        val i = 100 + self.draw(16000)
+        bad[i] = bad[i] ^ 4
+        pc_write(db, pid, bad)
+        self.damaged.push(Damage(pid, img))
+
+private row_of(u: &UndoRows, k: usize, s: u64, own: u64) -> Result[Option[Buf[u8]], CodecError]
+    u.read(100, pc_key(k).view(), s, own)? match
+        Some(r) -> Ok(Some(u.resolve(100, r)?.cols[0].bytes))
+        None -> Ok(None)
+
+/** What page `pid`'s segment holds. */
+private buf_page(db: PcDb, pid: u64) -> Buf[u8]
+    var img = buf_filled(DbPageSize, u8(0))
+    pc_disk(db, pid).read_page(pid_slot(pid).unwrap(), img.view_mut()).unwrap()
+    img
+
+/** One write of a random kind on a random key by `t`, which does what the model says. */
+private write_one(r: *Run, t: u64)
+    val k = r.draw(Keys)
+    val key = pc_key(k)
+    val had = r.now[k].is_some()
+    val kind = r.draw(10)
+
+    if kind < 2 && had
+        val w = r.persist(u -> u.delete(t, 100, key.view()), "delete")
+        assert(w match
+            UndoDone(_) -> true
+            _ -> false)
+        r.now[k] = None
+    elif kind == 2
+        val w = r.persist(u -> u.lock(t, 100, key.view()), "lock")
+        assert_eq(w == UndoMissing, !had, r.label)
+    else
+        // The same value again compares the chain it has.
+        val v = if had && r.draw(4) == 0 then r.now[k].unwrap() else r.value()
+        val cols = pc_one(v)
+
+        if had
+            assert(r.persist(u -> u.insert(t, 100, key.view(), 1, cols.view()), "insert over a row") == UndoExists)
+            val w = r.persist(u -> u.update(t, 100, key.view(), 1, cols.view()), "update")
+            assert(w != UndoMissing, r.label)
+        else
+            assert(r.persist(u -> u.update(t, 100, key.view(), 1, cols.view()), "update of no row") == UndoMissing)
+            val w = r.persist(u -> u.insert(t, 100, key.view(), 1, cols.view()), "insert")
+            assert(w != UndoExists, r.label)
+
+        r.now[k] = Some(v)
+
+private run_seed(seed: u64, steps: usize) -> usize
+    val hist = buf[Buf[Version]]()
+    val now = buf[Option[Buf[u8]]]()
+
+    for _ in 0..<Keys
+        hist.push(buf[Version]())
+        now.push(None)
+
+    var r = Run(pc_db(), rng(seed, 0x706d), hist, now, buf(), buf(), 0, s"seed $seed")
+    r.db.u.layout(100, 1, [0])
+    r.settle()
+
+    for _ in 0..<steps
+        val t = r.db.u.begin()
+        val before = r.now.copy()
+
+        for _ in 0..<1 + r.draw(5)
+            if r.draw(3) == 0 then r.disturb()
+            write_one(&r, t)
+
+            if r.draw(12) == 0 then r.reopen()
+
+            val k = r.draw(Keys)
+            r.reads(k, r.db.u.last_commit, t, r.now[k], "its own transaction")
+
+        // A statement rolled back, whose pages are sound: one that cannot be read stops the log.
+        if r.draw(4) == 0
+            val stop = r.db.u.last_record(t)
+            val saved = r.now.copy()
+            write_one(&r, t)
+            r.mend()
+            if r.draw(2) == 0 then r.reopen()
+            assert_eq(r.db.u.rollback_to(t, stop), Ok(true))
+            r.now = saved
+
+        if r.draw(4) == 0
+            r.mend()
+            if r.draw(2) == 0 then r.reopen()
+            assert_eq(r.db.u.abort(t), Ok(true))
+            r.now = before
+        else
+            val c = r.db.u.commit(t).unwrap()
+
+            for k in 0..<Keys
+                if r.now[k] != before[k] then r.hist[k].push(Version(c, r.now[k]))
+
+        if r.draw(3) == 0 then r.disturb()
+        if r.draw(6) == 0 then r.snaps.push(r.db.u.take_snapshot())
+
+        if r.draw(8) == 0 && r.snaps.len() > 0
+            assert(r.db.u.release_snapshot(r.snaps.remove(r.draw(r.snaps.len()))))
+
+        for s in r.snaps.copy()
+            val k = r.draw(Keys)
+            val want = r.at(k, s)
+            r.reads(k, s, 0, want, "a snapshot")
+
+        val k = r.draw(Keys)
+        r.reads(k, r.db.u.last_commit, 0, r.now[k], "a new snapshot")
+
+        if r.draw(5) == 0
+            val _ = r.persist(u -> u.purge(1000000), "purge")
+
+        if r.draw(20) == 0
+            r.mend()
+            pc_check(r.db)
+            r.reopen()
+
+    r.mend()
+    pc_check(r.db)
+
+    for s in r.snaps.copy()
+        for k in 0..<Keys
+            val want = r.at(k, s)
+            r.reads(k, s, 0, want, "a snapshot at the end")
+
+        assert(r.db.u.release_snapshot(s))
+
+    assert_eq(r.db.u.log_failure(), None)
+    assert(r.db.u.purge(1000000).is_ok())
+    pc_check(r.db)
+    assert(r.db.u.drop_table(100).is_ok())
+    assert_eq(r.db.u.data.allocated(), 1, "every page is freed")
+    r.faults
+
+@test
+rows_chains_and_undo_agree_with_the_model_while_pages_fail()
+    var faults: usize = 0
+
+    for seed in 1..12
+        faults += run_seed(seed, 120)
+
+    assert(faults > 100, s"only $faults operations met a failure")
