@@ -1,6 +1,6 @@
 module sh.sysl.terndb
 
-import sysl.buf.{Buf, buf}
+import sysl.buf.{Buf, buf, buf_filled}
 import sysl.encoding.{get_u16_le, get_u32_le, get_u64_le, push_u16_le, push_u32_le, push_u64_le}
 import sysl.slices.{copy, fill}
 
@@ -323,17 +323,15 @@ struct UndoSpace
     append(*self, rec: []const u8) -> Result[u64, CodecError] = self.append_for(0, rec)
 
     /** `append`, in one mini-transaction whose `UNDO_APPEND` carries transaction `txn`, which is
-     * how recovery's analysis learns each transaction's `last_undo` (§6.9).
+     * how recovery's analysis learns each transaction's `last_undo` (§6.9). A record whose new page
+     * the pool cannot make is `io_error` (`D4004`), refused before the lane leaves its page.
      */
     append_for(*self, txn: u64, rec: []const u8) -> Result[u64, CodecError]
         val n = rec.len
         if n > UndoPageRoom then return fail("D2002", "an undo record longer than an undo page holds")
+        self.reserve(n)?
         var m = mtr(self.sink, txn)
-
-        if self.lane != 0
-            val room = DbPageSize - usize(self.lane % 16384)
-            if n != room && n + UndoPadMin > room then self.leave_page_in(&m)
-
+        if !self.lane_holds(n) then self.leave_page_in(&m)
         if self.lane == 0 then self.take_page(&m)
         val addr = self.lane
         val f = self.frame(addr / 16384).unwrap()
@@ -342,6 +340,22 @@ struct UndoSpace
         if self.lane % 16384 == 0 then self.lane = 0
         m.commit()
         Ok(addr)
+
+    /** Whether a record of `n` bytes goes on the lane's page: it fills the page exactly or leaves at
+     * least a PAD's room (§5.1 rule 2).
+     */
+    private lane_holds(self, n: usize) -> bool
+        if self.lane == 0 then return false
+        val room = DbPageSize - usize(self.lane % 16384)
+        n == room || n + UndoPadMin <= room
+
+    /** Makes room for the page a record of `n` bytes would take, if it takes one, changing no page:
+     * after it, appending that record cannot fail for want of a page (Q677). A refusal is the pool's
+     * `io_error` (`D4004`). In memory mode there is nothing to reserve.
+     */
+    reserve(*self, n: usize) -> Result[unit, CodecError] = self.pool match
+        None -> Ok(())
+        Some(p) -> if self.lane_holds(n) then Ok(()) else p.make_room(UndoSpaceTag | self.next_page)
 
     /** The lane leaves its page, covering the unused tail with one PAD record (§5.1 rule 2), in a
      * mini-transaction of its own.
@@ -583,6 +597,13 @@ struct UndoRows
 
         None
 
+    /** `widths_of`, or the layout a version never declared takes at its first write: `n` columns, each
+     * variable-width.
+     */
+    private widths_or_variable(self, oid: u64, schema: u16, n: usize) -> Buf[usize] = self.widths_of(oid, schema) match
+        Some(w) -> w
+        None -> buf_filled(n, usize(0))
+
     /** The tree of table `oid`, if any row of it was ever written. */
     tree_of(self, oid: u64) -> Option[BTree]
         for t in self.trees
@@ -590,17 +611,19 @@ struct UndoRows
 
         None
 
-    /** The tree of table `oid`, made empty on a page of its own if it has none. */
-    private[terndb] tree_for(*self, oid: u64) -> BTree
+    /** The tree of table `oid`, made empty on a page of its own if it has none; a page that cannot be
+     * made is `io_error`, with no tree made (`btree`).
+     */
+    private[terndb] tree_for(*self, oid: u64) -> Result[BTree, CodecError]
         var at: usize = 0
 
         while at < self.trees.len() && self.trees[at].oid < oid
             at += 1
 
-        if at < self.trees.len() && self.trees[at].oid == oid then return self.trees[at].tree
-        val t = btree(self.data, oid)
+        if at < self.trees.len() && self.trees[at].oid == oid then return Ok(self.trees[at].tree)
+        val t = btree(self.data, oid)?
         self.trees.insert(at, LeafTree(oid, t))
-        t
+        Ok(t)
 
     /** The tree of table `oid` whose root is data page `root`, already in the data space: how rows
      * opened over existing pages reach a tree they did not make. A table with a tree keeps it; a root
@@ -663,26 +686,61 @@ struct UndoRows
     /** One change to the row of `oid` and `key`, in one mini-transaction (§6.3 rule 2): the chain of
      * each column `plan` moves out of line and `img` holds as its value is written, `img` then
      * replaces whatever row is there (none removes it), and the chains of the out-of-line columns
-     * `gone` are freed.
+     * `gone` are freed. Every page it can take is reserved first (`reserve_row`), so one the pool
+     * cannot make refuses the change (`io_error`, `D4004`) before anything is changed or logged.
      */
     private change_row(*self, oid: u64, key: []const u8, img: Option[RowImage], plan: []const bool, gone: []const ColumnImage) -> Result[unit, CodecError]
+        img match
+            Some(im) -> self.reserve_row(oid, key, im, plan)?
+            None -> ()
+
+        self.apply_row(oid, key, img, plan, gone)
+
+    /** Reserves the data pages `change_row` can take to store `img`: the table's tree when it has
+     * none, each chain `plan` calls for, and the leaf's split (Q677). Nothing in memory mode.
+     */
+    private reserve_row(*self, oid: u64, key: []const u8, img: RowImage, plan: []const bool) -> Result[unit, CodecError]
+        if self.data.pool.is_none() then return Ok(())
+        var pages: u64 = 0
+
+        for i in 0..<img.cols.len()
+            if i < plan.len && plan[i] && !img.cols[i].external then pages += u64(chain_pages_for(img.cols[i].bytes.len()))
+
+        val widths = self.widths_or_variable(oid, img.header.schema_version, img.cols.len())
+        val len = encode_leaf_row(placed_row(img, plan), widths.view())?.len()
+
+        self.tree_of(oid) match
+            // An empty leaf holds any entry the limits admit.
+            None -> pages += 1
+            Some(t) -> pages += t.pages_for(key, len)
+
+        self.data.reserve(pages)
+
+    /** Appends `rec`, transaction `txn`'s record of a write to the row of its table and key, and
+     * stores the row's new version `img`, its header given the record's address: every write of a row
+     * but a rollback's. The undo page and the data pages the two can take are reserved before the
+     * record is appended, so a page that cannot be made refuses the write (`io_error`, `D4004`) with
+     * no record on the rollback chain and no row changed (Q677).
+     */
+    private write_row(*self, txn: u64, rec: UndoRecord, img: RowImage, plan: []const bool) -> Result[UndoWrite, CodecError]
+        val key = rec.key.view()
+        if self.space.pool.is_some() then self.space.reserve(encode_undo_record(rec).len())?
+        self.reserve_row(rec.oid, key, img, plan)?
+        val addr = self.log(txn, rec)?
+        val hd = RowHeader(txn, addr, img.header.flags, img.header.schema_version)
+        self.apply_row(rec.oid, key, Some(RowImage(hd, img.cols)), plan, buf[ColumnImage]().view())?
+        Ok(UndoDone(addr))
+
+    /** `change_row` once its pages are reserved. */
+    private apply_row(*self, oid: u64, key: []const u8, img: Option[RowImage], plan: []const bool, gone: []const ColumnImage) -> Result[unit, CodecError]
         val stored = img match
             None -> None
             Some(im) ->
-                val widths = self.widths_of(oid, im.header.schema_version) match
-                    Some(w) -> w
-                    None ->
-                        val w = buf[usize]()
-
-                        for _ in 0..<im.cols.len()
-                            w.push(0)
-
-                        self.layout(oid, im.header.schema_version, w.view())
-                        w
-
+                val widths = self.widths_or_variable(oid, im.header.schema_version, im.cols.len())
+                if self.widths_of(oid, im.header.schema_version).is_none() then self.layout(oid, im.header.schema_version, widths.view())
                 Some((im, widths))
 
-        val t = self.tree_for(oid)
+        val t = self.tree_for(oid)?
         var m = mtr(self.data.sink, 0)
 
         for c in gone
@@ -698,7 +756,7 @@ struct UndoRows
                     val c = im.cols[i]
 
                     if i < plan.len && plan[i] && !c.external
-                        val stub = write_chain(&*self.data, &m, oid, c.bytes.view())
+                        val stub = write_chain(&*self.data, &m, oid, c.bytes.view())?
                         cols.push(ColumnImage(false, encode_stub(stub), true))
                     else
                         cols.push(c)
@@ -833,17 +891,34 @@ struct UndoRows
 
         None
 
-    /** The tree of secondary index `index_oid`, made empty if it is not there yet. */
-    index_tree_for(*self, index_oid: u64) -> BTree
+    /** The tree of secondary index `index_oid`, made empty if it is not there yet; a page that cannot
+     * be made is `io_error`, with no tree made (`btree`).
+     */
+    index_tree_for(*self, index_oid: u64) -> Result[BTree, CodecError]
         var at: usize = 0
 
         while at < self.indexes.len() && self.indexes[at].oid < index_oid
             at += 1
 
-        if at < self.indexes.len() && self.indexes[at].oid == index_oid then return self.indexes[at].tree
-        val t = secondary_btree(self.data, index_oid)
+        if at < self.indexes.len() && self.indexes[at].oid == index_oid then return Ok(self.indexes[at].tree)
+        val t = secondary_btree(self.data, index_oid)?
         self.indexes.insert(at, LeafTree(index_oid, t))
-        t
+        Ok(t)
+
+    /** Makes secondary index `index_oid` an empty tree on data page `root`, an allocated page no tree
+     * holds (`drop_index_below`'s): what `index_tree_for` and `move_index` make together, taking no
+     * page, for when none can be made (Q677). `index_oid` must have no tree.
+     */
+    empty_index_on(*self, index_oid: u64, root: u64)
+        var m = mtr(self.data.sink, 0)
+        m.write_node(&*self.data.frame(root).unwrap(), index_oid, NodeImage(0, None, None, buf(), 0, true))
+        m.commit()
+        var at: usize = 0
+
+        while at < self.indexes.len() && self.indexes[at].oid < index_oid
+            at += 1
+
+        self.indexes.insert(at, LeafTree(index_oid, BTree(self.data, root, index_oid, BtEvents(0, 0, 0, 0, 0, 0, 0, 0))))
 
     /** Every secondary index's tree, in oid order. */
     index_trees(self) -> Buf[LeafTree] = self.indexes
@@ -931,9 +1006,33 @@ struct UndoRows
     sec_mark(*self, txn: u64, oid: u64, key: []const u8, index_oid: u64, entry: []const u8) -> Result[bool, CodecError] =
         self.sec_change(txn, oid, key, index_oid, entry, true)
 
+    /** Reserves every page `sec_change` can take, before it changes anything (Q677): the index's tree
+     * when it has none, the leaf's split when the entry is new, and the undo record's page when there
+     * is one to log. An entry over the limits is refused here too, with no page asked for it. Nothing
+     * in memory mode.
+     */
+    private reserve_entry(*self, txn: u64, oid: u64, key: []const u8, index_oid: u64, entry: []const u8, mark: bool) -> Result[unit, CodecError]
+        if self.data.pool.is_none() && self.space.pool.is_none() then return Ok(())
+        val value: [8]u8 = [0; 8]
+        var pages: u64 = 0
+        var logs = !mark
+
+        self.index_tree(index_oid) match
+            None -> pages = 1
+            Some(t) -> t.entry(entry) match
+                None -> if !mark then pages = t.pages_for(entry, value.len)
+                Some(e) -> logs = (e.flags & SlotDeleteMarked != 0) != mark
+
+        if !mark then check_entry(entry, value[..])?
+        self.data.reserve(pages)?
+        if !logs then return Ok(())
+        val rec = UndoRecord(0, UndoSecondary, UndoEntryAbsent, 0, txn, 0, self.last_of(txn), 0, oid, undo_bytes(key), buf[UndoColumn](), index_oid, undo_bytes(entry))
+        self.space.reserve(encode_undo_record(rec).len())
+
     private sec_change(*self, txn: u64, oid: u64, key: []const u8, index_oid: u64, entry: []const u8, mark: bool) -> Result[bool, CodecError]
         if !self.is_active(txn) then return fail("W2001", "the transaction is not active")
-        val t = self.index_tree_for(index_oid)
+        self.reserve_entry(txn, oid, key, index_oid, entry, mark)?
+        val t = self.index_tree_for(index_oid)?
         val zero = buf[u8]()
         push_u64_le(zero, 0)
         var flags: u8 = 0
@@ -1029,9 +1128,7 @@ struct UndoRows
             None ->
                 val plan = self.admit(oid, key, fresh)?
                 val rec = UndoRecord(0, UndoInsert, 0, 0, txn, 0, self.last_of(txn), 0, oid, undo_bytes(key), buf[UndoColumn](), 0, buf[u8]())
-                val addr = self.log(txn, rec)?
-                self.change_row(oid, key, Some(RowImage(RowHeader(txn, addr, 0, schema), fresh.cols)), plan.view(), buf[ColumnImage]().view())?
-                return Ok(UndoDone(addr))
+                return self.write_row(txn, rec, fresh, plan.view())
 
         val h = self.holder(row, txn)
         if h != 0 then return Ok(UndoLocked(h))
@@ -1046,9 +1143,7 @@ struct UndoRows
 
         val rec = UndoRecord(0, UndoUpdate, UndoOldDeleted, row.header.schema_version, txn, row.header.undo, self.last_of(txn),
             row.header.txn, oid, undo_bytes(key), old, 0, buf[u8]())
-        val addr = self.log(txn, rec)?
-        self.change_row(oid, key, Some(RowImage(RowHeader(txn, addr, 0, schema), fresh.cols)), plan.view(), buf[ColumnImage]().view())?
-        Ok(UndoDone(addr))
+        self.write_row(txn, rec, fresh, plan.view())
 
     /** Refuses, before anything is written, a row `img` of `oid` and `key` that the leaf could not
      * hold, and otherwise answers which of its columns go out of line (§4.7, `place_columns`). The
@@ -1064,32 +1159,9 @@ struct UndoRows
         for c in img.cols
             if c.external then return fail("Q3001", "a column handed to a write as a stub rather than its value")
 
-        val widths = self.widths_of(oid, img.header.schema_version) match
-            Some(w) -> w
-            None ->
-                val w = buf[usize]()
-
-                for _ in 0..<img.cols.len()
-                    w.push(0)
-
-                w
-
+        val widths = self.widths_or_variable(oid, img.header.schema_version, img.cols.len())
         val plan = place_columns(key.len, widths.view(), img.cols.view(), kept)?
-        val placed = buf[ColumnImage]()
-
-        // The row as it will be stored, each moved column a stub's worth of bytes.
-        for i in 0..<img.cols.len()
-            if plan[i]
-                val stub = buf[u8]()
-
-                for _ in 0..<OverflowStubSize
-                    stub.push(0)
-
-                placed.push(ColumnImage(false, stub, true))
-            else
-                placed.push(img.cols[i])
-
-        val bytes = encode_leaf_row(RowImage(img.header, placed), widths.view())?
+        val bytes = encode_leaf_row(placed_row(img, plan.view()), widths.view())?
         if key.len + bytes.len() > MaxLeafEntry then return fail("D2002", "a row and its key longer than 4,000 bytes")
         Ok(plan)
 
@@ -1135,9 +1207,7 @@ struct UndoRows
 
         val rec = UndoRecord(0, UndoUpdate, old_lock_flag(row), row.header.schema_version, txn, row.header.undo, self.last_of(txn), row.header.txn,
             oid, undo_bytes(key), old, 0, buf[u8]())
-        val addr = self.log(txn, rec)?
-        self.change_row(oid, key, Some(RowImage(RowHeader(txn, addr, 0, schema), next)), plan.view(), buf[ColumnImage]().view())?
-        Ok(UndoDone(addr))
+        self.write_row(txn, rec, fresh, plan.view())
 
     /** Deletes the live row of `oid` and `key`: it becomes a ghost, its columns left as they were,
      * until purge removes it (§4.1, §5.6).
@@ -1154,10 +1224,8 @@ struct UndoRows
         if row.header.flags & RowDeleted != 0 then return Ok(UndoMissing)
         val rec = UndoRecord(0, UndoDelete, old_lock_flag(row), row.header.schema_version, txn, row.header.undo, self.last_of(txn), row.header.txn,
             oid, undo_bytes(key), buf[UndoColumn](), 0, buf[u8]())
-        val addr = self.log(txn, rec)?
-        val hd = RowHeader(txn, addr, (row.header.flags & ~RowLockOnly) | RowDeleted, row.header.schema_version)
-        self.store_row(oid, key, RowImage(hd, row.cols))?
-        Ok(UndoDone(addr))
+        val hd = RowHeader(txn, 0, (row.header.flags & ~RowLockOnly) | RowDeleted, row.header.schema_version)
+        self.write_row(txn, rec, RowImage(hd, row.cols), buf[bool]().view())
 
     /** Takes the write lock of the live row of `oid` and `key` for `txn` without changing it
      * (`LOCK_ONLY`, §4.1): a LOCK record, whose flag bit 2 says whether the version it locks was
@@ -1179,10 +1247,8 @@ struct UndoRows
         if row.header.txn == txn then return Ok(UndoDone(row.header.undo))
         val rec = UndoRecord(0, UndoLock, old_lock_flag(row), row.header.schema_version, txn, row.header.undo, self.last_of(txn), row.header.txn,
             oid, undo_bytes(key), buf[UndoColumn](), 0, buf[u8]())
-        val addr = self.log(txn, rec)?
-        val hd = RowHeader(txn, addr, row.header.flags | RowLockOnly, row.header.schema_version)
-        self.store_row(oid, key, RowImage(hd, row.cols))?
-        Ok(UndoDone(addr))
+        val hd = RowHeader(txn, 0, row.header.flags | RowLockOnly, row.header.schema_version)
+        self.write_row(txn, rec, RowImage(hd, row.cols), buf[bool]().view())
 
     /** The transaction that wrote the version `img` is: its `txn`, or, where `img` is `LOCK_ONLY`,
      * the `prev_txn` of the LOCK record at its `undo`, past every LOCK record whose flag bit 2 says
@@ -1243,6 +1309,21 @@ struct UndoRows
         self.space.sink = sink
         self.data.sink = sink
 
+    /** Stops the log with `e`, unless it has stopped already: from here on every append and wait
+     * answers `e`, and so does `log_failure`, as when the log itself fails (D14). What a change of a
+     * database kept on disk that must not be left half made, and has no one to answer, does when a
+     * page cannot be made: nothing more commits, and the next start recovers (Q686). Without a pool
+     * it does nothing.
+     */
+    stop_log(*self, e: CodecError)
+        if self.data.pool.is_none() || self.log_failure().is_some() then return
+        val s = stopped_sink(self.space.sink, e)
+        self.log_into(s)
+
+        self.data.pool match
+            Some(p) -> p.sink = s
+            None -> ()
+
     /** The first failure of the log, kept (`RedoSink.failure`): once it is set nothing more may be
      * acknowledged (D14).
      */
@@ -1298,10 +1379,17 @@ struct UndoRows
     // Applies backward each record of `txn`'s rollback chain above `stop`; `partial` when `txn`
     // stays active, so that the records rolled back are remembered as off its chain. The page changes
     // that undo each record are logged as its compensation, carrying the chain position after it
-    // (§6.9, §6.10).
+    // (§6.9, §6.10). A step that restores a longer row may split its leaf; when the page for that
+    // cannot be made the rollback ends before the step, and since its caller must not go on over rows
+    // half rolled back, the log stops: recovery takes the steps left (Q686).
     private roll_back(*self, txn: u64, stop: u64, partial: bool) -> Result[unit, CodecError]
         val r = self.roll_back_steps(txn, stop, partial)
         self.space.sink.compensate(None)
+
+        r match
+            Err(e) -> if e.code == "D4004" then self.stop_log(e)
+            Ok(_) -> ()
+
         r
 
     private roll_back_steps(*self, txn: u64, stop: u64, partial: bool) -> Result[unit, CodecError]
@@ -1542,6 +1630,19 @@ struct UndoRows
             if x == a then return true
 
         false
+
+/** `img` as long as it will be stored, before its new chains are written: each column `plan` moves out
+ * of line, unless it is there already, holds a stub's worth of zeros.
+ */
+private placed_row(img: RowImage, plan: []const bool) -> RowImage
+    val cols = buf[ColumnImage]()
+
+    for i in 0..<img.cols.len()
+        val c = img.cols[i]
+        val moved = i < plan.len && plan[i] && !c.external
+        cols.push(if moved then ColumnImage(false, buf_filled(OverflowStubSize, u8(0)), true) else c)
+
+    RowImage(img.header, cols)
 
 /** The out-of-line columns of `cols` whose stub is not among `kept`'s. */
 private[terndb] external_columns(cols: []const ColumnImage, kept: []const ColumnImage) -> Buf[ColumnImage]

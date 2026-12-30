@@ -1,0 +1,1045 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.checksum.crc32c
+import sysl.container.{Map, map}
+import sysl.fs.{IoError, Other}
+import sysl.rand.{Rng, rng}
+
+// A page the pool cannot make, for every change that takes one (`on-disk-format.md` §6.9, Q677,
+// Q686, Q687): the split of a leaf, an inner node and the root, a new tree, each page of an overflow
+// chain, an undo page, a new segment, a secondary entry, a catalog's trees. Each is refused with
+// `D4004` and leaves every frame, the bitmap, the undo log and the log's page records byte for byte as
+// they were, and succeeds once there is room. A rollback that needs a page stops the log instead, and
+// recovery finishes it.
+
+/** Segment files that only count their pages, whose every creation and growth fails while `full`. */
+struct PrDisk
+    held: Map[u64, u64]
+    full: bool
+    /** Creations and growths refused. */
+    refused: u64
+
+struct PrFiles
+    disk: &PrDisk
+
+struct PrDevice
+    disk: &PrDisk
+    key: u64
+
+impl BlockDevice for PrDevice
+    name(self) -> string = "counted"
+    page_count(*self) -> Result[u64, IoError] = Ok(self.disk.held.get(self.key).unwrap())
+    byte_len(*self) -> Result[u64, IoError] = Ok(self.disk.held.get(self.key).unwrap() * u64(DbPageSize))
+    read_page(*self, n: u64, into: []u8) -> Result[unit, IoError] = Err(Other(ErrnoIo))
+
+    write_page(*self, n: u64, bytes: []const u8) -> Result[unit, IoError]
+        if self.disk.full
+            self.disk.refused += 1
+            return Err(Other(28))
+
+        if n >= self.disk.held.get(self.key).unwrap() then self.disk.held.put(self.key, n + 1)
+        Ok(())
+
+    write_blocks(*self, n: u64, bytes: []const u8) -> Result[unit, IoError] = Err(Other(ErrnoIo))
+    sync(*self) -> Result[unit, IoError] = Ok(())
+
+impl SegmentFiles for PrFiles
+    segment_exists(*self, space: u64, number: u64) -> Result[bool, CodecError] = Ok(self.disk.held.has(segment_of(pr_first(space, number)).unwrap()))
+
+    create_segment(*self, space: u64, number: u64) -> Result[unit, CodecError]
+        if self.disk.full
+            self.disk.refused += 1
+            return Err(wal_io_error("a create", "counted", Other(28)))
+
+        self.disk.held.put(segment_of(pr_first(space, number)).unwrap(), 0)
+        Ok(())
+
+    segment_device(*self, space: u64, number: u64) -> Result[&BlockDevice, CodecError]
+        val d: &PrDevice = PrDevice(self.disk, segment_of(pr_first(space, number)).unwrap())
+        Ok(d)
+
+/** The first page of segment `number` of `space`. */
+private pr_first(space: u64, number: u64) -> u64 =
+    if space == UndoSpace then UndoSpaceTag | (number * segment_max_pages(space)) else number * segment_max_pages(space)
+
+/** Rows whose pages come from a pool over `disk`, logging into a WAL in a simulated directory. */
+struct PrDb
+    dir: &SimWalDir
+    wal: &Wal
+    disk: &PrDisk
+    pool: &PagePool
+    u: &UndoRows
+
+private pr_db(seed: u64) -> PrDb
+    val dir = sim_wal_dir(seed)
+    val wal = wal_create(dir, rp_cfg()).unwrap()
+    val disk: &PrDisk = PrDisk(map(), false, 0)
+    val files: &PrFiles = PrFiles(disk)
+    val pool = page_pool(files, wal_sink(wal))
+    val u: &UndoRows = UndoRows(undo_space_pooled(pool), page_space_pooled(pool).unwrap(), buf[LeafTree](), buf[RowLayout](), buf[UndoTxn](), 0, buf[u64](), 0,
+        buf[u64](), buf[LeafTree](), buf[bool](), 0)
+    PrDb(dir, wal, disk, pool, u)
+
+/** Fills the disk, with room left for exactly `data` more data pages and `undo` more undo pages past
+ * the last ones taken.
+ */
+private pr_tight(db: PrDb, data: u64, undo: u64)
+    db.disk.full = true
+    var n = db.u.data.first_free
+
+    // The room counts from the first page that is neither allocated nor held.
+    while db.u.data.is_allocated(n) || db.u.data.is_held(n)
+        n += 1
+
+    pr_hold(db, n, data)
+    pr_hold(db, UndoSpaceTag | db.u.space.next_page, undo)
+
+/** The segment of `pid` holds exactly the pages before it and `more` after. */
+private pr_hold(db: PrDb, pid: u64, more: u64)
+    val key = segment_of(pid).unwrap()
+    val pages = pid_slot(pid).unwrap() + more
+
+    if pages == 0
+        val _ = db.disk.held.remove(key)
+        val _ = db.pool.sizes.remove(key)
+    else
+        db.disk.held.put(key, pages)
+        db.pool.sizes.put(key, pages)
+
+/** Everything a refused change must leave as it was: each frame of both spaces byte for byte (its
+ * LSN included), the pool's size, the undo lane and high-water mark, how many trees there are, every
+ * transaction's chain, and the log's records but the file ones, whose change is logged before it is
+ * tried (Q672).
+ */
+private pr_state(db: PrDb) -> Buf[u64]
+    val out = buf[u64]()
+    val u = db.u
+    var c = u.data.map.iter()
+
+    loop
+        c.next() match
+            None -> break
+            Some((pid, f)) ->
+                out.push(pid)
+                out.push(u64(crc32c(f.page[..])))
+
+    for f in u.space.pages
+        out.push(f.pid)
+        out.push(u64(crc32c(f.page[..])))
+
+    out.push(u64(db.pool.size()))
+    out.push(u.space.lane)
+    out.push(u.space.next_page)
+    out.push(u64(u.trees.len()))
+    out.push(u64(u.indexes.len()))
+    out.push(u.data.allocated())
+
+    for t in u.txns
+        out.push(t.last)
+
+    out.push(pr_records(db))
+    out
+
+/** How many records of page changes and transactions the log holds. */
+private pr_records(db: PrDb) -> u64
+    db.wal.flush().unwrap()
+    var n: u64 = 0
+
+    for r in wal_reader(db.dir, rp_cfg(), WalFirstLsn, 0).rest().unwrap()
+        r.body match
+            WbFileCreate(_, _) -> ()
+            WbFileExtend(_, _, _) -> ()
+            _ -> n += 1
+
+    n
+
+private pr_code[T](r: Result[T, CodecError]) -> string = r match
+    Ok(_) -> "ok"
+    Err(e) -> e.code
+
+/** Entry key `k`, 1,000 bytes long and told from the others only by its last 6, so that a separator is
+ * as long and an inner node holds few.
+ */
+private pr_long(k: u64) -> Buf[u8]
+    val b = pr_bytes(994, 0x61)
+    b.extend(s"${100000 + k}".bytes)
+    b
+
+private pr_bytes(n: usize, x: u8) -> Buf[u8] = buf_filled(n, x)
+
+private pr_col(n: usize, x: u8) -> Buf[ColumnImage]
+    val cols = buf[ColumnImage]()
+    cols.push(ColumnImage(false, pr_bytes(n, x), false))
+    cols
+
+private pr_key(k: u64) -> Buf[u8] = undo_bytes(s"${100000 + k}".bytes)
+
+/** A tree of long keys, filled in ascending order until the next key, which is answered with it,
+ * splits a leaf that takes `pages` pages at depth `depth`.
+ */
+private pr_tree_at(db: PrDb, depth: usize, pages: u64) -> (BTree, u64)
+    val t = btree(db.u.data, 7).unwrap()
+    var k: u64 = 0
+
+    loop
+        val need = t.pages_for(pr_long(k).view(), 500)
+        if need == pages && node_level(t.root_frame()) + 1 == depth then return (t, k)
+        assert(k < 2000, "the tree reaches the shape asked for")
+        assert(t.insert(pr_long(k).view(), pr_bytes(500, 1).view()).unwrap())
+        k += 1
+
+/** The next key of a tree `pr_tree_at` built is refused with room for each number of pages below what
+ * its splits take, changing nothing, and goes in with exactly that many.
+ */
+private pr_split(seed: u64, depth: usize, pages: u64)
+    val db = pr_db(seed)
+    val (t, k) = pr_tree_at(db, depth, pages)
+
+    for room in 0..<pages
+        pr_tight(db, room, 0)
+        val before = pr_state(db)
+        assert_eq(pr_code(t.insert(pr_long(k).view(), pr_bytes(500, 2).view())), "D4004", s"room for $room of $pages")
+        assert_eq(pr_state(db), before, s"room for $room of $pages")
+        assert(t.get(pr_long(k).view()).is_none())
+
+    assert(db.disk.refused >= pages)
+    pr_tight(db, pages, 0)
+    val held = t.space.allocated()
+    assert(t.insert(pr_long(k).view(), pr_bytes(500, 2).view()).unwrap())
+    assert_eq(t.space.allocated() - held, pages)
+    assert_eq(check_btree(t).unwrap().entries, usize(k + 1))
+
+// -- trees -------------------------------------------------------------------------------------------
+
+@test
+the_split_of_a_root_leaf_is_refused_whole_until_both_its_pages_fit() = pr_split(1, 1, 2)
+
+@test
+the_split_of_a_leaf_is_refused_whole_until_its_page_fits() = pr_split(2, 2, 1)
+
+@test
+the_split_of_a_leaf_and_the_inner_root_is_refused_whole_until_its_three_pages_fit() = pr_split(3, 2, 3)
+
+@test
+the_split_of_a_leaf_and_an_inner_node_is_refused_whole_until_its_two_pages_fit() = pr_split(4, 3, 2)
+
+@test
+a_refused_split_succeeds_once_the_disk_has_space()
+    val db = pr_db(5)
+    val (t, k) = pr_tree_at(db, 2, 1)
+    pr_tight(db, 0, 0)
+    assert_eq(pr_code(t.insert(pr_long(k).view(), pr_bytes(500, 2).view())), "D4004")
+    db.disk.full = false
+    assert(t.insert(pr_long(k).view(), pr_bytes(500, 2).view()).unwrap())
+    assert_eq(check_btree(t).unwrap().entries, usize(k + 1))
+    assert_eq(db.disk.held.get(0).unwrap(), DataSegmentStep)
+
+@test
+a_new_tree_is_refused_with_no_page_allocated_and_made_once_there_is_room()
+    val db = pr_db(6)
+    pr_tight(db, 0, 0)
+    val before = pr_state(db)
+    assert_eq(pr_code(btree(db.u.data, 7)), "D4004")
+    assert_eq(pr_code(secondary_btree(db.u.data, 8)), "D4004")
+    assert_eq(pr_state(db), before)
+    pr_tight(db, 1, 0)
+    assert_eq(check_btree(btree(db.u.data, 7).unwrap()).unwrap().entries, 0)
+
+@test
+an_update_to_a_longer_value_that_splits_is_refused_and_keeps_the_old_value()
+    val db = pr_db(7)
+    val (t, k) = pr_tree_at(db, 2, 1)
+    val key = pr_long(k - 1)
+    pr_tight(db, 0, 0)
+    val before = pr_state(db)
+    assert_eq(pr_code(t.update(key.view(), pr_bytes(2900, 3).view())), "D4004")
+    assert_eq(pr_state(db), before)
+    assert_eq(t.get(key.view()).unwrap(), pr_bytes(500, 1))
+    db.disk.full = false
+    assert(t.update(key.view(), pr_bytes(2900, 3).view()).unwrap())
+    assert_eq(t.get(key.view()).unwrap(), pr_bytes(2900, 3))
+    val _ = check_btree(t).unwrap()
+
+@test
+changes_that_take_no_page_go_on_with_a_full_disk()
+    val db = pr_db(8)
+    val (t, k) = pr_tree_at(db, 2, 1)
+    pr_tight(db, 0, 0)
+    assert(t.update(pr_long(0).view(), pr_bytes(500, 4).view()).unwrap())
+    assert(t.update(pr_long(1).view(), pr_bytes(10, 4).view()).unwrap())
+    assert(!t.insert(pr_long(2).view(), pr_bytes(500, 4).view()).unwrap())
+    assert(!t.update(pr_long(k + 5).view(), pr_bytes(3000, 4).view()).unwrap())
+    assert(t.delete(pr_long(3).view()))
+    assert(t.insert(pr_long(3).view(), pr_bytes(500, 4).view()).unwrap())
+    assert_eq(db.disk.refused, 0)
+    assert_eq(check_btree(t).unwrap().entries, usize(k))
+
+@test
+the_limits_refuse_an_entry_before_a_page_is_asked_for()
+    val db = pr_db(9)
+    val (t, _) = pr_tree_at(db, 2, 1)
+    pr_tight(db, 0, 0)
+    assert_eq(pr_code(t.insert(pr_bytes(1025, 0x7a).view(), [])), "D2001")
+    assert_eq(pr_code(t.insert(pr_bytes(1000, 0x7a).view(), pr_bytes(3001, 0).view())), "D2002")
+    assert_eq(db.disk.refused, 0)
+
+@test
+every_entry_can_be_deleted_with_a_full_disk()
+    val db = pr_db(10)
+    val (t, k) = pr_tree_at(db, 3, 2)
+    pr_tight(db, 0, 0)
+
+    for i in 0..<k
+        assert(t.delete(pr_long(i * 7919 % k).view()) || t.get(pr_long(i * 7919 % k).view()).is_none())
+
+    for i in 0..<k
+        val _ = t.delete(pr_long(i).view())
+
+    val st = check_btree(t).unwrap()
+    assert_eq(st.entries, 0)
+    assert_eq(st.pages, 1)
+
+/** A key of one of 40 groups, about 1,000 bytes long, told from the rest of its group only at the end:
+ * the separator between two of a group is long, and between groups short.
+ */
+private pr_mixed(x: u64) -> Buf[u8]
+    val b = pr_bytes(990, 0x6d)
+    b[0] = u8(0x30 + x % 40)
+    b.extend(s"${1000000 + x}".bytes)
+    b
+
+/** Step `i` of a run of inserts and then deletes of mixed keys on `t`: true when it was a delete. */
+private pr_step(t: BTree, g: *Rng, i: usize) -> bool
+    val key = pr_mixed(g.below(800))
+    val deletes = g.below(100) < (if i < 1000 then 10 else 80)
+
+    if deletes
+        val _ = t.delete(key.view())
+    else
+        val _ = t.insert(key.view(), pr_bytes(usize(g.below(2500)), 5).view()).unwrap()
+
+    deletes
+
+@test
+a_share_that_would_split_the_parent_leaves_the_node_underfull_with_a_full_disk()
+    var found = 0
+
+    for seed in 1..60
+        // The step of a roomy run whose delete split an inner node or the root.
+        val roomy = btree(pr_db(seed).u.data, 7).unwrap()
+        var g = rng(seed, 0x50525348)
+        var at: Option[usize] = None
+
+        for i in 0..<3000
+            val splits = roomy.events.inner_splits + roomy.events.root_splits
+
+            if pr_step(roomy, &g, i) && roomy.events.inner_splits + roomy.events.root_splits > splits
+                at = Some(i)
+                break
+
+        at match
+            None -> ()
+            Some(stop) ->
+                found += 1
+                val db = pr_db(seed)
+                val t = btree(db.u.data, 7).unwrap()
+                var h = rng(seed, 0x50525348)
+
+                for i in 0..<stop
+                    val _ = pr_step(t, &h, i)
+
+                pr_tight(db, 0, 0)
+                val pages = t.space.allocated()
+                val shares = t.events.leaf_shares + t.events.inner_shares
+                assert(pr_step(t, &h, stop))
+                assert(db.disk.refused > 0)
+                assert(t.space.allocated() <= pages)
+                assert_eq(t.events.leaf_shares + t.events.inner_shares, shares)
+                assert_eq(t.scan(KeyAny, KeyAny, true), roomy.scan(KeyAny, KeyAny, true))
+                val _ = check_btree(t).unwrap()
+
+    assert(found > 0, "some delete shares entries and splits the parent")
+
+@test
+random_changes_on_a_disk_that_fills_and_empties_match_a_model()
+    for seed in 1..8
+        val db = pr_db(seed)
+        val t = btree(db.u.data, 7).unwrap()
+        var g = rng(seed, 0x50524d44)
+        var model: Map[u64, u64] = map()
+        var refused = 0
+
+        for i in 0..<600
+            if g.below(12) == 0
+                if g.below(3) == 0 then db.disk.full = false else pr_tight(db, g.below(3), 0)
+
+            val x = g.below(300)
+            val key = pr_mixed(x)
+            val len = g.below(2500)
+            val before = if i % 10 == 0 then pr_state(db) else buf[u64]()
+
+            val r = g.below(10) match
+                0 | 1 | 2 | 3 | 4 -> t.insert(key.view(), pr_bytes(usize(len), 6).view())
+                5 | 6 | 7 -> t.update(key.view(), pr_bytes(usize(len), 6).view())
+                _ ->
+                    assert_eq(t.delete(key.view()), model.has(x))
+                    val _ = model.remove(x)
+                    continue
+
+            r match
+                Ok(true) -> model.put(x, len)
+                Ok(false) -> ()
+                Err(e) ->
+                    assert_eq(e.code, "D4004")
+                    refused += 1
+                    if before.len() > 0 then assert_eq(pr_state(db), before)
+
+        assert(refused > 0)
+        assert_eq(check_btree(t).unwrap().entries, model.len())
+
+        for (x, len) in model
+            assert_eq(t.get(pr_mixed(x).view()).unwrap().len(), usize(len))
+
+// -- the data space ----------------------------------------------------------------------------------
+
+@test
+reserving_makes_room_and_changes_no_page()
+    val db = pr_db(20)
+    val before = pr_state(db)
+    db.u.data.reserve(5000).unwrap()
+    assert_eq(pr_state(db), before)
+    assert_eq(db.disk.held.get(0).unwrap(), 2 * DataSegmentStep)
+    assert_eq(db.u.data.allocate(), 1)
+
+@test
+reserving_no_page_asks_for_nothing_on_a_full_disk()
+    val db = pr_db(21)
+    pr_tight(db, 0, 0)
+    assert_eq(pr_code(db.u.data.reserve(0)), "ok")
+    assert_eq(db.disk.refused, 0)
+
+@test
+a_page_of_a_new_segment_reserves_its_bitmap_page_too_and_a_refusal_opens_no_segment()
+    val db = pr_db(22)
+    val s = db.u.data
+
+    // Segment 0 with every page allocated.
+    for i in 1..<SegmentPages
+        bitmap_mark(&*s.bitmaps[0], usize(i), true)
+
+    db.disk.full = true
+    val before = pr_state(db)
+    assert_eq(pr_code(btree(s, 7)), "D4004")
+    assert_eq(s.bitmaps.len(), 1)
+    assert_eq(pr_state(db), before)
+
+    // Room for the bitmap page alone is not enough.
+    val key = segment_of(SegmentPages).unwrap()
+    db.disk.held.put(key, 1)
+    db.pool.sizes.put(key, 1)
+    assert_eq(pr_code(btree(s, 7)), "D4004")
+    assert_eq(s.bitmaps.len(), 1)
+
+    db.disk.full = false
+    assert_eq(btree(s, 7).unwrap().root, SegmentPages + 1)
+    assert_eq(s.bitmaps.len(), 2)
+    assert_eq(db.disk.held.get(key).unwrap(), DataSegmentStep)
+
+@test
+a_freed_page_let_go_while_a_change_runs_is_taken_with_no_room_asked_for()
+    val db = pr_db(23)
+    val a = btree(db.u.data, 7).unwrap()
+    val _ = btree(db.u.data, 8).unwrap()
+    db.u.data.release(a.root)
+    assert(db.u.data.is_held(a.root))
+    pr_tight(db, 1, 0)
+    db.u.data.reserve(1).unwrap()
+    db.wal.flush().unwrap()
+    val before = db.disk.refused
+    assert_eq(btree(db.u.data, 9).unwrap().root, a.root)
+    assert_eq(db.disk.refused, before)
+
+@test
+memory_mode_reserves_nothing_and_refuses_nothing()
+    val u = undo_rows()
+    val pages = u.data.allocated()
+    assert_eq(pr_code(u.data.reserve(100000000)), "ok")
+    assert_eq(pr_code(u.space.reserve(UndoPageRoom)), "ok")
+    assert_eq(u.data.allocated(), pages)
+    assert_eq(u.space.next_page, 0)
+    u.stop_log(wal_io_error("a write", "x", Other(28)))
+    assert_eq(u.log_failure(), None)
+
+// -- overflow chains ---------------------------------------------------------------------------------
+
+/** A chain of three pages with room for `room` of them. */
+private pr_chain(seed: u64, room: u64)
+    val db = pr_db(seed)
+    val u = db.u
+    val t0 = u.begin()
+    val _ = u.insert(t0, 100, pr_key(0).view(), 1, pr_col(10, 1).view()).unwrap()
+    pr_tight(db, room, 1)
+    val before = pr_state(db)
+    val big = pr_col(2 * OverflowPayload + 100, 7)
+    assert_eq(pr_code(u.insert(t0, 100, pr_key(1).view(), 1, big.view())), "D4004")
+    assert_eq(pr_state(db), before)
+
+    var m = mtr(u.data.sink, 0)
+    assert_eq(pr_code(write_chain(&*u.data, &m, 100, big[0].bytes.view())), "D4004")
+    assert_eq(m.recs.len(), 0)
+    assert_eq(pr_state(db), before)
+
+    pr_tight(db, 3, 1)
+    val _ = u.insert(t0, 100, pr_key(1).view(), 1, big.view()).unwrap()
+    assert_eq(u.resolve(100, u.current(100, pr_key(1).view()).unwrap().unwrap()).unwrap().cols, big)
+    val _ = check_undo(u).unwrap()
+
+@test
+a_chain_whose_first_page_cannot_be_made_is_refused_whole() = pr_chain(30, 0)
+
+@test
+a_chain_whose_middle_page_cannot_be_made_is_refused_whole() = pr_chain(31, 1)
+
+@test
+a_chain_whose_last_page_cannot_be_made_is_refused_whole() = pr_chain(32, 2)
+
+@test
+a_row_whose_chain_fits_and_whose_leaf_s_split_does_not_is_refused_whole()
+    val db = pr_db(33)
+    val u = db.u
+    val t0 = u.begin()
+    var k: u64 = 0
+
+    // The root leaf is filled until a row with one stub, 50 bytes and more, would split it.
+    while k == 0 || u.tree_of(100).unwrap().pages_for(pr_key(k).view(), 50) == 0
+        val _ = u.insert(t0, 100, pr_key(k).view(), 1, pr_col(20, 1).view()).unwrap()
+        k += 1
+
+    val big = pr_col(OverflowPayload + 1, 7)
+
+    // Two pages for the chain and two for the root's split.
+    for room in 0..<u64(4)
+        pr_tight(db, room, 1)
+        val before = pr_state(db)
+        assert_eq(pr_code(u.insert(t0, 100, pr_key(k).view(), 1, big.view())), "D4004", s"room for $room")
+        assert_eq(pr_state(db), before, s"room for $room")
+
+    pr_tight(db, 4, 1)
+    val _ = u.insert(t0, 100, pr_key(k).view(), 1, big.view()).unwrap()
+    val _ = check_undo(u).unwrap()
+
+// -- the undo log and rows ---------------------------------------------------------------------------
+
+@test
+the_first_undo_page_is_refused_and_taken_once_there_is_room()
+    val db = pr_db(40)
+    val rec: [4]u8 = [4, 0, 0, 0]
+    pr_tight(db, 0, 0)
+    val before = pr_state(db)
+    assert_eq(pr_code(db.u.space.append(rec[..])), "D4004")
+    assert_eq(pr_state(db), before)
+    assert_eq(db.u.space.end(), undo_page_first(0))
+    db.disk.full = false
+    assert_eq(db.u.space.append(rec[..]).unwrap(), undo_page_first(0))
+
+@test
+a_refused_next_undo_page_leaves_the_lane_on_its_page_and_a_record_that_fits_still_goes_there()
+    val db = pr_db(41)
+    val sp = db.u.space
+    val rec = pr_undo(5000)
+
+    for _ in 0..<3
+        val _ = sp.append(rec.view()).unwrap()
+
+    pr_tight(db, 0, 0)
+    val before = pr_state(db)
+    val lane = sp.lane
+    assert_eq(pr_code(sp.append(rec.view())), "D4004")
+    assert_eq(pr_state(db), before)
+    assert_eq(sp.append(pr_undo(100).view()).unwrap(), lane)
+    pr_tight(db, 0, 1)
+    assert_eq(sp.append(rec.view()).unwrap(), undo_page_first(1))
+
+@test
+a_record_that_fills_its_undo_page_exactly_needs_no_page_on_a_full_disk()
+    val db = pr_db(42)
+    val sp = db.u.space
+    val _ = sp.append(pr_undo(10000).view()).unwrap()
+    pr_tight(db, 0, 0)
+    val _ = sp.append(pr_undo(UndoPageRoom - 10000).view()).unwrap()
+    assert_eq(sp.lane, 0)
+    assert_eq(pr_code(sp.append(pr_undo(100).view())), "D4004")
+    assert_eq(db.disk.refused, 1)
+
+@test
+a_record_longer_than_a_page_is_refused_for_its_length_on_a_full_disk()
+    val db = pr_db(43)
+    pr_tight(db, 0, 0)
+    assert_eq(pr_code(db.u.space.append(pr_undo(UndoPageRoom + 1).view())), "D2002")
+    assert_eq(db.disk.refused, 0)
+
+/** `n` bytes that begin as an undo record of that length does. */
+private pr_undo(n: usize) -> Buf[u8]
+    val b = pr_bytes(n, 1)
+    b[0] = u8(n & 0xff)
+    b[1] = u8(n >> 8)
+    b
+
+/** Rows whose undo page has less than `leave` bytes left, all of table 100 and committed. */
+private pr_filled(db: PrDb, leave: u64) -> u64
+    val u = db.u
+    val t = u.begin()
+    var k: u64 = 0
+
+    while u.space.lane == 0 || 16384 - u.space.lane % 16384 >= leave
+        val _ = u.insert(t, 100, pr_key(k).view(), 1, pr_col(20, 1).view()).unwrap()
+        k += 1
+
+    assert(u.commit(t).is_some())
+    k
+
+@test
+every_row_write_whose_undo_page_cannot_be_made_is_refused_with_the_row_as_it_was()
+    val db = pr_db(44)
+    val u = db.u
+    val k = pr_filled(db, 60)
+    val t = u.begin()
+    pr_tight(db, 50, 0)
+    val before = pr_state(db)
+    val key = pr_key(1)
+    assert_eq(pr_code(u.insert(t, 100, pr_key(k).view(), 1, pr_col(20, 2).view())), "D4004")
+    assert_eq(pr_code(u.update(t, 100, key.view(), 1, pr_col(20, 2).view())), "D4004")
+    assert_eq(pr_code(u.delete(t, 100, key.view())), "D4004")
+    assert_eq(pr_code(u.lock(t, 100, key.view())), "D4004")
+    assert_eq(pr_state(db), before)
+    assert_eq(u.last_record(t), 0)
+    assert(!u.wrote_any(t))
+
+    db.disk.full = false
+    val _ = u.lock(t, 100, key.view()).unwrap()
+    val _ = u.update(t, 100, key.view(), 1, pr_col(20, 2).view()).unwrap()
+    val _ = u.delete(t, 100, key.view()).unwrap()
+    val _ = u.insert(t, 100, pr_key(k).view(), 1, pr_col(20, 2).view()).unwrap()
+    val _ = check_undo(u).unwrap()
+
+@test
+a_table_s_first_row_is_refused_with_no_tree_no_layout_and_no_undo_record()
+    val db = pr_db(45)
+    val u = db.u
+    val t = u.begin()
+    pr_tight(db, 0, 1)
+    val before = pr_state(db)
+    assert_eq(pr_code(u.insert(t, 100, pr_key(0).view(), 1, pr_col(20, 1).view())), "D4004")
+    assert_eq(pr_state(db), before)
+    assert(u.tree_of(100).is_none())
+    assert(u.widths_of(100, 1).is_none())
+    pr_tight(db, 1, 1)
+    val _ = u.insert(t, 100, pr_key(0).view(), 1, pr_col(20, 1).view()).unwrap()
+    val _ = check_undo(u).unwrap()
+
+@test
+an_insert_over_a_ghost_whose_leaf_must_split_is_refused_with_the_ghost_kept()
+    val db = pr_db(46)
+    val u = db.u
+    val k = pr_leaf_full(db)
+    val t = u.begin()
+    val _ = u.delete(t, 100, pr_key(0).view()).unwrap()
+    pr_tight(db, 0, 2)
+    val before = pr_state(db)
+    assert_eq(pr_code(u.insert(t, 100, pr_key(0).view(), 1, pr_col(3500, 2).view())), "D4004")
+    assert_eq(pr_state(db), before)
+    assert_eq(u.row_count(), usize(k))
+    db.disk.full = false
+    val _ = u.insert(t, 100, pr_key(0).view(), 1, pr_col(3500, 2).view()).unwrap()
+    val _ = check_undo(u).unwrap()
+
+/** Commits rows of table 100 with 20-byte columns until its one leaf has no room for a row of 3,500
+ * bytes even in place of another; answers how many.
+ */
+private pr_leaf_full(db: PrDb) -> u64
+    val u = db.u
+    val t = u.begin()
+    var k: u64 = 0
+
+    while k == 0 || u.tree_of(100).unwrap().pages_for(pr_key(0).view(), 3400) == 0
+        val _ = u.insert(t, 100, pr_key(k).view(), 1, pr_col(20, 1).view()).unwrap()
+        k += 1
+
+    assert_eq(node_level(u.tree_of(100).unwrap().root_frame()), 0)
+    assert(u.commit(t).is_some())
+    k
+
+// -- secondary indexes -------------------------------------------------------------------------------
+
+@test
+a_first_secondary_entry_is_refused_with_no_index_tree_when_either_page_cannot_be_made()
+    val db = pr_db(50)
+    val u = db.u
+    val t = u.begin()
+
+    for (data, undo) in [(u64(0), u64(1)), (u64(1), u64(0))]
+        pr_tight(db, data, undo)
+        val before = pr_state(db)
+        assert_eq(pr_code(u.sec_insert(t, 100, pr_key(0).view(), 50, "e".bytes)), "D4004")
+        assert_eq(pr_state(db), before)
+        assert(u.index_tree(50).is_none())
+
+    pr_tight(db, 1, 1)
+    assert(u.sec_insert(t, 100, pr_key(0).view(), 50, "e".bytes).unwrap())
+    assert(u.index_tree(50).unwrap().entry("e".bytes).is_some())
+
+@test
+a_secondary_entry_is_refused_whole_when_its_leaf_s_split_or_its_undo_page_cannot_be_made()
+    val db = pr_db(51)
+    val u = db.u
+    val t = u.begin()
+    var k: u64 = 0
+
+    while k == 0 || u.index_tree(50).unwrap().pages_for(pr_long(k).view(), 8) == 0
+        assert(u.sec_insert(t, 100, pr_key(k).view(), 50, pr_long(k).view()).unwrap())
+        k += 1
+
+    // The undo page is left with less than a record's room, so both pages are needed.
+    while u.space.lane == 0 || 16384 - u.space.lane % 16384 >= 1000
+        val _ = u.insert(t, 100, pr_key(1000 + u.space.lane).view(), 1, pr_col(20, 1).view()).unwrap()
+
+    for (data, undo) in [(u64(0), u64(1)), (u64(1), u64(1)), (u64(2), u64(0))]
+        pr_tight(db, data, undo)
+        val before = pr_state(db)
+        assert_eq(pr_code(u.sec_insert(t, 100, pr_key(k).view(), 50, pr_long(k).view())), "D4004")
+        assert_eq(pr_state(db), before)
+
+    // Marking an entry takes an undo page alone; an entry already as asked takes none.
+    pr_tight(db, 0, 0)
+    val before = pr_state(db)
+    assert_eq(pr_code(u.sec_mark(t, 100, pr_key(0).view(), 50, pr_long(0).view())), "D4004")
+    assert_eq(pr_state(db), before)
+    assert(!u.sec_insert(t, 100, pr_key(0).view(), 50, pr_long(0).view()).unwrap())
+    assert(!u.sec_mark(t, 100, pr_key(k).view(), 50, pr_long(k).view()).unwrap())
+
+    pr_tight(db, 2, 1)
+    assert(u.sec_insert(t, 100, pr_key(k).view(), 50, pr_long(k).view()).unwrap())
+    val _ = check_undo(u).unwrap()
+
+@test
+a_secondary_entry_over_the_key_limit_is_key_too_long_on_a_full_disk()
+    val db = pr_db(52)
+    val t = db.u.begin()
+    pr_tight(db, 0, 0)
+    assert_eq(pr_code(db.u.sec_insert(t, 100, pr_key(0).view(), 50, pr_bytes(1025, 1).view())), "D2001")
+    assert_eq(db.disk.refused, 0)
+
+@test
+an_index_is_emptied_onto_its_kept_root_with_a_full_disk()
+    val db = pr_db(53)
+    val u = db.u
+    val t = u.begin()
+
+    for k in 0..<u64(60)
+        assert(u.sec_insert(t, 100, pr_key(k).view(), 50, pr_long(k).view()).unwrap())
+
+    pr_tight(db, 0, 0)
+    val root = u.drop_index_below(50)
+    u.empty_index_on(51, root)
+    val ix = u.index_tree(51).unwrap()
+    assert_eq(ix.root, root)
+    assert_eq(check_btree(ix).unwrap().entries, 0)
+    assert(node_secondary(ix.root_frame()))
+    assert_eq(db.disk.refused, 0)
+
+// -- rollback ----------------------------------------------------------------------------------------
+
+@test
+a_rollback_that_takes_no_page_ends_with_a_full_disk()
+    val db = pr_db(60)
+    val u = db.u
+    val k = pr_filled(db, 3000)
+    val t = u.begin()
+    val _ = u.insert(t, 100, pr_key(k).view(), 1, pr_col(20, 2).view()).unwrap()
+    val _ = u.update(t, 100, pr_key(0).view(), 1, pr_col(20, 2).view()).unwrap()
+    val _ = u.delete(t, 100, pr_key(1).view()).unwrap()
+    pr_tight(db, 0, 0)
+    assert(u.abort(t).unwrap())
+    assert_eq(db.disk.refused, 0)
+    assert_eq(u.log_failure(), None)
+    assert_eq(u.current(100, pr_key(0).view()).unwrap().unwrap().cols, pr_col(20, 1))
+    val _ = check_undo(u).unwrap()
+
+/** A committed row 0 of 3,400 bytes, which live transaction `t` made short and whose leaf other
+ * committed rows then filled, so that giving it its bytes back splits the leaf; `t` also changed row
+ * 1 after. Answers `t`.
+ */
+private pr_shrunk(db: PrDb) -> u64
+    val u = db.u
+    val t0 = u.begin()
+    val _ = u.insert(t0, 100, pr_key(0).view(), 1, pr_col(3400, 9).view()).unwrap()
+    val _ = u.insert(t0, 100, pr_key(1).view(), 1, pr_col(20, 9).view()).unwrap()
+    assert(u.commit(t0).is_some())
+    val t = u.begin()
+    val _ = u.update(t, 100, pr_key(0).view(), 1, pr_col(1, 8).view()).unwrap()
+    val w = u.begin()
+    var k: u64 = 2
+
+    while u.tree_of(100).unwrap().pages_for(pr_key(0).view(), 3400) == 0
+        val _ = u.insert(w, 100, pr_key(k).view(), 1, pr_col(20, 7).view()).unwrap()
+        k += 1
+
+    assert(u.commit(w).is_some())
+    val _ = u.update(t, 100, pr_key(1).view(), 1, pr_col(20, 8).view()).unwrap()
+    t
+
+/** The rows recovery makes of `db`'s log after a crash, its undo done, over segment files with room. */
+private pr_recover(db: PrDb) -> &UndoRows
+    db.disk.full = false
+    db.wal.flush().unwrap()
+    val dir: &WalDir = db.dir
+    val files: &PrFiles = PrFiles(db.disk)
+    val a = recovery_analyze(dir, rp_cfg(), WalFirstLsn, 0, None).unwrap()
+    val pages = redo_pages()
+    val _ = recovery_redo(dir, rp_cfg(), a, pages, Some(files)).unwrap()
+    val u = rows_from_pages(pages, a, wal_sink(db.wal)).unwrap()
+
+    for l in db.u.layouts
+        u.layout(l.oid, l.schema, l.widths.view())
+
+    for t in db.u.trees
+        val _ = u.attach(t.oid, t.tree.root).unwrap()
+
+    for t in db.u.indexes
+        val _ = u.attach_index(t.oid, t.tree.root).unwrap()
+
+    val _ = recovery_undo(a, u).unwrap()
+
+    // Every allocated page is reached once, from a tree or from a row's chain: none leaked. No undo
+    // record here names a chain, and recovery rebuilds no ended transaction's chain for `check_undo`.
+    val chains = buf[ChainRoot]()
+
+    for r in pr_rows(u)
+        for c in r.row.cols
+            if c.external then chains.push(ChainRoot(r.oid, stub_of(c).unwrap(), "a row"))
+
+    val _ = check_space(u.data, u.all_trees().view(), chains.view()).unwrap()
+    u
+
+/** What each row of table 100 holds now. */
+private pr_rows(u: &UndoRows) -> Buf[LeafRow] = u.table_rows(100, KeyAny, KeyAny).unwrap()
+
+@test
+an_abort_that_cannot_make_a_page_stops_the_log_and_recovery_finishes_it()
+    val db = pr_db(61)
+    val u = db.u
+    val t = pr_shrunk(db)
+    val o = u.begin()
+    val _ = u.update(o, 100, pr_key(2).view(), 1, pr_col(20, 6).view()).unwrap()
+    pr_tight(db, 0, 0)
+    assert_eq(pr_code(u.abort(t)), "D4004")
+    assert_eq(u.log_failure().unwrap().code, "D4004")
+    assert(u.is_active(t))
+
+    // Nothing after it reaches the log: neither a commit nor a file record.
+    val records = pr_records(db)
+    assert(u.commit(o).is_some())
+    assert_eq(pr_code(u.wait_durable(0)), "D4004")
+    db.disk.full = false
+    assert_eq(pr_code(u.data.reserve(5000)), "D4004")
+    assert_eq(pr_records(db), records)
+
+    val v = pr_recover(db)
+    assert_eq(v.txn_of(t).unwrap().state, UndoTxnAborted)
+    assert_eq(v.txn_of(o).unwrap().state, UndoTxnAborted)
+    assert_eq(v.current(100, pr_key(0).view()).unwrap().unwrap().cols, pr_col(3400, 9))
+    assert_eq(v.current(100, pr_key(1).view()).unwrap().unwrap().cols, pr_col(20, 9))
+    assert_eq(v.current(100, pr_key(2).view()).unwrap().unwrap().cols, pr_col(20, 7))
+
+@test
+a_rollback_to_a_savepoint_that_cannot_make_a_page_stops_the_log_so_no_half_of_it_commits()
+    val db = pr_db(62)
+    val u = db.u
+    val t = pr_shrunk(db)
+    pr_tight(db, 0, 0)
+    assert_eq(pr_code(u.rollback_to(t, 0)), "D4004")
+    val _ = u.commit(t)
+    assert_eq(u.log_failure().unwrap().code, "D4004")
+    val v = pr_recover(db)
+    assert_eq(v.txn_of(t).unwrap().state, UndoTxnAborted)
+    assert_eq(v.current(100, pr_key(0).view()).unwrap().unwrap().cols, pr_col(3400, 9))
+    assert_eq(v.current(100, pr_key(1).view()).unwrap().unwrap().cols, pr_col(20, 9))
+
+// -- crash after a refusal ---------------------------------------------------------------------------
+
+@test
+a_crash_after_refused_changes_recovers_exactly_what_was_committed()
+    for seed in 70..75
+        val db = pr_db(seed)
+        val u = db.u
+        val k = pr_leaf_full(db)
+        val t = u.begin()
+        val _ = u.update(t, 100, pr_key(1).view(), 1, pr_col(20, 3).view()).unwrap()
+        assert(u.commit(t).is_some())
+        val want = pr_rows(u)
+        val l = u.begin()
+        val _ = u.update(l, 100, pr_key(2).view(), 1, pr_col(20, 4).view()).unwrap()
+        pr_tight(db, 0, 0)
+        assert_eq(pr_code(u.update(l, 100, pr_key(3).view(), 1, pr_col(3500, 4).view())), "D4004")
+        assert_eq(pr_code(u.insert(l, 100, pr_key(k).view(), 1, pr_col(3 * OverflowPayload, 4).view())), "D4004")
+        assert_eq(pr_code(u.insert(l, 200, pr_key(0).view(), 1, pr_col(20, 4).view())), "D4004")
+        assert(db.disk.refused >= 3)
+        val v = pr_recover(db)
+        assert_eq(pr_rows(v), want)
+
+        // The growth the log promised is made by redo.
+        assert_eq(db.disk.held.get(0).unwrap(), DataSegmentStep)
+
+@test
+a_retry_after_a_refusal_commits_and_survives_a_crash()
+    val db = pr_db(76)
+    val u = db.u
+    val k = pr_leaf_full(db)
+    val t = u.begin()
+    pr_tight(db, 0, 0)
+    val big = pr_col(3 * OverflowPayload, 4)
+    assert_eq(pr_code(u.insert(t, 100, pr_key(k).view(), 1, big.view())), "D4004")
+    db.disk.full = false
+    val _ = u.insert(t, 100, pr_key(k).view(), 1, big.view()).unwrap()
+    val _ = u.update(t, 100, pr_key(0).view(), 1, pr_col(3500, 4).view()).unwrap()
+    assert(u.commit(t).is_some())
+    val want = pr_rows(u)
+    val v = pr_recover(db)
+    assert_eq(pr_rows(v), want)
+    assert_eq(v.resolve(100, v.current(100, pr_key(k).view()).unwrap().unwrap()).unwrap().cols, big)
+
+// -- the store ---------------------------------------------------------------------------------------
+
+@test
+an_index_whose_commit_or_build_cannot_make_a_page_is_refused_whole_and_built_later()
+    var commits = 0
+    var builds = 0
+
+    // The commit takes the first pages and the build of the index, right after it, the ones that follow.
+    for room in 0..12
+        val (commit_refused, build_refused) = pr_index_with(u64(room))
+        if commit_refused then commits += 1
+        if build_refused then builds += 1
+
+    assert(commits > 0, "a commit is refused")
+    assert(builds > 0, "a build is refused")
+
+/** Creates an index over 40 rows with room for `room` more data pages: whether its commit and whether
+ * its build were refused. A refused commit leaves no index; a refused build an empty tree on the
+ * stored root the catalog names, which the next one, with room, fills.
+ */
+private pr_index_with(room: u64) -> (bool, bool)
+    val db = pr_db(83)
+    val s = pr_store_of(db, cat_ok(cat_ok(mem_catalog(), CreateNamespace("app", false)),
+        cat_table("w", [cat_col("id", Int64), cat_col("a", Text)], ["id"])))
+    val w = st_oid(s, "w")
+    val fill = s.begin(Snapshot)
+
+    // Index entries of about 900 bytes each: the build splits the index's root.
+    for i in 0..<40
+        var a = s"$i"
+        while a.len < 900
+            a = a + "abcdefghij"
+        st_insert(s, fill, w, [Int(i128(i)), Value.Text(a)])
+
+    val _ = st_commit(s, fill)
+    val t = s.begin(Snapshot)
+    s.enter(t).unwrap()
+    val keys = items_of([IndexKey(KeyColumn("a"), false)])
+    val _ = s.ddl(t, envelope([], CreateIndex("w_a", IndexDef(cat_q("w"), false, keys, None), false)), BootstrapRole).unwrap()
+    pr_tight(db, room, 10)
+    val held = db.u.data.allocated()
+    val code = pr_code(s.commit_before_jobs(t))
+    assert_eq(db.u.log_failure(), None)
+
+    if code != "ok"
+        assert_eq(code, "D4004")
+        assert_eq(s.ix_roots.len(), 0)
+        assert_eq(db.u.data.allocated(), held)
+        val _ = s.check_pages().unwrap()
+        return (true, false)
+
+    val d = s.table_data(w).unwrap()
+    val refused = d.indexes.len() == 0
+    assert_eq(s.ix_roots.len(), 1)
+
+    if refused
+        val kept = db.u.index_tree(s.ix_roots[0].tree).unwrap()
+        assert_eq(kept.root, s.ix_roots[0].root)
+        assert_eq(kept.scan(KeyAny, KeyAny, true).len(), 0)
+        val _ = s.check_pages().unwrap()
+
+    db.disk.full = false
+    assert_eq(pr_code(s.sync_indexes(d)), "ok")
+    assert_eq(d.indexes.len(), 1)
+    assert_eq(db.u.index_tree(d.indexes[0].tree).unwrap().scan(KeyAny, KeyAny, true).len(), 40)
+    assert_eq(db.u.index_tree(d.indexes[0].tree).unwrap().root, s.ix_roots[0].root)
+    val _ = s.check_pages().unwrap()
+    (false, refused)
+
+@test
+a_job_whose_catalog_rows_need_a_page_that_cannot_be_made_stops_the_log()
+    val db = pr_db(84)
+    val s = pr_store(db)
+    val c = cat_ok(st_catalog(), cat_table("x1", [cat_col("id", Int64)], ["id"]))
+    val id = db.u.begin()
+    pr_tight(db, 0, 1)
+    s.write_job_catalog(id, s.catalog, c, buf(), 0)
+    assert_eq(db.u.log_failure().unwrap().code, "D4004")
+    val records = pr_records(db)
+    val _ = db.u.commit(id)
+    assert_eq(pr_records(db), records)
+
+/** A store of `st_catalog`'s tables over `db`'s rows. */
+private pr_store(db: PrDb) -> &Store = pr_store_of(db, st_catalog())
+
+/** A store of `c`'s tables over `db`'s rows. */
+private pr_store_of(db: PrDb, c: MemCatalog) -> &Store
+    var s = Store(c, Faults(false, false, false, false), 1, 0, buf(), db.u, buf(), buf(), catalog_versions(c), 0, buf(), 0, no_reads(), 0, 0, 0)
+    s.bootstrap(false).unwrap()
+    s
+
+@test
+a_statement_that_needs_a_page_fails_with_io_error_and_the_next_transaction_goes_on()
+    val db = pr_db(80)
+    val s = pr_store(db)
+    val a = st_oid(s, "acct")
+    val row = store_row(s, a, rec([Int(1), Int(10)]))
+
+    // With the lane off its page, the next row's record needs a new one.
+    db.u.space.leave_page()
+    pr_tight(db, 0, 0)
+    val t = s.begin(Snapshot)
+    assert_eq(pr_code(s.insert(t, a, row)), "D4004")
+    assert_eq(pr_code(s.usable(t)), "W2003")
+    assert_eq(db.u.log_failure(), None)
+    assert_eq(pr_code(s.abort(t)), "ok")
+    db.disk.full = false
+    val r = s.begin(Snapshot)
+    assert_eq(pr_code(s.insert(r, a, row)), "ok")
+    assert_eq(pr_code(s.commit(r)), "ok")
+    val _ = s.check_pages().unwrap()
+
+@test
+a_catalog_write_whose_trees_do_not_all_fit_makes_none_of_them()
+    val db = pr_db(81)
+    val s = pr_store(db)
+    var c = st_catalog()
+    c = cat_ok(c, cat_table("x1", [cat_col("id", Int64)], ["id"]))
+    c = cat_ok(c, cat_table("x2", [cat_col("id", Int64)], ["id"]))
+    val id = db.u.begin()
+    pr_tight(db, 1, 1)
+    val before = pr_state(db)
+    assert_eq(pr_code(s.write_catalog_diff(id, s.catalog, c)), "D4004")
+    assert_eq(pr_state(db), before)
+    db.disk.full = false
+    assert_eq(pr_code(s.write_catalog_diff(id, s.catalog, c)), "ok")
+
+@test
+a_new_database_on_a_full_disk_is_refused()
+    val disk: &PrDisk = PrDisk(map(), true, 0)
+    val files: &PrFiles = PrFiles(disk)
+    val wal = wal_create(sim_wal_dir(82), rp_cfg()).unwrap()
+    assert_eq(pr_code(page_space_pooled(page_pool(files, wal_sink(wal)))), "D4004")

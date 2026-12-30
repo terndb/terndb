@@ -55,7 +55,8 @@ struct BTree
 
     /** Adds `key` with `value`: true when added, false (the tree unchanged) when `key` is already
      * there. A key longer than 1,024 bytes is `key_too_long`, and a key and value together longer
-     * than 4,000 bytes are `entry_too_large` (§3.6).
+     * than 4,000 bytes are `entry_too_large` (§3.6). A split whose pages the space's pool cannot make
+     * is `io_error` (`D4004`), refused before anything changes (Q677).
      */
     insert(self, key: []const u8, value: []const u8) -> Result[bool, CodecError]
         var m = mtr(self.space.sink, 0)
@@ -72,8 +73,19 @@ struct BTree
         val leaf = self.descend(key, false, path)
         val (pos, found) = node_search(leaf, key)
         if found then return Ok(false)
+        self.space.reserve(put_pages(path, leaf, None, key, value.len))?
         self.put_entry(m, path, leaf, pos, key, value)
         Ok(true)
+
+    /** The most pages putting `key` with a value of `len` bytes, whether `insert` or `update` does it,
+     * takes from the data space: 0 when its leaf holds it. What a change that puts an entry together
+     * with other pages reserves with them (`PageSpace.reserve`).
+     */
+    pages_for(self, key: []const u8, len: usize) -> u64
+        val path = buf[BtStep]()
+        val leaf = self.descend(key, false, path)
+        val (pos, found) = node_search(leaf, key)
+        put_pages(path, leaf, if found then Some(pos) else None, key, len)
 
     /** Replaces `key`'s value: true when replaced, false when the tree does not hold `key`. A value
      * of the same length is patched in place (`NODE_PATCH`); any other is removed and inserted
@@ -94,6 +106,7 @@ struct BTree
         val (pos, found) = node_search(leaf, key)
         if !found then return Ok(false)
         val old = slot_value_len(leaf, pos)
+        self.space.reserve(put_pages(path, leaf, Some(pos), key, value.len))?
 
         if value.len == old
             m.patch_value(leaf, pos, value)
@@ -304,7 +317,9 @@ struct BTree
      * under a quarter full merges with its left sibling (its right one when it is the first child)
      * when the two fit one page, and otherwise the two share their entries evenly, which changes
      * the separator between them. A merge takes a separator from the parent, so the parent is
-     * checked in turn; a root left with no separator absorbs its one child.
+     * checked in turn; a root left with no separator absorbs its one child. Sharing whose longer
+     * separator would split the parent, for a page the pool cannot make, is left undone: an
+     * underfull node breaks no rule of §3, so removing an entry never needs a page (Q687).
      */
     private rebalance(self, m: *Mtr, path: Buf[BtStep], node: *PageFrame)
         var p = node
@@ -330,6 +345,9 @@ struct BTree
                     if node_level(right) == 0 then self.events.leaf_merges += 1 else self.events.inner_merges += 1
                 else
                     val (l, sep, r) = split_image(merged)
+                    val room = node_free(parent) + node_frag(parent) + slot_key_len(parent, j)
+                    val pages = if sep.len() - node_prefix_len(parent) <= room then 0 else split_pages(path)
+                    if self.space.reserve(pages).is_err() then return
                     if merged.level == 0 then self.events.leaf_shares += 1 else self.events.inner_shares += 1
                     m.write_node(left, self.owner, l)
                     m.write_node(right, self.owner, r)
@@ -434,28 +452,55 @@ private above_lo(k: []const u8, lo: KeyBound) -> bool = lo match
     KeyIncl(l) -> k >= l.view()
     KeyExcl(l) -> k > l.view()
 
-/** An empty tree owned by object `owner`: a root leaf with infinite fences, on a page of its own. */
-btree(space: &PageSpace, owner: u64) -> BTree
-    var m = mtr(space.sink, 0)
-    val pid = m.allocate(&*space)
-    val f = &*space.new_frame(pid)
-    m.write_node(f, owner, NodeImage(0, None, None, buf(), 0))
-    m.commit()
-    BTree(space, pid, owner, BtEvents(0, 0, 0, 0, 0, 0, 0, 0))
+/** The most pages splitting the node below the last of `path` takes (§3.3): one for its right half,
+ * and one more for each inner node above it that has no room for the longest separator, or two when
+ * that reaches the root, which moves both its halves out.
+ */
+private split_pages(path: Buf[BtStep]) -> u64
+    var pages: u64 = 0
+    var i = path.len()
+
+    while i > 0
+        pages += 1
+        i -= 1
+        val p = path[i].node
+        if node_free(p) + node_frag(p) >= SlotSize + MaxKeyLen + 8 then return pages
+
+    pages + 2
+
+/** The most pages putting `key` with a value of `len` bytes in `leaf`, below `path`, takes: 0 when it
+ * fits, counting the bytes of the entry at `at` it replaces, if any.
+ */
+private put_pages(path: Buf[BtStep], leaf: *PageFrame, at: Option[usize], key: []const u8, len: usize) -> u64
+    val room = node_free(leaf) + node_frag(leaf)
+
+    val fits = at match
+        Some(i) -> len <= room + slot_value_len(leaf, i)
+        None -> SlotSize + key.len - node_prefix_len(leaf) + len <= room
+
+    if fits then 0 else split_pages(path)
+
+/** An empty tree owned by object `owner`: a root leaf with infinite fences, on a page of its own. A
+ * page the space's pool cannot make is `io_error` (`D4004`), with nothing allocated (Q677).
+ */
+btree(space: &PageSpace, owner: u64) -> Result[BTree, CodecError] = new_tree(space, owner, false)
 
 /** An empty secondary-index tree owned by index `owner` (§4.9): `btree`'s, every node carrying node
  * `flags` bit 3 and every leaf its `max_txn` in `extra`, 0 while no transaction has changed it.
  */
-secondary_btree(space: &PageSpace, owner: u64) -> BTree
+secondary_btree(space: &PageSpace, owner: u64) -> Result[BTree, CodecError] = new_tree(space, owner, true)
+
+private new_tree(space: &PageSpace, owner: u64, secondary: bool) -> Result[BTree, CodecError]
+    space.reserve(1)?
     var m = mtr(space.sink, 0)
     val pid = m.allocate(&*space)
     val f = &*space.new_frame(pid)
-    m.write_node(f, owner, NodeImage(0, None, None, buf(), 0, true))
+    m.write_node(f, owner, NodeImage(0, None, None, buf(), 0, secondary))
     m.commit()
-    BTree(space, pid, owner, BtEvents(0, 0, 0, 0, 0, 0, 0, 0))
+    Ok(BTree(space, pid, owner, BtEvents(0, 0, 0, 0, 0, 0, 0, 0)))
 
 /** Refuses an entry over the limits of §3.6. */
-private check_entry(key: []const u8, value: []const u8) -> Result[unit, CodecError]
+private[terndb] check_entry(key: []const u8, value: []const u8) -> Result[unit, CodecError]
     if key.len > MaxKeyLen then return fail("D2001", s"a key of ${key.len} bytes is longer than $MaxKeyLen")
     if key.len + value.len > MaxLeafEntry
         return fail("D2002", s"an entry of ${key.len + value.len} bytes is larger than $MaxLeafEntry")

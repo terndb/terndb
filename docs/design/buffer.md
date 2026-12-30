@@ -98,7 +98,7 @@ which is where unswizzling happens, and the descriptor already records its PID (
 
 `PagePool` (`page_pool.sysl`) serves the trees and the undo log of a database kept on disk. Its frames are
 `PageFrame`s, the ones the in-memory mode uses, so a tree reaches a pooled page exactly as an in-memory one. It never
-evicts (Q675). Its tests are `page_pool_tests.sysl`.
+evicts (Q675). Its tests are `page_pool_tests.sysl`, and `page_reserve_tests.sysl` for pages that cannot be made.
 
 - `fix(pid)` reads the page from its segment on its first fix, checks it as `PageIo.read` does, and counts the fix in
   `PageFrame.fixes`. The errors are those of the table above; a page never written reads as zeros and is `D1001`,
@@ -107,6 +107,16 @@ evicts (Q675). Its tests are `page_pool_tests.sysl`.
   reference swizzled (§3.8 rule 2). A fix that fails leaves the PID in place.
 - `fix_new(pid)` makes the page's segment hold it, logging each file change first (§2.3, Q676), and answers a zeroed
   frame.
+- `make_room(pid)` is the part of `fix_new` that can fail, on its own: afterwards `has_room(pid)` holds and `fix_new`
+  of the page cannot fail. Every resident page has room. A change reserves all the pages it can take before it changes
+  any, so a refusal (`D4004`) leaves nothing half made (§6.3 rule 4, Q677): `PageSpace.reserve(count)` makes room for
+  the next `count` pages `take` will hand out and the bitmap page of any segment they open, and `UndoSpace.reserve(n)`
+  for the page a record of `n` bytes would take. In memory mode both do nothing.
+- Who reserves what: `BTree.insert_in` and `update_in` the pages of their splits (`pages_for`), `btree` and
+  `secondary_btree` the root, `write_chain` its chain, `UndoSpace.append_for` its page. A change made of several of
+  these reserves the sum first, so the inner reservations find their room: `UndoRows.write_row` (undo record, tree,
+  chains, split), `sec_change` (index tree, split, undo record), `write_catalog_diff` (every new tree). A new page
+  made without a reservation stops the program (`pooled_new_frame`), as a fault of the caller's.
 - `unfix(f)` hands back one fix; a frame no fix holds is left alone and answered false (Q677). `drop(pid)` removes a
   page freed or truncated away; a fixed one stops the program.
 - `page_space_pooled` and `undo_space_pooled` build a data and an undo space whose frames come from a pool. A space

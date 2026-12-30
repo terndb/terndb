@@ -273,7 +273,8 @@ Slice 2 is built in pieces, each landing with its tests:
 - **c. Pool frames behind the page space** (built). `PagePool` (`page_pool.sysl`, `buffer.md` § The page pool) holds
   `PageFrame`s with a fix count and never evicts (Q675): `fix`, `unfix`, `fix_child` swizzling a child reference on
   fix, `fix_new` creating and growing the page's segment through piece b (Q676), `drop` (Q677). `page_space_pooled`
-  and `undo_space_pooled` take every frame of the data and undo spaces from it. `page_pool_tests.sysl` covers it.
+  and `undo_space_pooled` take every frame of the data and undo spaces from it. A page that cannot be made refuses the
+  change that needs it before it begins (Q677). `page_pool_tests.sysl` and `page_reserve_tests.sysl` cover it.
 - **d.** The slice's tests through the pool: empty database, one page, splits and merges, fix of an unloaded page,
   fix/unfix balance.
 
