@@ -281,8 +281,8 @@ Slice 2 is built in pieces, each landing with its tests:
 
 SIGINT/SIGTERM close every session (`T1007`, reason `shutdown`), take the final snapshot or checkpoint, write
 `state` 0 and release the lock (CAPI §4.3); a second signal exits at once, which recovery makes safe (Q210). A
-failed sync stops the server: in-flight commits answer `D4004`, nothing is retried, the process exits non-zero
-(D14, Q217). Startup prints the directory, mode, recovered LSN range and time taken. **Tests:** the server-level
+failed sync stops the server: the commit it covered answers `T2001` and commits after it `D4004` (Q452), nothing
+is retried, the process exits non-zero (D14, Q217). Startup prints the directory, mode, recovered LSN range and time taken. **Tests:** the server-level
 suite (`server_tests.sysl`) over a data directory, a sync failure injected through `SimWalDir`, a clean stop
 followed by an open that runs no redo.
 **Built:** the stop and the start of `terndb serve --data`. `finish_serving` (`serve_data.sysl`) ends the process
@@ -312,8 +312,16 @@ that another session's commit made durable are undone, and a second crash change
 stays and an uncommitted one is undone; a rollback to a savepoint holds whether the transaction then commits or
 is open at the crash; a statement that fails part way, and one parked on a lock, are not applied. The plaintext
 TCP case runs in memory only, since it reads nothing from the store.
-**Not built:** a sync failure over a real `DataDir` is untested, because it needs a simulated WAL directory
-under `DataDir`.
+**Built:** a failed sync over a data directory. `open_data_dir_over` runs a `DataDir` with its log in a given
+`WalDir`, and the tests give it a `SimWalDir` whose sync fails at a chosen moment (Q693). A failure met by a
+snapshot's seal is the log's failure for every commit and for the server, which then stops with no grace; a failure
+during a signal's grace ends the grace; and `DataDir.close` and `snapshot_begin` write nothing on a failed log
+(Q694). `data_dir_sync_failure_tests.sysl` fails the sync of a commit, of one spanning many blocks, of a new
+segment, of a snapshot's seal, of the clean close, of creation, of the open and of recovery, with none, all or some
+of what it covered kept, and reopens after a crash: every acknowledged commit is there, the unknown one whole or
+absent, the refused ones absent, and the database goes on through a commit, a snapshot and another crash. A flush
+cut short can end the log between an undo record and its row change, which recovery's undo passes over (Q695).
+`serve_stop_tests.sysl` fails syncs through the server and `finish_serving`.
 **To build:** the final checkpoint of disk mode, with stage 7.
 
 ## Open design questions (answered in `docs/decisions.md`)
@@ -337,6 +345,6 @@ under `DataDir`.
 | Q214 | Is the WAL segment size configurable? | No: 64 MiB, the format's. Only tests pass a smaller one, through the internal open. |
 | Q215 | What is a new database's catalog? | `sql_catalog()`'s, the one the anonymous server starts from, with the `terndb` superuser role, committed as the first transaction. |
 | Q216 | What does open do with files it does not know? | Leaves them; deletes only a `data.<g>`/`undo.<g>` of another generation, then syncs the directory. |
-| Q217 | What does the server do when a sync fails? | Stops: in-flight commits answer `D4004`, nothing is retried, exit non-zero; the next start recovers. |
+| Q217 | What does the server do when a sync fails? | Stops: the commit the sync covered answers `T2001`, later ones `D4004` (Q452), nothing is retried, exit non-zero; the next start recovers. |
 | Q218 | Does `--data` create missing parents? | No. It creates the directory itself (`create = if_missing`); a missing parent is `D4004`. `--create never|if_missing|always` mirrors CAPI. |
 | Q219 | Which `CONTROL` contents refuse an open, with which code? | `format_current` above this release's, an unknown feature-flag bit, or a page size other than 16,384: `D3001`. Neither slot valid, or `format_min` above `format_current`: `D1001`. |

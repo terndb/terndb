@@ -1,0 +1,452 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{exists, make_temp_dir, remove_dir_all}
+
+// A failed sync of the log under a real data directory (`on-disk-format.md` §9 D14, Q217, Q452,
+// Q693): `CONTROL` and the generations are files, the WAL is a simulated directory (`SimWalDir`)
+// whose sync fails at a chosen moment, keeping none, all or some of what it covered. The process
+// then dies, and the open after it must find every acknowledged commit, nothing refused and each
+// transaction whole. The commit whose sync failed may be there or not: the simulator makes it both.
+
+/** The WAL segment size of these tests: 64 KiB. */
+private const SfShift: u64 = 16
+
+/** One test's database: its directory, a session over it, and the simulated log. */
+struct SfRun
+    db: SnDb
+    path: string
+    sim: &SimWalDir
+
+private sf_dir(path: string, sim: &SimWalDir) -> Result[&DataDir, CodecError]
+    val w: &WalDir = sim
+    open_data_dir_over(path, CreateIfMissing, SfShift, Some(w))
+
+private sf_session(e: &Engine, defaults: SessionDefaults = no_session_defaults()) -> SqSession = SqSession(e, ew_duo(e, defaults), 0)
+
+private sf_open(path: string, sim: &SimWalDir) -> SnDb
+    val d = sf_dir(path, sim).unwrap()
+    val e = d.serve_engine(1700000000000000, ManualClock(0)).unwrap()
+    SnDb(d, sf_session(e))
+
+/** A database holding row 1 of `t`, over a log seeded from `seed`. */
+private sf_new(name: string, seed: u64) -> SfRun
+    val path = make_temp_dir(s"terndb-sf-$name").unwrap()
+    val sim = sim_wal_dir(seed)
+    var db = sf_open(path, sim)
+    sf_ok(&db.s, "CREATE TABLE t (id int64 PRIMARY KEY, name text)")
+    sf_ok(&db.s, "INSERT INTO t VALUES (1, 'a')")
+    SfRun(db, path, sim)
+
+private sf_ok(s: *SqSession, sql: string, file: string = __FILE__, line: long = __LINE__)
+    val replies = s.run(sql)
+    assert(replies.len() > 0 && !sq_failed(replies[replies.len() - 1]), s"$sql succeeds", file, line)
+
+/** The code `sql`'s last statement fails with, `ok` if it does not. */
+private sf_code(s: *SqSession, sql: string) -> string
+    val replies = s.run(sql)
+    val last = replies[replies.len() - 1]
+    if sq_failed(last) then ew_error(last).entries[0].code else "ok"
+
+/** The first column of each row `sql` answers, an integer, as one string. */
+private sf_ints(s: *SqSession, sql: string = "SELECT id FROM t ORDER BY id") -> string
+    var out = ""
+
+    for r in s.rows(sql)
+        val n = r match
+            Value.Record(fs) -> st_int(fs[0])
+            _ -> -1
+
+        out = s"$out $n"
+
+    out
+
+/** The simulated device of the segment the log is writing. */
+private sf_disk(r: *SfRun) -> &SimDisk =
+    r.sim.disk(wal_segment_name(r.db.dir.control.timeline, (r.db.dir.wal.durable_lsn() >> SfShift) << SfShift)).unwrap()
+
+/** Every sync fails. */
+private sf_all_fail() -> FaultRates = FaultRates(0, 0, 0, 1000000, 0, 0)
+
+/** Makes the log's next sync fail, what it covered resolved as `keep` says. Where the log is about to
+ * start a segment, it is that segment's first sync, resolved by its device's generator.
+ */
+private sf_fail(r: *SfRun, keep: CrashKeep)
+    val lsn = r.db.dir.wal.durable_lsn()
+
+    r.sim.disk(wal_segment_name(r.db.dir.control.timeline, (lsn >> SfShift) << SfShift)) match
+        Some(d) -> d.fail_next_sync(keep)
+        None -> r.sim.rates = sf_all_fail()
+
+/** The process dies, unsynced writes resolved as `keep` says, and the disks come back well. */
+private sf_die(r: *SfRun, keep: CrashKeep)
+    r.db.dir.abandon()
+    r.sim.crash(keep)
+    r.sim.restart()
+    r.sim.rates = no_disk_faults()
+
+    for f in r.sim.files
+        f.disk.rates = no_disk_faults()
+
+/** `sf_die`, then the database opened again, which must have found a crash. */
+private sf_reopen(r: *SfRun, keep: CrashKeep = KeepDrawn, file: string = __FILE__, line: long = __LINE__)
+    sf_die(r, keep)
+    r.db = sf_open(r.path, r.sim)
+    assert(!r.db.dir.clean, "state 0 was not written", file, line)
+
+/** The reopened database holds exactly `ids`, takes a commit, a snapshot and another commit, and a
+ * further crash keeps them all.
+ */
+private sf_goes_on(r: *SfRun, ids: string, file: string = __FILE__, line: long = __LINE__)
+    assert_eq(sf_ints(&r.db.s), ids, "", file, line)
+    sf_ok(&r.db.s, "INSERT INTO t VALUES (1000, 'y')", file, line)
+    _ = r.db.dir.snapshot().unwrap()
+    sf_ok(&r.db.s, "INSERT INTO t VALUES (1001, 'z')", file, line)
+    sf_reopen(r, KeepNone, file, line)
+    assert_eq(sf_ints(&r.db.s), s"$ids 1000 1001", "", file, line)
+    sf_done(r)
+
+private sf_done(r: *SfRun)
+    r.db.dir.abandon()
+    remove_dir_all(r.path).unwrap()
+
+private sf_keeps() -> [3]CrashKeep = [KeepNone, KeepAll, KeepDrawn]
+
+
+// -- the simulated log under a data directory ------------------------------------------------------
+
+@test
+a_data_directory_over_a_simulated_log_keeps_its_control_and_generations_in_files()
+    var r = sf_new("files", 1)
+    assert(exists(s"${r.path}/CONTROL") && exists(s"${r.path}/data.0"), "the directory is real")
+    assert(!exists(s"${r.path}/wal"), "no log directory was made")
+    assert(r.sim.list().unwrap().len() > 0, "the log's segments are simulated")
+    r.db.dir.close().unwrap()
+    r.db = sf_open(r.path, r.sim)
+    assert(r.db.dir.clean && !r.db.dir.created, "closed cleanly and found again")
+    assert_eq(sf_ints(&r.db.s), " 1")
+    sf_done(&r)
+
+
+// -- a commit's sync -------------------------------------------------------------------------------
+
+@test
+a_commit_whose_sync_fails_answers_unknown_and_the_next_open_keeps_every_acknowledged_one()
+    var kept = 0
+    var lost = 0
+
+    for keep in sf_keeps()
+        for seed in 0..<8
+            var r = sf_new("commit", 100 + u64(seed))
+            val durable = r.db.dir.wal.durable_lsn()
+            sf_fail(&r, keep)
+            assert_eq(sf_code(&r.db.s, "INSERT INTO t VALUES (2, 'b')"), "T2001")
+            assert_eq(r.db.dir.wal.durable_lsn(), durable)
+            assert(r.db.dir.wal.failed(), "the log has stopped")
+            sf_reopen(&r)
+            val ids = sf_ints(&r.db.s)
+            assert(ids == " 1" || ids == " 1 2", s"the acknowledged row, and at most the unknown one: $ids")
+            if ids == " 1" then lost += 1 else kept += 1
+            sf_goes_on(&r, ids)
+
+    assert(kept > 0 && lost > 0, s"both outcomes were met: $kept kept, $lost lost")
+
+@test
+commits_after_a_failed_sync_are_refused_and_nothing_is_written_or_retried()
+    var r = sf_new("refused", 2)
+    val disk = sf_disk(&r)
+    disk.fail_next_sync(KeepNone)
+    assert_eq(sf_code(&r.db.s, "INSERT INTO t VALUES (2, 'b')"), "T2001")
+    val ops = disk.next_op()
+    val end = r.db.dir.wal.end_lsn()
+    val files = r.sim.list().unwrap().len()
+
+    // The simulated device would take a second sync: only the log's own refusal keeps these out.
+    for i in 3..6
+        assert_eq(sf_code(&r.db.s, s"INSERT INTO t VALUES ($i, 'c')"), "D4004")
+
+    assert_eq(r.db.dir.wal.flush().unwrap_err().code, "D4004")
+    assert_eq(disk.next_op(), ops, "no I/O followed the failed sync")
+    assert_eq(r.db.dir.wal.end_lsn(), end, "nothing was appended")
+    assert_eq(r.sim.list().unwrap().len(), files)
+    sf_reopen(&r)
+    sf_goes_on(&r, " 1")
+
+@test
+a_transaction_open_when_the_sync_fails_is_refused_at_commit_and_never_recovered()
+    for keep in sf_keeps()
+        var r = sf_new("open", 3)
+        var other = sf_session(r.db.s.e)
+        sf_ok(&other, "BEGIN")
+        sf_ok(&other, "INSERT INTO t VALUES (7, 'open')")
+        sf_fail(&r, keep)
+        assert_eq(sf_code(&r.db.s, "INSERT INTO t VALUES (2, 'b')"), "T2001")
+        assert_eq(sf_code(&other, "COMMIT"), "D4004")
+        sf_reopen(&r)
+        val ids = sf_ints(&r.db.s)
+        assert(ids == " 1" || ids == " 1 2", s"the open transaction's row is not there: $ids")
+        sf_goes_on(&r, ids)
+
+@test
+a_transaction_of_many_blocks_whose_sync_fails_is_recovered_whole_or_not_at_all()
+    var text = "x"
+    for _ in 0..<9
+        text = s"$text$text"
+
+    for seed in 0..<12
+        var r = sf_new("blocks", 200 + u64(seed))
+        sf_ok(&r.db.s, "BEGIN")
+
+        for i in 2..41
+            sf_ok(&r.db.s, s"INSERT INTO t VALUES ($i, '$text')")
+
+        sf_fail(&r, KeepDrawn)
+        assert_eq(sf_code(&r.db.s, "COMMIT"), "T2001")
+        sf_reopen(&r)
+        val n = r.db.s.rows("SELECT id FROM t").len()
+        assert(n == 1 || n == 41, s"seed $seed: all of the transaction or none of it, not $n rows")
+        sf_done(&r)
+
+@test
+a_sync_that_fails_at_any_transfer_leaves_the_balances_whole_and_no_older_than_acknowledged()
+    for seed in 0..<16
+        var r = sf_new("transfer", 300 + u64(seed))
+        sf_ok(&r.db.s, "CREATE TABLE acct (id int64 PRIMARY KEY, n int64)")
+        sf_ok(&r.db.s, "INSERT INTO acct VALUES (1, 0), (2, 100)")
+        var acked: i128 = 0
+        var code = "ok"
+
+        for k in 0..12
+            if k == seed % 12 then sf_fail(&r, KeepDrawn)
+            sf_ok(&r.db.s, "BEGIN")
+            sf_ok(&r.db.s, "UPDATE acct SET n = n + 1 WHERE id = 1")
+            sf_ok(&r.db.s, "UPDATE acct SET n = n - 1 WHERE id = 2")
+            code = sf_code(&r.db.s, "COMMIT")
+            if code != "ok" then break
+            acked += 1
+
+        assert_eq(code, "T2001")
+        assert_eq(acked, i128(seed % 12))
+        sf_reopen(&r)
+        val got = sf_ints(&r.db.s, "SELECT n FROM acct ORDER BY id")
+        assert(got == s" $acked ${100 - acked}" || got == s" ${acked + 1} ${99 - acked}", s"seed $seed: $acked acknowledged, found$got")
+        sf_done(&r)
+
+@test
+commits_at_off_before_a_failed_sync_come_back_as_a_prefix_and_one_after_it_is_refused()
+    for seed in 0..<12
+        var r = sf_new("off", 400 + u64(seed))
+        var off = sf_session(r.db.s.e, SessionDefaults(None, Some(Off), None, None, None))
+
+        for i in 2..6
+            sf_ok(&off, s"INSERT INTO t VALUES ($i, 'off')")
+
+        sf_fail(&r, KeepDrawn)
+        assert_eq(sf_code(&r.db.s, "INSERT INTO t VALUES (7, 'on')"), "T2001")
+        assert_eq(sf_code(&off, "INSERT INTO t VALUES (8, 'off')"), "D4004")
+        sf_reopen(&r)
+        val ids = sf_ints(&r.db.s)
+        assert(" 1 2 3 4 5 6 7".starts_with(ids) && ids.starts_with(" 1"), s"seed $seed: a prefix of the commits, not$ids")
+        sf_done(&r)
+
+@test
+a_new_segment_whose_first_sync_fails_loses_no_acknowledged_commit()
+    for seed in 0..<6
+        var r = sf_new("segment", 500 + u64(seed))
+        // Only devices made from here on fail: the segment being written stays well.
+        r.sim.rates = sf_all_fail()
+        var acked: i128 = 1
+        var code = "ok"
+
+        for i in 2..2000
+            code = sf_code(&r.db.s, s"INSERT INTO t VALUES ($i, 'a row that takes some of the segment')")
+            if code != "ok" then break
+            acked = i128(i)
+
+        assert_eq(code, "T2001")
+        assert_eq(sf_code(&r.db.s, "INSERT INTO t VALUES (5000, 'later')"), "D4004")
+        sf_reopen(&r)
+        val n = i128(r.db.s.rows("SELECT id FROM t").len())
+        assert(n == acked || n == acked + 1, s"seed $seed: $acked acknowledged, $n kept")
+        assert_eq(sf_ints(&r.db.s, "SELECT id FROM t WHERE id > 4000"), "")
+        sf_done(&r)
+
+@test
+two_failed_syncs_with_a_restart_between_lose_nothing_acknowledged()
+    var r = sf_new("twice", 4)
+    sf_fail(&r, KeepNone)
+    assert_eq(sf_code(&r.db.s, "INSERT INTO t VALUES (2, 'b')"), "T2001")
+    sf_reopen(&r)
+    sf_ok(&r.db.s, "INSERT INTO t VALUES (3, 'c')")
+    sf_fail(&r, KeepNone)
+    assert_eq(sf_code(&r.db.s, "INSERT INTO t VALUES (4, 'd')"), "T2001")
+    sf_reopen(&r)
+    sf_goes_on(&r, " 1 3")
+
+
+// -- a snapshot's seal -----------------------------------------------------------------------------
+
+@test
+a_failed_sync_of_a_snapshots_seal_leaves_the_old_generation_and_every_commit()
+    for keep in sf_keeps()
+        var r = sf_new("seal", 5)
+        _ = r.db.dir.snapshot().unwrap()
+        sf_ok(&r.db.s, "INSERT INTO t VALUES (2, 'b')")
+        sf_fail(&r, keep)
+        assert_eq(r.db.dir.snapshot().unwrap_err().code, "D4004")
+        assert(r.db.dir.taking.is_none(), "the failed snapshot ended")
+        assert_eq(r.db.dir.control.generation, u32(1))
+        assert(r.db.dir.wal.failed(), "the log has stopped")
+        sf_reopen(&r)
+        assert_eq(r.db.dir.control.generation, u32(1))
+        assert(!exists(s"${r.path}/data.2") && !exists(s"${r.path}/undo.2"), "the unfinished generation is gone")
+        sf_goes_on(&r, " 1 2")
+
+@test
+a_transaction_open_when_a_seal_fails_is_refused_at_commit_not_answered_unknown()
+    var r = sf_new("sealopen", 6)
+    var other = sf_session(r.db.s.e)
+    sf_ok(&other, "BEGIN")
+    sf_ok(&other, "INSERT INTO t VALUES (7, 'open')")
+    sf_fail(&r, KeepAll)
+    assert(r.db.dir.snapshot().is_err(), "the seal's sync fails")
+    assert_eq(r.db.s.e.store.rows.log_failure().unwrap().code, "D4004")
+    assert_eq(sf_code(&other, "COMMIT"), "D4004")
+    assert_eq(sf_code(&r.db.s, "INSERT INTO t VALUES (8, 'later')"), "D4004")
+    sf_reopen(&r)
+    sf_goes_on(&r, " 1")
+
+@test
+commits_made_while_a_snapshot_streams_survive_its_failed_seal()
+    var r = sf_new("stream", 7)
+    _ = r.db.dir.snapshot_begin().unwrap()
+    _ = r.db.dir.snapshot_step(1).unwrap()
+    sf_ok(&r.db.s, "INSERT INTO t VALUES (2, 'b')")
+    sf_ok(&r.db.s, "DELETE FROM t WHERE id = 1")
+    sf_fail(&r, KeepDrawn)
+    assert_eq(r.db.dir.snapshot_finish(SnapAll).unwrap_err().code, "D4004")
+    sf_reopen(&r)
+    assert_eq(r.db.dir.control.generation, u32(0))
+    sf_goes_on(&r, " 2")
+
+@test
+commits_at_off_written_out_by_a_snapshot_whose_seal_fails_come_back_as_a_prefix()
+    for seed in 0..<8
+        var r = sf_new("sealoff", 600 + u64(seed))
+        var off = sf_session(r.db.s.e, SessionDefaults(None, Some(Off), None, None, None))
+
+        for i in 2..5
+            sf_ok(&off, s"INSERT INTO t VALUES ($i, 'off')")
+
+        // The new generation's pages hold commits the log then loses: it must not be opened.
+        sf_fail(&r, KeepDrawn)
+        assert(r.db.dir.snapshot().is_err(), "the seal's sync fails")
+        sf_reopen(&r)
+        assert_eq(r.db.dir.control.generation, u32(0))
+        val ids = sf_ints(&r.db.s)
+        assert(" 1 2 3 4 5".starts_with(ids) && ids.starts_with(" 1"), s"seed $seed: a prefix of the commits, not$ids")
+        sf_done(&r)
+
+@test
+no_snapshot_begins_on_a_failed_log()
+    var r = sf_new("nobegin", 8)
+    sf_fail(&r, KeepNone)
+    assert_eq(sf_code(&r.db.s, "INSERT INTO t VALUES (2, 'b')"), "T2001")
+    assert_eq(r.db.dir.snapshot().unwrap_err().code, "D4004")
+    assert(r.db.dir.taking.is_none(), "none is running")
+    assert(!exists(s"${r.path}/data.1"), "no generation was begun")
+    sf_reopen(&r)
+    sf_goes_on(&r, " 1")
+
+
+// -- the clean close -------------------------------------------------------------------------------
+
+@test
+a_clean_close_whose_sync_fails_answers_the_error_and_leaves_a_crashed_database()
+    for keep in sf_keeps()
+        var r = sf_new("close", 9)
+        sf_fail(&r, keep)
+        assert_eq(r.db.dir.close().unwrap_err().code, "D4004")
+        assert_eq(r.db.dir.control.state, ControlStateOpen)
+        assert(r.db.dir.close().is_ok(), "a second close has nothing to do")
+        sf_reopen(&r)
+        assert_eq(r.db.dir.control.generation, u32(0))
+        sf_goes_on(&r, " 1")
+
+@test
+a_close_after_a_failed_commit_writes_nothing_more_and_lets_the_lock_go()
+    var r = sf_new("closefailed", 10)
+    val disk = sf_disk(&r)
+    disk.fail_next_sync(KeepNone)
+    assert_eq(sf_code(&r.db.s, "INSERT INTO t VALUES (2, 'b')"), "T2001")
+    val ops = disk.next_op()
+    assert_eq(r.db.dir.close().unwrap_err().code, "D4004")
+    assert_eq(disk.next_op(), ops, "the log was left alone")
+    assert(!exists(s"${r.path}/data.1"), "no final snapshot was written")
+    sf_reopen(&r)
+    sf_goes_on(&r, " 1")
+
+@test
+a_close_with_a_snapshot_running_on_a_failed_log_leaves_the_old_generation()
+    var r = sf_new("closerunning", 11)
+    _ = r.db.dir.snapshot_begin().unwrap()
+    _ = r.db.dir.snapshot_step(1).unwrap()
+    sf_fail(&r, KeepNone)
+    assert_eq(sf_code(&r.db.s, "INSERT INTO t VALUES (2, 'b')"), "T2001")
+    assert_eq(r.db.dir.close().unwrap_err().code, "D4004")
+    sf_reopen(&r)
+    assert_eq(r.db.dir.control.generation, u32(0))
+    sf_goes_on(&r, " 1")
+
+
+// -- creation, open and recovery -------------------------------------------------------------------
+
+@test
+a_creation_whose_log_sync_fails_makes_no_database_and_the_next_open_creates_it()
+    val path = make_temp_dir("terndb-sf-create").unwrap()
+    val sim = sim_wal_dir(12)
+    sim.rates = sf_all_fail()
+    assert_eq(sf_dir(path, sim).unwrap_err().code, "D4004")
+    sim.crash(KeepDrawn)
+    sim.restart()
+    sim.rates = no_disk_faults()
+    var r = SfRun(sf_open(path, sim), path, sim)
+    assert(r.db.dir.created, "the unfinished creation is made again")
+    sf_ok(&r.db.s, "CREATE TABLE t (id int64 PRIMARY KEY, name text)")
+    sf_ok(&r.db.s, "INSERT INTO t VALUES (1, 'a')")
+    sf_reopen(&r)
+    sf_goes_on(&r, " 1")
+
+@test
+an_open_whose_log_sync_fails_lets_the_lock_go_and_the_next_open_recovers()
+    for keep in sf_keeps()
+        var r = sf_new("reopen", 13)
+        val disk = sf_disk(&r)
+        sf_die(&r, KeepNone)
+        disk.fail_next_sync(keep)
+        assert_eq(sf_dir(r.path, r.sim).unwrap_err().code, "D4004")
+        r.sim.crash(KeepDrawn)
+        r.sim.restart()
+        r.db = sf_open(r.path, r.sim)
+        sf_goes_on(&r, " 1")
+
+@test
+a_recovery_whose_sync_fails_is_refused_and_the_next_one_undoes_the_same_transaction()
+    var r = sf_new("recover", 14)
+    var other = sf_session(r.db.s.e)
+    sf_ok(&other, "BEGIN")
+    sf_ok(&other, "INSERT INTO t VALUES (7, 'open')")
+    // This commit's sync makes the open transaction's records durable: recovery has them to undo.
+    sf_ok(&r.db.s, "INSERT INTO t VALUES (2, 'b')")
+    sf_die(&r, KeepNone)
+    val d = sf_dir(r.path, r.sim).unwrap()
+    // What recovery logs goes to a segment made for it, whose sync fails.
+    r.sim.rates = sf_all_fail()
+    d.serve_engine(1700000000000000, ManualClock(0)) match
+        Ok(_) -> assert(false, "recovery's own records were not made durable")
+        Err(e) -> assert_eq(e.code, "D4004")
+    r.db = SnDb(d, r.db.s)
+    sf_reopen(&r)
+    assert_eq(r.db.dir.opened.unwrap().analysis.losers.len(), 1)
+    sf_goes_on(&r, " 1 2")

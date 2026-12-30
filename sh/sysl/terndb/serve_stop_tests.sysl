@@ -360,6 +360,168 @@ a_failed_log_ends_the_process_non_zero_without_the_final_snapshot()
     again.close().unwrap()
     remove_dir_all(root).unwrap()
 
+/** The database in `root`/db, its log in `sim`, at `durability`, a snapshot due 1 ms after a change. */
+private ss_open_over(root: string, sim: &SimWalDir, durability: u8 = ControlDurabilityLog) -> &DataDir
+    val w: &WalDir = sim
+    var d = open_data_dir_over(join(root, "db"), CreateIfMissing, SsShift, Some(w)).unwrap()
+    d.durability = durability
+    d.trigger.interval_ms = 1
+    d
+
+/** A server over the doctors in `d`, on `clock`, taking `d`'s snapshots, with a minute's grace. */
+private ss_serve_doctors(root: string, d: &DataDir, clock: &ManualClock) -> Server
+    var srv = ss_server_over(root, ew_doctors_into(d.serve_engine(1700000000000000, clock).unwrap()))
+    srv.settings.shutdown_grace_ms = 60000
+    srv.snapshots_of(d)
+    srv
+
+/** Makes the next sync of the segment `d`'s log is writing fail. */
+private ss_fail_next(sim: &SimWalDir, d: &DataDir)
+    val disk = sim.disk(wal_segment_name(d.control.timeline, (d.wal.durable_lsn() >> SsShift) << SsShift)).unwrap()
+    disk.fail_next_sync(KeepDrawn)
+
+/** The process over `sim` dies, and the database in `root`/db is opened and recovered. */
+private ss_reopen_over(root: string, sim: &SimWalDir) -> (&DataDir, &Engine)
+    sim.crash(KeepDrawn)
+    sim.restart()
+    val d = ss_open_over(root, sim)
+    val e = d.serve_engine(1700000000000000, ManualClock(0)).unwrap()
+    (d, e)
+
+@test
+a_failed_sync_over_a_data_directory_stops_the_server_and_the_next_start_recovers()
+    for seed in 0..<6
+        val root = ss_root("dir-sync")
+        val sim = sim_wal_dir(40 + u64(seed))
+        val d = ss_open_over(root, sim)
+        var srv = ss_serve_doctors(root, d, ManualClock(0))
+        val a = sv_login(&srv)
+        val b = sv_login(&srv)
+        val s = a.send(ew_exec(0, ew_add_on(1, 5)))
+        sv_pump_until(&srv, [a], _ -> ew_kinds(a.seen(s)).contains("complete"))
+        val want = ew_on_of(srv.engine, 1)
+
+        a.send(Begin(1, no_txn_options()))
+        val u = a.send(ew_exec(1, ew_add_on(2, 7)))
+        sv_pump_until(&srv, [a], _ -> ew_kinds(a.seen(u)).contains("complete"))
+        val before = ew_on_of(srv.engine, 2)
+        b.send(Begin(1, no_txn_options()))
+        val v = b.send(ew_exec(1, ew_add_on(1, 1000)))
+        sv_pump_until(&srv, [b], _ -> ew_kinds(b.seen(v)).contains("complete"))
+
+        ss_fail_next(sim, d)
+        assert_eq(ew_error(ss_commit(&srv, a)).entries[0].code, "T2001")
+        assert_eq(ew_error(ss_commit(&srv, b)).entries[0].code, "D4004")
+        srv.run(() -> false).unwrap()
+        assert(srv.stopped_by_log(), "the log stopped the server")
+        assert(srv.data_failure.is_none(), "no snapshot was tried on the failed log")
+        val end = finish_serving(d, &srv)
+        assert_eq(end.code, 1)
+        assert(end.line.contains("D4004"), end.line)
+
+        val (again, e) = ss_reopen_over(root, sim)
+        assert(!again.clean, "no state 0 after a failed log")
+        assert_eq(again.control.generation, u32(0))
+        assert_eq(ew_on_of(e, 1), want, "the acknowledged commit is there and the refused one is not")
+        val got = ew_on_of(e, 2)
+        assert(got == before || got == before + 7, s"the unknown commit is whole or absent: $got")
+        again.close().unwrap()
+        remove_dir_all(root).unwrap()
+
+@test
+a_snapshot_whose_seal_fails_in_a_server_turn_stops_the_server_with_no_grace()
+    for durability in [ControlDurabilityLog, ControlDurabilitySnapshot]
+        val root = ss_root("dir-seal")
+        val sim = sim_wal_dir(50)
+        val d = ss_open_over(root, sim, durability)
+        val clock: &ManualClock = ManualClock(0)
+        var srv = ss_serve_doctors(root, d, clock)
+        val c = sv_login(&srv)
+        var h = sd_holder(srv.engine)
+        val s = sd_parked(&srv, c)
+        d.trigger.step_pages = 0
+        // The seal's sync fails on the segment being written, or on one made for it.
+        sim.rates = FaultRates(0, 0, 0, 1000000, 0, 0)
+
+        for f in sim.files
+            f.disk.fail_next_sync(KeepDrawn)
+
+        clock.ms = 1
+        srv.turn(Some(millis(0))).unwrap()
+        assert_eq(srv.data_failure.unwrap().code, "D4004")
+        assert_eq(srv.log_failure().unwrap().code, "D4004")
+        assert_eq(srv.stop_count(), 0, "no signal is counted")
+
+        // The clock never reaches the end of a grace: only a stop without one returns.
+        srv.run(() -> false).unwrap()
+        assert(srv.stopped_by_log(), "the log stopped the server")
+        val _ = c.drain()
+        sd_assert_cancelled(c, s)
+        h.send(Rollback(1))
+        assert_eq(finish_serving(d, &srv).code, 1)
+        assert_eq(d.control.generation, u32(0))
+        sim.rates = no_disk_faults()
+
+        for f in sim.files
+            f.disk.failing_sync = None
+            f.disk.rates = no_disk_faults()
+
+        val (again, _) = ss_reopen_over(root, sim)
+        assert(!again.clean, "no state 0 after a failed log")
+        again.close().unwrap()
+        remove_dir_all(root).unwrap()
+
+@test
+a_clean_stop_whose_final_seal_fails_exits_non_zero_and_loses_nothing_acknowledged()
+    val root = ss_root("dir-final")
+    val sim = sim_wal_dir(60)
+    val d = ss_open_over(root, sim)
+    var srv = ss_serve_doctors(root, d, ManualClock(0))
+    val c = sv_login(&srv)
+    val s = c.send(ew_exec(0, ew_add_on(1, 5)))
+    sv_pump_until(&srv, [c], _ -> ew_kinds(c.seen(s)).contains("complete"))
+    val want = ew_on_of(srv.engine, 1)
+    srv.signalled()
+    srv.run(() -> false).unwrap()
+    ss_fail_next(sim, d)
+    val end = finish_serving(d, &srv)
+    assert_eq(end.code, 1)
+    assert(end.line.contains("D4004"), end.line)
+
+    val (again, e) = ss_reopen_over(root, sim)
+    assert(!again.clean, "state 0 was not written")
+    assert_eq(ew_on_of(e, 1), want)
+    again.close().unwrap()
+    remove_dir_all(root).unwrap()
+
+@test
+a_failed_log_during_the_grace_cancels_a_request_still_in_flight()
+    val root = ss_root("dir-grace")
+    val sim = sim_wal_dir(70)
+    val d = ss_open_over(root, sim)
+    var srv = ss_serve_doctors(root, d, ManualClock(0))
+    val c = sv_login(&srv)
+    var h = sd_holder(srv.engine)
+    val s = sd_parked(&srv, c)
+    srv.signalled()
+    srv.turn(Some(millis(1))).unwrap()
+    assert_eq(srv.connections(), 1, "the request keeps its grace")
+
+    // The log fails under the grace; the clock never reaches its end.
+    var other = ew_duo(srv.engine)
+    ss_fail_next(sim, d)
+    assert_eq(ew_error(other.seen(other.send(ew_exec(0, ew_add_on(2, 1))))).entries[0].code, "T2001")
+    srv.run(() -> false).unwrap()
+    assert(!srv.stopped_by_log(), "the signal began the stop")
+    assert_eq(srv.stop_count(), 1)
+    val _ = c.drain()
+    sd_assert_cancelled(c, s)
+    h.send(Rollback(1))
+    assert_eq(finish_serving(d, &srv).code, 1)
+    val (again, _) = ss_reopen_over(root, sim)
+    again.close().unwrap()
+    remove_dir_all(root).unwrap()
+
 @test
 a_log_that_never_failed_does_not_stop_the_server()
     val root = ss_root("no-fail")

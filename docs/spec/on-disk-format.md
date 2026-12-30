@@ -1224,7 +1224,10 @@ Each step is the run-time rollback's own step (§6.10, Q207). A table or seconda
 committed catalog does not name is one a loser created and no reader ever saw: before any step or `TXN_ABORT`,
 recovery reads each loser's whole rollback chain for such relations and frees every allocated data page whose
 `owner` is one of them, with `PAGE_FREE`, one mini-transaction per page, non-inner pages first and then inner nodes
-from the lowest level up; the steps on those relations' rows then change nothing (Q538). Losers' rows stay write-locked by
+from the lowest level up; the steps on those relations' rows then change nothing (Q538). An undo record is logged in
+a mini-transaction before the one that changes its row, so the log can end between them: when a loser's resume point
+is its newest undo record and the row is as that record found it (absent for an INSERT, else still naming the
+record's `prev_version`), the step changes nothing and logs nothing (Q695). Losers' rows stay write-locked by
 their `txn` throughout, so the database MAY open for new transactions as soon as redo finishes, with undo running
 in the background (as InnoDB does). A crash during undo leaves COMPENSATION records whose `undo_next` keeps undo
 from being repeated (ARIES's CLRs).

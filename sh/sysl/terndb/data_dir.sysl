@@ -252,6 +252,8 @@ struct DataDir
     control: ControlData
     slot: usize
     wal: &Wal
+    /** Where the WAL's segments are: `wal/` in the directory, or the one the open was given (Q693). */
+    wal_dir: &WalDir
     clean: bool
     created: bool
     shut: bool
@@ -286,7 +288,7 @@ struct DataDir
     recover(*self) -> Result[Recovered, CodecError]
         val cfg = wal_config_sized(self.control.db_uuid.view(), self.control.timeline, self.wal_shift)
         val pages = load_generation(self.path, self.control.generation)?
-        val r = recover_store_over(file_wal_dir(s"${self.path}/wal"), cfg, self.wal, self.control.redo_lsn, self.control.checkpoint_lsn, pages)?
+        val r = recover_store_over(self.wal_dir, cfg, self.wal, self.control.redo_lsn, self.control.checkpoint_lsn, pages)?
 
         // What recovery undid (and a new database's bootstrap) is made durable before the log is
         // let go: a crash before the first snapshot recovers to this same state again.
@@ -324,11 +326,17 @@ struct DataDir
      * `next_oid`, `undo_low` and the undo high-water mark), generation g + 1's directories are made
      * afresh, the pages to write are fixed and the epoch goes up (`SnapCow.start`). From here writers
      * go on, and the first change to a page not yet streamed copies it first. Answers g + 1. One
-     * snapshot runs at a time, and only between mini-transactions.
+     * snapshot runs at a time, and only between mini-transactions. On a log that has failed none is
+     * begun, since no seal could follow it: the log's error is answered and no file is touched (D14).
      */
     snapshot_begin(*self) -> Result[u32, CodecError]
         require self.opened.is_some(), "a snapshot is of the store `recover` opened"
         require self.taking.is_none(), "one snapshot runs at a time"
+
+        self.wal.failure() match
+            Some(e) -> return Err(e)
+            None -> ()
+
         val s = self.opened.unwrap().store
         val rows = s.rows
         val g = self.control.generation + 1
@@ -484,10 +492,17 @@ struct DataDir
     /** A clean close (`c-api.md` §4.3): a snapshot of the store `recover` opened, if any (Q209),
      * then every WAL record appended made durable, `CONTROL` written with `state` 0 and synced, and
      * the lock released. A failure is `D4004`; the lock goes all the same, and the database is then
-     * as a crash at that moment would leave it.
+     * as a crash at that moment would leave it. On a log that has already failed nothing more is
+     * written, a snapshot still running included, and its error is answered (D14, Q694).
      */
     close(*self) -> Result[unit, CodecError]
         if self.shut then return Ok(())
+
+        self.wal.failure() match
+            Some(e) ->
+                self.abandon()
+                return Err(e)
+            None -> ()
 
         if self.opened.is_some()
             val taken = if self.taking.is_some() then self.snapshot_finish(SnapAll) else self.snapshot()
@@ -572,7 +587,13 @@ open_data_dir(path: string, create: CreateMode) -> Result[&DataDir, CodecError] 
  *    checkpoint record being what must be reached (§6.9).
  * 6. `CONTROL` is written with `state` 1.
  */
-open_data_dir_sized(path: string, create: CreateMode, wal_shift: u64) -> Result[&DataDir, CodecError]
+open_data_dir_sized(path: string, create: CreateMode, wal_shift: u64) -> Result[&DataDir, CodecError] = open_data_dir_over(path, create, wal_shift, None)
+
+/** `open_data_dir_sized` with the WAL's segments in `wal_at` when one is given, in place of the
+ * directory's own `wal/`: how a test runs a database over a simulated log (`SimWalDir`, Q693).
+ * Everything else stays in `path`. A creation empties `wal_at`, as it makes `wal/` afresh.
+ */
+open_data_dir_over(path: string, create: CreateMode, wal_shift: u64, wal_at: Option[&WalDir]) -> Result[&DataDir, CodecError]
     if !exists(path)
         if create == CreateNever
             return Err(refusal("D4002", s"$path holds no database", [Detail("file", path)]))
@@ -599,7 +620,7 @@ open_data_dir_sized(path: string, create: CreateMode, wal_shift: u64) -> Result[
 
     if !had_control then answered(dir_sync(path), "a sync", path)?
 
-    val opened = open_locked(path, f, create, wal_shift)
+    val opened = open_locked(path, f, create, wal_shift, wal_at)
 
     opened match
         Ok(d) -> Ok(d)
@@ -607,7 +628,7 @@ open_data_dir_sized(path: string, create: CreateMode, wal_shift: u64) -> Result[
             _ = f.close()
             Err(e)
 
-private open_locked(path: string, f: File, create: CreateMode, wal_shift: u64) -> Result[&DataDir, CodecError]
+private open_locked(path: string, f: File, create: CreateMode, wal_shift: u64, wal_at: Option[&WalDir]) -> Result[&DataDir, CodecError]
     val control_file = s"$path/CONTROL"
     var file = f
     val bytes = read_control(&file, control_file)?
@@ -615,20 +636,24 @@ private open_locked(path: string, f: File, create: CreateMode, wal_shift: u64) -
     if created && create == CreateNever then return Err(refusal("D4002", s"$path holds no database", [Detail("file", path)]))
     if !created && create == CreateAlways then return Err(refusal("D4003", s"$path already holds a database", [Detail("file", control_file)]))
 
+    val wal_dir: &WalDir = wal_at match
+        Some(d) -> d
+        None -> file_wal_dir(s"$path/wal")
+
     if created
-        val (fresh, log) = create_database(path, &file, wal_shift)?
-        return opened_as(path, file, fresh, 0, log, true, wal_shift)
+        val (fresh, log) = create_database(path, &file, wal_shift, wal_dir, wal_at.is_some())?
+        return opened_as(path, file, fresh, 0, log, wal_dir, true, wal_shift)
 
     val (control, slot) = control_pick(bytes.view(), control_file)?
     remove_stale_generations(path, control.generation)?
     val cfg = wal_config_sized(control.db_uuid.view(), control.timeline, wal_shift)
     val from = if control.redo_lsn == 0 then WalFirstLsn else control.redo_lsn
-    val wal = wal_open(file_wal_dir(s"$path/wal"), cfg, from, control.checkpoint_lsn)?
-    opened_as(path, file, control, slot, wal, false, wal_shift)
+    val wal = wal_open(wal_dir, cfg, from, control.checkpoint_lsn)?
+    opened_as(path, file, control, slot, wal, wal_dir, false, wal_shift)
 
 /** The open directory, once `CONTROL` is written with `state` 1. */
-private opened_as(path: string, file: File, control: ControlData, slot: usize, wal: &Wal, created: bool, wal_shift: u64) -> Result[&DataDir, CodecError]
-    var d: &DataDir = DataDir(path, file, control, slot, wal, control.state == ControlStateClean, created, false, wal_shift, None,
+private opened_as(path: string, file: File, control: ControlData, slot: usize, wal: &Wal, wal_dir: &WalDir, created: bool, wal_shift: u64) -> Result[&DataDir, CodecError]
+    var d: &DataDir = DataDir(path, file, control, slot, wal, wal_dir, control.state == ControlStateClean, created, false, wal_shift, None,
         ControlDurabilityLog, snapshot_trigger(), MonotonicClock(), snap_cow(), None, None)
     var c = control
     c.state = ControlStateOpen
@@ -638,16 +663,23 @@ private opened_as(path: string, file: File, control: ControlData, slot: usize, w
 /** Creates a new database in `path`, whose `CONTROL` is open and locked as `f` and empty: the
  * generation-0 directories and the WAL made afresh (anything a creation that did not finish left
  * there goes), the directories synced, then slot 0 written and synced, which is the moment the
- * database exists (§2 rule 5, Q204, Q212).
+ * database exists (§2 rule 5, Q204, Q212). The WAL goes to `wal_dir`: a directory the open was
+ * `given`, which is emptied, or else `wal/`, which is made.
  */
-private create_database(path: string, f: *File, wal_shift: u64) -> Result[(ControlData, &Wal), CodecError]
+private create_database(path: string, f: *File, wal_shift: u64, wal_dir: &WalDir, given: bool) -> Result[(ControlData, &Wal), CodecError]
     val id = answered(random_octets(16), "a read of random octets for", path)?
     val c = control_new(id.view(), ControlModeMemory, ControlDurabilityLog)
     make_fresh_dir(s"$path/${generation_dir_name("data", 0)}")?
     make_fresh_dir(s"$path/${generation_dir_name("undo", 0)}")?
-    make_fresh_dir(s"$path/wal")?
-    val wal = wal_create(file_wal_dir(s"$path/wal"), wal_config_sized(c.db_uuid.view(), c.timeline, wal_shift))?
-    answered(dir_sync(s"$path/wal"), "a sync", s"$path/wal")?
+
+    if given
+        for name in answered(wal_dir.list(), "a listing", wal_dir.name())?
+            answered(wal_dir.remove(name), "a removal", name)?
+    else
+        make_fresh_dir(s"$path/wal")?
+
+    val wal = wal_create(wal_dir, wal_config_sized(c.db_uuid.view(), c.timeline, wal_shift))?
+    answered(wal_dir.sync(), "a sync", wal_dir.name())?
     answered(dir_sync(path), "a sync", path)?
     write_slot(f, 0, c, s"$path/CONTROL")?
     Ok((c, wal))
