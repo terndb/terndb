@@ -11,7 +11,8 @@ import sysl.buf.{Buf, buf}
 // A loser's DDL (Q538): a table it created and wrote, an index it created on a committed table, a
 // table and an index together, a committed table written beside a new one, a committed table written
 // and dropped, two losers of which one made a table, two reopens in a row, and the freed pages
-// handed out again.
+// handed out again. A log that ends before any mini-transaction of a transaction (Q695, Q700): rows,
+// and the entries of unique and other indexes, are those of a database where it never ran.
 // Logs use `redo_property_tests.sysl`'s configuration in a simulated directory.
 
 /** A database in a simulated directory: its log and an SQL session over its store. */
@@ -526,6 +527,21 @@ private ro_cut_view(db: *RoDb) -> string
 
     out
 
+/** The start of each mini-transaction of `db`'s log at or after `from`, and of the newest commit
+ * record there (0 for none).
+ */
+private ro_cuts(db: RoDb, from: u64) -> (Buf[u64], u64)
+    val cuts = buf[u64]()
+    var commit: u64 = 0
+    var cont = false
+
+    for r in wal_reader(db.dir, rp_cfg(), WalFirstLsn, 0).rest().unwrap()
+        if r.lsn >= from && !cont then cuts.push(r.lsn)
+        if r.lsn >= from && wal_kind(r.body) == WkTxnCommit then commit = r.lsn
+        cont = r.flags & WalMtrCont != 0
+
+    (cuts, commit)
+
 /** `script` committed as one transaction over `ro_cut_base`, its log then ended before each
  * mini-transaction in turn: each open must find the state before the transaction, or after it once
  * its commit record is in, and the same script run again and reopened must give the state after it.
@@ -538,15 +554,7 @@ private ro_every_cut(seed: u64, script: string)
     done.s.ok(whole)
     done.wal.flush().unwrap()
     val after = ro_cut_view(&done)
-    val cuts = buf[u64]()
-    var commit: u64 = 0
-    var cont = false
-
-    for r in wal_reader(done.dir, rp_cfg(), WalFirstLsn, 0).rest().unwrap()
-        if r.lsn >= from && !cont then cuts.push(r.lsn)
-        if r.lsn >= from && wal_kind(r.body) == WkTxnCommit then commit = r.lsn
-        cont = r.flags & WalMtrCont != 0
-
+    val (cuts, commit) = ro_cuts(done, from)
     assert(cuts.len() > 4 && commit > from, "the transaction is several mini-transactions")
 
     for lsn in cuts
@@ -587,3 +595,267 @@ a_log_ending_anywhere_in_writes_of_the_same_rows_again_is_undone()
 @test
 a_log_ending_anywhere_after_a_rollback_to_a_savepoint_is_undone()
     ro_every_cut(55, "INSERT INTO a VALUES (5, 'five'); SAVEPOINT p; UPDATE a SET v = 'uno' WHERE id = 1; ROLLBACK TO SAVEPOINT p; DELETE FROM a WHERE id = 1")
+
+// -- secondary index entries when a log ends inside a transaction -----------------------------------
+
+/** A table `t` of `v` and `w` with the indexes `indexes` makes, and rows 1 to 3: `a`, `b` and null. */
+private ro_index_base(seed: u64, indexes: string) -> RoDb
+    var db = ro_new(seed)
+    ro_ok(&db, "CREATE TABLE t (id int64 PRIMARY KEY, v text, w int64)")
+    ro_ok(&db, indexes)
+    ro_ok(&db, "INSERT INTO t VALUES (1, 'a', 10), (2, 'b', 20), (3, NULL, 30)")
+    db.wal.flush().unwrap()
+    db
+
+/** Every entry of every secondary index of `st`, its key, value and mark, one line an index; each
+ * index is walked in both directions, which must find the same entries. The trees' ids are left out:
+ * an open computes an index that is not plain again, into a tree with an id of its own.
+ */
+private ro_entries(st: &Store) -> string
+    var out = ""
+
+    for x in st.rows.index_trees()
+        out = s"$out\nindex:"
+        val up = x.tree.scan(KeyAny, KeyAny, true).unwrap()
+        val down = x.tree.scan(KeyAny, KeyAny, false).unwrap()
+        assert_eq(up.len(), down.len(), "as many entries in either direction")
+
+        for i in 0..<up.len()
+            assert_eq(up[i], down[up.len() - 1 - i], "the same entries in either direction")
+            out = s"$out ["
+
+            for b in up[i].key.view()
+                out = s"$out$b."
+
+            out = s"$out="
+
+            for b in up[i].value.view()
+                out = s"$out$b."
+
+            out = s"$out/${up[i].flags}]"
+
+    out
+
+/** What the reads of `t` find, by equality, by range in either direction and by null, and whether every
+ * index holds exactly the entries its table's versions call for (D22), before a purge and after it.
+ */
+private ro_index_view(db: *RoDb) -> string
+    var out = ""
+
+    for q in ["SELECT id FROM t ORDER BY id", "SELECT id FROM t WHERE v >= 'a' ORDER BY v, id", "SELECT id FROM t WHERE v >= 'a' ORDER BY v DESC, id",
+        "SELECT id FROM t WHERE v = 'a'", "SELECT id FROM t WHERE v = 'k'", "SELECT id FROM t WHERE v IS NULL ORDER BY id",
+        "SELECT id FROM t WHERE w > 0 ORDER BY w DESC, id", "SELECT id FROM t WHERE w = 50", "SELECT id FROM t WHERE w + 1 = 51"]
+        out = s"$out |${ro_query(db, q)}"
+
+    out = s"$out | ${ro_d22(db.store)}"
+    val _ = db.store.purge().unwrap()
+    s"$out | ${ro_d22(db.store)}"
+
+private ro_d22(st: &Store) -> string = st.check_indexes() match
+    Ok(_) -> "sound"
+    Err(e) -> e.message
+
+/** The code each statement of `script` answers in turn, then what `ro_index_view` finds. */
+private ro_follow(db: *RoDb, script: []const string) -> (string, string)
+    var codes = ""
+
+    for q in script
+        codes = s"$codes ${db.s.code(q)}"
+
+    (codes, ro_index_view(db))
+
+/** `script` committed as one transaction over `ro_index_base`, its log ended before each of its
+ * mini-transactions in turn. Each open must leave the index entries of a database where the
+ * transaction never ran, or, once its commit record is in, of one where it did; a second open right
+ * after must leave the same; and the statements of `follow` must then answer as they do there. `want`
+ * is their codes where the transaction never ran.
+ */
+private ro_index_cuts(seed: u64, indexes: string, script: string, follow: []const string, want: string)
+    val whole = s"BEGIN; $script; COMMIT"
+    var done = ro_index_base(seed, indexes)
+    val from = done.wal.end_lsn()
+    done.s.ok(whole)
+    done.wal.flush().unwrap()
+    val (cuts, commit) = ro_cuts(done, from)
+    assert(cuts.len() > 4 && commit > from, "the transaction is several mini-transactions")
+    var never = ro_reopen(ro_index_base(seed, indexes))
+    val clean = ro_entries(never.store)
+    val undone = ro_follow(&never, follow)
+    assert_eq(undone.0, want, script)
+    var ran = ro_reopen(done)
+    val kept = ro_follow(&ran, follow)
+
+    for lsn in cuts
+        val what = s"$script, the log ended at $lsn"
+        val db = ro_index_base(seed, indexes)
+        assert_eq(db.wal.end_lsn(), from, "the same log every time")
+        var run = db
+        run.s.ok(whole)
+        db.wal.flush().unwrap()
+        ro_cut(db, lsn)
+        val o = ro_reopen(db)
+        val once = ro_entries(o.store)
+        var again = ro_reopen(o)
+        val twice = ro_entries(again.store)
+        val got = ro_follow(&again, follow)
+        val expected = if lsn > commit then kept else undone
+        assert_eq(got.0, expected.0, what)
+        assert_eq(got.1, expected.1, what)
+
+        if lsn <= commit
+            assert_eq(once, clean, what)
+            assert_eq(twice, clean, s"$what, opened twice")
+
+private val RoUniqueV: string = "CREATE UNIQUE INDEX t_v ON t (v)"
+private val RoPlainV: string = "CREATE INDEX t_v ON t (v)"
+
+@test
+a_unique_key_whose_insert_the_log_ended_in_is_free_to_the_same_row()
+    ro_index_cuts(70, RoUniqueV, "INSERT INTO t VALUES (5, 'k', 50)",
+        ["INSERT INTO t VALUES (5, 'k', 50)", "INSERT INTO t VALUES (6, 'k', 60)"], " ok T3001")
+
+@test
+a_unique_key_whose_insert_the_log_ended_in_is_free_to_another_row()
+    ro_index_cuts(71, RoUniqueV, "INSERT INTO t VALUES (5, 'k', 50)",
+        ["INSERT INTO t VALUES (6, 'k', 60)", "INSERT INTO t VALUES (5, 'k', 50)"], " ok T3001")
+
+@test
+a_row_key_used_again_after_the_log_ended_in_its_insert_holds_only_its_new_unique_key()
+    ro_index_cuts(72, RoUniqueV, "INSERT INTO t VALUES (5, 'k', 50)",
+        ["INSERT INTO t VALUES (5, 'z', 50)", "INSERT INTO t VALUES (6, 'k', 60)", "UPDATE t SET v = 'k' WHERE id = 5", "DELETE FROM t WHERE id = 6",
+            "UPDATE t SET v = 'k' WHERE id = 5", "INSERT INTO t VALUES (6, 'k', 60)", "INSERT INTO t VALUES (7, 'z', 70)"],
+        " ok ok T3001 ok ok T3001 ok")
+
+@test
+a_row_that_takes_the_key_the_log_ended_in_and_leaves_it_again_frees_it()
+    ro_index_cuts(73, RoUniqueV, "INSERT INTO t VALUES (5, 'k', 50)",
+        ["INSERT INTO t VALUES (5, 'k', 50)", "UPDATE t SET v = 'z' WHERE id = 5", "INSERT INTO t VALUES (6, 'k', 60)", "DELETE FROM t WHERE id = 6"], " ok ok ok ok")
+
+@test
+a_rolled_back_insert_of_the_key_the_log_ended_in_leaves_it_free()
+    ro_index_cuts(74, RoUniqueV, "INSERT INTO t VALUES (5, 'k', 50)",
+        ["BEGIN; INSERT INTO t VALUES (5, 'k', 50)", "ROLLBACK", "INSERT INTO t VALUES (6, 'k', 60)"], " ok ok ok")
+
+@test
+an_index_that_is_not_unique_keeps_no_entry_of_an_insert_the_log_ended_in()
+    ro_index_cuts(75, RoPlainV, "INSERT INTO t VALUES (5, 'k', 50)",
+        ["INSERT INTO t VALUES (6, 'k', 60)", "INSERT INTO t VALUES (5, 'z', 50)"], " ok ok")
+
+@test
+a_unique_key_whose_mark_the_log_ended_in_is_still_held_by_its_row()
+    ro_index_cuts(76, RoUniqueV, "DELETE FROM t WHERE id = 1",
+        ["INSERT INTO t VALUES (6, 'a', 60)", "DELETE FROM t WHERE id = 1", "INSERT INTO t VALUES (6, 'a', 60)"], " T3001 ok ok")
+
+@test
+an_update_that_moves_a_unique_key_the_log_ended_in_moves_nothing()
+    ro_index_cuts(77, RoUniqueV, "UPDATE t SET v = 'k' WHERE id = 1",
+        ["INSERT INTO t VALUES (6, 'a', 60)", "INSERT INTO t VALUES (6, 'k', 60)", "UPDATE t SET v = 'k' WHERE id = 1"], " T3001 ok T3001")
+
+@test
+an_update_that_moves_a_unique_key_away_and_back_is_undone_wherever_the_log_ends()
+    ro_index_cuts(78, RoUniqueV, "UPDATE t SET v = 'k' WHERE id = 1; UPDATE t SET v = 'a' WHERE id = 1",
+        ["INSERT INTO t VALUES (6, 'a', 60)", "INSERT INTO t VALUES (6, 'k', 60)", "UPDATE t SET v = 'z' WHERE id = 1", "INSERT INTO t VALUES (7, 'a', 70)"], " T3001 ok ok ok")
+
+@test
+two_rows_that_swap_a_unique_key_through_null_are_undone_wherever_the_log_ends()
+    ro_index_cuts(79, RoUniqueV, "UPDATE t SET v = NULL WHERE id = 1; UPDATE t SET v = 'a' WHERE id = 2; UPDATE t SET v = 'b' WHERE id = 1",
+        ["INSERT INTO t VALUES (6, 'a', 60)", "INSERT INTO t VALUES (6, 'b', 60)"], " T3001 T3001")
+
+@test
+null_unique_keys_the_log_ended_in_never_conflict()
+    ro_index_cuts(80, RoUniqueV, "INSERT INTO t VALUES (5, NULL, 50); UPDATE t SET v = NULL WHERE id = 1; UPDATE t SET v = 'k' WHERE id = 3",
+        ["INSERT INTO t VALUES (5, NULL, 50)", "INSERT INTO t VALUES (6, NULL, 60)", "INSERT INTO t VALUES (7, 'k', 70)", "INSERT INTO t VALUES (8, 'a', 80)"], " ok ok ok T3001")
+
+@test
+every_index_of_a_table_is_undone_wherever_the_log_ends()
+    ro_index_cuts(81, "CREATE UNIQUE INDEX t_v ON t (v); CREATE INDEX t_w ON t (w DESC); CREATE UNIQUE INDEX t_wx ON t ((w + 1)); CREATE INDEX t_p ON t (v, w) WHERE w > 15",
+        "INSERT INTO t VALUES (5, 'k', 50); UPDATE t SET w = 11, v = 'aa' WHERE id = 1; DELETE FROM t WHERE id = 2",
+        ["INSERT INTO t VALUES (6, 'z', 50)", "INSERT INTO t VALUES (5, 'k', 50)", "INSERT INTO t VALUES (5, 'k', 51)", "UPDATE t SET w = 11 WHERE id = 1"], " ok T3001 ok ok")
+
+/** The first build meets two rows holding `k`, so its job fails and leaves no index of the name. */
+@test
+an_index_is_dropped_and_made_again_after_the_log_ended_in_a_change_of_it()
+    ro_index_cuts(82, RoUniqueV, "INSERT INTO t VALUES (5, 'k', 50); UPDATE t SET v = 'c' WHERE id = 1",
+        ["INSERT INTO t VALUES (6, 'k', 60)", "DROP INDEX t_v", "INSERT INTO t VALUES (7, 'k', 70)", "CREATE UNIQUE INDEX t_v ON t (v)", "DELETE FROM t WHERE id = 7", "CREATE UNIQUE INDEX t_v ON t (v)",
+            "INSERT INTO t VALUES (5, 'k', 50)"], " ok ok ok ok ok ok T3001")
+
+@test
+an_entry_change_after_a_rollback_to_a_savepoint_is_undone_wherever_the_log_ends()
+    ro_index_cuts(83, RoUniqueV, "INSERT INTO t VALUES (5, 'k', 50); SAVEPOINT p; UPDATE t SET v = 'm' WHERE id = 5; ROLLBACK TO SAVEPOINT p; UPDATE t SET v = 'n' WHERE id = 5",
+        ["INSERT INTO t VALUES (6, 'k', 60)", "INSERT INTO t VALUES (7, 'm', 70)", "INSERT INTO t VALUES (8, 'n', 80)"], " ok ok ok")
+
+/** `n` letters `c`. */
+private ro_long(c: string, n: usize) -> string
+    var out = ""
+
+    for _ in 0..<n
+        out = s"$out$c"
+
+    out
+
+@test
+an_entry_that_splits_its_leaf_is_undone_wherever_the_log_ends()
+    var fill = s"$RoUniqueV; INSERT INTO t VALUES (100, '${ro_long("c", 900)}', 0)"
+    var script = ""
+
+    for i in 1..<17
+        fill = s"$fill; INSERT INTO t VALUES (${100 + i}, '${ro_long("c", 900)}$i', 0)"
+
+    for i in 0..<3
+        script = s"$script${if i > 0 then "; " else ""}INSERT INTO t VALUES (${200 + i}, '${ro_long("c", 900)}x$i', 0)"
+
+    ro_index_cuts(84, fill, script, [s"INSERT INTO t VALUES (300, '${ro_long("c", 900)}x0', 0)", s"INSERT INTO t VALUES (200, '${ro_long("c", 900)}x0', 0)"], " ok T3001")
+
+/** A log ended inside a transaction, then again inside what the open after it wrote: the third open
+ * must finish the undo the second had begun.
+ */
+@test
+a_second_crash_while_the_first_is_undone_leaves_no_entry()
+    val whole = "BEGIN; INSERT INTO t VALUES (5, 'k', 50); UPDATE t SET v = 'c' WHERE id = 1; COMMIT"
+    var never = ro_reopen(ro_index_base(85, RoUniqueV))
+    val clean = ro_entries(never.store)
+    val follow: []const string = ["INSERT INTO t VALUES (6, 'k', 60)", "INSERT INTO t VALUES (7, 'c', 70)", "INSERT INTO t VALUES (8, 'a', 80)"]
+    val undone = ro_follow(&never, follow)
+    assert_eq(undone.0, " ok ok T3001")
+    var done = ro_index_base(85, RoUniqueV)
+    val from = done.wal.end_lsn()
+    done.s.ok(whole)
+    done.wal.flush().unwrap()
+    val (cuts, commit) = ro_cuts(done, from)
+    var second: usize = 0
+
+    for lsn in cuts
+        if lsn > commit then break
+        var n: usize = 0
+
+        // The open's own log is the same every time, so its mini-transactions are taken by number.
+        loop
+            val db = ro_index_base(85, RoUniqueV)
+            var run = db
+            run.s.ok(whole)
+            db.wal.flush().unwrap()
+            ro_cut(db, lsn)
+            val o = ro_reopen(db)
+            o.wal.flush().unwrap()
+            val (more, _) = ro_cuts(o, lsn)
+            if n >= more.len() then break
+            ro_cut(o, more[n])
+            var again = ro_reopen(o)
+            val what = s"the log ended at $lsn, then at ${more[n]}"
+            assert_eq(ro_entries(again.store), clean, what)
+            val got = ro_follow(&again, follow)
+            assert_eq(got.0, undone.0, what)
+            assert_eq(got.1, undone.1, what)
+            n += 1
+            second += 1
+
+    assert(second > cuts.len(), "the opens wrote several mini-transactions to end the log in")
+
+@test
+an_equality_and_a_range_read_go_through_the_index_after_a_reopen()
+    var o = ro_reopen(ro_index_base(86, RoUniqueV))
+    val at = o.store.entries_read
+    assert_eq(ro_query(&o, "SELECT id FROM t WHERE v = 'a'"), " 1")
+    assert_eq(o.store.entries_read, at + 1)
+    assert_eq(ro_query(&o, "SELECT id FROM t WHERE v >= 'a' ORDER BY v DESC"), " 2 1")
+    assert(o.store.entries_read >= at + 3, "the range reads the index too")

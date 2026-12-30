@@ -889,7 +889,9 @@ Payloads:
   bit 0 = the entry was delete-marked before (the change clears the mark). Exactly one of the three holds; bits
   1–2 and 5–7 are reserved. `prev_version` is the entry's value before the change (0 for an insert) and
   `prev_txn` is 0; any other shape is `data_corrupted`. Rollback removes an inserted entry, or puts back the
-  entry's earlier mark and value; purge uses it to remove a delete-marked entry (§5.6).
+  entry's earlier mark and value; purge uses it to remove a delete-marked entry (§5.6). The record is logged before
+  the entry changes, and the entry's change stores the record's address as its value in the same mini-transaction
+  (§6.9, Q700).
 
 **Lock-only old versions** (flag bit 2). A LOCK, UPDATE or DELETE written over a row whose `LOCK_ONLY` is set (a
 lock taken over a committed lock, or a write over a locked row) sets bit 2, so that the old version it rebuilds
@@ -1241,7 +1243,9 @@ recovery reads each loser's whole rollback chain for such relations and frees ev
 from the lowest level up; the steps on those relations' rows then change nothing (Q538). An undo record is logged in
 a mini-transaction before the one that changes its row, so the log can end between them: when a loser's resume point
 is its newest undo record and the row is as that record found it (absent for an INSERT, else still naming the
-record's `prev_version`), the step changes nothing and logs nothing (Q695). Losers' rows stay write-locked by
+record's `prev_version`), the step changes nothing and logs nothing (Q695). A SECONDARY record is logged before its
+index entry changes in the same way, and the same rule holds for the entry (absent for an insert, else still holding
+the record's `prev_version` as its value; Q700). Losers' rows stay write-locked by
 their `txn` throughout, so the database MAY open for new transactions as soon as redo finishes, with undo running
 in the background (as InnoDB does). A crash during undo leaves COMPENSATION records whose `undo_next` keeps undo
 from being repeated (ARIES's CLRs).

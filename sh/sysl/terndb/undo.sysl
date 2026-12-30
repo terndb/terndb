@@ -1068,12 +1068,13 @@ struct UndoRows
 
     /** Reserves every page `sec_change` can take, before it changes anything (Q677): the index's tree
      * when it has none, the leaf's split when the entry is new, and the undo record's page when there
-     * is one to log. An entry over the limits is refused here too, with no page asked for it. Nothing
-     * in memory mode.
+     * is one to log. An entry over the limits is refused here first, in memory mode too, where there is
+     * nothing to reserve: its undo record is logged before the entry is put in the tree.
      */
     private reserve_entry(*self, txn: u64, oid: u64, key: []const u8, index_oid: u64, entry: []const u8, mark: bool) -> Result[unit, CodecError]
-        if self.data.pool.is_none() && self.space.pool.is_none() then return Ok(())
         val value: [8]u8 = [0; 8]
+        if !mark then check_entry(entry, value[..])?
+        if self.data.pool.is_none() && self.space.pool.is_none() then return Ok(())
         var pages: u64 = 0
         var logs = !mark
 
@@ -1083,26 +1084,23 @@ struct UndoRows
                 None -> if !mark then pages = t.pages_for(entry, value.len)?
                 Some(e) -> logs = (e.flags & SlotDeleteMarked != 0) != mark
 
-        if !mark then check_entry(entry, value[..])?
         self.data.reserve(pages)?
         if !logs then return Ok(())
         val rec = UndoRecord(0, UndoSecondary, UndoEntryAbsent, 0, txn, 0, self.last_of(txn), 0, oid, undo_bytes(key), buf[UndoColumn](), index_oid, undo_bytes(entry))
         self.space.reserve(encode_undo_record(rec).len())
 
+    // The undo record is logged before the entry changes, as a row's is (§6.9, Q700): a log that ends
+    // between the two has a record recovery passes over, never a change nothing takes back.
     private sec_change(*self, txn: u64, oid: u64, key: []const u8, index_oid: u64, entry: []const u8, mark: bool) -> Result[bool, CodecError]
         if !self.is_active(txn) then return fail("W2001", "the transaction is not active")
         self.reserve_entry(txn, oid, key, index_oid, entry, mark)?
         val t = self.index_tree_for(index_oid)?
-        val zero = buf[u8]()
-        push_u64_le(zero, 0)
         var flags: u8 = 0
         var prev: u64 = 0
 
         t.entry(entry)? match
             None ->
                 if mark then return Ok(false)
-                // Inserted first, so that a key over the limit is refused before anything is logged.
-                if !t.insert_stamped(entry, zero.view(), txn)? then return corrupt("a secondary entry appeared during its own insert")
                 flags = UndoEntryAbsent
             Some(e) ->
                 val marked = e.flags & SlotDeleteMarked != 0
@@ -1114,7 +1112,13 @@ struct UndoRows
         val addr = self.log(txn, rec)?
         val v = buf[u8]()
         push_u64_le(v, addr)
-        val _ = t.restamp(entry, if mark then SlotDeleteMarked else 0, v.view(), txn)?
+
+        val done = if flags == UndoEntryAbsent
+            t.insert_stamped(entry, v.view(), txn)?
+        else
+            t.restamp(entry, if mark then SlotDeleteMarked else 0, v.view(), txn)?
+
+        if !done then return corrupt("a secondary entry changed during its own write")
         Ok(true)
 
     /** Applies SECONDARY record `rec` backward (Q382): an entry it inserted goes, and one whose mark
@@ -1514,15 +1518,29 @@ struct UndoRows
         Some(row) -> Ok(rec.kind != UndoInsert && row.header.undo == rec.prev_version)
         None -> Ok(rec.kind == UndoInsert)
 
+    // Whether the change that SECONDARY record `rec` was written for never reached its entry: the entry
+    // is as the record found it, absent for an insert or still holding the value the record names as the
+    // one before. An index since dropped has no entry to have changed.
+    private sec_unapplied(self, rec: UndoRecord) -> Result[bool, CodecError] = self.index_tree(rec.index_oid) match
+        Some(t) -> t.entry(rec.index_key.view())? match
+            Some(e) -> Ok(rec.flags & UndoEntryAbsent == 0 && get_u64_le(e.value.view()).unwrap() == rec.prev_version)
+            None -> Ok(rec.flags & UndoEntryAbsent != 0)
+        None -> Ok(true)
+
     /** One step of recovery's undo of loser `txn` (§6.9, Q207): the rollback step `abort` takes at
      * `a`, a position on `txn`'s rollback chain (its resume point, or the position the step before
      * answered), logged as its compensation; answers the next position, 0 at the chain's end. It
      * reads nothing of `txn` but its undo records and rows, so it needs no live transaction.
-     * `newest` says `a` is the last undo record the log holds of `txn`, whose row change the log may
-     * have ended before (`unapplied`, Q695): the step then changes nothing and logs nothing.
+     * `newest` says `a` is the last undo record the log holds of `txn`, whose row or index entry change
+     * the log may have ended before (`unapplied`, Q695; `sec_unapplied`, Q700): the step then changes
+     * nothing and logs nothing.
      */
     recover_step(*self, txn: u64, a: u64, newest: bool = false) -> Result[u64, CodecError]
         val rec = self.space.read(a)?
+
+        if newest && rec.txn == txn && rec.kind == UndoSecondary && self.sec_unapplied(rec)?
+            if rec.txn_prev >= a then return corrupt("a rollback chain that does not run backward")
+            return Ok(rec.txn_prev)
 
         if newest && rec.txn == txn && rec.kind != UndoSecondary && self.tree_of(rec.oid).is_some() && self.unapplied(rec)?
             if rec.txn_prev >= a then return corrupt("a rollback chain that does not run backward")
