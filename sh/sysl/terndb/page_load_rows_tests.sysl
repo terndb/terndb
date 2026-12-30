@@ -1,0 +1,536 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf}
+
+// Rows, index entries and whole relations over a pooled data space (`undo.sysl`) when a page of a tree
+// cannot be loaded (`on-disk-format.md` §9 D15): a write is refused before its undo record, a rollback
+// goes on past a sibling it does not need and stops the log when its own row is out of reach, a purge
+// stops at the record it cannot act on and goes on later, and a dropped tree waits whole. Each test
+// takes a page out of the pool, as if it had never been loaded, and damages it on its segment.
+
+private struct PlDb
+    u: &UndoRows
+    pool: &PagePool
+    files: &SimSegmentFiles
+    log: &PtLog
+
+private pl_db() -> PlDb
+    val files = sim_segment_files(0x706c)
+    val log: &PtLog = PtLog(buf(), false, 4096)
+    val pool = page_pool(files, log)
+    val u: &UndoRows = UndoRows(undo_space_pooled(pool), page_space_pooled(pool).unwrap(), buf[LeafTree](), buf[RowLayout](), buf[UndoTxn](), 0, buf[u64](), 0,
+        buf[u64](), buf[LeafTree](), buf[bool](), 0, buf[u64]())
+    PlDb(u, pool, files, log)
+
+private pl_key(k: usize) -> Buf[u8] = undo_bytes(s"${1000 + k}".bytes)
+
+private pl_fill(n: usize, x: u8) -> Buf[u8]
+    val b = buf[u8]()
+
+    for _ in 0..<n
+        b.push(x)
+
+    b
+
+private pl_cols(n: usize, x: u8) -> Buf[ColumnImage]
+    val cs = buf[ColumnImage]()
+    cs.push(column_of(pl_fill(n, x).view()))
+    cs
+
+private pl_ok(r: Result[UndoWrite, CodecError]) = r match
+    Ok(UndoDone(_)) -> ()
+    Ok(w) -> assert(false, "the write is not done")
+    Err(e) -> assert(false, e.message)
+
+private pl_code[T](r: Result[T, CodecError]) -> string = r match
+    Ok(_) -> "ok"
+    Err(e) -> e.code
+
+/** Table 100 with committed rows `0..<n` of 500 bytes each. */
+private pl_rows(db: PlDb, n: usize)
+    val t = db.u.begin()
+
+    for k in 0..<n
+        pl_ok(db.u.insert(t, 100, pl_key(k).view(), 1, pl_cols(500, 1).view()))
+
+    assert(db.u.commit(t).is_some())
+
+/** A page taken out of the pool: its parent's frame and slot, and its image, sound. */
+private struct PlGone
+    pid: u64
+    img: Buf[u8]
+
+/** Writes the node `level` steps below the root of `t` on the way to `key` to its segment with a bit
+ * flipped, and takes it out of the pool and the space's map, its parent naming it by PID.
+ */
+private pl_damage(db: PlDb, t: BTree, key: []const u8, level: usize) -> PlGone
+    val path = buf[BtStep]()
+    val leaf = t.descend(key, false, path).unwrap()
+    val p = if level < path.len() then path[level].node else leaf
+    var img = page_image(p)
+    seal_page(img.view_mut())
+    val gone = PlGone(p.pid, img)
+    if level > 0 then set_node_child(path[level - 1].node, path[level - 1].child, gone.pid)
+    t.space.map = t.space.map.remove(gone.pid)
+    db.pool.drop(gone.pid)
+    val bad = gone.img.copy()
+    bad[9000] = bad[9000] ^ 1
+    db.files.disk(DataSpace, gone.pid / SegmentPages).unwrap().write_page(gone.pid, bad.view()).unwrap()
+    gone
+
+private pl_mend(db: PlDb, g: PlGone) = db.files.disk(DataSpace, 0).unwrap().write_page(g.pid, g.img.view()).unwrap()
+
+private pl_leaf(t: BTree, key: []const u8) -> u64
+    val path = buf[BtStep]()
+    t.descend(key, false, path).unwrap().pid
+
+private pl_table(db: PlDb) -> BTree = db.u.tree_of(100).unwrap()
+
+/** Every page loaded, then the whole structural check, chains and undo log included. */
+private pl_check(db: PlDb)
+    for t in db.u.all_trees()
+        val _ = tree_scan(t, KeyAny, KeyAny, true)
+
+    check_undo(db.u) match
+        Ok(_) -> ()
+        Err(e) -> assert(false, e.message)
+
+    assert_eq(db.pool.fixed_pages(), 0)
+
+/** Runs `write`, a write by active transaction `t`, which must fail with `code` and leave the log, the
+ * undo log and `t`'s rollback chain as they were.
+ */
+private pl_refused(db: PlDb, t: u64, code: string, write: (&UndoRows) -> string, what: string)
+    val at = db.log.next
+    val end = db.u.space.end()
+    val last = db.u.last_record(t)
+    val pages = db.u.data.allocated()
+    assert_eq(write(db.u), code, what)
+    assert_eq(db.log.next, at, what)
+    assert_eq(db.u.space.end(), end, what)
+    assert_eq(db.u.last_record(t), last, what)
+    assert_eq(db.u.data.allocated(), pages, what)
+    assert_eq(db.pool.fixed_pages(), 0, what)
+    assert_eq(db.u.log_failure(), None, what)
+
+// -- reads -------------------------------------------------------------------------------------------
+
+@test
+reads_that_reach_a_damaged_leaf_fail_and_the_others_answer()
+    val db = pl_db()
+    pl_rows(db, 200)
+    val g = pl_damage(db, pl_table(db), pl_key(100).view(), 1)
+    val u = db.u
+    assert_eq(pl_code(u.current(100, pl_key(100).view())), "D1001")
+    assert_eq(pl_code(u.read(100, pl_key(100).view(), 1, 0)), "D1001")
+    assert_eq(pl_code(u.table_rows(100, KeyAny, KeyAny)), "D1001")
+    assert_eq(pl_code(u.leaf_rows()), "D1001")
+    assert_eq(pl_code(u.row_count()), "D1001")
+    assert_eq(pl_code(u.table_cursor(100, KeyIncl(pl_key(100)), KeyAny)), "D1001")
+    assert(u.current(100, pl_key(0).view()).unwrap().is_some())
+    assert_eq(u.table_rows(100, KeyAny, KeyExcl(pl_key(20))).unwrap().len(), 20)
+    pl_mend(db, g)
+    assert_eq(u.row_count(), Ok(200))
+    pl_check(db)
+
+// -- writes ------------------------------------------------------------------------------------------
+
+@test
+a_write_to_a_row_whose_leaf_is_damaged_is_refused_with_nothing_logged()
+    val db = pl_db()
+    pl_rows(db, 200)
+    val g = pl_damage(db, pl_table(db), pl_key(100).view(), 1)
+    val t = db.u.begin()
+    val k = pl_key(100)
+    pl_refused(db, t, "D1001", u -> pl_code(u.insert(t, 100, k.view(), 1, pl_cols(500, 2).view())), "insert")
+    pl_refused(db, t, "D1001", u -> pl_code(u.update(t, 100, k.view(), 1, pl_cols(500, 2).view())), "update")
+    pl_refused(db, t, "D1001", u -> pl_code(u.delete(t, 100, k.view())), "delete")
+    pl_refused(db, t, "D1001", u -> pl_code(u.lock(t, 100, k.view())), "lock")
+    // The transaction goes on with rows elsewhere, and with this one once its page can be read.
+    pl_ok(db.u.update(t, 100, pl_key(0).view(), 1, pl_cols(500, 2).view()))
+    pl_mend(db, g)
+    pl_ok(db.u.update(t, 100, k.view(), 1, pl_cols(500, 3).view()))
+    assert(db.u.commit(t).is_some())
+    pl_check(db)
+
+@test
+a_row_made_shorter_beside_a_damaged_sibling_is_refused_before_its_undo_record()
+    val db = pl_db()
+    pl_rows(db, 200)
+    val tree = pl_table(db)
+    val pid = pl_leaf(tree, pl_key(100).view())
+    var first: usize = 100
+
+    while pl_leaf(tree, pl_key(first - 1).view()) == pid
+        first -= 1
+
+    val g = pl_damage(db, tree, pl_key(first - 1).view(), 1)
+    val t = db.u.begin()
+    var k = first
+    var refused = false
+
+    while !refused && pl_leaf(tree, pl_key(k).view()) == pid
+        val key = pl_key(k)
+        val at = db.log.next
+        val end = db.u.space.end()
+
+        db.u.update(t, 100, key.view(), 1, pl_cols(1, 2).view()) match
+            Ok(_) -> k += 1
+            Err(e) ->
+                assert_eq(e.code, "D1001")
+                assert_eq(db.log.next, at)
+                assert_eq(db.u.space.end(), end)
+                refused = true
+
+    assert(refused, "an update reaches the sibling")
+    pl_mend(db, g)
+    pl_ok(db.u.update(t, 100, pl_key(k).view(), 1, pl_cols(1, 2).view()))
+    assert(db.u.commit(t).is_some())
+    pl_check(db)
+
+/** An index entry of 900 bytes that orders as `k`. */
+private pl_entry(k: usize) -> Buf[u8]
+    // Each of its ten binary digits 90 times, so that separators are long and few fit a node.
+    val b = buf[u8]()
+
+    for i in 0..<10
+        for _ in 0..<90
+            b.push(if (k >> (9 - i)) & 1 == 1 then 0x62 else 0x61)
+
+    b
+
+/** Index 50 over table 100 with `n` entries, each of a committed row write. */
+private pl_index(db: PlDb, n: usize) -> BTree
+    val t = db.u.begin()
+
+    for k in 0..<n
+        assert(db.u.sec_insert(t, 100, pl_key(k).view(), 50, pl_entry(k).view()).unwrap())
+
+    assert(db.u.commit(t).is_some())
+    db.u.index_tree(50).unwrap()
+
+@test
+an_index_entry_whose_leaf_is_damaged_is_refused_with_nothing_logged()
+    val db = pl_db()
+    val ix = pl_index(db, 100)
+    val level = node_level(ix.root_frame().unwrap())
+    val g = pl_damage(db, ix, pl_entry(50).view(), level)
+    val t = db.u.begin()
+    val fresh = pl_entry(50)
+    fresh.push(0)
+    pl_refused(db, t, "D1001", u -> pl_code(u.sec_insert(t, 100, pl_key(50).view(), 50, fresh.view())), "insert")
+    pl_refused(db, t, "D1001", u -> pl_code(u.sec_mark(t, 100, pl_key(50).view(), 50, pl_entry(50).view())), "mark")
+    pl_mend(db, g)
+    assert_eq(db.u.sec_mark(t, 100, pl_key(50).view(), 50, pl_entry(50).view()), Ok(true))
+    assert(db.u.commit(t).is_some())
+    pl_check(db)
+
+// -- rollback ----------------------------------------------------------------------------------------
+
+@test
+a_rollback_goes_on_past_a_damaged_sibling_of_its_rows()
+    val db = pl_db()
+    pl_rows(db, 200)
+    val u = db.u
+    val tree = pl_table(db)
+    val t = u.begin()
+
+    for k in 200..<400
+        pl_ok(u.insert(t, 100, pl_key(k).view(), 1, pl_cols(500, 2).view()))
+
+    // The leaf before the transaction's own: rolling back empties the leaves after it.
+    val pid = pl_leaf(tree, pl_key(200).view())
+    var k: usize = 199
+
+    while pl_leaf(tree, pl_key(k).view()) == pid
+        k -= 1
+
+    val g = pl_damage(db, tree, pl_key(k).view(), 1)
+    assert_eq(u.abort(t), Ok(true))
+    assert_eq(u.log_failure(), None)
+    assert_eq(u.is_active(t), false)
+    assert_eq(pl_code(u.current(100, pl_key(k).view())), "D1001")
+    pl_mend(db, g)
+    assert_eq(u.row_count(), Ok(200))
+    pl_check(db)
+
+@test
+a_rollback_of_index_entries_goes_on_past_a_damaged_sibling()
+    val db = pl_db()
+    val ix = pl_index(db, 100)
+    val u = db.u
+    val level = node_level(ix.root_frame().unwrap())
+    val t = u.begin()
+
+    for k in 100..<200
+        assert(u.sec_insert(t, 100, pl_key(k).view(), 50, pl_entry(k).view()).unwrap())
+
+    val pid = pl_leaf(ix, pl_entry(100).view())
+    var k: usize = 99
+
+    while pl_leaf(ix, pl_entry(k).view()) == pid
+        k -= 1
+
+    val g = pl_damage(db, ix, pl_entry(k).view(), node_level(ix.root_frame().unwrap()))
+    assert(level >= 1)
+    assert_eq(u.abort(t), Ok(true))
+    assert_eq(u.log_failure(), None)
+    pl_mend(db, g)
+    assert_eq(tree_scan(ix, KeyAny, KeyAny, true).len(), 100)
+    pl_check(db)
+
+@test
+a_rollback_whose_own_row_cannot_be_read_stops_the_log()
+    val db = pl_db()
+    pl_rows(db, 200)
+    val u = db.u
+    val t = u.begin()
+    pl_ok(u.update(t, 100, pl_key(100).view(), 1, pl_cols(500, 2).view()))
+    pl_ok(u.update(t, 100, pl_key(0).view(), 1, pl_cols(500, 2).view()))
+    val _ = pl_damage(db, pl_table(db), pl_key(100).view(), 1)
+    assert_eq(pl_code(u.abort(t)), "D1001")
+    // The row on the page still carries the transaction, which must stay unfinished.
+    assert(u.is_active(t))
+    val e = u.log_failure().unwrap()
+    assert_eq(e.code, "D4004")
+    assert(e.message.contains("does not match the page's"), e.message)
+    assert_eq(db.pool.fixed_pages(), 0)
+
+@test
+a_statement_rolled_back_after_a_damaged_page_leaves_its_transaction_working()
+    val db = pl_db()
+    pl_rows(db, 200)
+    val u = db.u
+    val g = pl_damage(db, pl_table(db), pl_key(100).view(), 1)
+    val t = u.begin()
+    pl_ok(u.update(t, 100, pl_key(5).view(), 1, pl_cols(500, 2).view()))
+    val stop = u.last_record(t)
+    pl_ok(u.update(t, 100, pl_key(6).view(), 1, pl_cols(500, 2).view()))
+    assert_eq(pl_code(u.update(t, 100, pl_key(100).view(), 1, pl_cols(500, 2).view())), "D1001")
+    assert_eq(u.rollback_to(t, stop), Ok(true))
+    assert_eq(u.log_failure(), None)
+    assert(u.commit(t).is_some())
+    pl_mend(db, g)
+    assert_eq(u.read(100, pl_key(5).view(), u.last_commit, 0).unwrap().unwrap().cols, pl_cols(500, 2))
+    assert_eq(u.read(100, pl_key(6).view(), u.last_commit, 0).unwrap().unwrap().cols, pl_cols(500, 1))
+    pl_check(db)
+
+// -- purge -------------------------------------------------------------------------------------------
+
+@test
+a_purge_stops_at_a_ghost_it_cannot_reach_and_goes_on_from_it_later()
+    val db = pl_db()
+    val u = db.u
+    val t0 = u.begin()
+    // A row whose value has a chain of its own, which purging its update frees.
+    pl_ok(u.insert(t0, 100, pl_key(0).view(), 1, pl_cols(40000, 1).view()))
+    assert(u.commit(t0).is_some())
+    pl_rows_from(db, 1, 200)
+    val t1 = u.begin()
+    pl_ok(u.update(t1, 100, pl_key(0).view(), 1, pl_cols(10, 2).view()))
+    pl_ok(u.delete(t1, 100, pl_key(150).view()))
+    pl_ok(u.delete(t1, 100, pl_key(100).view()))
+    pl_ok(u.delete(t1, 100, pl_key(151).view()))
+    assert(u.commit(t1).is_some())
+    val g = pl_damage(db, pl_table(db), pl_key(100).view(), 1)
+    val before = u.data.allocated()
+    assert_eq(pl_code(u.purge(1000)), "D1001")
+    assert(u.data.allocated() < before, "the chain of the first record is freed")
+    val after = u.data.allocated()
+    val low = u.space.low
+    assert(low > 0, "the records before the ghost are passed")
+    assert(u.current(100, pl_key(150).view()).unwrap().is_none(), "the ghost before it is gone")
+    assert(u.current(100, pl_key(151).view()).unwrap().is_some(), "the ghost after it waits")
+    // The same record stops the next purge, which frees nothing twice, and the log goes on.
+    assert_eq(pl_code(u.purge(1000)), "D1001")
+    assert_eq(u.data.allocated(), after)
+    assert_eq(u.space.low, low)
+    assert_eq(u.log_failure(), None)
+    val t2 = u.begin()
+    pl_ok(u.update(t2, 100, pl_key(1).view(), 1, pl_cols(500, 3).view()))
+    assert(u.commit(t2).is_some())
+    pl_mend(db, g)
+    assert_eq(u.purge(1000).unwrap().ghosts, 2)
+    assert_eq(u.row_count(), Ok(197))
+    pl_check(db)
+
+private pl_rows_from(db: PlDb, from: usize, to: usize)
+    val t = db.u.begin()
+
+    for k in from..<to
+        pl_ok(db.u.insert(t, 100, pl_key(k).view(), 1, pl_cols(500, 1).view()))
+
+    assert(db.u.commit(t).is_some())
+
+@test
+a_purge_goes_on_past_a_damaged_sibling_of_a_ghost()
+    val db = pl_db()
+    pl_rows(db, 200)
+    val u = db.u
+    val tree = pl_table(db)
+    val pid = pl_leaf(tree, pl_key(100).view())
+    val t = u.begin()
+    var first: usize = 200
+
+    for k in 0..<200
+        if pl_leaf(tree, pl_key(k).view()) == pid
+            if first == 200 then first = k
+            pl_ok(u.delete(t, 100, pl_key(k).view()))
+
+    assert(u.commit(t).is_some())
+    val g = pl_damage(db, tree, pl_key(first - 1).view(), 1)
+    assert(u.purge(1000).unwrap().ghosts > 1)
+    assert_eq(u.space.low, u.space.end())
+    pl_mend(db, g)
+    pl_check(db)
+
+@test
+a_purge_stops_at_an_index_entry_it_cannot_reach_and_goes_on_from_it_later()
+    val db = pl_db()
+    val ix = pl_index(db, 100)
+    val u = db.u
+    val t = u.begin()
+    assert(u.sec_mark(t, 100, pl_key(50).view(), 50, pl_entry(50).view()).unwrap())
+    assert(u.commit(t).is_some())
+    val g = pl_damage(db, ix, pl_entry(50).view(), node_level(ix.root_frame().unwrap()))
+    assert_eq(pl_code(u.purge(1000)), "D1001")
+    assert_eq(u.log_failure(), None)
+    pl_mend(db, g)
+    assert_eq(u.purge(1000).unwrap().entries, 1)
+    assert(tree_entry(ix, pl_entry(50).view()).is_none())
+    pl_check(db)
+
+// -- dropping relations ------------------------------------------------------------------------------
+
+@test
+a_table_with_a_damaged_leaf_is_dropped_whole_by_the_first_purge_that_can_read_it()
+    val db = pl_db()
+    pl_rows(db, 200)
+    val u = db.u
+    val before = u.data.allocated()
+    val g = pl_damage(db, pl_table(db), pl_key(100).view(), 1)
+    val at = db.log.next
+    assert_eq(pl_code(u.drop_table(100)), "D1001")
+    assert_eq(db.log.next, at)
+    assert_eq(u.data.allocated(), before)
+    assert(u.current(100, pl_key(0).view()).unwrap().is_some(), "the table is whole")
+    assert(u.purge(1000).is_ok())
+    assert_eq(u.data.allocated(), before)
+    pl_mend(db, g)
+    assert(u.purge(1000).is_ok())
+    assert(u.tree_of(100).is_none())
+    assert_eq(u.data.allocated(), 1)
+    assert_eq(u.unfreed.len(), 0)
+    pl_check(db)
+
+/** An index of three levels, whose root has inner nodes below it. */
+private pl_deep_index(db: PlDb) -> BTree
+    val ix = pl_index(db, 1000)
+    assert(node_level(ix.root_frame().unwrap()) >= 2, "the index has inner nodes below its root")
+    ix
+
+@test
+an_index_with_a_damaged_inner_node_is_dropped_by_the_first_purge_that_can_read_it()
+    val db = pl_db()
+    val ix = pl_deep_index(db)
+    val u = db.u
+    val before = u.data.allocated()
+    val g = pl_damage(db, ix, pl_entry(500).view(), 1)
+    assert_eq(pl_code(u.drop_index(50)), "D1001")
+    assert_eq(pl_code(u.drop_index(50)), "D1001")
+    assert_eq(u.unfreed.len(), 1)
+    assert_eq(u.data.allocated(), before)
+    assert(u.index_tree(50).is_some())
+    assert(u.purge(1000).is_ok())
+    assert_eq(u.data.allocated(), before)
+    pl_mend(db, g)
+    assert(u.purge(1000).is_ok())
+    assert(u.index_tree(50).is_none())
+    assert_eq(u.data.allocated(), 1)
+    assert_eq(u.unfreed.len(), 0)
+
+@test
+the_records_of_a_dropped_index_that_is_not_freed_yet_hold_back_neither_purge_nor_rollback()
+    val db = pl_db()
+    val ix = pl_deep_index(db)
+    val u = db.u
+    val t = u.begin()
+    assert(u.sec_mark(t, 100, pl_key(500).view(), 50, pl_entry(500).view()).unwrap())
+    assert(u.commit(t).is_some())
+    val r = u.begin()
+    assert(u.sec_mark(r, 100, pl_key(501).view(), 50, pl_entry(501).view()).unwrap())
+    val g = pl_damage(db, ix, pl_entry(500).view(), 1)
+    assert_eq(pl_code(u.drop_index(50)), "D1001")
+    assert(u.abort(r).is_ok())
+    assert_eq(u.log_failure(), None)
+    val p = u.purge(1000).unwrap()
+    assert_eq(p.entries, 0)
+    assert(p.records >= 1002)
+    pl_mend(db, g)
+    assert(u.purge(1000).is_ok())
+    assert(u.index_tree(50).is_none())
+    assert_eq(u.data.allocated(), 1)
+
+@test
+the_ghosts_of_a_dropped_table_that_is_not_freed_yet_hold_back_no_purge()
+    val db = pl_db()
+    pl_rows(db, 200)
+    val u = db.u
+    val t = u.begin()
+    assert(u.delete(t, 100, pl_key(100).view()).is_ok())
+    assert(u.commit(t).is_some())
+    val g = pl_damage(db, pl_table(db), pl_key(100).view(), 1)
+    assert_eq(pl_code(u.drop_table(100)), "D1001")
+    assert_eq(u.purge(1000).unwrap().ghosts, 0)
+    pl_mend(db, g)
+    assert(u.purge(1000).is_ok())
+    assert(u.tree_of(100).is_none())
+    assert_eq(u.data.allocated(), 1)
+
+@test
+an_index_with_a_damaged_leaf_is_dropped_at_once()
+    val db = pl_db()
+    val ix = pl_deep_index(db)
+    val _ = pl_damage(db, ix, pl_entry(500).view(), node_level(ix.root_frame().unwrap()))
+    assert_eq(pl_code(db.u.drop_index(50)), "ok")
+    assert_eq(db.u.data.allocated(), 1)
+    assert_eq(db.u.unfreed.len(), 0)
+    // Its pages, the damaged one too, are taken again.
+    val again = pl_index(db, 1000)
+    assert_eq(check_btree(again).unwrap().entries, 1000)
+
+@test
+an_index_built_again_takes_the_root_of_one_with_a_damaged_inner_node()
+    val db = pl_db()
+    val ix = pl_deep_index(db)
+    val u = db.u
+    val g = pl_damage(db, ix, pl_entry(500).view(), 1)
+    val root = u.drop_index_below(50).unwrap()
+    assert_eq(root, ix.root)
+    u.empty_index_on(51, root)
+    assert_eq(u.index_tree(51).unwrap().insert("e".bytes, "00000000".bytes), Ok(true))
+    // The old tree waits whole on another root, and its entries are still there to purge.
+    assert(u.index_tree(50).unwrap().root != root)
+    assert(tree_entry(u.index_tree(50).unwrap(), pl_entry(0).view()).is_some())
+    pl_mend(db, g)
+    assert_eq(tree_scan(u.index_tree(50).unwrap(), KeyAny, KeyAny, true).len(), 1000)
+    assert(check_btrees(u.data, u.all_trees().view()).is_ok(), "no page is lost")
+    assert(u.purge(1000).is_ok())
+    assert(u.index_tree(50).is_none())
+    assert_eq(check_btree(u.index_tree(51).unwrap()).unwrap().entries, 1)
+
+@test
+an_index_whose_root_cannot_be_read_keeps_it()
+    val db = pl_db()
+    val ix = pl_deep_index(db)
+    val u = db.u
+    val before = u.data.allocated()
+    val g = pl_damage(db, ix, pl_entry(500).view(), 0)
+    assert_eq(pl_code(u.drop_index_below(50)), "D1001")
+    assert_eq(pl_code(u.move_index(50, ix.root + 1)), "D1001")
+    assert_eq(pl_code(u.drop_index(50)), "D1001")
+    assert_eq(u.data.allocated(), before)
+    pl_mend(db, g)
+    assert_eq(u.drop_index_below(50), Ok(ix.root))
+    assert_eq(u.data.allocated(), 2)

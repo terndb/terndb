@@ -979,6 +979,10 @@ for each one:
   after a crash skips what it already freed. No snapshot can still read the tree, because the record is below the
   horizon.
 
+A record whose page cannot be loaded (D15) ends the walk as a record above the horizon does: `undo_low` advances to it
+and no further, and the next purge begins there (Q696). A tree is freed only once every page naming another can be
+loaded, and is kept whole until then (Q697).
+
 Before purge or truncation acts on any record of a transaction whose commit sequence number exceeds the
 `horizon` of the last `PURGE_HORIZON` record, it MUST log a new `PURGE_HORIZON` whose `horizon` covers that
 transaction and does not exceed the current horizon. `horizon` never decreases. A replica treats the record as the
@@ -1039,6 +1043,8 @@ each segment are its header, so records start at offset 4,096 and the first LSN 
    refused with `io_error` (`D4004`), and the pages, the allocation bitmaps, the undo log and the WAL's page
    records are as if it had not begun; only a file record already durable, and a segment longer than it was, can
    remain (Q677). A write of a row makes room for its undo record and its row change together, before either.
+   In the same way a change MUST first load every page it reaches, the siblings its merges take included, so that one
+   that cannot be loaded (D15) refuses it with nothing changed or logged (Q690).
 
 *Rationale:* the one-page rule is what makes redo partitionable by page (§6.9). Grouping is what makes a structure
 change atomic without logical redo. The scheme is InnoDB's mini-transaction.
@@ -1270,7 +1276,9 @@ A step that gives a row back a longer version may split its leaf. When a page fo
 the rollback ends before the step, and the engine MUST NOT append another record or acknowledge another commit: it
 stops as after a failed sync (D14), and the next recovery takes the steps that are left (Q686). Removing an entry
 never needs a page: where evening out two nodes would split their parent and its page cannot be made, the nodes are
-left as they are (Q687).
+left as they are (Q687). They are left so too when a rollback or a purge cannot load the sibling it would merge
+with. A step whose own row or entry cannot be read ends the rollback the same way as a page that cannot be made
+(Q696).
 
 ### 6.11 Backup, PITR and replication
 
@@ -1481,7 +1489,10 @@ sync, and reorder writes issued before one sync. "Recover" means run §6.9 (or �
   MUST NOT acknowledge any commit that the sync covered, and MUST stop and recover from storage rather than retry
   the sync. (A retried sync may report success over pages the kernel has already dropped.)
 - **D15.** A read error or checksum failure during normal operation fails the operation that needed the page, with
-  an error naming the PID, and never returns wrong data.
+  an error naming the PID (`io_error`, `D4004`, or `data_corrupted`, `D1001`), and never returns wrong data: a scan
+  that fails part way answers the error and not the rows before it as if they were all. Operations that do not need
+  the page go on, and one asked again reads the page again (Q690). A page whose checks pass but which is not the
+  B+tree node its parent names is `data_corrupted` as well.
 
 **MVCC and undo**
 

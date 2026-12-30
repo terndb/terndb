@@ -55,8 +55,14 @@ and `btree_model_tests.sysl` (a seeded model test).
 - **Pages reserved first.** Before an insert or update changes a node, it reserves the most pages its splits can
   take (`split_pages`): one for the leaf, one for each inner node above without room for the longest separator, two
   for the root. One that cannot be made is `io_error` (`D4004`) with the tree unchanged (§6.3 rule 4, Q677). A
-  redistribution that would split the parent for a page that cannot be made is left undone, so a delete never fails
-  (Q687).
+  redistribution that would split the parent for a page that cannot be made is left undone, so a delete never needs
+  one (Q687).
+- **Pages loaded first.** Over a pool, a page that cannot be loaded is answered as the operation's error (D15, Q690).
+  The descent loads the path; `load_siblings` then works out, from sizes alone, which siblings the merges will take
+  at each level, and loads exactly those before the first change. `delete` and `update` with `strict` false skip
+  that, and `rebalance` leaves an underfull node beside a sibling it cannot load: what rollback and purge use (Q696).
+  In memory mode every reference is swizzled, the descent follows it without a call, and `load_siblings` returns at
+  once.
 - **Scans** are a cursor: forward from the first key at or above the lower bound, backward from the last at or
   below the upper. At a leaf's end the next leaf is found by descending again with the leaf's upper fence; going
   backward, by descending with its lower fence towards the keys just below it (§3.3, fence keys, not sibling

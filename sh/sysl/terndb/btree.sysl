@@ -43,15 +43,20 @@ struct BTree
     owner: u64
     events: &BtEvents
 
+    // A page that an operation reaches and that cannot be loaded from its segment fails the operation
+    // with the page's error, `io_error` (`D4004`) or `data_corrupted` (`D1001`), naming its PID (D15,
+    // Q690). A change loads every page it reaches before it changes any, so it then leaves the tree and
+    // its log as they were, and the same operation succeeds once the page can be read.
+
     /** The value of `key`, if the tree holds it. */
-    get(self, key: []const u8) -> Option[Buf[u8]]
+    get(self, key: []const u8) -> Result[Option[Buf[u8]], CodecError]
         val path = buf[BtStep]()
-        val leaf = self.descend(key, false, path)
+        val leaf = self.descend(key, false, path)?
         val (pos, found) = node_search(leaf, key)
-        if !found then return None
+        if !found then return Ok(None)
         val v = buf[u8]()
         v.extend(slot_value(leaf, pos))
-        Some(v)
+        Ok(Some(v))
 
     /** Adds `key` with `value`: true when added, false (the tree unchanged) when `key` is already
      * there. A key longer than 1,024 bytes is `key_too_long`, and a key and value together longer
@@ -70,7 +75,7 @@ struct BTree
     insert_in(self, m: *Mtr, key: []const u8, value: []const u8) -> Result[bool, CodecError]
         check_entry(key, value)?
         val path = buf[BtStep]()
-        val leaf = self.descend(key, false, path)
+        val leaf = self.descend(key, false, path)?
         val (pos, found) = node_search(leaf, key)
         if found then return Ok(false)
         self.space.reserve(put_pages(path, leaf, None, key, value.len))?
@@ -79,13 +84,18 @@ struct BTree
 
     /** The most pages putting `key` with a value of `len` bytes, whether `insert` or `update` does it,
      * takes from the data space: 0 when its leaf holds it. What a change that puts an entry together
-     * with other pages reserves with them (`PageSpace.reserve`).
+     * with other pages reserves with them (`PageSpace.reserve`). It loads every page the put will
+     * reach, which cannot fail to load after it: the leaf and the nodes above it and, when `strict`,
+     * the siblings a shorter value makes it merge with.
      */
-    pages_for(self, key: []const u8, len: usize) -> u64
+    pages_for(self, key: []const u8, len: usize, strict: bool = true) -> Result[u64, CodecError]
         val path = buf[BtStep]()
-        val leaf = self.descend(key, false, path)
+        val leaf = self.descend(key, false, path)?
         val (pos, found) = node_search(leaf, key)
-        put_pages(path, leaf, if found then Some(pos) else None, key, len)
+        if !found then return Ok(put_pages(path, leaf, None, key, len))
+        val old = slot_value_len(leaf, pos)
+        if strict && len < old then self.load_siblings(path, leaf, old - len, false)?
+        Ok(put_pages(path, leaf, Some(pos), key, len))
 
     /** Replaces `key`'s value: true when replaced, false when the tree does not hold `key`. A value
      * of the same length is patched in place (`NODE_PATCH`); any other is removed and inserted
@@ -98,14 +108,17 @@ struct BTree
         m.commit()
         r
 
-    /** `update` as part of mini-transaction `m`, which the caller commits. */
-    update_in(self, m: *Mtr, key: []const u8, value: []const u8) -> Result[bool, CodecError]
+    /** `update` as part of mini-transaction `m`, which the caller commits; `strict` as `delete_in`
+     * says, of a value shorter than the one it replaces.
+     */
+    update_in(self, m: *Mtr, key: []const u8, value: []const u8, strict: bool = true) -> Result[bool, CodecError]
         check_entry(key, value)?
         val path = buf[BtStep]()
-        val leaf = self.descend(key, false, path)
+        val leaf = self.descend(key, false, path)?
         val (pos, found) = node_search(leaf, key)
         if !found then return Ok(false)
         val old = slot_value_len(leaf, pos)
+        if strict && value.len < old then self.load_siblings(path, leaf, old - value.len, false)?
         self.space.reserve(put_pages(path, leaf, Some(pos), key, value.len))?
 
         if value.len == old
@@ -118,51 +131,58 @@ struct BTree
         Ok(true)
 
     /** Removes `key`: true when it was there. A node left under a quarter full merges with a
-     * sibling, or takes entries from one, and a root left with one child absorbs it.
+     * sibling, or takes entries from one, and a root left with one child absorbs it. `strict` as
+     * `delete_in` says.
      */
-    delete(self, key: []const u8) -> bool
+    delete(self, key: []const u8, strict: bool = true) -> Result[bool, CodecError]
         var m = mtr(self.space.sink, 0)
-        val r = self.delete_in(&m, key)
+        val r = self.delete_in(&m, key, strict)
         m.commit()
         r
 
-    /** `delete` as part of mini-transaction `m`, which the caller commits. */
-    delete_in(self, m: *Mtr, key: []const u8) -> bool
+    /** `delete` as part of mini-transaction `m`, which the caller commits. When `strict`, a sibling to
+     * merge with that cannot be loaded refuses it like any other page. Otherwise the node is left under
+     * a quarter full, or empty, which breaks no rule of §3: what a rollback and a purge ask for, since
+     * they have no statement to answer and the entry to remove is not on the page that cannot be loaded
+     * (Q696).
+     */
+    delete_in(self, m: *Mtr, key: []const u8, strict: bool = true) -> Result[bool, CodecError]
         val path = buf[BtStep]()
-        val leaf = self.descend(key, false, path)
+        val leaf = self.descend(key, false, path)?
         val (pos, found) = node_search(leaf, key)
-        if !found then return false
+        if !found then return Ok(false)
+        if strict then self.load_siblings(path, leaf, SlotSize + key.len + slot_value_len(leaf, pos), true)?
         m.remove(leaf, pos)
         self.rebalance(m, path, leaf)
-        true
+        Ok(true)
 
     /** The entry of `key`, its slot flags included, if the tree holds it. */
-    entry(self, key: []const u8) -> Option[BtEntry]
+    entry(self, key: []const u8) -> Result[Option[BtEntry], CodecError]
         val path = buf[BtStep]()
-        val leaf = self.descend(key, false, path)
+        val leaf = self.descend(key, false, path)?
         val (pos, found) = node_search(leaf, key)
-        if !found then return None
+        if !found then return Ok(None)
         val k = buf[u8]()
         k.extend(key)
         val v = buf[u8]()
         v.extend(slot_value(leaf, pos))
-        Some(BtEntry(k, v, slot_flags(leaf, pos)))
+        Ok(Some(BtEntry(k, v, slot_flags(leaf, pos))))
 
     /** Sets `key`'s slot flags (§3.4) and its value, which must be as long as the one it replaces:
      * true when the tree holds `key`. The leaf's `extra` is raised to `txn` when below it, which in a
      * secondary leaf is its `max_txn` (§4.9 rule 3).
      */
-    restamp(self, key: []const u8, flags: usize, value: []const u8, txn: u64) -> bool
+    restamp(self, key: []const u8, flags: usize, value: []const u8, txn: u64) -> Result[bool, CodecError]
         val path = buf[BtStep]()
-        val leaf = self.descend(key, false, path)
+        val leaf = self.descend(key, false, path)?
         val (pos, found) = node_search(leaf, key)
-        if !found || slot_value_len(leaf, pos) != value.len then return false
+        if !found || slot_value_len(leaf, pos) != value.len then return Ok(false)
         var m = mtr(self.space.sink, 0)
         m.set_slot_flags(leaf, pos, u16(flags))
         m.patch_value(leaf, pos, value)
         if node_extra(leaf) < txn then m.set_extra(leaf, txn)
         m.commit()
-        true
+        Ok(true)
 
     /** Adds `key` with `value` and slot flags 0 as `insert` does, then raises the `max_txn` of the
      * leaf now holding it to `txn` (§4.9 rule 3).
@@ -170,7 +190,8 @@ struct BTree
     insert_stamped(self, key: []const u8, value: []const u8, txn: u64) -> Result[bool, CodecError]
         if !self.insert(key, value)? then return Ok(false)
         val path = buf[BtStep]()
-        val leaf = self.descend(key, false, path)
+        // Every page on the way is one the insert loaded or made, so this descent loads nothing.
+        val leaf = self.descend(key, false, path)?
 
         if node_extra(leaf) < txn
             var m = mtr(self.space.sink, 0)
@@ -180,28 +201,28 @@ struct BTree
         Ok(true)
 
     /** The entries with keys between `lo` and `hi`, in ascending key order when `forward`, else in
-     * descending order.
+     * descending order. A leaf that cannot be loaded, wherever in the range, fails the whole scan.
      */
-    scan(self, lo: KeyBound, hi: KeyBound, forward: bool) -> Buf[BtEntry]
+    scan(self, lo: KeyBound, hi: KeyBound, forward: bool) -> Result[Buf[BtEntry], CodecError]
         val out = buf[BtEntry]()
-        var c = self.cursor(lo, hi, forward)
+        var c = self.cursor(lo, hi, forward)?
 
         loop
-            c.next() match
+            c.next()? match
                 Some(e) -> out.push(e)
-                None -> return out
+                None -> return Ok(out)
 
     /** A cursor over the entries between `lo` and `hi`, in either direction. It reads the tree as
      * it is when `next` is called, so the tree must not change while it is in use.
      */
-    cursor(self, lo: KeyBound, hi: KeyBound, forward: bool) -> BtCursor
+    cursor(self, lo: KeyBound, hi: KeyBound, forward: bool) -> Result[BtCursor, CodecError]
         val path = buf[BtStep]()
 
         if forward
             val leaf = lo match
-                KeyAny -> self.descend([], false, path)
-                KeyIncl(k) -> self.descend(k.view(), false, path)
-                KeyExcl(k) -> self.descend(k.view(), false, path)
+                KeyAny -> self.descend([], false, path)?
+                KeyIncl(k) -> self.descend(k.view(), false, path)?
+                KeyExcl(k) -> self.descend(k.view(), false, path)?
 
             val pos = lo match
                 KeyAny -> 0
@@ -210,12 +231,12 @@ struct BTree
                     val (at, found) = node_search(leaf, k.view())
                     if found then at + 1 else at
 
-            return BtCursor(self, swizzle(leaf), pos, lo, hi, true, false)
+            return Ok(BtCursor(self, swizzle(leaf), pos, lo, hi, true, false))
 
         val leaf = hi match
-            KeyAny -> self.rightmost()
-            KeyIncl(k) -> self.descend(k.view(), false, path)
-            KeyExcl(k) -> self.descend(k.view(), false, path)
+            KeyAny -> self.rightmost()?
+            KeyIncl(k) -> self.descend(k.view(), false, path)?
+            KeyExcl(k) -> self.descend(k.view(), false, path)?
 
         val pos = hi match
             KeyAny -> node_count(leaf)
@@ -224,36 +245,74 @@ struct BTree
                 if found then at + 1 else at
             KeyExcl(k) -> node_search(leaf, k.view()).0
 
-        BtCursor(self, swizzle(leaf), pos, lo, hi, false, false)
+        Ok(BtCursor(self, swizzle(leaf), pos, lo, hi, false, false))
 
     /** The root's frame, found through the frame table (§8.1 rule 4), its page loaded first when it is
      * not resident (`PageSpace.page_frame`).
      */
-    root_frame(self) -> *PageFrame = self.space.page_frame(self.root)
+    root_frame(self) -> Result[*PageFrame, CodecError] = self.space.page_frame(self.root)
 
     /** The leaf whose key range holds `key`, recording the inner nodes passed in `path`. When
      * `before`, the leaf whose range holds the keys just below `key` instead: the one a backward scan
-     * moves to from a leaf whose lower fence is `key`.
+     * moves to from a leaf whose lower fence is `key`. A child whose reference is swizzled, which is
+     * every one in memory mode, is followed here, so that only a load has an answer to unwrap.
      */
-    private[terndb] descend(self, key: []const u8, before: bool, path: Buf[BtStep]) -> *PageFrame
-        var p = self.root_frame()
+    private[terndb] descend(self, key: []const u8, before: bool, path: Buf[BtStep]) -> Result[*PageFrame, CodecError]
+        var p = self.root_frame()?
 
         while !node_is_leaf(p)
             val (pos, found) = node_search(p, key)
             val c = if found && !before then pos + 1 else pos
             path.push(BtStep(p, c))
-            p = self.space.child_frame(p, c)
+            val r = node_child(p, c)
+            p = if r & SwizzleTag != 0 then unswizzle(r) else self.space.child_frame(p, c)?
 
-        p
+        Ok(p)
 
     /** The last leaf. */
-    private rightmost(self) -> *PageFrame
-        var p = self.root_frame()
+    private rightmost(self) -> Result[*PageFrame, CodecError]
+        var p = self.root_frame()?
 
         while !node_is_leaf(p)
-            p = self.space.child_frame(p, node_count(p))
+            p = self.space.child_frame(p, node_count(p))?
 
-        p
+        Ok(p)
+
+    /** Loads the siblings `rebalance` will reach once `leaf`, the leaf below `path`, has lost `gone`
+     * bytes, so that one that cannot be loaded refuses the change before it begins. `entry` says the
+     * bytes are a whole entry, its slot and its key with the node's prefix included; otherwise they are
+     * a value's. A merge takes the separator between its two nodes from the parent, whose own siblings
+     * are then needed when that leaves it under a quarter full. In memory mode there is nothing to load.
+     */
+    private load_siblings(self, path: Buf[BtStep], leaf: *PageFrame, gone: usize, entry: bool) -> Result[unit, CodecError]
+        if self.space.pool.is_none() then return Ok(())
+        var p = leaf
+        var lost = gone
+        var keyed = entry
+        var i = path.len()
+
+        while i > 0
+            val shared = if keyed then node_prefix_len(p) else 0
+            if node_used(p) - (lost - shared) >= DbPageSize / 4 then return Ok(())
+            i -= 1
+            val parent = path[i].node
+
+            if node_count(parent) == 0
+                lost = 0
+                keyed = false
+            else
+                val j = if path[i].child > 0 then path[i].child - 1 else 0
+                val left = self.space.child_frame(parent, j)?
+                val right = self.space.child_frame(parent, j + 1)?
+                val merged = merged_image(left, slot_key(parent, j), right)
+                val out = if keyed then image_prefix(merged.lower, merged.upper) else 0
+                if image_size(merged) - (lost - out) > DbPageSize then return Ok(())
+                lost = SlotSize + slot_key(parent, j).len() + slot_value_len(parent, j)
+                keyed = true
+
+            p = parent
+
+        Ok(())
 
     /** Inserts the entry `key` + `value` as slot `pos` of `node`, the last node of `path` or below
      * it, splitting the node when it does not fit and carrying the split up the path.
@@ -321,7 +380,9 @@ struct BTree
      * the separator between them. A merge takes a separator from the parent, so the parent is
      * checked in turn; a root left with no separator absorbs its one child. Sharing whose longer
      * separator would split the parent, for a page the pool cannot make, is left undone: an
-     * underfull node breaks no rule of §3, so removing an entry never needs a page (Q687).
+     * underfull node breaks no rule of §3, so removing an entry never needs a page (Q687). A sibling
+     * that cannot be loaded is left alone the same way: a change that must not go on without it loads
+     * it first (`load_siblings`).
      */
     private rebalance(self, m: *Mtr, path: Buf[BtStep], node: *PageFrame)
         var p = node
@@ -335,8 +396,15 @@ struct BTree
 
             if n > 0
                 val j = if step.child > 0 then step.child - 1 else 0
-                val left = self.space.child_frame(parent, j)
-                val right = self.space.child_frame(parent, j + 1)
+
+                val left = self.space.child_frame(parent, j) match
+                    Ok(f) -> f
+                    Err(_) -> return
+
+                val right = self.space.child_frame(parent, j + 1) match
+                    Ok(f) -> f
+                    Err(_) -> return
+
                 val merged = merged_image(left, slot_key(parent, j), right)
 
                 if image_size(merged) <= DbPageSize
@@ -364,13 +432,19 @@ struct BTree
         self.collapse_root(m)
 
     /** While the root is an inner node with no separator, moves its one child's contents into it and
-     * frees the child, so the root drops a level and keeps its PID (§3.3).
+     * frees the child, so the root drops a level and keeps its PID (§3.3). The child is the node a merge
+     * just wrote or one the descent passed, so it is resident.
      */
     private collapse_root(self, m: *Mtr)
-        val root = self.root_frame()
+        val root = self.root_frame() match
+            Ok(f) -> f
+            Err(_) -> return
 
         while !node_is_leaf(root) && node_count(root) == 0
-            val child = self.space.child_frame(root, 0)
+            val child = self.space.child_frame(root, 0) match
+                Ok(f) -> f
+                Err(_) -> return
+
             m.write_node(root, self.owner, read_image(child))
             m.free(&*self.space, child.pid)
             self.events.root_collapses += 1
@@ -388,25 +462,27 @@ struct BtCursor
     done: bool
 
     /** The next entry of the range, or none once it is exhausted. A leaf's end leads to the next
-     * leaf by a descent with its fence, since nodes have no sibling links (§3.3).
+     * leaf by a descent with its fence, since nodes have no sibling links (§3.3). A leaf that cannot be
+     * loaded is answered as its error, never as the end of the range, and the cursor stays where it is:
+     * the next call tries that leaf again.
      */
-    next(*self) -> Option[BtEntry]
+    next(*self) -> Result[Option[BtEntry], CodecError]
         val key = buf[u8]()
 
-        self.next_into(key) match
+        self.next_into(key)? match
             Some(v) ->
                 val value = buf[u8]()
                 value.extend(v)
                 val p = unswizzle(self.leaf)
                 val at = if self.forward then self.pos - 1 else self.pos
-                Some(BtEntry(key, value, slot_flags(p, at)))
-            None -> None
+                Ok(Some(BtEntry(key, value, slot_flags(p, at))))
+            None -> Ok(None)
 
     /** The next entry of the range with nothing copied but its key, which replaces what `key` held:
      * its value is read where its page holds it, valid until the tree next changes. None once the
-     * range is exhausted.
+     * range is exhausted, and an error as `next` says.
      */
-    next_into(*self, key: Buf[u8]) -> Option[[]const u8]
+    next_into(*self, key: Buf[u8]) -> Result[Option[[]const u8], CodecError]
         while !self.done
             val p = unswizzle(self.leaf)
 
@@ -415,11 +491,11 @@ struct BtCursor
                     whole_key(p, self.pos, key)
                     if !below_hi(key.view(), self.hi) then break
                     self.pos += 1
-                    return Some(slot_value(p, self.pos - 1))
+                    return Ok(Some(slot_value(p, self.pos - 1)))
 
                 if upper_infinite(p) then break
                 val path = buf[BtStep]()
-                val next = self.tree.descend(upper_fence(p), false, path)
+                val next = self.tree.descend(upper_fence(p), false, path)?
                 self.pos = node_search(next, upper_fence(p)).0
                 self.leaf = swizzle(next)
             else
@@ -427,16 +503,16 @@ struct BtCursor
                     whole_key(p, self.pos - 1, key)
                     if !above_lo(key.view(), self.lo) then break
                     self.pos -= 1
-                    return Some(slot_value(p, self.pos))
+                    return Ok(Some(slot_value(p, self.pos)))
 
                 if lower_infinite(p) then break
                 val path = buf[BtStep]()
-                val prev = self.tree.descend(lower_fence(p), true, path)
+                val prev = self.tree.descend(lower_fence(p), true, path)?
                 self.pos = node_search(prev, lower_fence(p)).0
                 self.leaf = swizzle(prev)
 
         self.done = true
-        None
+        Ok(None)
 
 // Slot `i`'s whole key, the node prefix then its suffix, in place of what `key` held.
 private whole_key(p: *PageFrame, i: usize, key: Buf[u8])

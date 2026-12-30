@@ -279,8 +279,8 @@ Slice 2 is built in pieces, each landing with its tests:
   segments, and a descent loads the root and each child it reaches (`PageSpace.page_frame`, `child_frame`, Q690,
   Q691). `pool_tree_tests.sysl` covers the empty tree, one page, splits and merges at every level, scans both ways,
   trees read back from their segments, fix/unfix balance, and a randomized run against a model and memory mode.
-  Open: a page that cannot be loaded stops the program where D15 has it fail the operation; two ignored tests hold
-  the answers owed.
+  A page that cannot be loaded fails the operation that reached it, with nothing changed (D15, Q690); what a rollback,
+  a purge and a drop do is Q696 and Q697 (`page_load_rows_tests.sysl`).
 
 ### Stage 8 — startup, shutdown and failure in the server
 

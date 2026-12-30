@@ -124,8 +124,9 @@ evicts (Q675). Its tests are `page_pool_tests.sysl`, and `page_reserve_tests.sys
 - `open_page_space_pooled` opens the data space the segment files already hold: it loads each segment's bitmap page
   and nothing else (Q691). A tree loads the rest as it reaches them: `PageSpace.page_frame` finds a root by its PID and
   `PageSpace.child_frame` a child, whose reference it swizzles. Each hands its fix straight back, which the pool's
-  never evicting makes safe, so no tree operation leaves a page fixed. A page that cannot be loaded stops the program
-  (Q690). `pool_tree_tests.sysl` runs the B+tree over all of this.
+  never evicting makes safe, so no tree operation leaves a page fixed. A page that cannot be loaded fails the operation
+  that reached it, is not kept, and is read again at the next use (D15, Q690); a rollback, a purge and a drop have rules
+  of their own (Q696, Q697). `pool_tree_tests.sysl` runs the B+tree over all of this.
 - A loaded frame's `crc` is 0, as every frame's is: the checksum belongs to the page as written (§3.1 rule 3).
 
 ## Deferred
@@ -136,6 +137,3 @@ evicts (Q675). Its tests are `page_pool_tests.sysl`, and `page_reserve_tests.sys
 - Creating segments (`FILE_EXTEND`, §6.4) and opening the file set from `CONTROL` (§2.2).
 - Wiring the pool into the store. Overflow chains and undo pages are still found only through their space's own map,
   so one that is not resident is not loaded.
-- A failed load answered as an error of the operation that needed the page (D15): `BTree.descend` and everything on
-  it (`get`, `entry`, `delete`, `scan`, the cursor) would answer a `Result`, and a change would load the siblings it
-  may merge with before its first record.

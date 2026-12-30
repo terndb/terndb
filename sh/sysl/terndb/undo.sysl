@@ -533,6 +533,10 @@ struct UndoRows
      * writes no commit record waits for at `synchronous = on` (`isolation.md` §6).
      */
     commit_end: u64
+    /** The oids of the tables and secondary indexes dropped whose pages are not freed yet, since a page
+     * that names the others could not be loaded: each keeps its tree, and `purge` drops it again (Q697).
+     */
+    unfreed: Buf[u64]
 
     /** Starts a transaction and answers its id. */
     begin(*self) -> u64
@@ -659,7 +663,7 @@ struct UndoRows
             Some(t) -> t
             None -> return Ok(None)
 
-        t.get(key) match
+        t.get(key)? match
             None -> Ok(None)
             Some(bytes) -> Ok(Some(self.decode_leaf(oid, bytes.view())?))
 
@@ -686,20 +690,23 @@ struct UndoRows
     /** One change to the row of `oid` and `key`, in one mini-transaction (§6.3 rule 2): the chain of
      * each column `plan` moves out of line and `img` holds as its value is written, `img` then
      * replaces whatever row is there (none removes it), and the chains of the out-of-line columns
-     * `gone` are freed. Every page it can take is reserved first (`reserve_row`), so one the pool
-     * cannot make refuses the change (`io_error`, `D4004`) before anything is changed or logged.
+     * `gone` are freed. Every page it can take is reserved, and every page of the tree it reaches
+     * loaded, first (`reserve_row`), so one the pool cannot make or load refuses the change before
+     * anything is changed or logged. It is what a rollback and a purge change a row with, so a leaf's
+     * sibling that cannot be loaded is not a reason to refuse it (`BTree.delete_in`, Q696).
      */
     private change_row(*self, oid: u64, key: []const u8, img: Option[RowImage], plan: []const bool, gone: []const ColumnImage) -> Result[unit, CodecError]
         img match
-            Some(im) -> self.reserve_row(oid, key, im, plan)?
-            None -> ()
+            Some(im) -> self.reserve_row(oid, key, im, plan, false)?
+            None -> if self.data.pool.is_some() then val _ = self.current(oid, key)?
 
-        self.apply_row(oid, key, img, plan, gone)
+        self.apply_row(oid, key, img, plan, gone, false)
 
-    /** Reserves the data pages `change_row` can take to store `img`: the table's tree when it has
-     * none, each chain `plan` calls for, and the leaf's split (Q677). Nothing in memory mode.
+    /** Reserves the data pages storing `img` can take: the table's tree when it has none, each chain
+     * `plan` calls for, and the leaf's split (Q677); and loads every page of the tree the change
+     * reaches, `strict` as `BTree.delete_in` says. Nothing in memory mode.
      */
-    private reserve_row(*self, oid: u64, key: []const u8, img: RowImage, plan: []const bool) -> Result[unit, CodecError]
+    private reserve_row(*self, oid: u64, key: []const u8, img: RowImage, plan: []const bool, strict: bool) -> Result[unit, CodecError]
         if self.data.pool.is_none() then return Ok(())
         var pages: u64 = 0
 
@@ -712,27 +719,27 @@ struct UndoRows
         self.tree_of(oid) match
             // An empty leaf holds any entry the limits admit.
             None -> pages += 1
-            Some(t) -> pages += t.pages_for(key, len)
+            Some(t) -> pages += t.pages_for(key, len, strict)?
 
         self.data.reserve(pages)
 
     /** Appends `rec`, transaction `txn`'s record of a write to the row of its table and key, and
      * stores the row's new version `img`, its header given the record's address: every write of a row
-     * but a rollback's. The undo page and the data pages the two can take are reserved before the
-     * record is appended, so a page that cannot be made refuses the write (`io_error`, `D4004`) with
-     * no record on the rollback chain and no row changed (Q677).
+     * but a rollback's. The undo page and the data pages the two can take are reserved, and the pages of
+     * the tree they reach loaded, before the record is appended, so a page that cannot be made or
+     * loaded refuses the write with no record on the rollback chain and no row changed (Q677, Q690).
      */
     private write_row(*self, txn: u64, rec: UndoRecord, img: RowImage, plan: []const bool) -> Result[UndoWrite, CodecError]
         val key = rec.key.view()
         if self.space.pool.is_some() then self.space.reserve(encode_undo_record(rec).len())?
-        self.reserve_row(rec.oid, key, img, plan)?
+        self.reserve_row(rec.oid, key, img, plan, true)?
         val addr = self.log(txn, rec)?
         val hd = RowHeader(txn, addr, img.header.flags, img.header.schema_version)
-        self.apply_row(rec.oid, key, Some(RowImage(hd, img.cols)), plan, buf[ColumnImage]().view())?
+        self.apply_row(rec.oid, key, Some(RowImage(hd, img.cols)), plan, buf[ColumnImage]().view(), true)?
         Ok(UndoDone(addr))
 
-    /** `change_row` once its pages are reserved. */
-    private apply_row(*self, oid: u64, key: []const u8, img: Option[RowImage], plan: []const bool, gone: []const ColumnImage) -> Result[unit, CodecError]
+    /** `change_row` once its pages are reserved and loaded. */
+    private apply_row(*self, oid: u64, key: []const u8, img: Option[RowImage], plan: []const bool, gone: []const ColumnImage, strict: bool) -> Result[unit, CodecError]
         val stored = img match
             None -> None
             Some(im) ->
@@ -748,7 +755,7 @@ struct UndoRows
 
         stored match
             None ->
-                val _ = t.delete_in(&m, key)
+                val _ = t.delete_in(&m, key, strict)?
             Some((im, widths)) ->
                 val cols = buf[ColumnImage]()
 
@@ -762,7 +769,7 @@ struct UndoRows
                         cols.push(c)
 
                 val bytes = encode_leaf_row(RowImage(im.header, cols), widths.view())?
-                if !t.update_in(&m, key, bytes.view())? then val _ = t.insert_in(&m, key, bytes.view())?
+                if !t.update_in(&m, key, bytes.view(), strict)? then val _ = t.insert_in(&m, key, bytes.view())?
 
         m.commit()
         Ok(())
@@ -815,7 +822,7 @@ struct UndoRows
         val out = buf[LeafRow]()
 
         for t in self.trees
-            for e in t.tree.scan(KeyAny, KeyAny, true)
+            for e in t.tree.scan(KeyAny, KeyAny, true)?
                 out.push(LeafRow(t.oid, e.key, self.decode_leaf(t.oid, e.value.view())?))
 
         Ok(out)
@@ -826,7 +833,7 @@ struct UndoRows
 
         self.tree_of(oid) match
             Some(t) ->
-                for e in t.scan(lo, hi, true)
+                for e in t.scan(lo, hi, true)?
                     out.push(LeafRow(oid, e.key, self.decode_leaf(oid, e.value.view())?))
             None -> ()
 
@@ -835,31 +842,57 @@ struct UndoRows
     /** A cursor over the rows of table `oid` with keys between `lo` and `hi`, ascending, ghosts
      * included, each read where its page holds it; none when no row of the table was ever written.
      */
-    table_cursor(self, oid: u64, lo: KeyBound, hi: KeyBound) -> Option[BtCursor] = self.tree_of(oid) match
-        Some(t) -> Some(t.cursor(lo, hi, true))
-        None -> None
+    table_cursor(self, oid: u64, lo: KeyBound, hi: KeyBound) -> Result[Option[BtCursor], CodecError] = self.tree_of(oid) match
+        Some(t) -> Ok(Some(t.cursor(lo, hi, true)?))
+        None -> Ok(None)
 
     /** How many rows the leaf holds, ghosts included. */
-    row_count(self) -> usize
+    row_count(self) -> Result[usize, CodecError]
         var n: usize = 0
 
         for t in self.trees
-            n += t.tree.scan(KeyAny, KeyAny, true).len()
+            n += t.tree.scan(KeyAny, KeyAny, true)?.len()
 
-        n
+        Ok(n)
 
     /** Forgets table `oid`: its tree's pages are freed and its layouts dropped. Its undo records
-     * stay until purge passes them, and name no row any more.
+     * stay until purge passes them, and name no row any more. Every page of the tree is loaded first,
+     * its leaves too, whose rows name the overflow chains that go with them: one that cannot be loaded
+     * is answered, with the table whole and nothing freed, and each `purge` drops it again (Q697).
      */
-    drop_table(*self, oid: u64)
+    drop_table(*self, oid: u64) -> Result[unit, CodecError]
+        val r = self.free_table(oid)
+        self.settle_drop(oid, r)
+        r
+
+    // Remembers a drop of `oid` that failed, so that `purge` tries it again, and forgets one that did
+    // not.
+    private settle_drop(*self, oid: u64, r: Result[unit, CodecError])
+        for i in 0..<self.unfreed.len()
+            if self.unfreed[i] == oid
+                if r.is_ok() then val _ = self.unfreed.remove(i)
+                return
+
+        if r.is_err() then self.unfreed.push(oid)
+
+    // Tries again each drop that could not load a page (`unfreed`).
+    private drop_unfreed(*self)
+        if self.unfreed.len() == 0 then return
+
+        for oid in self.unfreed.copy()
+            val _ = if self.tree_of(oid).is_some() then self.drop_table(oid) else self.drop_index(oid)
+
+    private free_table(*self, oid: u64) -> Result[unit, CodecError]
         for i in 0..<self.trees.len()
             if self.trees[i].oid == oid
                 val t = self.trees[i].tree
+                val rows = t.scan(KeyAny, KeyAny, true)?
+                val pids = tree_pages(t)?
                 var m = mtr(self.data.sink, 0)
 
                 // The chains its rows name, ghosts' included, go with the tree. A row that does not
                 // decode keeps its chains, which the reachability check then reports as leaked.
-                for e in t.scan(KeyAny, KeyAny, true)
+                for e in rows
                     self.decode_leaf(oid, e.value.view()) match
                         Ok(row) ->
                             for c in row.cols
@@ -870,7 +903,7 @@ struct UndoRows
                                         Err(_) -> ()
                         Err(_) -> ()
 
-                free_tree_pages(self.data, &m, t.root_frame())
+                free_pages(self.data, &m, pids.view())
                 m.commit()
                 self.trees.remove(i)
                 break
@@ -881,6 +914,7 @@ struct UndoRows
             if l.oid != oid then kept.push(l)
 
         self.layouts = kept
+        Ok(())
 
     // -- secondary index entries ----------------------------------------------------------------
 
@@ -924,16 +958,26 @@ struct UndoRows
     index_trees(self) -> Buf[LeafTree] = self.indexes
 
     /** Forgets secondary index `index_oid`: its tree's pages are freed. Its SECONDARY records stay
-     * until purge passes them, and rollback and purge skip them.
+     * until purge passes them, and rollback and purge skip them. Its inner nodes, which name the other
+     * pages, are loaded first, and its leaves are not needed: a node that cannot be loaded is answered,
+     * with the index whole and nothing freed, and each `purge` drops it again (Q697).
      */
-    drop_index(*self, index_oid: u64)
+    drop_index(*self, index_oid: u64) -> Result[unit, CodecError]
+        val r = self.free_index(index_oid)
+        self.settle_drop(index_oid, r)
+        r
+
+    private free_index(*self, index_oid: u64) -> Result[unit, CodecError]
         for i in 0..<self.indexes.len()
             if self.indexes[i].oid == index_oid
+                val pids = tree_pages(self.indexes[i].tree)?
                 var m = mtr(self.data.sink, 0)
-                free_tree_pages(self.data, &m, self.indexes[i].tree.root_frame())
+                free_pages(self.data, &m, pids.view())
                 m.commit()
                 self.indexes.remove(i)
-                return
+                return Ok(())
+
+        Ok(())
 
     /** The tree of secondary index `index_oid` whose root is data page `root`, already in the data
      * space: how rows opened over existing pages reach an index tree they did not make (Q510). An
@@ -952,43 +996,59 @@ struct UndoRows
         Ok(t)
 
     /** Forgets secondary index `index_oid` as `drop_index` does, but keeps its root page allocated
-     * and returns it (0 when there is no such tree), for `move_index` to give to another tree.
+     * and returns it (0 when there is no such tree), for `move_index` to give to another tree. A node
+     * below the root that cannot be loaded does not stop that, since computing an index again is what
+     * repairs it: the tree moves whole to another root page, and `purge` drops it there once it can
+     * (Q697). A root that cannot be loaded, or a page for that move that cannot be made, is answered
+     * with nothing changed.
      */
-    drop_index_below(*self, index_oid: u64) -> u64
+    drop_index_below(*self, index_oid: u64) -> Result[u64, CodecError]
         for i in 0..<self.indexes.len()
             if self.indexes[i].oid == index_oid
-                val root = self.indexes[i].tree.root_frame()
-                var m = mtr(self.data.sink, 0)
+                val t = self.indexes[i].tree
+                val root = t.root_frame()?
 
-                if !node_is_leaf(root)
-                    for c in 0..<node_count(root) + 1
-                        free_tree_pages(self.data, &m, self.data.child_frame(root, c))
+                tree_pages(t) match
+                    Ok(pids) ->
+                        // The root, last of its tree's pages, stays.
+                        var m = mtr(self.data.sink, 0)
+                        free_pages(self.data, &m, pids.view()[..<pids.len() - 1])
+                        m.commit()
+                        self.indexes.remove(i)
+                    Err(e) ->
+                        self.data.reserve(1)?
+                        var m = mtr(self.data.sink, 0)
+                        val pid = m.allocate(&*self.data)
+                        m.write_node(&*self.data.new_frame(pid), index_oid, read_image(root), true)
+                        m.commit()
+                        self.indexes[i] = LeafTree(index_oid, BTree(self.data, pid, index_oid, t.events))
+                        self.settle_drop(index_oid, Err(e))
 
-                m.commit()
-                val pid = self.indexes[i].tree.root
-                self.indexes.remove(i)
-                return pid
+                return Ok(t.root)
 
-        0
+        Ok(0)
 
     /** Moves the root of secondary index `index_oid` onto data page `onto`, an allocated page no tree
      * holds (`drop_index_below`'s), and frees the page it was on, as a root collapse moves a child
      * into the root (§3.3): the tree keeps its entries and its pages below the root, and its root PID
-     * becomes `onto`, which the index's catalog row names (Q510).
+     * becomes `onto`, which the index's catalog row names (Q510). Either page that cannot be loaded is
+     * answered, with nothing changed.
      */
-    move_index(*self, index_oid: u64, onto: u64)
+    move_index(*self, index_oid: u64, onto: u64) -> Result[unit, CodecError]
         for i in 0..<self.indexes.len()
             if self.indexes[i].oid == index_oid
                 val t = self.indexes[i].tree
-                if t.root == onto then return
-                val from = t.root_frame()
-                val to = &*self.data.frame(onto).unwrap()
+                if t.root == onto then return Ok(())
+                val from = t.root_frame()?
+                val to = self.data.page_frame(onto)?
                 var m = mtr(self.data.sink, 0)
                 m.write_node(to, index_oid, read_image(from), true)
                 m.free(&*self.data, from.pid)
                 m.commit()
                 self.indexes[i] = LeafTree(index_oid, BTree(self.data, onto, index_oid, t.events))
-                return
+                return Ok(())
+
+        Ok(())
 
     /** Enters `entry` in index `index_oid` for the row of table `oid` and `key` written by `txn`
      * (§4.9): a new entry, or one delete-marked before, whose mark it clears. Each change is a
@@ -1019,8 +1079,8 @@ struct UndoRows
 
         self.index_tree(index_oid) match
             None -> pages = 1
-            Some(t) -> t.entry(entry) match
-                None -> if !mark then pages = t.pages_for(entry, value.len)
+            Some(t) -> t.entry(entry)? match
+                None -> if !mark then pages = t.pages_for(entry, value.len)?
                 Some(e) -> logs = (e.flags & SlotDeleteMarked != 0) != mark
 
         if !mark then check_entry(entry, value[..])?
@@ -1038,7 +1098,7 @@ struct UndoRows
         var flags: u8 = 0
         var prev: u64 = 0
 
-        t.entry(entry) match
+        t.entry(entry)? match
             None ->
                 if mark then return Ok(false)
                 // Inserted first, so that a key over the limit is refused before anything is logged.
@@ -1054,41 +1114,48 @@ struct UndoRows
         val addr = self.log(txn, rec)?
         val v = buf[u8]()
         push_u64_le(v, addr)
-        val _ = t.restamp(entry, if mark then SlotDeleteMarked else 0, v.view(), txn)
+        val _ = t.restamp(entry, if mark then SlotDeleteMarked else 0, v.view(), txn)?
         Ok(true)
 
     /** Applies SECONDARY record `rec` backward (Q382): an entry it inserted goes, and one whose mark
-     * it set or cleared gets its earlier mark and value back. An index since dropped is skipped.
+     * it set or cleared gets its earlier mark and value back. An index since dropped is skipped. A
+     * sibling of the entry's leaf that cannot be loaded does not stop it (`BTree.delete_in`, Q696).
      */
     private sec_back(*self, rec: UndoRecord) -> Result[unit, CodecError]
+        if holds_oid(self.unfreed.view(), rec.index_oid) then return Ok(())
+
         val t = self.index_tree(rec.index_oid) match
             Some(t) -> t
             None -> return Ok(())
 
         if rec.flags & UndoEntryAbsent != 0
-            if !t.delete(rec.index_key.view()) then return corrupt("rollback finds no secondary entry its record inserted")
+            if !t.delete(rec.index_key.view(), false)? then return corrupt("rollback finds no secondary entry its record inserted")
             return Ok(())
 
         val v = buf[u8]()
         push_u64_le(v, rec.prev_version)
         val flags = if rec.flags & UndoOldDeleted != 0 then SlotDeleteMarked else 0
-        if !t.restamp(rec.index_key.view(), flags, v.view(), 0) then return corrupt("rollback finds no secondary entry its record changed")
+        if !t.restamp(rec.index_key.view(), flags, v.view(), 0)? then return corrupt("rollback finds no secondary entry its record changed")
         Ok(())
 
     /** Removes the entry a purged SECONDARY record at `a` names when it is delete-marked and `a` is
-     * still the newest record that changed it (§5.6, Q383): 1 when removed, else 0.
+     * still the newest record that changed it (§5.6, Q383): 1 when removed, else 0. An index dropped
+     * whose pages are not freed yet is passed over: a page of it that cannot be loaded holds back no
+     * other purge (Q697).
      */
-    private sec_purge(*self, rec: UndoRecord, a: u64) -> u64
+    private sec_purge(*self, rec: UndoRecord, a: u64) -> Result[u64, CodecError]
+        if holds_oid(self.unfreed.view(), rec.index_oid) then return Ok(0)
+
         val t = self.index_tree(rec.index_oid) match
             Some(t) -> t
-            None -> return 0
+            None -> return Ok(0)
 
-        t.entry(rec.index_key.view()) match
+        t.entry(rec.index_key.view())? match
             Some(e) ->
-                if e.flags & SlotDeleteMarked == 0 || get_u64_le(e.value.view()).unwrap() != a then return 0
-                val _ = t.delete(rec.index_key.view())
-                1
-            None -> 0
+                if e.flags & SlotDeleteMarked == 0 || get_u64_le(e.value.view()).unwrap() != a then return Ok(0)
+                val _ = t.delete(rec.index_key.view(), false)?
+                Ok(1)
+            None -> Ok(0)
 
     /** Whether a reader with snapshot `s`, running in transaction `own` (0 for none), sees the
      * writes of transaction `txn`: its own, or a commit at or before `s` (§4.1).
@@ -1381,13 +1448,15 @@ struct UndoRows
     // that undo each record are logged as its compensation, carrying the chain position after it
     // (§6.9, §6.10). A step that restores a longer row may split its leaf; when the page for that
     // cannot be made the rollback ends before the step, and since its caller must not go on over rows
-    // half rolled back, the log stops: recovery takes the steps left (Q686).
+    // half rolled back, the log stops: recovery takes the steps left (Q686). The same follows a step
+    // whose own row or entry cannot be read, whatever the error. The pages a transaction changed stay
+    // resident until it ends, so a damaged page elsewhere, a leaf's sibling included, stops none (Q696).
     private roll_back(*self, txn: u64, stop: u64, partial: bool) -> Result[unit, CodecError]
         val r = self.roll_back_steps(txn, stop, partial)
         self.space.sink.compensate(None)
 
         r match
-            Err(e) -> if e.code == "D4004" then self.stop_log(e)
+            Err(e) -> self.stop_log(if e.code == "D4004" then e else refusal("D4004", s"a rollback could not finish: ${e.message}", e.details.view()))
             Ok(_) -> ()
 
         r
@@ -1576,9 +1645,13 @@ struct UndoRows
      * removes its ghost, if the row's `undo` is still the record's address) or was rolled back, and
      * PAD always is. The walk stops at the first record that is not finished, and `undo_low`
      * advances to it, dropping the pages below. A horizon past the last one is logged as
-     * `PURGE_HORIZON` before the walk acts on any record (§5.6, Q646); a lower one is ignored.
+     * `PURGE_HORIZON` before the walk acts on any record (§5.6, Q646); a lower one is ignored. A record
+     * whose row or entry cannot be read ends the walk as an unfinished one does: what was purged
+     * before it stays purged, the error is answered, and the next purge begins at that record (Q696).
+     * The drops of tables and indexes that failed are tried again first (Q697).
      */
     purge(*self, upto: u64) -> Result[PurgeStats, CodecError]
+        self.drop_unfreed()
         var hz = self.horizon()
         if upto < hz then hz = upto
         if hz < self.purge_horizon then hz = self.purge_horizon
@@ -1589,6 +1662,7 @@ struct UndoRows
         var records: u64 = 0
         var ghosts: u64 = 0
         var entries: u64 = 0
+        var failed: Option[CodecError] = None
 
         while a < end
             val rec = self.space.read(a)?
@@ -1598,8 +1672,21 @@ struct UndoRows
                     Some(t) -> t
                     None -> return corrupt("an undo record of a transaction that never began")
                 if t.state == UndoTxnActive || (t.state == UndoTxnCommitted && t.commit > hz) then break
-                if t.state == UndoTxnCommitted && rec.kind == UndoDelete then ghosts += self.remove_ghost(rec, a)?
-                if t.state == UndoTxnCommitted && rec.kind == UndoSecondary then entries += self.sec_purge(rec, a)
+
+                if t.state == UndoTxnCommitted && rec.kind == UndoDelete
+                    self.remove_ghost(rec, a) match
+                        Ok(n) -> ghosts += n
+                        Err(e) ->
+                            failed = Some(e)
+                            break
+
+                if t.state == UndoTxnCommitted && rec.kind == UndoSecondary
+                    self.sec_purge(rec, a) match
+                        Ok(n) -> entries += n
+                        Err(e) ->
+                            failed = Some(e)
+                            break
+
                 // An UPDATE's out-of-line old values are named by the record alone, so their chains
                 // go with it (§5.6); one rolled back gave them back to the row, which names them.
                 if t.state == UndoTxnCommitted && rec.kind == UndoUpdate && rec.flags & UndoOldExternal != 0 && !self.is_undone(a)
@@ -1622,12 +1709,18 @@ struct UndoRows
             if x >= self.space.low then kept.push(x)
 
         self.undone = kept
-        Ok(PurgeStats(records, ghosts, self.space.freed - before, entries))
+
+        failed match
+            Some(e) -> Err(e)
+            None -> Ok(PurgeStats(records, ghosts, self.space.freed - before, entries))
 
     /** Removes the ghost a purged DELETE at `a` left, if the row still ends its chain there (§5.6):
      * 1 when it did, 0 when a later writer has reused the key.
      */
     private remove_ghost(*self, rec: UndoRecord, a: u64) -> Result[u64, CodecError]
+        // A dropped table's ghosts, and the chains they name, go with its tree.
+        if holds_oid(self.unfreed.view(), rec.oid) then return Ok(0)
+
         val row = self.current(rec.oid, rec.key.view())? match
             Some(r) -> r
             None -> return Ok(0)
@@ -1723,7 +1816,7 @@ undo_rows() -> &UndoRows = undo_rows_with(default_redo_sink())
 
 /** `undo_rows` with both spaces logging into `sink`, one log for the database. */
 undo_rows_with(sink: &RedoSink) -> &UndoRows =
-    UndoRows(undo_space_with(sink), page_space_with(sink), buf[LeafTree](), buf[RowLayout](), buf[UndoTxn](), 0, buf[u64](), 0, buf[u64](), buf[LeafTree](), buf[bool](), 0)
+    UndoRows(undo_space_with(sink), page_space_with(sink), buf[LeafTree](), buf[RowLayout](), buf[UndoTxn](), 0, buf[u64](), 0, buf[u64](), buf[LeafTree](), buf[bool](), 0, buf[u64]())
 
 // -- the leaf row ------------------------------------------------------------------------------------
 
@@ -1917,10 +2010,35 @@ private holds_oid(oids: []const u64, oid: u64) -> bool
 
     false
 
-/** Frees every page of the tree under `p` through `m`, children first. */
-private[terndb] free_tree_pages(space: &PageSpace, m: *Mtr, p: *PageFrame)
-    if !node_is_leaf(p)
-        for c in 0..<node_count(p) + 1
-            free_tree_pages(space, m, space.child_frame(p, c))
+/** The PIDs of the pages of tree `t`, children first and the root last. Every inner node is loaded to
+ * read the pages it names; a leaf is named by its parent and is not loaded, so one that cannot be read
+ * does not matter. The pool learns that a leaf's segment holds it (`PagePool.make_room`), as a load
+ * would have told it: a freed page may be taken again with no room reserved for it.
+ */
+private[terndb] tree_pages(t: BTree) -> Result[Buf[u64], CodecError]
+    val out = buf[u64]()
+    val root = t.root_frame()?
+    if !node_is_leaf(root) then pages_below(t.space, root, out)?
+    out.push(t.root)
+    Ok(out)
 
-    m.free(&*space, p.pid)
+private pages_below(space: &PageSpace, p: *PageFrame, out: Buf[u64]) -> Result[unit, CodecError]
+    for c in 0..<node_count(p) + 1
+        val pid = ref_pid(node_child(p, c))
+
+        if node_level(p) > 1
+            pages_below(space, space.child_frame(p, c)?, out)?
+        else
+            space.pool match
+                Some(pool) ->
+                    if !space.is_allocated(pid) then return Err(corrupted(p.pid, s"the node names page $pid, which is free"))
+                    pool.make_room(pid)?
+                None -> ()
+
+        out.push(pid)
+
+    Ok(())
+
+private free_pages(space: &PageSpace, m: *Mtr, pids: []const u64)
+    for pid in pids
+        m.free(&*space, pid)
