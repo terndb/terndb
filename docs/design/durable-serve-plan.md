@@ -224,7 +224,18 @@ and values logged, truncation of nothing, below `undo_low` and of the whole log,
 recovery with the pages redo rebuilt dropped again, a crash before the record was durable, deleted rows staying
 purged, snapshots after truncation (with an empty undo space, writes after, and a loser), and a property test
 against the state before the crash.
-**To build:** torn page writes inside a snapshot step under sim-disk faults (Q623).
+**Built:** torn page writes inside a snapshot step. `DataDir.snap_sim` puts a snapshot's segment files on simulated
+disks (`SimSnapDisks`, `snapshot.sysl`) that tear a chosen page write or crash at a chosen sync; what the crash left
+on the media is written back to the real files and the directory is opened again (Q683). `snapshot_torn_tests.sysl`
+covers a tear at the first, a middle and the last page of a step and of the snapshot, in an undo page, with no
+sector and every sector written; a tear after writes between steps, with commits after it, with a transaction open
+across it, in a database's first snapshot, in two snapshots in a row and under `snapshot` durability; a crash and a
+failed sync at the first and the last segment sync; a crash at the seal with the generation on disk; a torn
+`CONTROL` write; a complete snapshot leaving nothing unsynced; a torn page in the live generation refused by the
+open; and a property test of random writes and steps with a fault at a random point. A torn `CHECKPOINT_END` is a
+torn WAL tail: the log ends before it and `CONTROL` still names the previous generation, as `wal_tests.sysl`
+(`a_torn_final_record_is_not_read`), `wal_crash_tests.sysl` and
+`a_crash_at_the_seal_with_the_generation_on_disk_recovers_the_previous_generation` cover.
 
 ### Stage 7 — on-disk mode through the buffer pool
 
