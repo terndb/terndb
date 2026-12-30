@@ -289,8 +289,19 @@ recovery; the handlers released after finishing; a failed sync answering the com
 `D4004`, none retried, the server stopped without a signal and the process exiting 1 without the final snapshot;
 a failed log during the grace; a final snapshot that fails (the directory refusing new entries) exiting 1 without
 `state` 0, with and without data; and each form of the startup line.
-**To build:** the server-level suite (`server_tests.sysl`) over a data directory rather than an in-memory store;
-the final checkpoint of disk mode, with stage 7.
+**Built:** the server-level suite. `server_tests.sysl` runs its login, query, lock-wait, lock-timeout and
+dropped-connection cases over both an in-memory store and a data directory (`SvStore`); over a data directory
+each ends by letting go of it as a crash would (`DataDir.abandon`), opening it again and comparing the doctors'
+rows with what the server held. Cases over a data directory alone crash and reopen it: a commit survives, the
+reopened directory serves it and keeps a later commit through a second crash; a rolled-back transaction and one
+open at the crash are absent; interleaved sessions recover exactly what committed; an open transaction's writes
+that another session's commit made durable are undone, and a second crash changes nothing; a committed delete
+stays and an uncommitted one is undone; a rollback to a savepoint holds whether the transaction then commits or
+is open at the crash; a statement that fails part way, and one parked on a lock, are not applied. The plaintext
+TCP case runs in memory only, since it reads nothing from the store.
+**Not built:** a sync failure over a real `DataDir` is untested, because it needs a simulated WAL directory
+under `DataDir`.
+**To build:** the final checkpoint of disk mode, with stage 7.
 
 ## Open design questions (answered in `docs/decisions.md`)
 
