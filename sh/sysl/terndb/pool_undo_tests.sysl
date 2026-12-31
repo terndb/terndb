@@ -1,0 +1,620 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf, buf_filled}
+
+// The undo log over a page pool (`undo.sysl`) when its pages are not resident (`on-disk-format.md` §5,
+// §9 D15): opened over existing segments by its two ends, each page loaded on its first use, and one
+// that cannot be loaded failing the reader, write, rollback or purge that needs it and no other. The
+// helpers are `pool_chain_tests.sysl`'s.
+
+private pid_of(n: u64) -> u64 = UndoSpaceTag | n
+
+/** The address of the newest undo record of row `k`. */
+private newest(db: PcDb, k: usize) -> u64 = db.u.current(100, pc_key(k).view()).unwrap().unwrap().header.undo
+
+/** Row 0 holding `pc_value(3000, i)` as of commit `i + 1`, for `i` in 0..<`n`, five records to an undo
+ * page; answers the address of each commit's record.
+ */
+private history(db: PcDb, n: usize) -> Buf[u64]
+    val at = buf[u64]()
+    pc_insert(db, 0, pc_one(pc_value(3000, 0)))
+    at.push(newest(db, 0))
+
+    for i in 1..<n
+        pc_update(db, 0, pc_one(pc_value(3000, i)))
+        at.push(newest(db, 0))
+
+    at
+
+/** Reads row 0 as of every commit of `history`: right where no record on undo page `bad` is needed,
+ * `code` where one is, and never anything else.
+ */
+private read_all(db: PcDb, at: Buf[u64], bad: Option[u64], code: string)
+    for s in 0..<at.len()
+        var needs = false
+
+        for j in s + 1..<at.len()
+            if bad == Some(at[j] / 16384) then needs = true
+
+        val got = pc_read(db, 0, u64(s + 1))
+
+        if needs
+            assert_eq(pc_code(got), code, s"commit ${s + 1}")
+        else
+            assert(got == Ok(Some(pc_one(pc_value(3000, s)))), s"commit ${s + 1}")
+
+    assert_eq(db.pool.fixed_pages(), 0)
+
+// -- reading old versions ----------------------------------------------------------------------------
+
+@test
+an_unreadable_undo_page_fails_the_readers_that_need_it_and_no_others()
+    val db = pc_db()
+    val at = history(db, 20)
+    val last = at[19] / 16384
+    assert(last >= 3, "the history spans pages")
+
+    for n in 0..last
+        val img = pc_spoil(db, pid_of(n))
+        read_all(db, at, Some(n), "D1001")
+        assert(!db.pool.resident(pid_of(n)))
+        pc_write(db, pid_of(n), img)
+        read_all(db, at, None, "")
+
+    pc_check(db)
+
+@test
+an_error_reading_an_undo_page_passes_with_the_next_try()
+    val db = pc_db()
+    val at = history(db, 12)
+    val pid = pid_of(at[11] / 16384)
+    val _ = pc_evict(db, pid)
+    pc_fail_read(db, pid)
+    assert_eq(pc_code(pc_read(db, 0, 1)), "D4004")
+    assert_eq(db.pool.fixed_pages(), 0)
+    read_all(db, at, None, "")
+    pc_check(db)
+
+/** Undo page 0 replaced by `other`: a reader of the oldest version fails, naming `why`. */
+private stands_in(change: (Buf[u8]) -> unit, why: string)
+    val db = pc_db()
+    val at = history(db, 12)
+    val img = pc_evict(db, pid_of(0))
+    var other = img.copy()
+    change(other)
+    seal_page(other.view_mut())
+    pc_write(db, pid_of(0), other)
+    val e = pc_read(db, 0, 1).err().unwrap()
+    assert_eq(e.code, "D1001")
+    assert(e.message.contains(why), e.message)
+    assert(!db.pool.resident(pid_of(0)))
+    assert_eq(db.pool.fixed_pages(), 0)
+    pc_write(db, pid_of(0), img)
+    read_all(db, at, None, "")
+
+private as_leaf(b: Buf[u8])
+    b[6] = PageTypeLeaf
+
+private as_owned(b: Buf[u8])
+    b[24] = 100
+
+private as_page_one(b: Buf[u8])
+    b[16] = 1
+
+@test
+an_undo_page_of_another_type_is_corrupt_and_is_not_kept() = stands_in(as_leaf, "not an undo page")
+
+@test
+an_undo_page_with_an_owner_is_corrupt_and_is_not_kept() = stands_in(as_owned, "not an undo page")
+
+@test
+an_undo_page_written_in_anothers_place_is_corrupt_and_is_not_kept() = stands_in(as_page_one, "names page")
+
+@test
+a_locked_row_whose_lock_record_cannot_be_read_fails_its_reader()
+    val db = pc_db()
+    pc_insert(db, 0, pc_one(pc_value(10, 0)))
+    val t = db.u.begin()
+    pc_done(db.u.lock(t, 100, pc_key(0).view()))
+    val img = pc_spoil(db, pid_of(0))
+    assert_eq(pc_code(pc_read(db, 0, 1)), "D1001")
+    pc_write(db, pid_of(0), img)
+    assert(pc_read(db, 0, 1) == Ok(Some(pc_one(pc_value(10, 0)))))
+    assert(db.u.commit(t).is_some())
+    pc_check(db)
+
+@test
+a_record_address_inside_a_loaded_page_that_begins_no_record_is_corrupt()
+    val db = pc_db()
+    val at = history(db, 3)
+    val back = pc_reopen(db)
+    assert_eq(pc_code(back.u.space.read(at[1] + 1)), "D1001")
+    assert_eq(pc_code(back.u.space.read(back.u.space.end())), "D1001")
+    assert_eq(pc_code(back.u.space.read(0)), "D1001")
+    assert_eq(pc_code(back.u.space.read(at[1])), "ok")
+
+// -- opening -----------------------------------------------------------------------------------------
+
+@test
+an_undo_space_is_opened_with_no_page_read()
+    val db = pc_db()
+    val at = history(db, 20)
+    val back = pc_reopen(db)
+    // The one page read is the data space's bitmap.
+    assert_eq(back.pool.loads, 1)
+    assert_eq(back.u.space.pages.len(), db.u.space.pages.len())
+    assert_eq(back.u.space.lane, db.u.space.lane)
+    assert_eq(back.u.space.next_page, db.u.space.next_page)
+    assert(back.u.space.frame(0).is_none())
+    // The current version needs no undo page.
+    pc_holds(back, 0, pc_one(pc_value(3000, 19)), "the current version")
+    assert_eq(back.u.space.frame(0), None)
+    read_all(back, at, None, "")
+    pc_check(back)
+
+@test
+an_undo_space_opens_over_a_damaged_page_that_nothing_needs()
+    val db = pc_db()
+    val at = history(db, 12)
+    val _ = pc_spoil(db, pid_of(0))
+    val back = pc_reopen(db)
+    read_all(back, at, Some(0), "D1001")
+
+@test
+an_empty_undo_log_is_opened_and_appended_to()
+    val db = pc_db()
+
+    for end in [u64(0), 32]
+        val s = open_undo_space_pooled(db.pool, 32, end).unwrap()
+        assert_eq(s.pages.len(), 0)
+        assert_eq(s.end(), 32)
+
+    val s = open_undo_space_pooled(db.pool, 32, 32).unwrap()
+    assert_eq(s.append(buf_filled(100, u8(7)).view()), Ok(u64(32)))
+    assert_eq(s.end(), 132)
+
+@test
+a_log_that_ends_where_its_page_does_is_opened_on_no_lane()
+    val db = pc_db()
+    assert_eq(db.u.space.append(filled(UndoPageRoom).view()), Ok(u64(32)))
+    pc_write(db, pid_of(0), pc_sealed(&*db.u.space.frame(0).unwrap()))
+
+    // Its last record's end, and the first address after it, name the same place.
+    for end in [u64(16384), 16384 + 32]
+        val s = open_undo_space_pooled(page_pool(db.files, db.log), 32, end).unwrap()
+        assert_eq(s.lane, 0)
+        assert_eq(s.next_page, 1)
+        assert_eq(s.end(), db.u.space.end())
+        assert_eq(s.read(32).unwrap().len, UndoPageRoom)
+
+/** A PAD of `n` bytes, the simplest sound record. */
+private filled(n: usize) -> Buf[u8]
+    val b = buf_filled(n, u8(0))
+    b[0] = u8(n & 0xff)
+    b[1] = u8(n >> 8)
+    b
+
+@test
+a_log_truncated_to_its_end_is_opened_with_no_page()
+    val db = pc_db()
+    val _ = history(db, 12)
+    assert(db.u.purge(1000).is_ok())
+    assert_eq(db.u.space.pages.len(), 0)
+    val back = pc_reopen(db)
+    assert_eq(back.u.space.pages.len(), 0)
+    assert_eq(back.u.space.low, db.u.space.low)
+    pc_update(back, 0, pc_one(pc_value(3000, 50)))
+    assert_eq(newest(back, 0), db.u.space.low, "no address is used again")
+    pc_check(back)
+
+@test
+a_log_truncated_inside_a_page_is_opened_at_its_low_address()
+    val db = pc_db()
+    val at = history(db, 12)
+    assert(db.u.purge(8).is_ok())
+    assert_eq(db.u.space.low, at[8])
+    val back = pc_reopen(db)
+    assert_eq(back.u.space.base, at[8] / 16384)
+    assert_eq(pc_code(back.u.space.read(at[7])), "D1001")
+    assert_eq(back.u.purge(1000).unwrap().records, 4)
+    pc_check(back)
+
+@test
+an_undo_space_is_not_opened_at_addresses_that_are_none()
+    val db = pc_db()
+    assert_eq(pc_code(open_undo_space_pooled(db.pool, 0, 32)), "D1001", "0 is no address")
+    assert_eq(pc_code(open_undo_space_pooled(db.pool, 16384, 40000)), "D1001", "a page header")
+    assert_eq(pc_code(open_undo_space_pooled(db.pool, 32, 16384 + 31)), "D1001", "an end in a page header")
+    assert_eq(pc_code(open_undo_space_pooled(db.pool, 100, 99)), "D1001", "past the end")
+    assert_eq(pc_code(open_undo_space_pooled(db.pool, 100, 100)), "ok")
+
+@test
+an_undo_page_past_its_segments_end_is_an_io_error()
+    val db = pc_db()
+    val s = open_undo_space_pooled(db.pool, 32, 40000).unwrap()
+    assert_eq(pc_code(s.read(32)), "D4004", "no segment yet")
+    val _ = history(db, 2)
+    val t = open_undo_space_pooled(db.pool, 32, 40000).unwrap()
+    assert_eq(pc_code(t.read(undo_page_first(1))), "D1001", "a page never written")
+
+// -- appending ---------------------------------------------------------------------------------------
+
+/** Undo page `n` of `db` as written out, but for its LSN. */
+private bytes_of(db: PcDb, n: u64) -> Buf[u8]
+    val b = page_image(db.u.space.page(n).unwrap())
+
+    for i in 8..<16
+        b[i] = 0
+
+    b
+
+private same_log(a: PcDb, b: PcDb)
+    assert_eq(a.u.space.low, b.u.space.low)
+    assert_eq(a.u.space.end(), b.u.space.end())
+    assert_eq(a.u.space.base, b.u.space.base)
+    assert_eq(a.u.space.next_page, b.u.space.next_page)
+
+    for n in a.u.space.base..<a.u.space.next_page
+        assert(bytes_of(a, n) == bytes_of(b, n), s"undo page $n")
+
+@test
+a_log_reopened_after_every_write_is_the_one_never_closed()
+    val whole = pc_db()
+    var db = pc_db()
+
+    for i in 0..<25
+        // Sizes that end pages exactly, short of full and with a PAD.
+        val cols = pc_one(pc_value((i * 977) % 3700, i))
+
+        if i == 0
+            pc_insert(whole, 0, cols)
+            pc_insert(db, 0, cols)
+        else
+            pc_update(whole, 0, cols)
+            pc_update(db, 0, cols)
+
+        db = pc_reopen(db)
+
+    same_log(whole, db)
+
+    for s in 1..25
+        assert(pc_read(db, 0, u64(s)) == pc_read(whole, 0, u64(s)), s"commit $s")
+
+    pc_check(db)
+    pc_check(whole)
+
+@test
+a_record_that_leaves_a_page_not_loaded_closes_it_with_a_pad()
+    val whole = pc_db()
+    val _ = whole.u.space.append(filled(10000).view())
+    var db = pc_db()
+    val _ = db.u.space.append(filled(10000).view())
+    db = pc_reopen(db)
+    assert_eq(db.u.space.append(filled(9000).view()), Ok(undo_page_first(1)))
+    assert_eq(whole.u.space.append(filled(9000).view()), Ok(undo_page_first(1)))
+    same_log(whole, db)
+    assert_eq(db.u.space.read(10032).unwrap().len, 16384 - 10032)
+
+@test
+every_write_is_refused_while_the_page_the_log_ends_on_cannot_be_read()
+    val db = pc_db()
+    pc_insert(db, 0, pc_one(pc_value(10, 0)))
+    pc_insert(db, 1, pc_one(pc_value(10, 1)))
+    pc_delete(db, 1)
+    val t0 = db.u.begin()
+    assert_eq(db.u.sec_insert(t0, 100, pc_key(0).view(), 50, "a".bytes), Ok(true))
+    assert(db.u.commit(t0).is_some())
+    val img = pc_spoil(db, pid_of(0))
+    val t = db.u.begin()
+    val v = pc_one(pc_value(20, 9))
+    pc_refused(db, t, "D1001", u -> pc_code(u.insert(t, 100, pc_key(5).view(), 1, v.view())), "insert")
+    pc_refused(db, t, "D1001", u -> pc_code(u.insert(t, 100, pc_key(1).view(), 1, v.view())), "insert over a ghost")
+    pc_refused(db, t, "D1001", u -> pc_code(u.update(t, 100, pc_key(0).view(), 1, v.view())), "update")
+    pc_refused(db, t, "D1001", u -> pc_code(u.delete(t, 100, pc_key(0).view())), "delete")
+    pc_refused(db, t, "D1001", u -> pc_code(u.lock(t, 100, pc_key(0).view())), "lock")
+    pc_refused(db, t, "D1001", u -> pc_code(u.sec_insert(t, 100, pc_key(5).view(), 50, "b".bytes)), "a new entry")
+    pc_refused(db, t, "D1001", u -> pc_code(u.sec_mark(t, 100, pc_key(0).view(), 50, "a".bytes)), "a marked entry")
+    pc_write(db, pid_of(0), img)
+    pc_fail_read(db, pid_of(0))
+    pc_refused(db, t, "D4004", u -> pc_code(u.update(t, 100, pc_key(0).view(), 1, v.view())), "a read error")
+    pc_done(db.u.update(t, 100, pc_key(0).view(), 1, v.view()))
+    assert(db.u.commit(t).is_some())
+    pc_holds(db, 0, v, "after")
+    pc_check(db)
+
+@test
+a_record_too_long_for_the_rest_of_an_unreadable_page_is_refused_too()
+    val db = pc_db()
+    val _ = db.u.space.append(filled(15000).view())
+    val img = pc_spoil(db, pid_of(0))
+    pc_refused(db, 0, "D1001", u -> pc_code(u.space.append(filled(9000).view())), "the PAD needs the page")
+    pc_write(db, pid_of(0), img)
+    assert_eq(db.u.space.append(filled(9000).view()), Ok(undo_page_first(1)))
+
+@test
+a_log_ending_at_its_pages_end_appends_past_an_unreadable_page()
+    val db = pc_db()
+    val _ = db.u.space.append(filled(UndoPageRoom).view())
+    val _ = pc_spoil(db, pid_of(0))
+    assert_eq(db.u.space.append(filled(100).view()), Ok(undo_page_first(1)))
+
+@test
+a_log_reopened_at_a_segments_last_page_goes_on_in_the_next_segment()
+    val db = pc_db()
+    val first = undo_page_first(UndoSegmentPages - 1)
+    val s = open_undo_space_pooled(db.pool, first, first).unwrap()
+    assert_eq(s.append(filled(9000).view()), Ok(first))
+    pc_write(db, pid_of(UndoSegmentPages - 1), pc_sealed(&*s.frame(UndoSegmentPages - 1).unwrap()))
+    val r = open_undo_space_pooled(page_pool(db.files, db.log), first, s.end()).unwrap()
+    assert_eq(r.append(filled(9000).view()), Ok(undo_page_first(UndoSegmentPages)))
+    assert_eq(r.read(first).unwrap().len, 9000)
+
+// -- rollback ----------------------------------------------------------------------------------------
+
+/** Three committed rows, and an active transaction that has updated each of them, a record of 14,000
+ * bytes of old values to a page; answers it and each row's record.
+ */
+private three_changes(db: PcDb) -> (u64, Buf[u64])
+    for k in 0..<3
+        pc_insert(db, k, pc_one(pc_value(3500, k)))
+
+    val t = db.u.begin()
+    val at = buf[u64]()
+
+    for k in 0..<3
+        pc_done(db.u.update(t, 100, pc_key(k).view(), 1, pc_one(pc_value(3500, 10 + k)).view()))
+        at.push(newest(db, k))
+
+        // Records of nothing, so that the next change is on another page.
+        while db.u.space.end() / 16384 == at[k] / 16384
+            val _ = db.u.space.append(filled(3000).view())
+
+    (t, at)
+
+@test
+a_rollback_loads_the_undo_pages_it_needs()
+    val db = pc_db()
+    val (t, _) = three_changes(db)
+    val back = pc_reopen(db)
+    assert_eq(back.u.abort(t), Ok(true))
+
+    for k in 0..<3
+        pc_holds(back, k, pc_one(pc_value(3500, k)), s"row $k")
+
+    pc_check(back)
+
+@test
+a_rollback_that_cannot_read_a_record_stops_the_log()
+    // The first record it reads, the second and the last.
+    for i in 0..<3
+        val db = pc_db()
+        val (t, at) = three_changes(db)
+        val _ = pc_spoil(db, pid_of(at[i] / 16384))
+        assert_eq(pc_code(db.u.abort(t)), "D1001", s"record $i")
+        assert(db.u.is_active(t), "it is not finished")
+        assert_eq(db.u.log_failure().unwrap().code, "D4004")
+        assert_eq(db.pool.fixed_pages(), 0)
+        // The rows after it in the rollback's order are as the transaction left them.
+        assert_eq(db.u.current(100, pc_key(i).view()).unwrap().unwrap().header.txn, t)
+
+@test
+a_rollback_to_a_savepoint_needs_only_the_records_after_it()
+    val db = pc_db()
+    val (t, at) = three_changes(db)
+    val img = pc_spoil(db, pid_of(at[0] / 16384))
+    assert_eq(db.u.rollback_to(t, at[0]), Ok(true))
+    assert_eq(db.u.log_failure(), None)
+    assert(db.u.commit(t).is_some())
+    pc_holds(db, 0, pc_one(pc_value(3500, 10)), "the change before the savepoint")
+    pc_holds(db, 1, pc_one(pc_value(3500, 1)), "the first change after it")
+    pc_holds(db, 2, pc_one(pc_value(3500, 2)), "the second change after it")
+    pc_write(db, pid_of(at[0] / 16384), img)
+    pc_check(db)
+
+@test
+a_rollback_to_a_savepoint_that_cannot_read_a_record_stops_the_log()
+    val db = pc_db()
+    val (t, at) = three_changes(db)
+    val _ = pc_spoil(db, pid_of(at[1] / 16384))
+    assert_eq(pc_code(db.u.rollback_to(t, at[0])), "D1001")
+    assert_eq(db.u.log_failure().unwrap().code, "D4004")
+    assert(db.u.is_active(t))
+
+@test
+a_statement_refused_for_an_undo_page_leaves_its_transaction_to_roll_back()
+    val db = pc_db()
+    val at = history(db, 12)
+    val t = db.u.begin()
+    pc_done(db.u.insert(t, 100, pc_key(1).view(), 1, pc_one(pc_value(10, 1)).view()))
+    val back = pc_reopen(db)
+    // The insert's page is the log's last; an old version is behind a page that cannot be read.
+    val img = pc_evict(db, pid_of(0))
+    val bad = img.copy()
+    bad[9000] = bad[9000] ^ 1
+    pc_write(back, pid_of(0), bad)
+    assert_eq(pc_code(pc_read(back, 0, 1)), "D1001")
+    assert_eq(back.u.abort(t), Ok(true))
+    assert_eq(back.u.log_failure(), None)
+    pc_write(back, pid_of(0), img)
+    read_all(back, at, None, "")
+    pc_check(back)
+
+@test
+a_step_of_recoverys_undo_answers_an_unreadable_record_and_can_be_taken_again()
+    val db = pc_db()
+    val (t, at) = three_changes(db)
+    val pid = pid_of(at[2] / 16384)
+    val img = pc_spoil(db, pid)
+    pc_refused(db, t, "D1001", u -> pc_code(u.recover_step(t, at[2])), "a step")
+    pc_refused(db, t, "D1001", u -> pc_code(u.unnamed_relations(t, at[2], buf[u64]())), "the losers' relations")
+    pc_write(db, pid, img)
+    var a = at[2]
+
+    while a != 0
+        a = db.u.recover_step(t, a).unwrap()
+
+    db.u.recover_abort(t)
+    pc_holds(db, 2, pc_one(pc_value(3500, 2)), "the row undone")
+    pc_check(db)
+
+// -- purge and truncation ----------------------------------------------------------------------------
+
+@test
+a_purge_stops_at_an_unreadable_undo_page_and_goes_on_from_it_later()
+    val db = pc_db()
+    pc_insert(db, 1, pc_one(pc_value(40000, 0)))
+    pc_update(db, 1, pc_one(pc_value(10, 0)))
+    val _ = history(db, 20)
+    val last = db.u.space.next_page - 1
+    val img = pc_spoil(db, pid_of(2))
+    val before = db.u.data.allocated()
+    assert_eq(pc_code(db.u.purge(1000)), "D1001")
+    assert_eq(db.u.space.low, undo_page_first(2))
+    assert_eq(db.u.space.base, 2, "the pages below it are dropped")
+    assert_eq(db.u.data.allocated(), before - 3, "the old value on them is freed")
+    assert_eq(pc_code(db.u.purge(1000)), "D1001")
+    assert_eq(db.u.data.allocated(), before - 3, "and once only")
+    assert_eq(db.u.log_failure(), None)
+    // Writes go on meanwhile.
+    pc_update(db, 0, pc_one(pc_value(10, 99)))
+    pc_write(db, pid_of(2), img)
+    pc_check(db)
+    assert_eq(db.u.purge(1000).unwrap().pages, last - 1)
+    assert_eq(db.u.space.low, db.u.space.end())
+    pc_check(db)
+
+@test
+a_purge_whose_first_undo_page_is_unreadable_changes_nothing_but_the_horizon()
+    val db = pc_db()
+    val _ = history(db, 12)
+    val _ = pc_spoil(db, pid_of(0))
+    assert_eq(pc_code(db.u.purge(1000)), "D1001")
+    pc_refused(db, 0, "D1001", u -> pc_code(u.purge(1000)), "the second purge")
+    assert_eq(db.u.space.low, 32)
+
+@test
+a_purge_stopped_by_an_error_reading_undo_goes_on_at_the_next_try()
+    val db = pc_db()
+    val _ = history(db, 12)
+    val _ = pc_evict(db, pid_of(1))
+    pc_fail_read(db, pid_of(1))
+    assert_eq(pc_code(db.u.purge(1000)), "D4004")
+    assert_eq(db.u.space.low, undo_page_first(1))
+    assert(db.u.purge(1000).is_ok())
+    assert_eq(db.u.space.pages.len(), 0)
+    pc_check(db)
+
+@test
+a_purge_reads_the_whole_log_from_its_segments()
+    val db = pc_db()
+    val _ = history(db, 20)
+    pc_delete(db, 0)
+    val back = pc_reopen(db)
+    val p = back.u.purge(1000).unwrap()
+    assert_eq(p.records, 21)
+    assert_eq(p.ghosts, 1)
+    assert_eq(p.pages, db.u.space.next_page)
+    pc_check(back)
+
+@test
+truncation_drops_pages_that_are_not_resident_without_reading_them()
+    val db = pc_db()
+    val at = history(db, 20)
+    val _ = pc_spoil(db, pid_of(0))
+    val _ = pc_spoil(db, pid_of(1))
+    val loads = db.pool.loads
+    db.u.space.truncate_to(at[19])
+    assert_eq(db.pool.loads, loads)
+    assert_eq(db.u.space.base, at[19] / 16384)
+    assert_eq(db.u.space.low, at[19])
+    assert(!db.pool.resident(pid_of(2)))
+    pc_check(db)
+
+@test
+truncating_the_whole_log_keeps_a_last_page_it_cannot_close()
+    val db = pc_db()
+    val _ = history(db, 12)
+    val end = db.u.space.end()
+    val n = end / 16384
+    val img = pc_spoil(db, pid_of(n))
+    db.u.space.truncate_to(end)
+    assert_eq(db.u.space.low, end)
+    assert_eq(db.u.space.end(), end, "the lane stays")
+    assert_eq(db.u.space.pages.len(), 1)
+    val t = db.u.begin()
+    pc_refused(db, t, "D1001", u -> pc_code(u.lock(t, 100, pc_key(0).view())), "a write")
+    pc_write(db, pid_of(n), img)
+    pc_done(db.u.lock(t, 100, pc_key(0).view()))
+    assert_eq(newest(db, 0), end, "the log goes on where it ended")
+    assert(db.u.commit(t).is_some())
+    pc_check(db)
+    assert(db.u.purge(1000).is_ok())
+    assert_eq(db.u.space.pages.len(), 0)
+
+@test
+truncating_the_whole_log_loads_and_closes_its_last_page()
+    val db = pc_db()
+    val _ = history(db, 12)
+    val back = pc_reopen(db)
+    back.u.space.truncate_to(back.u.space.end())
+    assert_eq(back.u.space.pages.len(), 0)
+    assert_eq(back.u.space.low, undo_page_first(db.u.space.next_page))
+    pc_check(back)
+
+@test
+a_purge_passes_records_rolled_back_to_a_savepoint_after_an_unreadable_page()
+    val db = pc_db()
+    val (t, at) = three_changes(db)
+    assert_eq(db.u.rollback_to(t, at[0]), Ok(true))
+    assert(db.u.commit(t).is_some())
+    val img = pc_spoil(db, pid_of(at[1] / 16384))
+    assert_eq(pc_code(db.u.purge(1000)), "D1001")
+    assert_eq(db.u.undone.len(), 2, "the records after it are still remembered")
+    pc_write(db, pid_of(at[1] / 16384), img)
+    assert(db.u.purge(1000).is_ok())
+    assert_eq(db.u.undone.len(), 0)
+    pc_check(db)
+
+@test
+a_purge_that_ends_below_an_unreadable_page_does_not_meet_it()
+    val db = pc_db()
+    val at = history(db, 20)
+    val last = at[19] / 16384
+    val _ = pc_spoil(db, pid_of(last))
+    assert(db.u.purge(2).is_ok())
+    assert_eq(db.u.space.low, at[2])
+
+@test
+a_truncation_to_the_low_address_reads_and_logs_nothing()
+    val db = pc_db()
+    val _ = history(db, 3)
+    val _ = pc_spoil(db, pid_of(0))
+    val at = db.log.next
+    val loads = db.pool.loads
+    db.u.space.truncate_to(32)
+    assert_eq(db.log.next, at)
+    assert_eq(db.pool.loads, loads)
+    assert_eq(db.u.space.low, 32)
+
+@test
+a_page_the_pool_already_holds_is_not_dropped_for_being_no_undo_page()
+    val db = pc_db()
+    val _ = history(db, 12)
+    val _ = pc_evict(db, pid_of(0))
+    val f = db.pool.fix(pid_of(0)).unwrap()
+    f.page[6] = PageTypeLeaf
+    assert_eq(pc_code(pc_read(db, 0, 1)), "D1001")
+    assert_eq(db.pool.fix_count(pid_of(0)), 1, "the other fix stands")
+    f.page[6] = PageTypeUndo
+    assert_eq(pc_code(pc_read(db, 0, 1)), "ok")
+    assert(db.pool.unfix(&*f))
+
+@test
+the_structural_check_answers_an_undo_page_it_cannot_read()
+    val db = pc_db()
+    val _ = history(db, 12)
+    val img = pc_spoil(db, pid_of(1))
+    assert_eq(pc_code(check_undo(db.u)), "D1001")
+    pc_write(db, pid_of(1), img)
+    pc_check(db)

@@ -127,6 +127,14 @@ evicts (Q675). Its tests are `page_pool_tests.sysl`, and `page_reserve_tests.sys
   never evicting makes safe, so no tree operation leaves a page fixed. A page that cannot be loaded fails the operation
   that reached it, is not kept, and is read again at the next use (D15, Q690); a rollback, a purge and a drop have rules
   of their own (Q696, Q697). `pool_tree_tests.sysl` runs the B+tree over all of this.
+- Overflow pages and undo pages are loaded the same way (Q706). `chain_pages` finds each page of a chain through
+  `PageSpace.overflow_frame`, which checks its type and owner, so a chain is resident whole before anything reads or
+  frees it. `UndoSpace.page` finds an undo page; `UndoSpace.pages` has a slot for every live page, empty until the page
+  is loaded. `UndoSpace.reserve` loads the lane's page as well as making room for the next.
+- `open_undo_space_pooled(pool, low, end)` opens the undo space the segment files already hold. `undo_low` and the
+  log's end are all its state, and it loads nothing. What a purge, a drop and a rollback do with a chain or an undo page
+  they cannot read is Q707 and Q708. `pool_chain_tests.sysl` and `pool_undo_tests.sysl` test chains and undo, and
+  `pool_rows_model_tests.sysl` a random run of both with failing reads against a model.
 - A loaded frame's `crc` is 0, as every frame's is: the checksum belongs to the page as written (§3.1 rule 3).
 
 ## Deferred
@@ -135,5 +143,5 @@ evicts (Q675). Its tests are `page_pool_tests.sysl`, and `page_reserve_tests.sys
   table. The pool is single-threaded, as the store is.
 - A background writer and checkpoints: `rec_lsn` is kept for the dirty page table, but nothing reads it yet.
 - Creating segments (`FILE_EXTEND`, §6.4) and opening the file set from `CONTROL` (§2.2).
-- Wiring the pool into the store. Overflow chains and undo pages are still found only through their space's own map,
-  so one that is not resident is not loaded.
+- Wiring the pool into the store. `UndoRows.free_unnamed`, recovery's freeing of relations no committed catalog names,
+  still walks only the resident pages, so over a pool it would miss one that is not.
