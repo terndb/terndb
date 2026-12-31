@@ -37,8 +37,10 @@ private recovery_checkpoint(dir: &WalDir, cfg: WalConfig, lsn: u64) -> Result[Op
  * 1. analysis from `redo_lsn` (`WalFirstLsn` when 0), seeded by the `CHECKPOINT_END` at
  *    `checkpoint_lsn` when that is not 0;
  * 2. redo of every page record onto zero pages;
- * 3. a log that redid no system tree (PID 1) and has no transaction holds no database yet: a new
- *    one is made over `wal`, as a creation would (`fresh`);
+ * 3. a log read from its start in which no transaction committed holds no database yet, since the
+ *    first commit is the one that writes the first catalog: it is empty, or a crash cut that
+ *    transaction short. A new one is made over `wal`, as a creation would (`fresh`); its records set
+ *    every page the unfinished one had written from the page's start, so redo of both gives it (Q713);
  * 4. otherwise the rows are rebuilt over the redone pages (`rows_from_pages`), the store opened
  *    over them with its next oid at least analysis' and its trees attached
  *    (`open_store_attached`), every loser undone with COMPENSATION records and ended with
@@ -52,20 +54,38 @@ recover_store(dir: &WalDir, cfg: WalConfig, wal: &Wal, redo_lsn: u64, checkpoint
  * rather than zero pages: redo from the generation's `redo_lsn` brings them to the log's end. The
  * file records are redone onto `files`, the on-disk mode's segments, when given (Q673).
  */
-recover_store_over(dir: &WalDir, cfg: WalConfig, wal: &Wal, redo_lsn: u64, checkpoint_lsn: u64, pages: &RedoPages, files: Option[&SegmentFiles] = None) -> Result[Recovered, CodecError]
+recover_store_over(dir: &WalDir, cfg: WalConfig, wal: &Wal, redo_lsn: u64, checkpoint_lsn: u64, pages: &RedoPages, files: Option[&SegmentFiles] = None) -> Result[Recovered, CodecError] =
+    recover_into(dir, cfg, wal, redo_lsn, checkpoint_lsn, pages, files, wal_sink(wal))
+
+/** `recover_store` of a database kept on disk (§6.9): redo of file and page records alike onto the
+ * segments of `files`, through a page pool that reads a page when a record first names it, then the
+ * store over the pool's frames, every other page loaded on its first use. The full-page-image horizon
+ * is set at the checkpoint's `redo_lsn` before anything is changed (§6.5 rule 3), so what the undo and
+ * every later change first touch is imaged. Nothing is written to a segment but a file record's change.
+ */
+recover_store_pooled(dir: &WalDir, cfg: WalConfig, wal: &Wal, redo_lsn: u64, checkpoint_lsn: u64, files: &SegmentFiles) -> Result[Recovered, CodecError]
+    val sink = wal_sink(wal)
+    sink.set_fpi_horizon(if redo_lsn == 0 then WalFirstLsn else redo_lsn)
+    recover_into(dir, cfg, wal, redo_lsn, checkpoint_lsn, redo_pages_pooled(page_pool(files, sink)), Some(files), sink)
+
+private recover_into(dir: &WalDir, cfg: WalConfig, wal: &Wal, redo_lsn: u64, checkpoint_lsn: u64, pages: &RedoPages, files: Option[&SegmentFiles], sink: &RedoSink) -> Result[Recovered, CodecError]
     val cp = recovery_checkpoint(dir, cfg, checkpoint_lsn)?
     val from = if redo_lsn == 0 then WalFirstLsn else redo_lsn
     val a = recovery_analyze(dir, cfg, from, checkpoint_lsn, cp)?
     val redo = recovery_redo(dir, cfg, a, pages, files)?
-    val sink = wal_sink(wal)
 
-    if pages.frame(1).is_none() && a.winners.len() == 0 && a.losers.len() == 0
-        val s = durable_store_with(sink)?
+    if cp.is_none() && from == WalFirstLsn && a.winners.len() == 0
+        // What redo brought back of an unfinished creation is not the new database's.
+        val s = pages.pool match
+            None -> durable_store_with(sink)?
+            Some(p) -> durable_store_pooled(page_pool(p.files, sink))?
         return Ok(Recovered(s, a, redo, UndoCount(0, 0), true))
 
     // A rollback step reaches a row only through its table's tree, so the trees are attached at
     // their committed roots before the undo, and the indexes synced and the jobs resumed after it.
-    val rows = rows_from_pages(pages, a, sink)?
+    val rows = pages.pool match
+        None -> rows_from_pages(pages, a, sink)?
+        Some(p) -> rows_from_pool(p, a)?
     val s = open_store_attached(rows, a.next_oid)?
     val undo = recovery_undo(a, rows)?
     s.sync_all_indexes()
@@ -154,6 +174,24 @@ rows_from_pages(pages: &RedoPages, a: RecoveryAnalysis, sink: &RedoSink) -> Resu
         if a.undo_low > space.end() then return fail("D1001", s"undo_low ${a.undo_low} is past the end of the undo log")
         space.low = a.undo_low
 
+    Ok(rows_of(space, data, a))
+
+/** The rows over `pool` after redo onto it, as analysis `a` left them: `rows_from_pages` for a database
+ * kept on disk. The data space is the segments' bitmaps, those redo changed among them
+ * (`open_page_space_pooled`); the undo space runs from analysis' `undo_low` to its `undo_high`
+ * (`open_undo_space_pooled`), and a page neither redo nor the bitmaps read is loaded on its first use.
+ * A page redo made resident that is free, or whose undo was truncated away, leaves the pool.
+ */
+rows_from_pool(pool: &PagePool, a: RecoveryAnalysis) -> Result[&UndoRows, CodecError]
+    val data = open_page_space_pooled(pool)?
+    val first = undo_page_first(0)
+    val space = open_undo_space_pooled(pool, if a.undo_low == 0 then first else a.undo_low, if a.undo_high == 0 then first else a.undo_high)?
+
+    pool.keep_live(pid -> if pid & UndoSpaceTag == 0 then data.is_allocated(pid) else (pid & PidNumberMask) >= space.base && (pid & PidNumberMask) < space.next_page)?
+    Ok(rows_of(space, data, a))
+
+// The rows over both spaces with the transaction table, horizon and purge horizon analysis `a` found.
+private rows_of(space: &UndoSpace, data: &PageSpace, a: RecoveryAnalysis) -> &UndoRows
     val txns = buf[UndoTxn]()
     val wrote = buf[bool]()
 
@@ -175,7 +213,7 @@ rows_from_pages(pages: &RedoPages, a: RecoveryAnalysis, sink: &RedoSink) -> Resu
             txns[usize(l.txn - 1)] = UndoTxn(UndoTxnActive, 0, l.resume())
             wrote[usize(l.txn - 1)] = true
 
-    Ok(UndoRows(space, data, buf[LeafTree](), buf[RowLayout](), txns, a.last_commit_seq, buf[u64](), a.purge_horizon, buf[u64](), buf[LeafTree](), wrote, 0, buf[u64](), buf[ChainRoot]()))
+    UndoRows(space, data, buf[LeafTree](), buf[RowLayout](), txns, a.last_commit_seq, buf[u64](), a.purge_horizon, buf[u64](), buf[LeafTree](), wrote, 0, buf[u64](), buf[ChainRoot]())
 
 /** Swizzles every child reference of inner node `p` (§3.8 rule 2): each slot's 8-byte value and the
  * leftmost child at bytes 56–63. A reference to a page with no frame is `data_corrupted`.

@@ -148,6 +148,12 @@ grown to that whole size when its first page is taken.
 A page that has been allocated but never written reads as all zeros. A zero page is **only** valid where it is
 unallocated, or where the next redo record for it is a `PAGE_INIT` or `FPI` (§6.9).
 
+A data segment is made before its bitmap page is logged, so a crash, or a change refused between the two, can leave one
+whose page 0 was never written. Such a segment is **not opened**: after redo the data space ends before the first
+segment above 0 whose page 0 is all zeros or missing, and the next allocation that needs the segment opens it. A
+segment 0 like that, or one followed by a segment whose bitmap page was written, is an error (`io_error` when the
+page is missing, else `data_corrupted`; Q712).
+
 ---
 
 ## 3. Pages
@@ -1177,9 +1183,22 @@ A checkpoint is fuzzy, in the Postgres manner: work continues while it runs.
 
 A checkpoint is **complete** only once step 4 is durable. Recovery always starts from the last complete one.
 
+After a recovery, every page that a record at or after `redo_lsn` names is dirty until a checkpoint has written it,
+whether redo applied the record or skipped it because the page's `page_lsn` was already as high (§6.9 redo step 3).
+Such a page may only read back, the sync of its write having failed (D14), and a checkpoint that passed over it would
+move `redo_lsn` past the records that rebuild it. Its write is a new write of the whole page and not a sync alone
+(Q715).
+
+**A database in on-disk mode that takes no checkpoint** keeps every change in its log. No page is written to a segment,
+which holds the zeros it was grown with, or what the last checkpoint wrote; `redo_lsn` does not move; and no WAL
+segment is ever removed, so the log grows without bound and each open redoes all of it. This release takes none: a
+clean close makes the log durable, releases the lock and MUST NOT write `state` 0, which would say that the
+segments hold what the log does (Q710).
+
 ### 6.9 Recovery
 
-Recovery runs on open whenever CONTROL `state` is not 0 (clean). It has three phases.
+Recovery runs on open whenever CONTROL `state` is not 0 (clean). An engine MAY run it at every open: after a clean
+shutdown it finds nothing to redo and no loser. It has three phases.
 
 **Analysis** (one thread). Read `CHECKPOINT_END` at `checkpoint_lsn` (or start at LSN 4,096 when there is none).
 Load its transaction table. Scan forward from `redo_lsn`, maintaining for each transaction its `last_undo` (from
@@ -1196,7 +1215,7 @@ raising `next_txn_id`, `next_oid` and `undo_high` over every value seen. In deta
 - The checkpoint's counters are lower bounds, raised and never lowered: `next_txn_id` above every `txn` seen,
   `undo_high` to the end of every `UNDO_APPEND`, and `next_oid` above every object id an `UNDO_APPEND` holds
   — the table oid at bytes 40–47 of an undo record (§5.2), and a secondary record's index oid after its key.
-  The all-ones oid is no object and raises nothing (Q531).
+  An id from 2⁴⁷ up raises nothing: it is a secondary index's tree id, or all ones, and no object's (Q531, Q716).
 - `last_commit_seq` is the **largest** commit sequence among the checkpoint's and every COMMIT scanned, not the
   last COMMIT's: a lock-only commit repeats an older sequence (Q450), so the newest record need not hold the
   largest (Q533).
@@ -1253,7 +1272,9 @@ Each step is the run-time rollback's own step (§6.10, Q207). A table or seconda
 committed catalog does not name is one a loser created and no reader ever saw: before any step or `TXN_ABORT`,
 recovery reads each loser's whole rollback chain for such relations and frees every allocated data page whose
 `owner` is one of them, with `PAGE_FREE`, one mini-transaction per page, non-inner pages first and then inner nodes
-from the lowest level up; the steps on those relations' rows then change nothing (Q538). An undo record is logged in
+from the lowest level up; the steps on those relations' rows then change nothing (Q538). In on-disk mode it reads
+every allocated page to find them, only when there is such a relation; a page that cannot be read or fails its checks
+is passed over and stays allocated, and the open goes on (Q711). An undo record is logged in
 a mini-transaction before the one that changes its row, so the log can end between them: when a loser's resume point
 is its newest undo record and the row is as that record found it (absent for an INSERT, else still naming the
 record's `prev_version`), the step changes nothing and logs nothing (Q695). A SECONDARY record is logged before its
@@ -1263,8 +1284,21 @@ their `txn` throughout, so the database MAY open for new transactions as soon as
 in the background (as InnoDB does). A crash during undo leaves COMPENSATION records whose `undo_next` keeps undo
 from being repeated (ARIES's CLRs).
 
-**Opening in memory mode** (§8.1) redoes onto zero pages, every page coming from the log. A log that redid no
-system tree (PID 1) and names no transaction holds no database, and a new one is made over it. Otherwise the store
+**A creation cut short.** The first transaction to commit in a database is the one that writes its first catalog. So
+in either mode a log read from LSN 4,096 with no checkpoint and no committed transaction holds no database, whatever
+else is in it, and a new one is made over it: the same pages from PID 0, undo from its first address, and
+transaction 1 again, logged after the records already there. Each page's first new record is a `PAGE_INIT`, so redo of
+both creations gives the second (Q713).
+
+**Opening in on-disk mode** redoes onto the pages the segments hold, each read when a record first names it, with
+file records applied to the segments. A segment too short for a page its log names is grown, and the growth logged,
+before the engine changes anything. The data space is then the segments' bitmap pages, with those redo changed, and the
+undo space runs from analysis' `undo_low` to its `undo_high`; every other page is read on its first use. The horizon of
+§6.5 rule 3 is `redo_lsn` before the undo phase changes a page. The transaction table, counters, catalog and trees are as in
+memory mode, and the same log and segments recover to the same pages in both. Redo and undo change frames, and no
+page is written to a segment.
+
+**Opening in memory mode** (§8.1) redoes onto zero pages, every page coming from the log. The store
 is rebuilt from the redone pages: the data space from each segment's bitmap and the pages it marks allocated; the
 undo space from every undo page redo met, `undo_low` at the lowest, then raised to analysis' `undo_low` with
 every page wholly below it dropped and the high-water mark at least its page (an `undo_low` past the end of the
@@ -1277,8 +1311,8 @@ through its table's tree; after undo every secondary index is synced and every `
 resumed under the transaction whose commit created its index (`ddl.md` §8.9, Q536).
 
 After recovery the engine MUST delete every later segment, and then MUST write a PAD from the end of the log to
-the end of its segment and make it durable before it appends, and MUST take a checkpoint before CONTROL's `state`
-reads 1 again. The end here is the start of a trailing mini-transaction that was discarded. *Rationale:* a block
+the end of its segment and make it durable before it appends. It need not take a checkpoint: `redo_lsn` then stays
+where it is, and the next recovery redoes this one's records after those before them (D9). The end here is the start of a trailing mini-transaction that was discarded. *Rationale:* a block
 a crashed flush wrote can survive past one it lost, whole and at its own LSN; a PAD only to the next block
 boundary would leave it to be read as the log's once new records reach it, and one to the segment's end
 overwrites every such block. A later segment may hold such records too, which is why it is deleted rather than
@@ -1464,6 +1498,9 @@ recovered. It holds because the generation is the §2 layout, its pages are in t
 swizzled bits, the WAL is the §6 format, and redo over an untorn image with `page_lsn` checks is idempotent. The
 only change on promotion is CONTROL `mode` (0) and `durability` (2), written by the first on-disk open. The reverse
 (an on-disk database opened in memory mode) MUST also work, as a load of every page into frames.
+
+This release does neither: an open in the mode CONTROL's `mode` does not name is `not_supported` (`C1007`,
+`details.reason` = `"mode_change"`), and changes nothing on disk (Q714).
 
 ### 8.4 Clones
 
