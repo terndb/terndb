@@ -54,7 +54,19 @@ TERNDB_PASSWORD=secret cli/terndb serve --socket /tmp/terndb.sock
 TERNDB_PASSWORD=secret cli/terndb --socket /tmp/terndb.sock
 ```
 
-The server stops on Ctrl-C, and its data goes with it. A client logs in as the role `terndb` with the server's
+The server stops on Ctrl-C, and its data goes with it. To keep the data, give it a directory, which is created if
+absent and recovered at the next start:
+
+```
+TERNDB_PASSWORD=secret cli/terndb serve --socket /tmp/terndb.sock --data ./mydb
+```
+
+The database is then whole in memory, with every commit in a log and a snapshot written each minute and at the stop.
+`--mode disk` makes one kept in page files on disk instead, read as they are needed, with a checkpoint each minute
+and at the stop. It may be larger than memory: at most 1 GiB of its pages is held there at once. A directory stays in
+the mode it was made in.
+
+A client logs in as the role `terndb` with the server's
 password (SCRAM-SHA-256) and speaks the [native protocol](docs/spec/wire-protocol.md). TCP is served over TLS 1.3
 only, given a certificate and its key (`--listen 0.0.0.0:7365 --tls-cert cert.pem --tls-key key.pem`), and a
 client there can log in with SCRAM-SHA-256-PLUS, bound to the TLS session. Flags and design: [the server](docs/design/engine.md#the-server) and

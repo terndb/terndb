@@ -3,15 +3,18 @@
 # after an acknowledged commit serves the row on restart; a transaction open at the kill
 # is gone after restart; a second server on a directory in use is refused; a server
 # stopped with SIGTERM closes cleanly, writing a snapshot generation, and serves its rows
-# from it on restart.
+# from it on restart. In disk mode the clean close takes a final checkpoint instead,
+# writing no generation, and the restart redoes nothing.
 #
-# Usage: sh tests/acceptance/serve_data_sigkill.sh <terndb binary> [scratch dir]
-# The scratch dir (default: a fresh one under $TMPDIR) is removed at exit.
+# Usage: sh tests/acceptance/serve_data_sigkill.sh <terndb binary> [scratch dir] [disk|memory]
+# The scratch dir (default, or when empty: a fresh one under $TMPDIR) is removed at exit.
+# The mode (default memory) is given at the first start only: the others find it.
 # Needs psql on PATH (for the transaction left open at the kill).
 
 set -eu
 
-bin=${1:?usage: serve_data_sigkill.sh <terndb binary> [scratch dir]}
+bin=${1:?usage: serve_data_sigkill.sh <terndb binary> [scratch dir] [disk|memory]}
+mode=${3:-memory}
 case $bin in
     /*) ;;
     *) bin=$(pwd)/$bin ;;
@@ -51,7 +54,9 @@ native() {
 
 start_server() {
     log=$scratch/serve-$1.log
-    "$bin" serve --data "$data" --socket "$sock/terndb.sock" --pg-port "$pg_port" \
+    n=$1
+    if [ "$n" = 1 ]; then set -- --mode "$mode"; else set --; fi
+    "$bin" serve --data "$data" "$@" --socket "$sock/terndb.sock" --pg-port "$pg_port" \
         --pg-socket-dir "$sock" --pg-trust-local >"$log" 2>&1 &
     srv_pid=$!
     tries=0
@@ -155,17 +160,26 @@ if [ $code -eq 0 ] && grep -q "shut down" "$scratch/serve-2.log"; then
     report "10 SIGTERM server pid $stopped: clean close (exit 0)" ok
 else report "10 SIGTERM server pid $stopped: clean close (exit $code: $(tail -n 2 "$scratch/serve-2.log" | tr '\n' ' '))" FAIL; fi
 
+if grep -q ", $mode mode, " "$scratch/serve-2.log"; then report "10a the restart without --mode found $mode mode" ok
+else report "10a the restart without --mode found $mode mode: $(tr '\n' ' ' <"$scratch/serve-2.log")" FAIL; fi
+
 files=$(ls "$data" | tr '\n' ' ')
-if ls "$data" | grep -q '^data\.[1-9]'; then report "11 clean close wrote a snapshot generation ($files)" ok
+if [ "$mode" = disk ]; then
+    if ls "$data" | grep -q '^data\.[1-9]'; then report "11 clean close on disk wrote no snapshot generation ($files)" FAIL
+    else report "11 clean close on disk wrote no snapshot generation ($files)" ok; fi
+elif ls "$data" | grep -q '^data\.[1-9]'; then report "11 clean close wrote a snapshot generation ($files)" ok
 else report "11 clean close wrote a snapshot generation ($files)" FAIL; fi
 
 if start_server 3; then report "12 restart serve --data after the clean close" ok
 else report "12 restart serve --data after the clean close" FAIL; exit 1; fi
 
+if grep -q ", after a clean shutdown, .* 0 redone, 0 rolled back" "$scratch/serve-3.log"; then report "12a the restart redid nothing" ok
+else report "12a the restart redid nothing: $(tr '\n' ' ' <"$scratch/serve-3.log")" FAIL; fi
+
 got=$(native "SELECT id, v FROM t ORDER BY id;" 2>&1) || true
 if echo "$got" | grep -q kept && echo "$got" | grep -q snapshotted && ! echo "$got" | grep -q lost; then
-    report "13 rows 1 and 3 served from the snapshot, row 2 still gone" ok
-else report "13 rows 1 and 3 served from the snapshot: $(echo "$got" | tr '\n' ' ')" FAIL; fi
+    report "13 rows 1 and 3 served after the clean close, row 2 still gone" ok
+else report "13 rows 1 and 3 served after the clean close: $(echo "$got" | tr '\n' ' ')" FAIL; fi
 
 kill_server
 
