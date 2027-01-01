@@ -177,7 +177,7 @@ if grep -q ", after a clean shutdown, .* 0 redone, 0 rolled back" "$scratch/serv
 else report "12a the restart redid nothing: $(tr '\n' ' ' <"$scratch/serve-3.log")" FAIL; fi
 
 got=$(native "SELECT id, v FROM t ORDER BY id;" 2>&1) || true
-if echo "$got" | grep -q kept && echo "$got" | grep -q snapshotted&& ! echo "$got" | grep -q lost; then
+if echo "$got" | grep -q kept && echo "$got" | grep -q snapshotted && ! echo "$got" | grep -q lost; then
     report "13 rows 1 and 3 served after the clean close, row 2 still gone" ok
 else report "13 rows 1 and 3 served after the clean close: $(echo "$got" | tr '\n' ' ')" FAIL; fi
 
