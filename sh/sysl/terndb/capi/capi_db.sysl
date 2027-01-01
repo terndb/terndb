@@ -1,15 +1,19 @@
 module sh.sysl.terndb.capi
 
 import sysl.buf.{Buf, buf}
+import sysl.fs.current_dir
+import sysl.path.join
 import sysl.raw.ptr_cast
-import sh.sysl.terndb.{ClientHello, ClientHelloMsg, SessionDefaults, server_tree_versions, server_wire_versions}
+import sysl.text.from_utf8
+import sh.sysl.terndb.{ClientHello, ClientHelloMsg, SessionDefaults, server_tree_versions, server_wire_versions, wal_io_error}
 
 // Databases (`c-api.md` §4) and sessions (§5.1).
 //
-// This build has the engine's in-memory store and no disk storage, so the one database `terndb_open`
-// opens is an anonymous memory-mode database with `durability = none` (§4.2 rule 3). A disk-mode open,
-// a durable memory-mode open, an open of a directory, and the snapshot, clone and promotion of §4.4
-// are each refused with `C1007` (`not_supported`), `details.reason` saying what is missing.
+// An open is carried out by the engine thread it starts (`capi_core.sysl`), which the database then
+// lives on until its close: the synchronous calls here wait for an operation that thread completes,
+// and their `_async` forms hand it back. What a directory holds, and the modes it is opened in, are
+// `capi_dir.sysl`'s. Of §4.4 there is the snapshot of a memory-mode database into its own directory;
+// what this release lacks is refused with `C1007` (`not_supported`), `details.reason` naming it.
 
 @export("terndb_db")
 opaque struct DbH
@@ -38,25 +42,29 @@ private online_cores() -> u64
     val n = c_sysconf(ScOnlineCores)
     if n < 1 then 1 else u64(n)
 
-/** What an open needs: an anonymous memory-mode database, or the refusal (§4.2). */
-open_core(dir: *const CChar, dir_len: usize, cfg: *const ConfigH, call: string) -> Result[&sync DbCore, ErrorData]
-    if dir == null && dir_len > 0 then return Err(bad_argument("dir is NULL"))
+/** The directory an open names, a relative one from the working directory now, so that a host which
+ * changes that later moves no file of the database (§4.2 rule 1). Octets that are not UTF-8 are
+ * refused: replaced, as other text's are, they would name another directory.
+ */
+private dir_text(dir: *const CChar, dir_len: usize) -> Result[string, ErrorData]
+    if dir_len == 0 then return Ok("")
+    if dir == null then return Err(bad_argument("dir is NULL"))
+    val path = from_utf8(bytes_of(ptr_cast(dir), dir_len).view()) match
+        Ok(t) -> t.copy()
+        Err(_) -> return Err(bad_argument("dir is not UTF-8"))
+    if path.starts_with("/") then return Ok(path)
+    current_dir() match
+        Ok(d) -> Ok(join(d, path))
+        Err(e) -> Err(codec_error(wal_io_error("a read of the working directory for", path, e)))
+
+/** Starts the open a call asks for, which `op` completes with (§4.2), once the call's arguments and
+ * configuration are checked. What it answers is for joining the engine thread.
+ */
+private begin_open(dir: *const CChar, dir_len: usize, cfg: *const ConfigH, call: string, op: &sync OpCore) -> Result[&sync DbCore, ErrorData]
+    val path = dir_text(dir, dir_len)?
     val s = settings_for(cfg, OpenKeys, call)?
-    val mode = s.word("mode", "disk")
-
-    if mode == "disk"
-        if s.has("durability")
-            return Err(c_error_with("C1002", "durability applies to memory mode only", details1("key", "durability")))
-        return Err(not_supported("disk mode is not in this build of the library", "disk_storage"))
-
-    if s.word("durability", "log") != "none"
-        return Err(not_supported("a durable memory-mode database needs disk storage, which this build lacks", "disk_storage"))
-    if dir_len > 0
-        return Err(not_supported("a database in a directory needs disk storage, which this build lacks", "disk_storage"))
-
-    val core = start_db(s.word("read_only", "false") == "true", s.count("memory_limit", 0), s.count("threads", online_cores()))?
-    log_emit(LogInfo, "db", "database opened", "database", core.id.to_string())
-    Ok(core)
+    val ask = ask_of(path, s)?
+    start_db(ask, op, s.word("read_only", "false") == "true", s.count("memory_limit", 0), s.count("threads", online_cores()))
 
 /** A handle for open database `core`. */
 db_handle(core: &sync DbCore) -> *DbH
@@ -69,21 +77,32 @@ open(dir: *const CChar, dir_len: usize, cfg: *const ConfigH, out: **DbH, err: **
     if !initialized() then return fail(err, not_initialized())
     if on_engine_thread then return fail(err, wrong_thread())
     if out == null then return fail(err, bad_argument("out is NULL"))
-    open_core(dir, dir_len, cfg, "terndb_open") match
-        Ok(core) ->
-            *out = db_handle(core)
-            0
-        Err(e) -> fail(err, e)
+    val op = new_op(OpOpen, None, 0)
+    val core = begin_open(dir, dir_len, cfg, "terndb_open", op) match
+        Ok(c) -> c
+        Err(e) -> return fail(err, e)
+
+    op.wait(-1)
+    op.error() match
+        Some(e) ->
+            core.join()
+            return fail(err, e)
+        None -> ()
+    op.take()
+    *out = db_handle(core)
+    0
 
 @export("terndb_open_async")
 open_async(dir: *const CChar, dir_len: usize, cfg: *const ConfigH, q: *QueueH, tag: u64) -> *OpH
     val op = new_op(OpOpen, queue_of(q), tag)
-    if !initialized() then op.fail(not_initialized())
-    else
-        open_core(dir, dir_len, cfg, "terndb_open_async") match
-            Ok(core) -> op.succeed(DbOut(core))
-            Err(e) -> op.fail(e)
-    op_handle(op, None)
+    if !initialized()
+        op.fail(not_initialized())
+        return op_handle(op, None)
+    begin_open(dir, dir_len, cfg, "terndb_open_async", op) match
+        Ok(core) -> op_handle(op, Some(core))
+        Err(e) ->
+            op.fail(e)
+            op_handle(op, None)
 
 /** The database behind handle `db`, checked; `C1006` once closed. */
 private db_of(db: *const DbH) -> Result[&sync DbCore, ErrorData]
@@ -105,7 +124,9 @@ close(db: *DbH, err: **ErrorH) -> CInt
     core.stop(op)
     op.wait(-1)
     core.join()
-    0
+    op.error() match
+        Some(e) -> fail(err, e)
+        None -> 0
 
 @export("terndb_close_async")
 close_async(db: *DbH, q: *QueueH, tag: u64) -> *OpH
@@ -122,54 +143,82 @@ close_async(db: *DbH, q: *QueueH, tag: u64) -> *OpH
     core.stop(op)
     op_handle(op, Some(core))
 
-/** The checks §4.4's three calls share; then `C1007`, since they need disk storage. */
-private disk_call(db: *const DbH, dir: *const CChar, dir_len: usize, cfg: *const ConfigH, keys: []const string,
-        call: string) -> ErrorData
+/** The checks a clone and a promotion share; then `C1007`, since this release has neither, `reason`
+ * saying which.
+ */
+private not_yet(db: *const DbH, dir: *const CChar, dir_len: usize, cfg: *const ConfigH, call: string, reason: string) -> ErrorData
     db_of(db) match
         Err(e) -> return e
         Ok(_) -> ()
-    if dir == null && dir_len > 0 then return bad_argument("dir is NULL")
-    settings_for(cfg, keys, call) match
+    dir_text(dir, dir_len) match
         Err(e) -> return e
         Ok(_) -> ()
-    not_supported(s"$call needs disk storage, which this build lacks", "disk_storage")
+    settings_for(cfg, CloneKeys, call) match
+        Err(e) -> return e
+        Ok(_) -> ()
+    not_supported(s"$call is not in this release", reason)
+
+/** Asks the engine thread for the snapshot `op` completes with (§4.4 rule 1): one of a memory-mode
+ * database into its own directory. A database kept on disk, and a directory given, are `C1007`.
+ */
+private begin_snapshot(db: *const DbH, dir: *const CChar, dir_len: usize, op: &sync OpCore) -> Result[unit, ErrorData]
+    val core = db_of(db)?
+    val path = dir_text(dir, dir_len)?
+    if core.on_disk.load() != 0
+        return Err(not_supported("the database is kept on disk: a snapshot is of a memory-mode database", "disk_mode"))
+    if path.len > 0
+        return Err(not_supported("a snapshot into a directory of its own is not in this release", "snapshot_to"))
+    if core.anonymous
+        return Err(bad_argument("dir is empty, and an anonymous database has no directory of its own"))
+    if !core.post(TakeSnapshot(op)) then return Err(closed_error("the database"))
+    Ok(())
 
 @export("terndb_snapshot")
-snapshot(db: *DbH, dir: *const CChar, dir_len: usize, err: **ErrorH) -> CInt =
-    fail(err, disk_call(db, dir, dir_len, null, [], "terndb_snapshot"))
+snapshot(db: *DbH, dir: *const CChar, dir_len: usize, err: **ErrorH) -> CInt
+    if initialized() && on_engine_thread then return fail(err, wrong_thread())
+    val op = new_op(OpSnapshot, None, 0)
+    begin_snapshot(db, dir, dir_len, op) match
+        Ok(_) -> ()
+        Err(e) -> return fail(err, e)
+    op.wait(-1)
+    op.error() match
+        Some(e) -> fail(err, e)
+        None -> 0
 
 @export("terndb_snapshot_async")
 snapshot_async(db: *DbH, dir: *const CChar, dir_len: usize, q: *QueueH, tag: u64) -> *OpH
     val op = new_op(OpSnapshot, queue_of(q), tag)
-    op.fail(disk_call(db, dir, dir_len, null, [], "terndb_snapshot"))
+    begin_snapshot(db, dir, dir_len, op) match
+        Ok(_) -> ()
+        Err(e) -> op.fail(e)
     op_handle(op, None)
 
 @export("terndb_clone")
 clone(src: *DbH, dir: *const CChar, dir_len: usize, cfg: *const ConfigH, out: **DbH, err: **ErrorH) -> CInt
     if out == null && initialized() then return fail(err, bad_argument("out is NULL"))
-    fail(err, disk_call(src, dir, dir_len, cfg, CloneKeys, "terndb_clone"))
+    fail(err, not_yet(src, dir, dir_len, cfg, "terndb_clone", "clone"))
 
 @export("terndb_clone_async")
 clone_async(src: *DbH, dir: *const CChar, dir_len: usize, cfg: *const ConfigH, q: *QueueH, tag: u64) -> *OpH
     val op = new_op(OpClone, queue_of(q), tag)
-    op.fail(disk_call(src, dir, dir_len, cfg, CloneKeys, "terndb_clone"))
+    op.fail(not_yet(src, dir, dir_len, cfg, "terndb_clone", "clone"))
     op_handle(op, None)
 
 @export("terndb_promote")
 promote(src: *DbH, dir: *const CChar, dir_len: usize, cfg: *const ConfigH, out: **DbH, err: **ErrorH) -> CInt
     if out == null && initialized() then return fail(err, bad_argument("out is NULL"))
-    fail(err, disk_call(src, dir, dir_len, cfg, CloneKeys, "terndb_promote"))
+    fail(err, not_yet(src, dir, dir_len, cfg, "terndb_promote", "promote"))
 
 @export("terndb_promote_async")
 promote_async(src: *DbH, dir: *const CChar, dir_len: usize, cfg: *const ConfigH, q: *QueueH, tag: u64) -> *OpH
     val op = new_op(OpPromote, queue_of(q), tag)
-    op.fail(disk_call(src, dir, dir_len, cfg, CloneKeys, "terndb_promote"))
+    op.fail(not_yet(src, dir, dir_len, cfg, "terndb_promote", "promote"))
     op_handle(op, None)
 
 @export("terndb_db_is_memory")
 db_is_memory(db: *const DbH) -> bool
     expect_handle(ptr_cast(db), KindDb, "terndb_db_is_memory")
-    db != null
+    db != null && db.core.on_disk.load() == 0
 
 // -- sessions (§5.1) ------------------------------------------------------------------------------
 

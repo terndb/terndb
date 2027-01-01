@@ -167,7 +167,7 @@ without new symbols.*
 
 | Key | Values | Default | Used by |
 |---|---|---|---|
-| `mode` | `disk`, `memory` | `disk` | open, clone, promote |
+| `mode` | `disk`, `memory` | the mode the directory is kept in; `memory` for a new database | open, clone, promote |
 | `durability` | `none`, `snapshot`, `log` | `log` | open (memory mode only; [DISK] §8.1) |
 | `create` | `never`, `if_missing`, `always` | `if_missing` | open |
 | `read_only` | `true`, `false` | `false` | open |
@@ -181,56 +181,97 @@ without new symbols.*
 | `tls_ca_file`, `tls_server_name` | text | system roots, URL host | connect |
 | `max_in_flight`, `max_open_txns` | integer ≥ 1 | 256, 64 | session |
 
+An open that leaves `mode` out does what `terndb serve --data` without `--mode` does (`engine.md` § The server): an
+existing database opens in the mode its `CONTROL` names, and a new one is made in memory mode at `log` durability.
+Disk mode keeps every page it touches in memory until the page pool evicts, so until then it gives a new database
+nothing that memory mode does not; once it does, `disk` becomes the default for a new directory, in the library and
+in the server together.
+
 ### 4.2 Open
 
 1. `terndb_open(dir, dir_len, cfg, &db, err)` opens the database in directory `dir` ([DISK] §2) with `cfg` (NULL
-   for defaults). In disk mode it takes the exclusive `flock` on `CONTROL` ([DISK] §2 rule 4) and runs recovery
-   ([DISK] §6.9) before returning; another process holding the lock is `D4001` (`database_locked`).
+   for defaults). In either mode it takes the exclusive `flock` on `CONTROL` ([DISK] §2 rule 4) and runs recovery
+   ([DISK] §6.9) before returning; another process holding the lock is `D4001` (`database_locked`). `dir` is a path
+   in UTF-8; one that is not UTF-8 is `C1002`. A relative one is taken from the process's working directory at the
+   call, and the host may change that directory afterwards. A missing directory is made when a database may be created
+   in it, its parent being required to exist.
 2. `create`: `never` on a missing directory is `D4002` (`database_not_found`); `always` on a directory that holds a
    `CONTROL` is `D4003` (`database_exists`); `if_missing` creates a database only when there is no `CONTROL`. A new
    database is created with one superuser role named `terndb` with `login` ([DDL] §2.10), whose name an embedded
    session takes by default.
 3. **Memory mode** with `durability = none` MAY be given an empty `dir` (length 0): an anonymous database that no
-   directory backs. Every other combination needs a directory. Memory mode loads the directory's generation and
-   recovers ([DISK] §8.3).
+   directory backs; `mode` may be left out with it. Every other combination needs a directory, and an empty `dir` is
+   `C1002`: a database that would be lost at its close is opened only by asking for it. Memory mode loads the
+   directory's generation and recovers ([DISK] §8.3). `snapshot_interval_ms` with `durability = none` is `C1002`,
+   since nothing is snapshotted.
 4. **Promotion by open.** A directory written in memory mode under `snapshot` or `log` durability MUST open in disk
    mode with no conversion ([DISK] §8.3), and a disk-mode directory MUST open in memory mode. `durability` given
-   with `mode = disk` is `C1002`, as is `snapshot_interval_ms`, with nothing made or written. A release that cannot yet change a directory's mode refuses the open with `C1007`
-   (`details.reason = "mode_change"`) and leaves the directory as it was.
+   with `mode = disk`, or for a directory found to be kept on disk, is `C1002`, as is `snapshot_interval_ms`, with
+   `details.key` and with nothing made or written. A release that cannot yet change a directory's mode refuses the
+   open with `C1007` (`details.reason = "mode_change"`) and leaves the directory as it was.
 5. A format newer than the library is `D3001`; an older one it can only read opens read-only and every write fails
    with `D3002` ([DISK] §7.2). `read_only = true` opens with every transaction read-only (`T4001` on a write).
 6. Any other failure to read or create the files is `D4004` (`io_error`), with `details.errno` and `details.file`.
 7. Thread safety: any thread. Opening the same directory twice in one process is `D4001`, as from two processes.
 8. `terndb_open_async` does the same and completes through an operation (§6); `terndb_op_take_db` yields the
-   handle.
-9. **A library built without disk storage** opens only an anonymous memory-mode database (`mode = memory`,
-   `durability = none`, an empty `dir`). Every other open, and `terndb_snapshot`, `terndb_clone` and
-   `terndb_promote` (§4.4) on any database, fails with `C1007` (`not_supported`, `details.reason =
-   "disk_storage"`) once the call's own argument and configuration checks have passed. A library built without
-   network mode answers `terndb_connect` likewise, with `details.reason = "network"`, after checking the URL's form.
+   handle. The operation MUST NOT complete before recovery has. `terndb_op_cancel` of a pending open gives it up:
+   one not yet begun touches nothing, one that has recovered its directory closes it again, and the operation fails
+   with `T1007` unless the open had completed. `terndb_op_free` of a pending open gives it up too and **waits until
+   it has ended**, so that afterwards no thread of it runs and the directory is unlocked. Freeing the queue of a
+   pending open discards its completion only (§6.2 rule 6): the operation still completes and yields its database.
+9. **A refused open** leaves `*db` unwritten, no thread running and the directory unlocked, and a directory refused
+   for its mode, its settings, its lock or its `CONTROL` exactly as it was.
+10. **What this release lacks** fails with `C1007` (`not_supported`), `details.reason` naming it, once the call's own
+   argument and configuration checks have passed and with nothing made or written:
+
+| Call | `details.reason` |
+|---|---|
+| open in the mode the directory is not kept in (rule 4) | `mode_change` |
+| open of a directory with `durability = none` | `durability_none` |
+| `terndb_snapshot` with a directory given (§4.4 rule 1) | `snapshot_to` |
+| `terndb_clone` (§4.4 rule 2) | `clone` |
+| `terndb_promote` (§4.4 rule 3) | `promote` |
+| `terndb_connect`, after checking the URL's form | `network` |
+
+   `threads`, `memory_limit` and `max_snapshot_age_ms` are checked and accepted, and do not yet change anything: a
+   database runs on one engine thread.
 
 ### 4.3 Close
 
 1. `terndb_close(db, err)` ends the database: it marks every session of it closed, which rolls back their open
    transactions and cancels their running requests with `T1007` (`cancelled`, `details.reason = "shutdown"`),
-   waits for them to end, then, in memory mode with `snapshot` durability, writes a final snapshot; in `log` mode
-   and disk mode it takes a checkpoint ([DISK] §6.8). It stops the engine threads, releases the lock and frees the
-   handle, even when it returns `-1`.
-2. It returns `-1` only if the final snapshot or checkpoint failed (`D4004`); the database is then exactly as
-   recovery would leave it after a crash at that moment, which [DISK] §9 makes safe.
+   waits for them to end, then, in memory mode, writes a final snapshot, which in `log` mode is its checkpoint
+   ([DISK] §8.2); in disk mode it takes a checkpoint ([DISK] §6.8). It stops the engine threads, releases the lock
+   and frees the handle, even when it returns `-1`. No thread of the database is left once it returns; the service
+   thread of the log sink (§11.1), which is the library's and not a database's, goes with the sink.
+2. It returns `-1` only if the final snapshot or checkpoint failed (`D4004`), or the storage had failed before it
+   (rule 5); the database is then exactly as recovery would leave it after a crash at that moment, which [DISK] §9
+   makes safe.
 3. Every handle derived from the database remains valid to free, and every other call on one fails with `C1006`.
    Batches remain readable (§2.2 rule 3).
 4. `terndb_close` MUST NOT be called from an engine thread (`C1003`) and MUST NOT be called twice (debug `C1001`).
    It blocks until the engine has stopped; `terndb_close_async` does not.
+5. **While a database is open** the library itself does what falls due: the snapshots of memory mode ([DISK] §8.1)
+   and the checkpoints of disk mode ([DISK] §6.8), on the database's engine thread, between requests and in bounded
+   steps. The host runs no loop for it and calls nothing. A database nobody changes wakes no thread. A commit at
+   `synchronous = on` is durable before it is answered, and one at `off` at the next `on` commit, snapshot,
+   checkpoint or close. When the log, a snapshot or a checkpoint fails, a requested one (§4.4) included, the database
+   **stops being served**, as the server stops ([DISK] §9 D14): its sessions end as rule 1 says, the directory is let
+   go as a crash would let it go and its lock released, `terndb_session` and `terndb_close` fail with that failure,
+   and the next open recovers. The handle still has to be closed.
+6. **A process that ends without closing** leaves what a crash leaves: the system releases the lock and the next open
+   recovers every commit acknowledged at `synchronous = on` (under `snapshot` durability, the last snapshot).
+   `libterndb` installs no exit handler.
 
 ### 4.4 Snapshot, clone and promote
 
 1. `terndb_snapshot(db, dir, dir_len, err)` writes a snapshot generation ([DISK] §8.2). With `dir` empty it writes
    one to the database's own directory, which is what `snapshot` durability does periodically; with a directory
    given (memory mode, any durability), it writes a complete database there (`SNAPSHOT TO <dir>`), a directory
-   that then opens in either mode. It returns once the generation is sealed and synced. A disk-mode database is
-   `C1007` (`not_supported`); its backups belong to [DISK] §6.11. A directory that already holds a `CONTROL` is
-   `D4003`.
+   that then opens in either mode. It returns once the generation is sealed and synced, and every commit
+   acknowledged before the call is in it. An anonymous database has no directory of its own, so an empty `dir` is
+   `C1002` there. A disk-mode database is `C1007` (`not_supported`, `details.reason = "disk_mode"`);
+   its backups belong to [DISK] §6.11. A directory that already holds a `CONTROL` is `D4003`.
 2. `terndb_clone(src, dir, dir_len, cfg, &clone, err)` creates a new database that starts as an exact copy of `src`
    ([DISK] §8.4) and diverges from it. A memory-mode `src` clones in O(1) into a memory-mode database; `dir` MUST
    be empty (the clone is anonymous, `durability = none`) unless `cfg` sets `durability`, in which case `dir` is
@@ -1137,6 +1178,13 @@ alias could not be compared with `null`. Item 12 is not met. The text below is e
 27. No caller code runs on a core thread: the log sink's thread id is the service thread's on every call, and no
     allocator call blocks a commit for longer than the allocator itself takes.
 28. A release build and a debug build give identical results on the whole suite minus the **D** properties.
+29. What is committed in a directory is there at the next open, in both modes: after a close, with handles of every
+    kind open or none; after a process that ended without one; and after a `SIGKILL` at any moment, where every
+    acknowledged commit is there and nothing that was not committed is (§4.3).
+30. A refused, cancelled or freed open leaves no thread, no descriptor and no lock, and a refused one the directory
+    as it was (§4.2 rules 8 and 9); any number of opens and closes leaves none, and no memory.
+31. A database whose log or snapshot fails stops being served, says why to `terndb_session` and `terndb_close`, and
+    is recovered by the next open (§4.3 rule 5).
 
 ### 15.2 The C test driver
 
@@ -1173,6 +1221,9 @@ builds and under ASan and TSan. Its tests:
 | `ddl_through_execute` (§0 rule 4: create, insert, `AwaitJobs`) | — |
 | `transaction_status_after_crash` (embedded: kill a child mid-commit, reopen, ask) | — |
 | `event_loop_integration` (an `epoll`/`kqueue` loop driving 1,000 concurrent queries through one fd) | 15 |
+| `dir_roundtrip`, `dir_close_with_handles_open`, `dir_close_while_writing`, `dir_close_during_snapshot`, `dir_exit_without_close`, `dir_sigkill_…`, `dir_timed_snapshot` | 29 |
+| `dir_…_refused`, `dir_damaged_control`, `dir_open_cancelled`, `dir_open_freed`, `dir_many_opens` | 30 |
+| `implicit_commit_fails`, `dir_close_fails`, `dir_snapshot_fails` | 31 |
 
 ## 16. Open questions
 
