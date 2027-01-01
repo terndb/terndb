@@ -43,7 +43,9 @@ zsh bench/run.zsh <bin dir> concurrent S <out>/concurrent-S.json
 ```
 
 `run.zsh` makes a fresh PostgreSQL database `bench` for each job and starts and stops the TernDB server the job
-needs. A `--only a,b` style workload list may follow the output path. `bench diff` exits 3 when anything
+needs. `bench time --pair servers --servers memory=<socket>,disk=<socket>` times servers already running against
+one another, one run each per round, for comparing two modes, settings or builds of TernDB: each is loaded first
+unless `--loaded` says it holds the data, and its times are under `terndb-<name>`. A `--only a,b` style workload list may follow the output path. `bench diff` exits 3 when anything
 regressed.
 
 ## The rules it keeps
