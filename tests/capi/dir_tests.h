@@ -222,14 +222,38 @@ static void test_dir_default_mode(void) {
     char path[256], sub[300];
     new_dir(path);
     snprintf(sub, sizeof sub, "%s/db", path);
-    terndb_db *db = open_with(sub, NULL); /* missing, so it is made */
+    terndb_db *db = open_with(sub, NULL); /* missing, so it is made, on disk */
+    CHECK(!terndb_db_is_memory(db));
+    close_ok(db);
+    db = open_mode(sub, "memory");
     CHECK(terndb_db_is_memory(db));
     close_ok(db);
-    db = open_mode(sub, "disk");
-    CHECK(!terndb_db_is_memory(db));
+    db = open_with(sub, NULL); /* found in memory mode now */
+    CHECK(terndb_db_is_memory(db));
     close_ok(db);
-    db = open_with(sub, NULL); /* found on disk now */
-    CHECK(!terndb_db_is_memory(db));
+    drop_dir(path);
+}
+
+/* A memory-mode setting and no mode: refused by its key for a database that would be made, which would be
+ * on disk, and taken by one found in memory mode. */
+static void test_dir_default_mode_settings(void) {
+    init();
+    char path[256], sub[300];
+    new_dir(path);
+    snprintf(sub, sizeof sub, "%s/db", path);
+    const char *dirs[2] = {path, sub};
+    for (int i = 0; i < 2; i++) {
+        refused(dirs[i], config("durability", "log", NULL), "C1002", "key", "durability");
+        refused(dirs[i], config("durability", "snapshot", "snapshot_interval_ms", "5", NULL), "C1002", "key", "durability");
+        refused(dirs[i], config("snapshot_interval_ms", "0", NULL), "C1002", "key", "snapshot_interval_ms");
+        refused(dirs[i], config("create", "never", "durability", "log", NULL), "D4002", NULL, NULL);
+    }
+    CHECK(access(sub, F_OK) != 0);
+    close_ok(open_mode(sub, "memory"));
+    terndb_config *cfg = config("durability", "snapshot", "snapshot_interval_ms", "5", NULL);
+    terndb_db *db = open_with(sub, cfg);
+    terndb_config_free(cfg);
+    CHECK(terndb_db_is_memory(db));
     close_ok(db);
     drop_dir(path);
 }
@@ -891,7 +915,7 @@ static void test_dir_snapshot_fails(void) {
     init();
     char path[256];
     new_dir(path);
-    terndb_config *cfg = config("durability", "snapshot", NULL);
+    terndb_config *cfg = config("mode", "memory", "durability", "snapshot", NULL);
     terndb_db *db = open_with(path, cfg);
     terndb_conn *c = session(db);
     RUN(c, NULL, ENV_CREATE_T);
@@ -1089,7 +1113,7 @@ static void test_dir_timed_snapshot(void) {
     pid_t pid = fork();
     if (pid == 0) {
         init();
-        terndb_config *cfg = config("durability", "snapshot", "snapshot_interval_ms", "200", NULL);
+        terndb_config *cfg = config("mode", "memory", "durability", "snapshot", "snapshot_interval_ms", "200", NULL);
         terndb_conn *c = session(open_with(path, cfg));
         RUN(c, NULL, ENV_CREATE_T);
         RUN(c, NULL, ENV_INSERT_T);

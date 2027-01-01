@@ -249,7 +249,7 @@ Six slices, each landable with its tests:
    `FILE_CREATE`/`FILE_EXTEND` when allocation opens a segment. **Tests:** empty database, one page, splits and
    merges through the pool, fix of an unloaded page, fix/unfix balance.
 3. **`--mode disk|memory`.** The disk-mode open reads CONTROL, redoes over the pool and sets the horizon; `--data`
-   opens a directory in its own mode and makes a new one in memory mode (Q201, Q717).
+   opens a directory in its own mode (Q717) and makes a new one on disk (Q201).
    **Tests:** every stage-5 restart test in both modes.
 4. **The fuzzy checkpoint** of §6.8: the dirty page table from `rec_lsn`, `redo_lsn` its minimum, the horizon moved.
    **Tests:** a crash at each checkpoint step; redo starting at `redo_lsn`.
@@ -289,7 +289,8 @@ Slice 3 (built): `open_data_dir_over` takes the mode, or finds it (Q717), and a 
 `ControlModeDisk` is created, recovered, served and closed through the pool (`DataDir.recover`,
 `recover_store_pooled`). `disk_recovery_tests.sysl` recovers each history in both modes and compares every page;
 `data_dir_disk_tests.sysl` runs the directory. `terndb serve --data <dir> --mode disk|memory` opens it through
-`open_serve_dir` (`serve_data.sysl`), which refuses a memory-mode setting for a database on disk (Q718). The restart tests
+`open_serve_dir` (`serve_data.sysl`), which makes a new directory in `NewDatabaseMode`, on disk, when no mode is named
+(Q201), and refuses a memory-mode setting for a database on disk (Q718, Q760). The restart tests
 of `serve_data_tests.sysl`, `serve_stop_tests.sysl`, `server_tests.sysl` and `data_dir_tests.sysl` run in both modes, as do
 those of a failed commit in `data_dir_sync_failure_tests.sysl`; the ones about snapshots and generations are for memory
 mode alone. `tests/acceptance/serve_mode.sh` tests the option on the program, and `serve_data_sigkill.sh` takes the
@@ -418,7 +419,7 @@ cut short can end the log between an undo record and its row change, which recov
 | Id | Question | Recommended answer |
 |---|---|---|
 | Q200 | What does `terndb serve` do without `--data`? | The anonymous in-memory database, as today (memory mode, `durability = none`, CAPI §4.2 rule 3). |
-| Q201 | Which mode does `--data` open? | Memory mode with `log` durability for a new directory, an existing one in its own mode, with `--mode` to choose; `disk` becomes the default, matching CAPI §4.1, once it has checkpoints and eviction. |
+| Q201 | Which mode does `--data` open? | `disk` for a new directory, as CAPI §4.1, and an existing one in its own mode, with `--mode` to choose. |
 | Q202 | The fsync policy | `synchronous = on` waits for the commit record to be durable through group commit; `off` answers once published; the sync is `F_FULLFSYNC` on macOS and `fdatasync` elsewhere, as `block_device.sysl` already does. |
 | Q203 | How is a new database created without a race? | `CONTROL` is opened create-if-missing without truncation and locked before it is read; a zero-length `CONTROL` under the lock is a creation that never finished and is created again. |
 | Q204 | What does a new database's directory hold? | `CONTROL`, empty `data.0/` and `undo.0/`, and `wal/` with segment 0: generation 0 is an empty image. |

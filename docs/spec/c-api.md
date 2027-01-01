@@ -167,7 +167,7 @@ without new symbols.*
 
 | Key | Values | Default | Used by |
 |---|---|---|---|
-| `mode` | `disk`, `memory` | the mode the directory is kept in; `memory` for a new database | open, clone, promote |
+| `mode` | `disk`, `memory` | the mode the directory is kept in; `disk` for a new database | open, clone, promote |
 | `durability` | `none`, `snapshot`, `log` | `log` | open (memory mode only; [DISK] §8.1) |
 | `create` | `never`, `if_missing`, `always` | `if_missing` | open |
 | `read_only` | `true`, `false` | `false` | open |
@@ -182,10 +182,10 @@ without new symbols.*
 | `max_in_flight`, `max_open_txns` | integer ≥ 1 | 256, 64 | session |
 
 An open that leaves `mode` out does what `terndb serve --data` without `--mode` does (`engine.md` § The server): an
-existing database opens in the mode its `CONTROL` names, and a new one is made in memory mode at `log` durability.
-Disk mode keeps every page it touches in memory until the page pool evicts, so until then it gives a new database
-nothing that memory mode does not; once it does, `disk` becomes the default for a new directory, in the library and
-in the server together.
+existing database opens in the mode its `CONTROL` names, and a new one is made on disk, a creation that did not finish
+counting as new. `durability` and `snapshot_interval_ms` are for memory mode, so a new database given either needs
+`mode = memory` beside it (§4.2 rule 4). An open with no directory is the anonymous in-memory database of §4.2 rule 3,
+`mode` named or not.
 
 ### 4.2 Open
 
@@ -211,8 +211,9 @@ in the server together.
    transaction. Going to disk copies the database into new files before the old ones are deleted, so the
    filesystem needs room for both. A database too large for the machine's memory is refused memory mode with `C2001`,
    `details.needed` and `details.memory` in octets, and stays on disk. `durability` given with `mode = disk`, or
-   with no `mode` for a directory found to be kept on disk, is `C1002`, as is `snapshot_interval_ms`, with
-   `details.key` and with nothing made or written; with `mode = memory` both apply whichever mode was found.
+   with no `mode` for a directory found to be kept on disk or for a new database, is `C1002`, as is
+   `snapshot_interval_ms`, with `details.key` and with nothing made or written; with `mode = memory` both apply
+   whichever mode was found.
 5. A format newer than the library is `D3001`; an older one it can only read opens read-only and every write fails
    with `D3002` ([DISK] §7.2). `read_only = true` opens with every transaction read-only (`T4001` on a write).
 6. Any other failure to read or create the files is `D4004` (`io_error`), with `details.errno` and `details.file`.

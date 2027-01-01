@@ -106,6 +106,9 @@ refused "memory without --data" 2 "--mode needs --data" --mode memory
 refused "a durability for a new directory on disk" 1 "C1002" --data "$none" --mode disk --durability snapshot
 refused "log named for a new directory on disk" 1 "C1002" --data "$none" --mode disk --durability log
 refused "a snapshot interval for a new directory on disk" 1 "C1002" --data "$none" --mode disk --snapshot-interval 5
+refused "a durability for a new directory without the option" 1 "C1002.*--mode memory" --data "$none" --durability snapshot
+refused "log named for a new directory without the option" 1 "C1002.*--mode memory" --data "$none" --durability log
+refused "a snapshot interval for a new directory without the option" 1 "C1002.*--mode memory" --data "$none" --snapshot-interval 5
 refused "a memory limit without --data" 2 "--memory-limit needs --data" --memory-limit 1048576
 refused "a memory limit that is no number" 2 "--memory-limit takes a whole number of octets" --data "$none" --memory-limit 1MiB
 refused "a memory limit below zero" 2 "--memory-limit takes a whole number of octets" --data "$none" --memory-limit=-1
@@ -114,15 +117,24 @@ if [ -e "$none" ]; then bad "a refused start makes no directory" "$none is there
 if "$bin" serve --help >"$scratch/help" 2>&1 && grep -q -e "--mode <disk|memory>" "$scratch/help" && tr -s ' \n' '  ' <"$scratch/help" | grep -q "at most --memory-limit of them in memory at once"; then
     ok "the help names the option and what disk mode keeps in memory"
 else
-    bad "the help names the option and what disk mode keeps in memory""$(tr '\n' ' ' <"$scratch/help")"
+    bad "the help names the option and what disk mode keeps in memory" "$(tr '\n' ' ' <"$scratch/help")"
+fi
+
+if tr -s ' \n' '  ' <"$scratch/help" | grep -q "the mode an existing directory has, disk for a new one"; then
+    ok "the help names the mode of a new directory"
+else
+    bad "the help names the mode of a new directory" "$(tr '\n' ' ' <"$scratch/help")"
 fi
 
 served "a new directory on disk" "disk mode, created" --data "$disk" --mode disk
 served "found on disk without the option" "disk mode, after a clean shutdown" --data "$disk"
 served "on disk with the option" "disk mode, after a clean shutdown" --data "$disk" --mode disk
 served "on disk with a memory limit" "disk mode, after a clean shutdown" --data "$disk" --memory-limit 1048576
-served "a new directory without the option" "memory mode, created" --data "$memory"
+served "a new directory without the option" "disk mode, created" --data "$scratch/default"
+served "the default found without the option" "disk mode, after a clean shutdown" --data "$scratch/default"
+served "a new directory in memory mode" "memory mode, created" --data "$memory" --mode memory --durability log --snapshot-interval 60000
 served "found in memory mode without the option" "memory mode, after a clean shutdown" --data "$memory"
+served "in memory mode with its settings and without the option" "memory mode, after a clean shutdown" --data "$memory" --durability log --snapshot-interval 60000
 served "in memory mode with the option" "memory mode, after a clean shutdown" --data "$memory" --mode memory
 
 before=$(cksum <"$disk/CONTROL")

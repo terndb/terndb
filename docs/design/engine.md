@@ -154,19 +154,23 @@ it is `D4001`), recovered from its log before anything listens, and durable ther
 
 - **`memory`**: the whole database is in memory, and the directory holds snapshots of it with the log since the last
   (§8). `--durability` (default `log`) and `--snapshot-interval` (default 60000) are for this mode.
-- **`disk`**: the database is in the directory's page files, read as they are needed. Checkpoints
-  write its changed pages back and truncate its log (§6.8, Q720), and a stop takes a last one, so the start after it
-  redoes nothing. `--memory-limit`, the `memory_limit` of `c-api.md` §4.1, is how many octets of its pages are in
-  memory at once: 1 GiB at 0, the default, and never under 1 MiB (Q730). Memory mode accepts it and ignores it.
-  Giving `--durability` or `--snapshot-interval` is refused with `C1002` (Q718).
+- **`disk`**, the mode of a new directory when none is named: the database is in the directory's page files, read as
+  they are needed. Checkpoints write its changed pages back and truncate its log (§6.8, Q720), and a stop takes a last
+  one, so the start after it redoes nothing. `--memory-limit`, the `memory_limit` of `c-api.md` §4.1, is how many
+  octets of its pages are in memory at once: 1 GiB at 0, the default, and never under 1 MiB (Q730). Memory mode
+  accepts it and ignores it. Giving `--durability` or `--snapshot-interval` is refused with `C1002` (Q718).
 
-Without `--mode`, an existing directory opens in the mode it is in and a new one is made in memory mode (Q201, Q717).
-Naming the other mode changes the directory to it, before anything listens, and the line printed at the start says so
-(`disk mode, changed from memory mode, after a clean shutdown, …`); the settings given with it are those of the mode
-asked for (`durable-serve-plan.md` § A change of mode, Q750-Q755). Every refusal of the open leaves the directory as it was and exits 1. A word other than `disk` or
-`memory`, no word, `--mode` given twice (Q719) or without `--data` exits 2. `open_serve_dir` (`serve_data.sysl`)
-is the open; `serve_data_tests.sysl` tests it, and `tests/acceptance/serve_mode.sh` the program, with
-`mode_change_sigkill.sh` for servers killed as they change the mode.
+Without `--mode`, an existing directory opens in the mode it is in (Q717) and a new one is made on disk (Q201), a
+creation that did not finish counting as new. `--durability` or `--snapshot-interval` for a new directory therefore
+needs `--mode memory` beside it: without it the start is refused with `C1002`, naming that option, and makes nothing
+(Q760). An existing memory-mode directory takes them with no mode named. Naming the other mode changes the
+directory to it, before anything listens, and the line printed at the start says so (`disk mode, changed from memory
+mode, after a clean shutdown, …`); the settings given with it are those of the mode asked for
+(`durable-serve-plan.md` § A change of mode, Q750-Q755). Every refusal of the open leaves the directory as it was and
+exits 1. A word other than `disk` or `memory`, no word, `--mode` given twice (Q719) or without `--data` exits 2.
+`open_serve_dir` (`serve_data.sysl`) is the open; `serve_data_tests.sysl` tests it, and
+`tests/acceptance/serve_mode.sh` the program, with `mode_change_sigkill.sh` for servers killed as they change the
+mode.
 
 `--socket` defaults to `terndb.sock` in the working directory (a file left there by an earlier run is
 replaced); `--database` is the one database's name, default `terndb`; the password comes from

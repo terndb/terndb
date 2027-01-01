@@ -2425,6 +2425,7 @@ static const struct test tests[] = {
     {"dir_roundtrip", test_dir_roundtrip, NULL},
     {"dir_memory_limit", test_dir_memory_limit, NULL},
     {"dir_default_mode", test_dir_default_mode, NULL},
+    {"dir_default_mode_settings", test_dir_default_mode_settings, NULL},
     {"dir_create", test_dir_create, NULL},
     {"dir_relative_path", test_dir_relative_path, NULL},
     {"dir_paths_refused", test_dir_paths_refused, NULL},

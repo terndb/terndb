@@ -61,10 +61,10 @@ absent and recovered at the next start:
 TERNDB_PASSWORD=secret cli/terndb serve --socket /tmp/terndb.sock --data ./mydb
 ```
 
-The database is then whole in memory, with every commit in a log and a snapshot written each minute and at the stop.
-`--mode disk` makes one kept in page files on disk instead, read as they are needed, with a checkpoint each minute
-and at the stop. It may be larger than memory: at most 1 GiB of its pages is held there at once, or what
-`--memory-limit <octets>` says. A directory keeps its mode until a start names the other:
+The database is then kept in page files in that directory, read as they are needed, with every commit in a log and a
+checkpoint each minute and at the stop. It may be larger than memory: at most 1 GiB of its pages is held there at
+once, or what `--memory-limit <octets>` says. `--mode memory` makes one that is whole in memory instead, with the same
+log and a snapshot written each minute and at the stop. A directory keeps its mode until a start names the other:
 `--mode disk` or `--mode memory` then changes it, with everything committed in it.
 
 A client logs in as the role `terndb` with the server's
