@@ -1308,7 +1308,9 @@ from being repeated (ARIES's CLRs).
 
 **What recovery does not give back.** The head of the rollback chain of a transaction that has ended, and which of
 its records it rolled back to a savepoint, are in no record: a transaction may have ended before `redo_lsn` with its
-undo still above `undo_low`. Nothing needs the head again. Whether a record stands matters to purge (§5.6), and the
+undo still above `undo_low`. Nor is it known then whether it committed or rolled back whole, or at which sequence:
+it counts as committed at 0, no order holds between two such, and its records are judged as those below.
+Nothing needs the head again. Whether a record stands matters to purge (§5.6), and the
 rows say it: a row's record stands exactly when its row's version chain holds it. Where the row's table is dropped and its tree
 freed, an UPDATE record still names an old overflow chain exactly when the chain's first page is allocated to that
 table and no newer record of a committed transaction names it. A structural check holds a recovered transaction
