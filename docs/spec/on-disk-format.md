@@ -983,7 +983,10 @@ for each one:
 
 - **DELETE**: removes the ghost row from the clustered leaf, if its `undo` still equals this record's address
   (else a later writer has reused the key and the ghost is gone).
-- **UPDATE** with an out-of-line old value: frees that value's old overflow chain.
+- **UPDATE** with an out-of-line old value: frees that value's old overflow chain. A record rolled back to a
+  savepoint is off its row's version chain and gave the value back to the row, so nothing is freed for it. An engine
+  that does not know which records were rolled back, as after a recovery (§6.9), MUST find out from the version chain
+  first (Q740).
 - **SECONDARY**: removes the entry it names when the entry is delete-marked and its value is this record's
   address, i.e. this record's mark is the entry's newest change (Q383); an entry changed since is left.
 - **DELETE** of a `sys.objects` row whose object has a tree (a dropped table or index, or the discarded tree of a
@@ -1302,6 +1305,15 @@ the record's `prev_version` as its value; Q700). Losers' rows stay write-locked 
 their `txn` throughout, so the database MAY open for new transactions as soon as redo finishes, with undo running
 in the background (as InnoDB does). A crash during undo leaves COMPENSATION records whose `undo_next` keeps undo
 from being repeated (ARIES's CLRs).
+
+**What recovery does not give back.** The head of the rollback chain of a transaction that has ended, and which of
+its records it rolled back to a savepoint, are in no record: a transaction may have ended before `redo_lsn` with its
+undo still above `undo_low`. Nothing needs the head again. Whether a record stands matters to purge (§5.6), and the
+rows say it: a row's record stands exactly when its row's version chain holds it. Where the row's table is dropped and its tree
+freed, an UPDATE record still names an old overflow chain exactly when the chain's first page is allocated to that
+table and no newer record of a committed transaction names it. A structural check holds a recovered transaction
+that committed to this: the records that rows and index entries hold are all on the rollback chain of the newest
+of them (Q740).
 
 **Dropped relations.** A committed drop frees a tree only once no snapshot can read it, so a process can end between
 the two. Every open therefore, after the undo and before it makes any tree, looks at each `sys.objects` row whose

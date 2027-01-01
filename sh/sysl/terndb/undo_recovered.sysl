@@ -1,0 +1,101 @@
+module sh.sysl.terndb
+
+import sysl.container.{Map, Set, map, set}
+
+// The undo records a recovery found in the log (`on-disk-format.md` §6.9, Q740). A rollback to a
+// savepoint leaves its records in the undo log, off their transaction's rollback chain, and a
+// running engine lists them (`UndoRows.undone`). Nothing durable says which they are: a transaction
+// that ended before the redo range is in no log record, and one whose last writes were rolled back
+// leaves undo records like any other's. The rows say it: a record that stands is on its row's version
+// chain, and one rolled back is on none.
+
+/** What an open knows of the undo log it recovered: the records below `end` and transactions 1 to
+ * `txns`, each of which has ended once the losers are undone. The rest is found as it is asked for.
+ */
+struct RecoveredUndo
+    end: u64
+    txns: u64
+    /** Records found on a version chain whose old values are out of line. They stay on it until purge
+     * passes them, so a purge walks each row's chain once and not once for each record.
+     */
+    standing: Set[u64]
+    /** The newest record that names each overflow chain as an old value, by the chain's first page. */
+    newest_naming: Option[Map[u64, u64]]
+
+recovered_undo(end: u64, txns: u64) -> &RecoveredUndo = RecoveredUndo(end, txns, set(), None)
+
+impl UndoRows
+    /** Whether UPDATE record `rec` at `a`, of a committed or live transaction, still names the overflow
+     * chains of its out-of-line old values, which purge then frees with it (§5.6). One rolled back to a
+     * savepoint does not: it gave them back to its row. A page that has to be read to tell and cannot
+     * be is the error.
+     */
+    private[terndb] names_old_chains(*self, rec: UndoRecord, a: u64) -> Result[bool, CodecError]
+        self.recovered match
+            Some(r) -> if a < r.end then return self.recovered_names(r, rec, a)
+            None -> ()
+
+        Ok(!self.is_undone(a))
+
+    // `names_old_chains` of a record that recovery found: whether its row's version chain holds it.
+    private recovered_names(*self, r: &RecoveredUndo, rec: UndoRecord, a: u64) -> Result[bool, CodecError]
+        if r.standing.has(a) then return Ok(true)
+        if self.tree_of(rec.oid).is_none() then return self.dropped_names(r, rec, a)
+
+        var x = self.current(rec.oid, rec.key.view())? match
+            Some(row) -> row.header.undo
+            None -> 0
+
+        while x > a
+            val v = self.space.read(x)?
+            if x < r.end && v.kind == UndoUpdate && v.flags & UndoOldExternal != 0 then val _ = r.standing.add(x)
+            if v.prev_version >= x then return corrupt(s"undo record $x: a version chain that does not run backward")
+            x = v.prev_version
+
+        Ok(x == a)
+
+    // `names_old_chains` of a record of a table whose tree is freed, and so of a row that is gone. The
+    // chains the table's rows named went with the tree, and an open that freed the tree freed every chain
+    // of the table. So the record names its chains when they are still the table's and no newer
+    // record names them: a value given back to its row and replaced again is the newer record's.
+    private dropped_names(*self, r: &RecoveredUndo, rec: UndoRecord, a: u64) -> Result[bool, CodecError]
+        val scratch: &PageFrame = PageFrame(0, 0, 0, [0; 16384])
+
+        for c in rec.cols
+            if !c.col.external then continue
+            val pid = stub_of(c.col)?.first_pid
+            if !self.data.is_allocated(pid) then return Ok(false)
+
+            self.data.peek(pid, &*scratch) match
+                Some(f) -> if f.page[6] != PageTypeOverflow || page_owner(f) != rec.oid then return Ok(false)
+                // Freeing the chain reads the page again, and answers why it cannot be.
+                None -> ()
+
+            if self.newest_naming(r)?.get(pid) != Some(a) then return Ok(false)
+
+        Ok(true)
+
+    private newest_naming(*self, r: &RecoveredUndo) -> Result[Map[u64, u64], CodecError]
+        r.newest_naming match
+            Some(m) -> return Ok(m)
+            None -> ()
+
+        val m: Map[u64, u64] = map()
+        var x = self.space.low
+
+        while x < r.end
+            val v = self.space.read(x)?
+
+            if v.kind == UndoUpdate && v.flags & UndoOldExternal != 0
+                val committed = self.txn_of(v.txn) match
+                    Some(t) -> t.state == UndoTxnCommitted
+                    None -> false
+
+                if committed
+                    for c in v.cols
+                        if c.col.external then m.put(stub_of(c.col)?.first_pid, x)
+
+            x = undo_next(x, v.len)
+
+        r.newest_naming = Some(m)
+        Ok(m)
