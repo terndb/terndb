@@ -1,0 +1,197 @@
+module sh.sysl.terndb
+
+// What a change of a directory's mode is made of (`on-disk-format.md` §8.3,
+// `docs/design/durable-serve-plan.md` § A change of mode): the pages a generation holds that are in use,
+// whichever mode wrote it, read into frames or copied into another generation's segments, and whether
+// they fit in the machine's memory. `DataDir.recover` takes the steps in order.
+
+/** The memory one page takes in memory mode: its bytes, and its frame and page map entry. */
+const FrameMemory: u64 = 16448
+
+extern "sysconf" c_sysconf_memory(name: i32) -> i64
+
+/** `_SC_PAGESIZE` and `_SC_PHYS_PAGES`: 29 and 200 on Darwin, 30 and 85 on Linux. */
+#if macos
+private const ScPageSize: i32 = 29
+private const ScPhysPages: i32 = 200
+#else
+private const ScPageSize: i32 = 30
+private const ScPhysPages: i32 = 85
+#endif
+
+/** The machine's memory in octets, or `None` when the system does not say. */
+physical_memory() -> Option[u64]
+    val page = c_sysconf_memory(ScPageSize)
+    val pages = c_sysconf_memory(ScPhysPages)
+    if page < 1 || pages < 1 then return None
+    Some(u64(page) * u64(pages))
+
+/** Whether a database of `pages` pages can be kept in memory on a machine of `ram` octets, all of them
+ * counted (Q753): `out_of_memory` (`C2001`) when it cannot, and no answer but yes when `ram` is not known.
+ */
+fits_memory(path: string, pages: u64, ram: Option[u64]) -> Result[unit, CodecError]
+    val have = ram match
+        Some(n) -> n
+        None -> return Ok(())
+
+    val needed = pages * FrameMemory
+    if needed <= have then return Ok(())
+
+    Err(refusal("C2001", s"the database in $path needs $needed octets of memory in memory mode, and this machine has $have: it stays on disk",
+        [Detail("needed", s"$needed"), Detail("memory", s"$have"), Detail("file", path)]))
+
+// The page I/O of segment `number` of `space`, `None` when there is no such segment.
+private live_segment(files: &SegmentFiles, space: u64, number: u64) -> Result[Option[&PageIo], CodecError]
+    if !files.segment_exists(space, number)? then return Ok(None)
+    Ok(Some(page_io(files.segment_device(space, number)?)))
+
+// Page `pid` as its segment holds it, checked (D11, D15): `None` when it was never written there, the
+// segment ending before it or the page being all zeros (§2.3).
+private live_page(io: &PageIo, pid: u64) -> Result[Option[&PageFrame], CodecError]
+    if !io.holds(pid)? then return Ok(None)
+    val f: &PageFrame = PageFrame(pid, 0, 0, [0; 16384])
+    io.read_unchecked(pid, f.page[..])?
+    if zero_page(f.page[..]) then return Ok(None)
+    check_page(pid, f.page[..])?
+    // The checksum is of the page as written: a page in memory has none.
+    wr32(&*f, 0, 0)
+    Ok(Some(f))
+
+// The bitmap page of data segment `number`, `None` when the segment is missing or was never opened.
+private live_bitmap(files: &SegmentFiles, number: u64) -> Result[Option[&PageFrame], CodecError]
+    val pid = number * SegmentPages
+
+    val io = live_segment(files, DataSpace, number)? match
+        Some(io) -> io
+        None -> return Ok(None)
+
+    val f = live_page(io, pid)? match
+        Some(f) -> f
+        None -> return Ok(None)
+
+    if f.page[6] != PageTypeBitmap then return Err(corrupted(pid, "the segment does not begin with its bitmap page"))
+    Ok(Some(f))
+
+/** How many data pages the bitmaps in `files` mark allocated, themselves included. It reads nothing else
+ * and writes nothing.
+ */
+allocated_in(files: &SegmentFiles) -> Result[u64, CodecError]
+    var n: u64 = 0
+    var seg: u64 = 0
+
+    loop
+        live_bitmap(files, seg)? match
+            Some(f) -> n += u64(rd32(&*f, 52))
+            None -> return Ok(n)
+
+        seg += 1
+
+/** Gives `take` each page in use of the generation in `files`, as of its checkpoint `cp` (`None`: a
+ * database with no checkpoint, whose generation is empty), and answers how many there were: every data
+ * segment's bitmap and the pages it marks allocated, then the undo pages from `undo_low`'s to
+ * `undo_high`'s, each space in page order.
+ *
+ * A segment a database kept on disk wrote holds more than that: the last bytes of pages since freed, and
+ * undo below `undo_low`. Those are passed over and not read, since nothing in the log need make such a
+ * page whole again, nor does any name it. A page that fails its checks is `data_corrupted` (`D1001`), and
+ * one that cannot be read `io_error` (`D4004`), each naming it. A page in use and never written is passed
+ * over, for redo to make or for whatever names it to report.
+ */
+live_pages(files: &SegmentFiles, cp: Option[WalCheckpoint], take: (&PageFrame) -> Result[unit, CodecError]) -> Result[u64, CodecError]
+    val c = cp match
+        Some(c) -> c
+        None -> return Ok(0)
+
+    var n: u64 = 0
+    var seg: u64 = 0
+
+    loop
+        val bitmap = live_bitmap(files, seg)? match
+            Some(f) -> f
+            None ->
+                // A segment made and never opened ends the space (Q712).
+                if live_bitmap(files, seg + 1)?.is_some()
+                    return Err(corrupted(seg * SegmentPages, "the segment's bitmap page was never written, and a later segment's was"))
+                break
+
+        val io = live_segment(files, DataSpace, seg)?.unwrap()
+        take(bitmap)?
+        n += 1
+
+        for bit in 1..<usize(SegmentPages)
+            if bitmap.page[64 + bit / 8] & (u8(1) << u8(bit % 8)) == 0 then continue
+
+            live_page(io, seg * SegmentPages + u64(bit))? match
+                Some(f) ->
+                    take(f)?
+                    n += 1
+                None -> ()
+
+        seg += 1
+
+    val last = c.undo_high / u64(DbPageSize)
+    var at = c.undo_low / u64(DbPageSize)
+
+    while at <= last
+        val number = at / UndoSegmentPages
+
+        val io = live_segment(files, UndoSpace, number)? match
+            Some(io) -> io
+            None ->
+                at = (number + 1) * UndoSegmentPages
+                continue
+
+        while at <= last && at / UndoSegmentPages == number
+            live_page(io, UndoSpaceTag | at)? match
+                Some(f) ->
+                    take(f)?
+                    n += 1
+                None -> ()
+
+            at += 1
+
+    Ok(n)
+
+/** The pages in use of the generation in `files` (`live_pages`) in frames (§8.3), ready for redo from the
+ * `redo_lsn` of its checkpoint `cp`.
+ */
+load_generation(files: &SegmentFiles, cp: Option[WalCheckpoint]) -> Result[&RedoPages, CodecError]
+    val pages = redo_pages()
+    _ = live_pages(files, cp, f -> enter_page(pages, f))?
+    Ok(pages)
+
+private enter_page(pages: &RedoPages, f: &PageFrame) -> Result[unit, CodecError]
+    pages.map = pages.map.set(f.pid, f)
+    Ok(())
+
+// A generation being written in page order: the segment the last page went to.
+private struct GenerationCopy
+    files: &SegmentFiles
+    key: u64
+    io: Option[&PageIo]
+
+    // Writes page `f` at its place, in a segment made for it when it is the first page there. The segment
+    // before is synced and done with.
+    put(*self, f: &PageFrame) -> Result[unit, CodecError]
+        val key = segment_of(f.pid)?
+
+        if self.io.is_none() || key != self.key
+            self.sync()?
+            self.files.create_segment(segment_space(key), segment_number(key))?
+            self.io = Some(page_io(self.files.segment_device(segment_space(key), segment_number(key))?))
+            self.key = key
+
+        self.io.unwrap().write(f.pid, f.page[..])
+
+    sync(*self) -> Result[unit, CodecError] = self.io match
+        Some(io) -> io.sync()
+        None -> Ok(())
+
+/** Copies the pages in use of the generation in `from`, as of its checkpoint `cp` (`live_pages`), into
+ * new segments of `to`, one page in memory at a time, and syncs them. Answers how many.
+ */
+copy_generation(from: &SegmentFiles, to: &SegmentFiles, cp: Option[WalCheckpoint]) -> Result[u64, CodecError]
+    val w: &GenerationCopy = GenerationCopy(to, 0, None)
+    val n = live_pages(from, cp, f -> w.put(f))?
+    w.sync()?
+    Ok(n)

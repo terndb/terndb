@@ -1,8 +1,8 @@
 #!/bin/sh
 # Acceptance check for `terndb serve --mode disk|memory`: what the command line refuses and
 # how it exits, the mode a directory is made in, the mode a restart without the option finds,
-# and the refusals of the other mode and of the settings only memory mode takes, each of
-# which leaves the directory as it was.
+# the change of a directory to the other mode and back, and the refusals of the settings only
+# memory mode takes, each of which leaves the directory as it was.
 #
 # Usage: sh tests/acceptance/serve_mode.sh <terndb binary>
 
@@ -126,13 +126,18 @@ served "found in memory mode without the option" "memory mode, after a clean shu
 served "in memory mode with the option" "memory mode, after a clean shutdown" --data "$memory" --mode memory
 
 before=$(cksum <"$disk/CONTROL")
-refused "memory for a directory on disk" 1 "C1007: .*is kept on disk" --data "$disk" --mode memory
 refused "a durability for a directory found on disk" 1 "C1002" --data "$disk" --durability snapshot
 refused "a snapshot interval for a directory found on disk" 1 "C1002" --data "$disk" --snapshot-interval 0
 if [ "$before" = "$(cksum <"$disk/CONTROL")" ]; then ok "the refusals wrote nothing"; else bad "the refusals wrote nothing" "CONTROL changed"; fi
 before=$(cksum <"$memory/CONTROL")
-refused "disk for a directory in memory mode" 1 "C1007: .*is kept in memory mode" --data "$memory" --mode disk
+refused "a durability with the change to disk" 1 "C1002" --data "$memory" --mode disk --durability log
 if [ "$before" = "$(cksum <"$memory/CONTROL")" ]; then ok "the refusal wrote nothing"; else bad "the refusal wrote nothing" "CONTROL changed"; fi
+
+served "a directory on disk changed to memory mode" "memory mode, changed from disk mode, after a clean shutdown" --data "$disk" --mode memory --durability snapshot
+served "found in memory mode after the change" "memory mode, after a clean shutdown" --data "$disk"
+served "a directory in memory mode changed to disk" "disk mode, changed from memory mode, after a clean shutdown" --data "$memory" --mode disk --memory-limit 1048576
+served "found on disk after the change" "disk mode, after a clean shutdown" --data "$memory"
+served "changed back to memory mode" "memory mode, changed from disk mode, after a clean shutdown" --data "$memory" --mode memory
 
 if [ $failures -eq 0 ]; then
     echo "serve_mode: PASS"

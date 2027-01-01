@@ -2035,7 +2035,7 @@ static void test_read_only_db(void) {
     CHECK(rc == -1 && strcmp(code_of(e), "T4001") == 0);
 }
 
-static void test_promote_roundtrip(void) { SKIP("promotion is not in this release (C1007, unsupported_calls and dir_mode_change_refused)"); }
+static void test_promote_roundtrip(void) { SKIP("terndb_promote is not in this release (C1007, unsupported_calls); dir_mode_change opens a directory in the other mode"); }
 static void test_clone_isolation(void) { SKIP("clone is not in this release (C1007, unsupported_calls)"); }
 static void test_clone_constant_time(void) { SKIP("clone is not in this release (C1007, unsupported_calls)"); }
 
@@ -2429,7 +2429,10 @@ static const struct test tests[] = {
     {"dir_relative_path", test_dir_relative_path, NULL},
     {"dir_paths_refused", test_dir_paths_refused, NULL},
     {"dir_settings_refused", test_dir_settings_refused, NULL},
-    {"dir_mode_change_refused", test_dir_mode_change_refused, NULL},
+    {"dir_mode_change", test_dir_mode_change, NULL},
+    {"dir_mode_change_settings", test_dir_mode_change_settings, NULL},
+    {"dir_mode_change_unwritable", test_dir_mode_change_unwritable, NULL},
+    {"dir_sigkill_mode_change", test_dir_sigkill_mode_change, NULL},
     {"dir_damaged_control", test_dir_damaged_control, NULL},
     {"dir_read_only", test_dir_read_only, NULL},
     {"lock_not_kept_by_a_fork", test_lock_not_kept_by_a_fork, NULL},

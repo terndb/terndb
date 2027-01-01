@@ -1,0 +1,1050 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.fs.{entries, exists, make_temp_dir, remove_dir_all, set_permissions}
+
+// A directory opened in the other mode than its own (`mode_switch.sysl`, `DataDir.recover`,
+// `on-disk-format.md` §8.3, D23), over a simulated log, a simulated `CONTROL` and simulated segments for
+// each generation a change to disk makes; memory mode's own generations are real files. Both ways, each
+// followed by a restart and by the way back: an empty database, a small one, one with an index, values in
+// overflow chains, a dropped table, an identity column and undo both truncated and not yet purged, and
+// one larger than its page pool; each closed cleanly or crashed with a transaction open.
+//
+// Then: what `CONTROL` says, which files stay, what a segment holds that is no longer in use, what does
+// not fit in memory, and what a refused or failed change leaves. `mode_switch_fault_tests.sysl` has the
+// crashes and failures at each I/O and the random run.
+
+/** The WAL segment size of these tests: 1 MiB, room for the page images one split logs. */
+const MsShift: u64 = 20
+
+/** What outlives a process: the directory, its log, `CONTROL`, and the segments a change to disk made, by
+ * the generation they are.
+ */
+struct MsDisks
+    path: string
+    log: &SimWalDir
+    ctl: &SimDisk
+    segs: Buf[(u32, &SimSegmentFiles)]
+    seed: u64
+    /** The disks the next snapshot goes to, written back to the real files when the machine dies. */
+    snap: Option[&SimSnapDisks]
+    fuse: Option[&SimFuse]
+
+    /** The control data an open would read now, `None` before the database is created. */
+    control(self) -> Option[ControlData]
+        if self.ctl.extent() == 0 then return None
+        var page = buf_filled(DbPageSize, u8(0))
+        // The test's look at it is no I/O of the process.
+        val fuse = self.ctl.fuse
+        self.ctl.fuse = None
+        self.ctl.read_page(0, page.view_mut()).unwrap()
+        self.ctl.fuse = fuse
+        Some(control_pick(page.view()[0..<ControlFileSize], "CONTROL").unwrap().0)
+
+    /** The mode the next open finds. */
+    mode(self) -> u8 = self.control().unwrap().mode
+
+    /** The live generation's segments. */
+    live(self) -> &SegmentFiles
+        val g = self.control().unwrap().generation
+
+        for (n, s) in self.segs
+            if n == g then return s
+
+        FileSegments(self.path, g)
+
+    /** Puts every device on `fuse`, those still to be made included. */
+    arm(*self, fuse: &SimFuse)
+        self.fuse = Some(fuse)
+        self.log.arm(fuse)
+        self.ctl.fuse = Some(fuse)
+
+        for (_, s) in self.segs
+            s.arm(fuse)
+
+        self.snap match
+            Some(s) -> s.fuse = Some(fuse)
+            None -> ()
+
+    /** Takes every device off its fuse, the process living on. */
+    disarm(*self)
+        self.fuse = None
+        self.log.fuse = None
+        self.ctl.fuse = None
+
+        for f in self.log.files
+            f.disk.fuse = None
+
+        for (_, s) in self.segs
+            s.fuse = None
+            for (_, d) in s.disks
+                d.fuse = None
+
+    /** The machine dies, unsynced writes resolved as `keep` says, and comes back. */
+    die(*self, keep: CrashKeep)
+        self.log.crash(keep)
+        self.log.restart()
+        self.log.rates = no_disk_faults()
+
+        for (_, s) in self.segs
+            s.crash_and_restart(keep)
+
+        self.ctl.crash_now(keep)
+        self.ctl.restart()
+        self.fuse = None
+
+        self.snap match
+            Some(s) -> s.crash_and_write_back(keep).unwrap()
+            None -> ()
+
+        self.snap = None
+
+/** A database served from `disks`, and a session over it. */
+struct MsDb
+    disks: &MsDisks
+    dir: &DataDir
+    s: SqSession
+
+    store(self) -> &Store = self.dir.opened.unwrap().store
+    rows(self) -> &UndoRows = self.dir.opened.unwrap().store.rows
+
+    /** A second session over the same engine. */
+    other(self) -> SqSession = SqSession(self.s.e, ew_duo(self.s.e), 0)
+
+ms_disks(name: string, seed: u64) -> &MsDisks =
+    MsDisks(make_temp_dir(s"terndb-ms-$name").unwrap(), sim_wal_dir(seed), sim_disk(seed + 500), buf(), seed, None, None)
+
+/** The open of `k` in `mode` (`None`: its own), not yet recovered. */
+ms_begin(k: &MsDisks, mode: Option[u8], ram: Option[u64] = None) -> Result[&DataDir, CodecError]
+    var d = k
+    var live: Option[&SegmentFiles] = None
+    var next: u32 = 0
+
+    k.control() match
+        None ->
+            if mode == Some(ControlModeDisk)
+                // A creation cut short is begun again in an empty directory.
+                val s = sim_segment_files(k.seed)
+                d.segs = buf()
+
+                k.fuse match
+                    Some(f) -> s.arm(f)
+                    None -> ()
+
+                k.segs.push((0, s))
+                live = Some(s)
+        Some(c) ->
+            // An open deletes every other generation.
+            val kept = buf[(u32, &SimSegmentFiles)]()
+
+            for (g, s) in k.segs
+                if g == c.generation
+                    kept.push((g, s))
+                    live = Some(s)
+
+            d.segs = kept
+            next = c.generation + 1
+
+    val w: &WalDir = k.log
+    val dir = open_data_dir_over(k.path, CreateIfMissing, MsShift, Some(w), Some(k.ctl), mode, live, false, ram)?
+
+    if dir.switch_to == Some(ControlModeDisk)
+        d.seed += 1000
+        val s = sim_segment_files(d.seed)
+        s.readable = k.log.synced.is_some()
+
+        k.fuse match
+            Some(f) -> s.arm(f)
+            None -> ()
+
+        k.segs.push((next, s))
+        dir.switch_segments = Some(s)
+
+    Ok(dir)
+
+/** The open of `k` in `mode`, recovered and served. */
+ms_try(k: &MsDisks, mode: Option[u8] = None, limit: u64 = 0, durability: u8 = ControlDurabilityLog) -> Result[MsDb, CodecError]
+    val d = ms_begin(k, mode)?
+    d.memory_limit = limit
+    d.durability = durability
+
+    d.serve_engine(1700000000000000, ManualClock(0)) match
+        Ok(e) -> Ok(MsDb(k, d, SqSession(e, ew_duo(e), 0)))
+        Err(e) ->
+            d.abandon()
+            Err(e)
+
+ms_open(k: &MsDisks, mode: Option[u8] = None, limit: u64 = 0, durability: u8 = ControlDurabilityLog) -> MsDb = ms_try(k, mode, limit, durability).unwrap()
+
+ms_code[T](r: Result[T, CodecError]) -> string = r match
+    Ok(_) -> "ok"
+    Err(e) -> e.code
+
+ms_other(mode: u8) -> u8 = if mode == ControlModeDisk then ControlModeMemory else ControlModeDisk
+
+ms_word(mode: u8) -> string = if mode == ControlModeDisk then "disk" else "memory"
+
+ms_done(db: *MsDb)
+    db.dir.abandon()
+    remove_dir_all(db.disks.path).unwrap()
+
+/** Every structural check of the database's pages. */
+ms_sound(db: *MsDb, file: string = __FILE__, line: long = __LINE__)
+    db.store().check_pages() match
+        Ok(_) -> ()
+        Err(e) -> assert(false, e.message, file, line)
+
+/** What each of `queries` answers. */
+ms_seen(db: *MsDb, queries: Buf[string]) -> Buf[Buf[Value]]
+    val out = buf[Buf[Value]]()
+
+    for q in queries
+        out.push(db.s.rows(q))
+
+    out
+
+/** The mode's own checkpoint: a snapshot, or a checkpoint on disk. */
+ms_checkpoint(db: *MsDb)
+    if db.dir.on_disk() then db.dir.checkpoint().unwrap() else db.dir.snapshot().unwrap()
+
+
+// -- the databases -----------------------------------------------------------------------------------
+
+// Each of these makes its database, its mode's checkpoint taken part of the way, and answers what to ask
+// of it.
+
+private ms_queries(qs: []const string) -> Buf[string]
+    val out = buf[string]()
+    out.extend(qs)
+    out
+
+/** No table at all. */
+private ms_empty(db: *MsDb) -> Buf[string] = buf()
+
+/** Three rows, one written after the checkpoint. */
+ms_small(db: *MsDb) -> Buf[string]
+    db.s.ok("CREATE TABLE t (id int64 PRIMARY KEY, v text)")
+    db.s.ok("INSERT INTO t VALUES (1, 'one'), (2, 'two')")
+    ms_checkpoint(db)
+    db.s.ok("INSERT INTO t VALUES (3, 'three'); UPDATE t SET v = 'deux' WHERE id = 2")
+    ms_queries(["SELECT * FROM t ORDER BY id"])
+
+/** An index, values in overflow chains, a dropped table, an identity column, undo truncated past several
+ * pages, and undo no purge has reached, which a session reading from before it keeps.
+ */
+private ms_rich(db: *MsDb) -> Buf[string]
+    db.s.ok("CREATE TABLE t (id int64 PRIMARY KEY, v text); CREATE INDEX t_v ON t (v)")
+
+    for i in 1..30
+        db.s.ok(s"INSERT INTO t VALUES ($i, 'v${i % 7}')")
+
+    db.s.ok(s"CREATE TABLE big (id int64 PRIMARY KEY, v text); INSERT INTO big VALUES (1, '${dr_text(40000, 1)}'), (2, '${dr_text(90000, 2)}'), (3, '')")
+    db.s.ok(s"CREATE TABLE gone (id int64 PRIMARY KEY, v text); INSERT INTO gone VALUES (1, '${dr_text(70000, 3)}')")
+    db.s.ok("CREATE TABLE n (id int64 GENERATED ALWAYS AS IDENTITY PRIMARY KEY, w text); INSERT INTO n (w) VALUES ('a'), ('b')")
+
+    for i in 0..<30
+        db.s.ok(s"UPDATE big SET v = '${dr_text(3000, i)}' WHERE id = 3")
+
+    assert(db.rows().space.low / 16384 >= 3, "undo pages are truncated away")
+    ms_checkpoint(db)
+    db.s.ok("DROP TABLE gone")
+    var x = db.other()
+    x.ok("BEGIN; SELECT id FROM t")
+    db.s.ok("DELETE FROM t WHERE id > 25; UPDATE t SET v = 'late' WHERE id = 4")
+    db.s.ok(s"UPDATE big SET v = '${dr_text(50000, 9)}' WHERE id = 1; INSERT INTO n (w) VALUES ('c')")
+    db.s.ok(s"BEGIN; INSERT INTO t VALUES (40, 'kept'); SAVEPOINT p; INSERT INTO t VALUES (41, 'undone'); UPDATE big SET v = '${dr_text(30000, 8)}' WHERE id = 2; ROLLBACK TO SAVEPOINT p; COMMIT")
+    assert(db.rows().space.low < db.rows().space.end(), "undo is left to purge")
+    ms_queries(["SELECT * FROM t ORDER BY id", "SELECT id FROM t WHERE v = 'v3' ORDER BY id", "SELECT id FROM t WHERE v = 'late'",
+        "SELECT * FROM big ORDER BY id", "SELECT * FROM n ORDER BY id"])
+
+/** About 3 MiB, past the 1 MiB of the least page pool. */
+private ms_large(db: *MsDb) -> Buf[string]
+    db.s.ok("CREATE TABLE t (id int64 PRIMARY KEY, v text); CREATE INDEX t_v ON t (id, v) WHERE length(v) < 20")
+
+    for i in 0..<220
+        if i == 110 then ms_checkpoint(db)
+        db.s.ok(s"INSERT INTO t VALUES ($i, '${dr_text(7000, i)}')")
+        if i % 10 == 0 then db.s.ok(s"UPDATE t SET v = 'short $i' WHERE id = $i")
+
+    ms_queries(["SELECT * FROM t ORDER BY id", "SELECT id FROM t WHERE v = 'short 30'"])
+
+/** How a database ends: closed, or crashed with a transaction open. */
+private ms_endings() -> [4]Option[CrashKeep] = [None, Some(KeepNone), Some(KeepAll), Some(KeepDrawn)]
+
+/** The process ends as `how` says, a transaction's changes to `t` and to the catalog in the durable log
+ * when it crashes.
+ */
+ms_end(db: *MsDb, how: Option[CrashKeep], has_t: bool)
+    how match
+        None -> db.dir.close().unwrap()
+        Some(keep) ->
+            var x = db.other()
+            x.ok("BEGIN")
+            if has_t then x.ok("INSERT INTO t VALUES (900, 'open'); DELETE FROM t WHERE id = 1")
+            x.ok(s"CREATE TABLE y (id int64 PRIMARY KEY, v text); INSERT INTO y VALUES (1, '${dr_text(20000, 5)}')")
+            db.dir.wal.flush().unwrap()
+            db.dir.abandon()
+            db.disks.die(keep)
+
+/** `db` holds `want`, is sound, and no open transaction's change is in it. */
+ms_whole(db: *MsDb, queries: Buf[string], want: Buf[Buf[Value]], what: string, file: string = __FILE__, line: long = __LINE__)
+    assert(ms_seen(db, queries) == want, what, file, line)
+    assert_eq(db.s.code("SELECT id FROM y"), "Q2001", what, file, line)
+    ms_sound(db, file, line)
+
+/** A database of `make` in mode `had`, ended each way, opened in the other mode, restarted there naming
+ * none, taken back, and restarted again: the same rows every time, and it takes a write each time.
+ */
+private ms_both_ways(name: string, had: u8, make: (*MsDb) -> Buf[string], limit: u64 = 0)
+    val to = ms_other(had)
+    var seed: u64 = 10
+
+    for how in ms_endings()
+        seed += 1
+        val k = ms_disks(name, seed)
+        var db = ms_open(k, Some(had), limit)
+        val queries = make(&db)
+        val want = ms_seen(&db, queries)
+        ms_end(&db, how, queries.len() > 0)
+
+        for round in 0..<2
+            val mode = if round == 0 then to else had
+            val what = s"$name, ended ${how.is_some()}, round $round"
+            db = ms_open(k, Some(mode), limit)
+            assert(db.dir.control.mode == mode && db.dir.switched_from == Some(ms_other(mode)), what)
+            assert_eq(k.mode(), mode, what)
+            ms_whole(&db, queries, want, what)
+            db.s.ok(s"CREATE TABLE w$round (id int64 PRIMARY KEY); INSERT INTO w$round VALUES (7)")
+            ms_end(&db, if round == 0 then how else None, queries.len() > 0)
+            db = ms_open(k, None, limit)
+            assert(db.dir.control.mode == mode && db.dir.switched_from.is_none(), what)
+            ms_whole(&db, queries, want, what)
+            assert_eq(db.s.rows(s"SELECT id FROM w$round").len(), usize(1), what)
+            ms_end(&db, if round == 0 then None else how, queries.len() > 0)
+
+        db = ms_open(k, None, limit)
+        ms_whole(&db, queries, want, name)
+        ms_done(&db)
+
+@test
+an_empty_memory_mode_database_goes_to_disk_and_back()
+    ms_both_ways("empty-m", ControlModeMemory, ms_empty)
+
+@test
+an_empty_database_on_disk_goes_to_memory_mode_and_back()
+    ms_both_ways("empty-d", ControlModeDisk, ms_empty)
+
+@test
+a_small_memory_mode_database_goes_to_disk_and_back()
+    ms_both_ways("small-m", ControlModeMemory, ms_small)
+
+@test
+a_small_database_on_disk_goes_to_memory_mode_and_back()
+    ms_both_ways("small-d", ControlModeDisk, ms_small)
+
+@test
+indexes_overflow_values_drops_identities_and_undo_go_to_disk_and_back()
+    ms_both_ways("rich-m", ControlModeMemory, ms_rich)
+
+@test
+indexes_overflow_values_drops_identities_and_undo_go_to_memory_mode_and_back()
+    ms_both_ways("rich-d", ControlModeDisk, ms_rich)
+
+@test
+a_memory_mode_database_larger_than_the_page_pool_goes_to_disk_and_back()
+    ms_both_ways("large-m", ControlModeMemory, ms_large, 1)
+
+@test
+a_database_on_disk_larger_than_its_page_pool_goes_to_memory_mode_and_back()
+    ms_both_ways("large-d", ControlModeDisk, ms_large, 1)
+
+@test
+a_change_to_disk_keeps_within_the_memory_limit()
+    // Every row is in the log alone, which has no record of a segment: redo still has to evict.
+    for captured in [false, true]
+        val k = ms_disks("limit", 31)
+        var db = ms_open(k, Some(ControlModeMemory))
+        db.s.ok("CREATE TABLE t (id int64 PRIMARY KEY, v text)")
+
+        for i in 0..<200
+            db.s.ok(s"INSERT INTO t VALUES ($i, '${dr_text(7000, i)}')")
+
+        if captured then db.dir.snapshot().unwrap()
+        val want = db.s.rows("SELECT * FROM t ORDER BY id")
+        db.dir.wal.flush().unwrap()
+        db.dir.abandon()
+        k.die(KeepNone)
+        val d = ms_begin(k, Some(ControlModeDisk)).unwrap()
+        d.memory_limit = 1
+        val r = d.recover().unwrap()
+        val pool = r.store.rows.data.pool.unwrap()
+        assert_eq(pool.capacity, 64)
+        assert(r.store.rows.data.allocated() > 2 * 64, s"${r.store.rows.data.allocated()} pages")
+        assert(captured || pool.evictions > 0, "redo evicted")
+        assert(pool.size() - pool.kept.len() <= 64, s"${pool.size()} frames")
+        d.abandon()
+        k.die(KeepNone)
+        db = ms_open(k, None, 1)
+        assert(db.s.rows("SELECT * FROM t ORDER BY id") == want, "every row")
+        ms_sound(&db)
+        ms_done(&db)
+
+@test
+a_database_changes_mode_many_times_with_writes_and_a_restart_between()
+    for durability in [ControlDurabilityLog, ControlDurabilitySnapshot]
+        val k = ms_disks("many", 32)
+        var db = ms_open(k, Some(ControlModeMemory), 0, durability)
+        db.s.ok("CREATE TABLE t (id int64 PRIMARY KEY, v text); CREATE INDEX t_v ON t (v) WHERE length(v) < 20")
+        var mode = ControlModeMemory
+
+        for i in 0..<8
+            db.s.ok(s"INSERT INTO t VALUES ($i, '${dr_text(9000 * (i % 3), i)}'); UPDATE t SET v = 'u$i' WHERE id = ${i / 2}")
+            val want = db.s.rows("SELECT * FROM t ORDER BY id")
+            // A crash under snapshot durability would lose the rows; a close takes them along.
+            if i % 2 == 0 || durability == ControlDurabilitySnapshot then db.dir.close().unwrap() else db.dir.abandon()
+            k.die(KeepNone)
+
+            if i % 3 == 2
+                db = ms_open(k, None, 0, if mode == ControlModeMemory then durability else ControlDurabilityLog)
+                db.dir.close().unwrap()
+
+            mode = ms_other(mode)
+            db = ms_open(k, Some(mode), 0, if mode == ControlModeMemory then durability else ControlDurabilityLog)
+            assert(db.s.rows("SELECT * FROM t ORDER BY id") == want, s"change $i")
+            assert_eq(db.s.rows(s"SELECT id FROM t WHERE v = 'u$i'").len(), usize(1), s"change $i")
+            ms_sound(&db)
+
+        ms_done(&db)
+
+@test
+a_memory_mode_restart_passes_every_structural_check_at_either_durability()
+    // A page in memory has no checksum, and under snapshot durability it has an LSN of the log let go.
+    for durability in [ControlDurabilityLog, ControlDurabilitySnapshot]
+        val k = ms_disks("checks", 35)
+        var db = ms_open(k, Some(ControlModeMemory), 0, durability)
+        val queries = ms_rich(&db)
+        val want = ms_seen(&db, queries)
+        ms_sound(&db)
+        db.dir.close().unwrap()
+
+        for _ in 0..<2
+            db = ms_open(k, None, 0, durability)
+            ms_whole(&db, queries, want, "after a close")
+            db.s.ok("UPDATE t SET v = 'late' WHERE id = 4")
+            ms_sound(&db)
+            db.dir.close().unwrap()
+
+        db = ms_open(k)
+        ms_done(&db)
+
+@test
+an_identity_goes_on_from_where_it_was_in_either_mode()
+    for had in [ControlModeMemory, ControlModeDisk]
+        for how in ms_endings()
+            val k = ms_disks("identity", 33)
+            var db = ms_open(k, Some(had))
+            db.s.ok("CREATE TABLE n (id int64 GENERATED ALWAYS AS IDENTITY PRIMARY KEY, w text)")
+            db.s.ok("INSERT INTO n (w) VALUES ('a'), ('b'), ('c'); DELETE FROM n WHERE w = 'c'")
+            ms_end(&db, how, false)
+            db = ms_open(k, Some(ms_other(had)))
+            db.s.ok("INSERT INTO n (w) VALUES ('d')")
+            assert_eq(db.s.rows("SELECT id FROM n WHERE id > 3").len(), usize(1), "no value is handed out twice")
+            ms_done(&db)
+
+@test
+a_transaction_s_outcome_is_known_after_the_change_that_recovered_it()
+    for had in [ControlModeMemory, ControlModeDisk]
+        val k = ms_disks("status", 34)
+        var db = ms_open(k, Some(had))
+        _ = ms_small(&db)
+        db.s.ok("BEGIN; INSERT INTO t VALUES (10, 'x')")
+        val id = db.s.e.store.active[db.s.e.store.active.len() - 1].id
+        db.s.ok("COMMIT")
+        db.dir.abandon()
+        k.die(KeepNone)
+        db = ms_open(k, Some(ms_other(had)))
+        var c = db.s.e.connect("terndb")
+
+        c.status(id) match
+            Ok(o) -> assert(o.state == Committed, "committed")
+            Err(f) -> assert(false, f.entries[0].code)
+
+        ms_done(&db)
+
+
+// -- what CONTROL says, and which files stay ---------------------------------------------------------
+
+@test
+control_names_the_new_mode_its_durability_and_the_checkpoint_it_changed_at()
+    for how in ms_endings()
+        val k = ms_disks("control", 40)
+        var db = ms_open(k, Some(ControlModeMemory))
+        _ = ms_small(&db)
+        ms_end(&db, how, true)
+        val m = k.control().unwrap()
+        assert(m.mode == ControlModeMemory && m.snapshot_lsn == m.redo_lsn && m.generation >= 1)
+        db = ms_open(k, Some(ControlModeDisk))
+        val d = k.control().unwrap()
+        assert(d.mode == ControlModeDisk && d.durability == ControlDurabilityLog && d.state == ControlStateOpen)
+        assert_eq(d.generation, m.generation + 1)
+        assert(d.redo_lsn > m.redo_lsn && d.checkpoint_lsn > d.redo_lsn && d.snapshot_lsn == 0)
+        assert_eq(d.db_uuid, m.db_uuid)
+        assert_eq(d.timeline, m.timeline)
+        assert(!exists(s"${k.path}/data.${m.generation}") && !exists(s"${k.path}/undo.${m.generation}"), "the old generation is gone")
+        assert(exists(s"${k.path}/data.${d.generation}") && exists(s"${k.path}/undo.${d.generation}"))
+        ms_end(&db, how, true)
+
+        // Nothing is rewritten on the way back: the same generation and, after a checkpoint, its LSN.
+        db = ms_open(k, Some(ControlModeMemory), 0, ControlDurabilitySnapshot)
+        val b = k.control().unwrap()
+        assert(b.mode == ControlModeMemory && b.durability == ControlDurabilitySnapshot && b.state == ControlStateOpen)
+        assert_eq(b.generation, d.generation)
+        assert(b.redo_lsn > d.redo_lsn && b.snapshot_lsn == b.redo_lsn)
+        db.dir.snapshot().unwrap()
+        assert_eq(k.control().unwrap().generation, d.generation + 1)
+        assert(!exists(s"${k.path}/data.${d.generation}"))
+        ms_done(&db)
+
+@test
+a_change_that_recovers_says_what_it_recovered_and_from_which_mode()
+    val k = ms_disks("line", 41)
+    var db = ms_open(k, Some(ControlModeMemory))
+    _ = ms_small(&db)
+    assert(!startup_line(db.dir, 5).contains("changed"), startup_line(db.dir, 5))
+    ms_end(&db, Some(KeepNone), true)
+    db = ms_open(k, Some(ControlModeDisk))
+    var line = startup_line(db.dir, 5)
+    assert(line.contains(", disk mode, changed from memory mode, after a crash, recovered LSN ") && line.contains(", 1 rolled back, in 5 ms"), line)
+    ms_end(&db, Some(KeepNone), true)
+    db = ms_open(k, Some(ControlModeMemory))
+    line = startup_line(db.dir, 6)
+    assert(line.contains(", memory mode, changed from disk mode, after a crash, recovered LSN ") && line.contains(", 1 rolled back, in 6 ms"), line)
+    assert(!line.contains(" 0 redone"), line)
+    db.dir.close().unwrap()
+    db = ms_open(k, Some(ControlModeDisk))
+    line = startup_line(db.dir, 7)
+    assert(line.contains(", disk mode, changed from memory mode, after a clean shutdown, "), line)
+    ms_done(&db)
+
+@test
+an_open_that_names_the_mode_it_is_in_changes_nothing()
+    for had in [ControlModeMemory, ControlModeDisk]
+        val k = ms_disks("same", 42)
+        var db = ms_open(k, Some(had))
+        _ = ms_small(&db)
+        db.dir.close().unwrap()
+        val g = k.control().unwrap().generation
+        db = ms_open(k, Some(had))
+        assert(db.dir.switched_from.is_none() && db.dir.control.generation == g)
+        ms_done(&db)
+
+@test
+an_open_let_go_before_it_recovers_changes_no_mode()
+    for had in [ControlModeMemory, ControlModeDisk]
+        for closes in [true, false]
+            val k = ms_disks("unrecovered", 43)
+            var db = ms_open(k, Some(had))
+            val queries = ms_small(&db)
+            val want = ms_seen(&db, queries)
+            ms_end(&db, Some(KeepNone), true)
+            val d = ms_begin(k, Some(ms_other(had))).unwrap()
+            assert_eq(d.control.mode, had)
+            if closes then d.close().unwrap() else d.abandon()
+            assert_eq(k.mode(), had)
+            db = ms_open(k)
+            ms_whole(&db, queries, want, ms_word(had))
+            ms_done(&db)
+
+@test
+real_files_change_mode_both_ways_and_the_generations_follow()
+    val path = make_temp_dir("terndb-ms-files").unwrap()
+
+    for i in 0..<5
+        val mode = if i % 2 == 0 then ControlModeDisk else ControlModeMemory
+        val d = open_data_dir_over(path, CreateIfMissing, MsShift, None, None, Some(mode)).unwrap()
+        val e = d.serve_engine(1700000000000000, ManualClock(0)).unwrap()
+        var s = SqSession(e, ew_duo(e), 0)
+
+        if i == 0
+            s.ok("CREATE TABLE t (id int64 PRIMARY KEY, v text)")
+        else
+            assert_eq(s.rows("SELECT id FROM t").len(), usize(i))
+            assert(s.rows("SELECT v FROM t WHERE id = 0") == s.rows(s"SELECT '${dr_text(50000, 0)}'"))
+
+        s.ok(s"INSERT INTO t VALUES ($i, '${dr_text(50000, i)}')")
+        e.store.check_pages().unwrap()
+        var generations: usize = 0
+
+        for name in entries(path).unwrap()
+            if parse_generation_dir(name).is_some() then generations += 1
+
+        assert_eq(generations, usize(2), "one generation's two directories")
+        if i % 3 == 0 then d.abandon() else d.close().unwrap()
+
+    remove_dir_all(path).unwrap()
+
+
+// -- what a segment holds that is not in use -----------------------------------------------------------
+
+/** Flips a bit of page `pid` in the simulated segments of `k`'s live generation. */
+private ms_damage(k: &MsDisks, pid: u64)
+    val key = segment_of(pid).unwrap()
+    val g = k.control().unwrap().generation
+
+    for (n, s) in k.segs
+        if n == g then s.disk(segment_space(key), segment_number(key)).unwrap().flip_bit(pid_slot(pid).unwrap(), 8 * 9000)
+
+/** Whether page `pid` was ever written in `k`'s live generation. */
+private ms_stored(k: &MsDisks, pid: u64) -> bool
+    val key = segment_of(pid).unwrap()
+    val io = page_io(k.live().segment_device(segment_space(key), segment_number(key)).unwrap())
+    var page = buf_filled(DbPageSize, u8(0))
+    io.read_unchecked(pid, page.view_mut()).unwrap()
+    !zero_page(page.view())
+
+@test
+undo_truncated_away_and_freed_pages_left_in_the_segments_are_passed_over_damaged_or_not()
+    for damaged in [false, true]
+        for how in ms_endings()
+            val k = ms_disks("stale", 50)
+            var db = ms_open(k, Some(ControlModeDisk))
+            // Written to the segments while in use, and not again.
+            db.s.ok(s"CREATE TABLE early (id int64 PRIMARY KEY, v text); INSERT INTO early VALUES (1, '${dr_text(700000, 3)}')")
+            // A session reading from before them keeps the undo of these while they are written.
+            var x = db.other()
+            x.ok("BEGIN; SELECT id FROM early")
+
+            for i in 0..<12
+                db.s.ok(s"INSERT INTO early VALUES (2, '${dr_text(3000, i)}'); UPDATE early SET v = '${dr_text(3000, i + 50)}' WHERE id = 2; DELETE FROM early WHERE id = 2")
+
+            db.dir.checkpoint().unwrap()
+            x.ok("COMMIT")
+            db.s.ok("DROP TABLE early")
+            val queries = ms_rich(&db)
+            db.dir.checkpoint().unwrap()
+            val want = ms_seen(&db, queries)
+            var undo = UndoSpaceTag
+
+            while !ms_stored(k, undo)
+                undo += 1
+
+            assert(db.rows().space.low / 16384 > (undo & PidNumberMask), "the undo page is not in use")
+            var root: u64 = 1
+
+            while db.rows().data.is_allocated(root) || !ms_stored(k, root)
+                root += 1
+
+            ms_end(&db, how, true)
+            assert(ms_stored(k, undo) && ms_stored(k, root), "both are in the segments still")
+
+            if damaged
+                ms_damage(k, undo)
+                ms_damage(k, root)
+
+            db = ms_open(k, Some(ControlModeMemory))
+            ms_whole(&db, queries, want, "over stale pages")
+            // The same segments are loaded again at the next open, before any snapshot.
+            db.s.ok("INSERT INTO t VALUES (70, 'more'); DELETE FROM t WHERE id = 70")
+            ms_end(&db, Some(KeepNone), true)
+            db = ms_open(k)
+            ms_whole(&db, queries, want, "loaded again")
+            ms_end(&db, Some(KeepAll), true)
+            db = ms_open(k, Some(ControlModeDisk))
+            ms_whole(&db, queries, want, "copied to disk")
+            assert(!ms_stored(k, undo), "what is not in use is not copied")
+            ms_done(&db)
+
+@test
+a_damaged_page_in_use_fails_the_change_to_memory_mode_and_the_directory_stays_on_disk()
+    val k = ms_disks("damage", 51)
+    var db = ms_open(k, Some(ControlModeDisk))
+    db.s.ok(s"CREATE TABLE t (id int64 PRIMARY KEY, v text); INSERT INTO t VALUES (1, 'a'); CREATE TABLE u (id int64 PRIMARY KEY); INSERT INTO u VALUES (1)")
+    val root = db.rows().tree_of(db.store().catalog.tables[db.store().catalog.table_at(QualName(SqlDefaultSchema, "u")).unwrap()].oid).unwrap().root
+    db.dir.close().unwrap()
+    val want = k.control().unwrap()
+    ms_damage(k, root)
+    assert_eq(ms_code(ms_try(k, Some(ControlModeMemory))), "D1001")
+    val c = k.control().unwrap()
+    assert(c.mode == ControlModeDisk && c.generation == want.generation)
+    // A table whose root cannot be read fails the open on disk as well, so the page is put back.
+    ms_damage(k, root)
+    db = ms_open(k)
+    assert_eq(db.s.rows("SELECT id FROM t").len() + db.s.rows("SELECT id FROM u").len(), usize(2))
+    db.dir.close().unwrap()
+    db = ms_open(k, Some(ControlModeMemory))
+    ms_done(&db)
+
+@test
+a_damaged_page_of_a_generation_fails_the_change_to_disk_and_the_directory_stays_in_memory_mode()
+    val k = ms_disks("damage-m", 52)
+    var db = ms_open(k, Some(ControlModeDisk))
+    val queries = ms_small(&db)
+    val want = ms_seen(&db, queries)
+    val root = db.rows().tree_of(db.store().catalog.tables[db.store().catalog.table_at(QualName(SqlDefaultSchema, "t")).unwrap()].oid).unwrap().root
+    db.dir.close().unwrap()
+    db = ms_open(k, Some(ControlModeMemory))
+    // The generation is the simulated one until the first snapshot.
+    db.dir.abandon()
+    ms_damage(k, root)
+    assert_eq(ms_code(ms_try(k, Some(ControlModeDisk))), "D1001")
+    val c = k.control().unwrap()
+    assert_eq(c.mode, ControlModeMemory)
+    assert(!exists(s"${k.path}/data.${c.generation + 1}"), "the copies are deleted")
+    ms_damage(k, root)
+    db = ms_open(k)
+    ms_whole(&db, queries, want, "the page put back")
+    ms_done(&db)
+
+
+// -- memory ------------------------------------------------------------------------------------------
+
+@test
+a_database_fits_in_memory_up_to_the_octet()
+    val needs = 10 * FrameMemory
+    assert(fits_memory("/d", 10, Some(needs)).is_ok(), "exactly as much")
+    assert(fits_memory("/d", 10, None).is_ok(), "not known")
+    assert(fits_memory("/d", 0, Some(0)).is_ok(), "nothing")
+    val e = fits_memory("/d", 10, Some(needs - 1)).unwrap_err()
+    assert_eq(e.code, "C2001")
+    assert(e.message.contains("/d") && e.message.contains(s"$needs") && e.message.contains(s"${needs - 1}"), e.message)
+    assert(e.details.iter().any((d) -> d.key == "needed" && d.value == s"$needs"))
+    assert(e.details.iter().any((d) -> d.key == "memory" && d.value == s"${needs - 1}"))
+
+@test
+the_machine_says_how_much_memory_it_has()
+    val n = physical_memory().unwrap()
+    assert(n >= 256 * 1024 * 1024 && n % 4096 == 0, s"$n octets")
+
+@test
+a_clean_database_too_large_for_memory_is_refused_with_nothing_written()
+    val k = ms_disks("ram", 60)
+    var db = ms_open(k, Some(ControlModeDisk))
+    val queries = ms_small(&db)
+    val want = ms_seen(&db, queries)
+    val pages = db.rows().data.allocated()
+    db.dir.close().unwrap()
+    val before = k.control().unwrap()
+    val ios = buf[DiskOp]()
+    k.ctl.kinds = Some(ios)
+    assert_eq(ms_code(ms_begin(k, Some(ControlModeMemory), Some(pages * FrameMemory - 1))), "C2001")
+    k.ctl.kinds = None
+    assert(ios.len() > 0 && !ios.iter().any((op) -> op != DiskRead), "CONTROL was read and not written")
+    assert(k.control().unwrap() == before, "CONTROL is as it was")
+    db = ms_open(k)
+    ms_whole(&db, queries, want, "on disk still")
+    ms_done(&db)
+
+@test
+a_crashed_database_too_large_for_memory_is_recovered_and_closed_on_disk()
+    val k = ms_disks("ram-crash", 61)
+    var db = ms_open(k, Some(ControlModeDisk))
+    val queries = ms_small(&db)
+    val want = ms_seen(&db, queries)
+    ms_end(&db, Some(KeepDrawn), true)
+    // Known only once it is recovered.
+    val d = ms_begin(k, Some(ControlModeMemory), Some(FrameMemory)).unwrap()
+    assert_eq(ms_code(d.recover()), "C2001")
+    assert(d.shut, "the directory is let go")
+    val c = k.control().unwrap()
+    assert(c.mode == ControlModeDisk && c.state == ControlStateClean)
+    db = ms_open(k)
+    assert(db.dir.clean && db.dir.opened.unwrap().redo.seen == 0, "nothing is left to recover")
+    ms_whole(&db, queries, want, "on disk still")
+    ms_done(&db)
+
+@test
+a_database_exactly_as_large_as_memory_changes_mode()
+    val k = ms_disks("ram-fits", 62)
+    var db = ms_open(k, Some(ControlModeDisk))
+    val queries = ms_small(&db)
+    val want = ms_seen(&db, queries)
+    db.dir.close().unwrap()
+    db = ms_open(k)
+    val pages = db.rows().data.allocated() + u64(db.rows().space.pages.len())
+    db.dir.close().unwrap()
+
+    for (ram, code) in [(pages * FrameMemory - 1, "C2001"), (pages * FrameMemory, "ok")]
+        val got = ms_begin(k, Some(ControlModeMemory), Some(ram)) match
+            Err(e) -> e.code
+            Ok(d) ->
+                val c = ms_code(d.recover())
+                d.abandon()
+                c
+
+        assert_eq(got, code)
+
+    db = ms_open(k)
+    assert_eq(db.dir.control.mode, ControlModeMemory)
+    ms_whole(&db, queries, want, "in memory mode")
+    ms_done(&db)
+
+@test
+the_machine_s_memory_is_no_limit_to_a_change_to_disk_or_to_a_memory_mode_restart()
+    val k = ms_disks("ram-other", 63)
+    var db = ms_open(k, Some(ControlModeMemory))
+    _ = ms_small(&db)
+    db.dir.close().unwrap()
+    val d = ms_begin(k, Some(ControlModeMemory), Some(1)).unwrap()
+    d.recover().unwrap()
+    d.close().unwrap()
+    val e = ms_begin(k, Some(ControlModeDisk), Some(1)).unwrap()
+    e.recover().unwrap()
+    e.close().unwrap()
+    remove_dir_all(k.path).unwrap()
+
+
+// -- what cannot be written ----------------------------------------------------------------------------
+
+@test
+a_directory_that_takes_no_new_entry_stays_in_memory_mode()
+    val k = ms_disks("unwritable", 70)
+    var db = ms_open(k, Some(ControlModeMemory))
+    val queries = ms_small(&db)
+    val want = ms_seen(&db, queries)
+    db.dir.close().unwrap()
+    set_permissions(k.path, 0o555).unwrap()
+    assert_eq(ms_code(ms_try(k, Some(ControlModeDisk))), "D4004")
+    assert_eq(k.mode(), ControlModeMemory)
+    set_permissions(k.path, 0o755).unwrap()
+    db = ms_open(k)
+    ms_whole(&db, queries, want, "in memory mode still")
+    db.dir.close().unwrap()
+    db = ms_open(k, Some(ControlModeDisk))
+    ms_whole(&db, queries, want, "once it can be written")
+    ms_done(&db)
+
+@test
+a_locked_directory_is_refused_in_the_other_mode_as_in_its_own()
+    for had in [ControlModeMemory, ControlModeDisk]
+        val k = ms_disks("locked", 71)
+        var db = ms_open(k, Some(had))
+        _ = ms_small(&db)
+
+        for mode in [Some(had), Some(ms_other(had)), None]
+            assert_eq(ms_code(open_data_dir_over(k.path, CreateIfMissing, MsShift, None, None, mode)), "D4001")
+
+        db.s.ok("INSERT INTO t VALUES (9, 'on')")
+        ms_done(&db)
+
+@test
+a_failed_change_to_disk_deletes_what_it_wrote_and_its_log_serves_either_mode()
+    // The change fails at its last step before CONTROL, all it logged durable: memory mode goes on over
+    // that log, and a second change redoes it.
+    for durability in [ControlDurabilityLog, ControlDurabilitySnapshot]
+        for again in [None, Some(ControlModeDisk)]
+            val k = ms_disks("failed", 72)
+            var db = ms_open(k, Some(ControlModeMemory), 0, durability)
+            val queries = ms_rich(&db)
+            if durability == ControlDurabilitySnapshot then db.dir.snapshot().unwrap()
+            val want = ms_seen(&db, queries)
+            var x = db.other()
+            x.ok(s"BEGIN; INSERT INTO t VALUES (900, 'open'); INSERT INTO big VALUES (9, '${dr_text(60000, 4)}')")
+            if durability == ControlDurabilitySnapshot then db.dir.snapshot().unwrap()
+            db.dir.wal.flush().unwrap()
+            db.dir.abandon()
+            k.die(KeepNone)
+            val g = k.control().unwrap().generation
+            val d = ms_begin(k, Some(ControlModeDisk)).unwrap()
+            // The segments' sync in the checkpoint fails.
+            val (_, made) = k.segs[k.segs.len() - 1]
+            val fuse = sim_fuse(0xFFFFFFFF, DkCrash(KeepNone))
+            made.arm(fuse)
+            k.ctl.fail_next_sync(KeepNone)
+            assert_eq(ms_code(d.recover()), "D4004")
+            assert(fuse.count > 0, "the copies were written")
+            k.die(KeepAll)
+            assert(k.mode() == ControlModeMemory && k.control().unwrap().generation == g)
+            db = ms_open(k, again)
+            ms_whole(&db, queries, want, s"after the failure, ${again.is_some()}")
+            db.s.ok("INSERT INTO t VALUES (71, 'on')")
+            db.dir.close().unwrap()
+            db = ms_open(k, Some(ms_other(db.dir.control.mode)))
+            assert_eq(db.s.rows("SELECT id FROM t WHERE id = 71").len(), usize(1))
+            ms_sound(&db)
+            ms_done(&db)
+
+@test
+an_old_generation_that_cannot_be_deleted_fails_the_open_with_the_mode_changed()
+    // CONTROL names the new generation already: nothing is lost, and the next open deletes the old one.
+    val k = ms_disks("undeletable", 73)
+    var db = ms_open(k, Some(ControlModeMemory))
+    val queries = ms_small(&db)
+    val want = ms_seen(&db, queries)
+    db.dir.close().unwrap()
+    val old = s"${k.path}/data.${k.control().unwrap().generation}"
+    assert(entries(old).unwrap().len() > 0, "the snapshot's segment is in it")
+    set_permissions(old, 0o555).unwrap()
+    assert_eq(ms_code(ms_try(k, Some(ControlModeDisk))), "D4004")
+    assert_eq(k.mode(), ControlModeDisk)
+    set_permissions(old, 0o755).unwrap()
+    db = ms_open(k)
+    assert(!exists(old), "the next open deletes it")
+    ms_whole(&db, queries, want, "on disk")
+    ms_done(&db)
+
+@test
+a_creation_cut_short_in_one_mode_is_made_again_or_changed_in_the_other()
+    for had in [ControlModeMemory, ControlModeDisk]
+        for keep in [KeepNone, KeepAll]
+            val count = sim_fuse(0xFFFFFFFF, DkCrash(keep))
+            val whole = ms_disks("creation", 74)
+            whole.arm(count)
+            ms_open(whole, Some(had)).dir.abandon()
+            remove_dir_all(whole.path).unwrap()
+            assert(count.count > 4, s"${count.count} I/Os")
+
+            for at in 0..<count.count
+                val k = ms_disks("creation", 74)
+                k.arm(sim_fuse(at, DkCrash(keep)))
+                assert_eq(ms_code(ms_try(k, Some(had))), "D4004", s"I/O $at")
+                k.die(keep)
+                var db = ms_open(k, Some(ms_other(had)))
+                assert_eq(db.dir.control.mode, ms_other(had), s"I/O $at")
+                val queries = ms_small(&db)
+                val want = ms_seen(&db, queries)
+                ms_end(&db, Some(KeepNone), true)
+                db = ms_open(k, Some(had))
+                ms_whole(&db, queries, want, s"created up to I/O $at in ${ms_word(had)} mode")
+                ms_done(&db)
+
+
+// -- the pages in use of a generation -------------------------------------------------------------------
+
+private ms_page(files: &SegmentFiles, pid: u64, kind: u8, allocated: []const u64 = [])
+    val f: &PageFrame = PageFrame(pid, 0, 0, [0; 16384])
+    page_init(&*f, kind, 0, 0, 0, None, None)
+
+    for n in allocated
+        val bit = usize(n % SegmentPages)
+        f.page[64 + bit / 8] = f.page[64 + bit / 8] | (u8(1) << u8(bit % 8))
+
+    if kind == PageTypeBitmap then wr32(&*f, 52, u32(allocated.len))
+    val key = segment_of(pid).unwrap()
+    if !files.segment_exists(segment_space(key), segment_number(key)).unwrap() then files.create_segment(segment_space(key), segment_number(key)).unwrap()
+    var img = page_image(&*f)
+    page_io(files.segment_device(segment_space(key), segment_number(key)).unwrap()).write(pid, img.view_mut()).unwrap()
+
+private ms_checkpoint_of(low: u64, high: u64) -> Option[WalCheckpoint] = Some(WalCheckpoint(0, 0, 1, 1024, low, high, 0, 0, buf()))
+
+private ms_pids(files: &SegmentFiles, cp: Option[WalCheckpoint]) -> string
+    val out = buf[u64]()
+
+    live_pages(files, cp, f -> ms_note(out, f)) match
+        Err(e) -> return e.code
+        Ok(n) -> assert_eq(n, u64(out.len()))
+
+    var text = ""
+
+    for pid in out
+        text = if pid & UndoSpaceTag != 0 then s"$text u${pid & PidNumberMask}" else s"$text $pid"
+
+    text
+
+private ms_note(out: Buf[u64], f: &PageFrame) -> Result[unit, CodecError]
+    out.push(f.pid)
+    Ok(())
+
+private ms_files(name: string) -> (string, &SegmentFiles)
+    val path = make_temp_dir(s"terndb-ms-$name").unwrap()
+    sysl.fs.make_dir(s"$path/data.0").unwrap()
+    sysl.fs.make_dir(s"$path/undo.0").unwrap()
+    (path, FileSegments(path, 0))
+
+@test
+the_pages_in_use_are_the_allocated_ones_and_the_undo_from_undo_low_to_undo_high()
+    val (path, files) = ms_files("live")
+    val first = undo_page_first(0)
+    assert_eq(ms_pids(files, None), "", "no checkpoint")
+    assert_eq(ms_pids(files, ms_checkpoint_of(first, first)), "", "no segment")
+    // Page 65,535 is the last of segment 0; 2 is free, and 3 allocated and never written.
+    ms_page(files, 0, PageTypeBitmap, [0, 1, 3, SegmentPages - 1])
+    ms_page(files, 1, PageTypeLeaf)
+    ms_page(files, 2, PageTypeLeaf)
+    ms_page(files, SegmentPages - 1, PageTypeLeaf)
+    assert_eq(ms_pids(files, None), "", "a generation with no checkpoint is empty")
+    assert_eq(ms_pids(files, ms_checkpoint_of(first, first)), s" 0 1 ${SegmentPages - 1}")
+    ms_page(files, SegmentPages, PageTypeBitmap, [0, 9])
+    ms_page(files, SegmentPages + 9, PageTypeLeaf)
+    assert_eq(ms_pids(files, ms_checkpoint_of(first, first)), s" 0 1 ${SegmentPages - 1} $SegmentPages ${SegmentPages + 9}")
+    assert_eq(allocated_in(files).unwrap(), u64(6), "as the bitmaps count them")
+
+    // Undo across the end of a segment, with a page before it and one after it.
+    for n in UndoSegmentPages - 3..UndoSegmentPages + 2
+        ms_page(files, UndoSpaceTag | n, PageTypeUndo)
+
+    val data = s" 0 1 ${SegmentPages - 1} $SegmentPages ${SegmentPages + 9}"
+    val low = undo_page_first(UndoSegmentPages - 2)
+    assert_eq(ms_pids(files, ms_checkpoint_of(low, undo_page_first(UndoSegmentPages + 1) + 50)), s"$data u4094 u4095 u4096 u4097")
+    assert_eq(ms_pids(files, ms_checkpoint_of(low, low + 50)), s"$data u4094")
+    // Undo that begins in a segment whose first pages were never there.
+    assert_eq(ms_pids(files, ms_checkpoint_of(undo_page_first(2 * UndoSegmentPages), undo_page_first(2 * UndoSegmentPages))), data)
+    remove_dir_all(path).unwrap()
+
+@test
+a_data_segment_never_opened_ends_the_space_and_one_opened_after_it_is_corrupt()
+    val (path, files) = ms_files("unopened")
+    val first = undo_page_first(0)
+    ms_page(files, 0, PageTypeBitmap, [0, 1])
+    ms_page(files, 1, PageTypeLeaf)
+    files.create_segment(DataSpace, 1).unwrap()
+    assert_eq(ms_pids(files, ms_checkpoint_of(first, first)), " 0 1")
+    ms_page(files, 2 * SegmentPages, PageTypeBitmap, [0])
+    assert_eq(ms_pids(files, ms_checkpoint_of(first, first)), "D1001")
+    remove_dir_all(path).unwrap()
+
+@test
+a_segment_that_begins_with_another_page_and_a_page_in_the_wrong_place_are_corrupt()
+    val first = undo_page_first(0)
+    val (path, files) = ms_files("misplaced")
+    ms_page(files, 0, PageTypeLeaf)
+    assert_eq(ms_pids(files, ms_checkpoint_of(first, first)), "D1001")
+    assert_eq(ms_code(allocated_in(files)), "D1001")
+    ms_page(files, 0, PageTypeBitmap, [0, 1])
+    // Page 5's bytes at page 1's place.
+    ms_page(files, 5, PageTypeLeaf)
+    val dev = files.segment_device(DataSpace, 0).unwrap()
+    var page = buf_filled(DbPageSize, u8(0))
+    dev.read_page(5, page.view_mut()).unwrap()
+    dev.write_page(1, page.view()).unwrap()
+    assert_eq(ms_pids(files, ms_checkpoint_of(first, first)), "D1001")
+    remove_dir_all(path).unwrap()
+
+@test
+a_generation_of_several_segments_of_each_space_is_copied_segment_by_segment()
+    val (path, files) = ms_files("copy-many")
+    val (to_path, to) = ms_files("copy-to")
+    ms_page(files, 0, PageTypeBitmap, [0, 1])
+    ms_page(files, 1, PageTypeLeaf)
+    ms_page(files, SegmentPages, PageTypeBitmap, [0, 9])
+    ms_page(files, SegmentPages + 9, PageTypeLeaf)
+
+    for n in UndoSegmentPages - 1..UndoSegmentPages
+        ms_page(files, UndoSpaceTag | n, PageTypeUndo)
+
+    val cp = ms_checkpoint_of(undo_page_first(UndoSegmentPages - 1), undo_page_first(UndoSegmentPages))
+    assert_eq(copy_generation(files, to, cp).unwrap(), u64(6))
+    assert_eq(ms_pids(to, cp), ms_pids(files, cp))
+    assert_eq(allocated_in(to).unwrap(), u64(4))
+    remove_dir_all(path).unwrap()
+    remove_dir_all(to_path).unwrap()
+
+@test
+a_copied_generation_holds_the_same_pages_and_no_other()
+    val (path, files) = ms_files("copy")
+    ms_page(files, 0, PageTypeBitmap, [0, 1, 7])
+    for pid in [u64(1), 2, 7]
+        ms_page(files, pid, PageTypeLeaf)
+
+    for n in 0..5
+        ms_page(files, UndoSpaceTag | u64(n), PageTypeUndo)
+
+    val cp = ms_checkpoint_of(undo_page_first(2), undo_page_first(4) + 10)
+    val to = sim_segment_files(9)
+    assert_eq(copy_generation(files, to, cp).unwrap(), u64(6))
+    assert_eq(ms_pids(to, cp), " 0 1 7 u2 u3 u4")
+    assert_eq(to.disk(DataSpace, 0).unwrap().unsynced() + to.disk(UndoSpace, 0).unwrap().unsynced(), usize(0), "synced")
+    assert(zero_page(to.disk(DataSpace, 0).unwrap().durable_page(2).view()), "a free page is not copied")
+    assert(zero_page(to.disk(UndoSpace, 0).unwrap().durable_page(1).view()), "nor undo truncated away")
+    assert_eq(copy_generation(files, sim_segment_files(10), None).unwrap(), u64(0))
+    remove_dir_all(path).unwrap()

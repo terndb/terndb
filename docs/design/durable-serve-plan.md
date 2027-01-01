@@ -295,12 +295,7 @@ those of a failed commit in `data_dir_sync_failure_tests.sysl`; the ones about s
 mode alone. `tests/acceptance/serve_mode.sh` tests the option on the program, and `serve_data_sigkill.sh` takes the
 mode to run in. The C ABI opens a directory by the same rules (`open_serve_dir`), on the database's engine thread, which
 takes its snapshots and checkpoints between requests (`capi/capi_dir.sysl`, Q742-Q747); `tests/capi/driver.c` runs it in
-both modes. What it leaves to the other slices:
-- **Slice 6.** Opening a directory in the other mode is `C1007` (Q714). Memory mode logs no page images, so after a
-  promotion the redo range holds changes with no `FPI` before them: a checkpoint that wrote those pages in place and was
-  torn could not be recovered. The first checkpoint after a promotion must go to fresh files, as a generation does. The
-  other way, a segment keeps the undo pages below `undo_low`, which a generation never holds: the memory-mode load
-  must pass over them, since it takes the undo space from the pages it finds.
+both modes.
 
 Slice 4 is built (`buffer.md` § Checkpoints, which has the argument for its order): `DataDir.checkpoint_begin`, `_step`,
 `_finish` and `_end` over `PagePool.write_back` and `sync_segments`, with the dirty page table of `checkpoint.sysl`. It
@@ -314,6 +309,62 @@ for the order of its writes): `PagePool` takes a limit, `DataDir.memory_limit` (
 `pool_evict_tests.sysl` covers the pool, trees, cursors, chains, undo, the smallest pool, failures and every step of a
 checkpoint; `pool_evict_model_tests.sysl` a crash at every I/O, torn writes, and a random run with a tiny pool, crashes
 and checkpoints against a model and memory mode.
+
+Slice 6 is built: § A change of mode.
+
+#### A change of mode
+
+An open that names the other mode than `CONTROL`'s changes the directory in `DataDir.recover` (`to_disk`, `to_memory`;
+the pages are read and copied by `mode_switch.sysl`), which the server and the library both reach through
+`open_serve_dir`. The spec has the steps (§8.3); this is why D23 holds at each.
+
+**When the mode changes.** At the one write of `CONTROL` that names the new mode. A slot is written whole or not at all
+(§2.2), so an open finds the directory before that write or after it, and never between.
+
+**To disk.** Let `CONTROL` name generation g and redo from R.
+
+- *Before the write, whatever has been done is invisible or harmless.* The copies are in generation g + 1, which an
+  open deletes, since `CONTROL` names g. Generation g is only read. The log has grown by what recovery and the
+  checkpoint appended: compensations and aborts of the losers, page images, `FILE_*` and `CHECKPOINT_*` records. To an
+  open in memory mode this is a log that goes on from R: an `FPI` holds the page as redo has it at that point,
+  compensations are what its own undo would write, `FILE_*` records change nothing there, and a checkpoint counts
+  only when `CONTROL` names it. A loser is rolled back in the log or not at all, and an undo cut short goes on
+  from where its compensations end (§6.9).
+- *A second attempt meets the log of the first.* It copies g again and redoes from the same R, so each `FILE_EXTEND`
+  finds the segment as the first attempt had it, and redo by `page_lsn` does the rest.
+- *At the write, generation g + 1 is whole and synced and its `CHECKPOINT_END` durable*, with nothing owed below its
+  `redo_lsn` B. From here it is a database on disk that has just been checkpointed (`buffer.md` § Checkpoints).
+- *After it, a page written in place can be torn, and its image is in the log.* The horizon is B, so the first change
+  of each page after B logs an `FPI`, and no redo begins below B. This is why the copies are needed: writing g's own
+  pages would need an image for each, and the memory-mode log between R and B has none.
+- *Generation g is deleted and the log below B recycled only after the write is durable*, when no slot an open can
+  choose names them (Q705).
+
+**To memory mode.** The directory is recovered and checkpointed on disk, so `CONTROL` (mode on disk) names generation g
+and redo from B, with every page in use in g as of B, whole.
+
+- *Before the write* the pages have only been read. Opening the store over them may log, and an open on disk may have to
+  redo that, so its first change of a page after B logs the image, as on disk.
+- *At the write* the mode becomes memory, and g and B stay. Memory mode loads the pages in use of g and redoes from B:
+  the same pages and the same log an open on disk would have begun with.
+- *After it* g is never written (D24), so no image is needed, and the horizon is 0. The first snapshot makes g + 1, and
+  deletes g once `CONTROL` names g + 1, like any other.
+
+**Which pages are in use.** A segment that was worked on in place keeps what a generation written by a snapshot never
+holds: freed pages, and undo below `undo_low`. Either may be torn, since neither is owed to a checkpoint. The bitmaps
+and the checkpoint's undo bounds say which pages count (`live_pages`), and the others are not looked at.
+
+**What can fail.** A failure before the write lets the directory go in its old mode, and deletes the copies. A failure
+of the write itself may leave either, so both generations are kept: the next open reads `CONTROL`, and deletes the one
+it does not name. A failure after it (deleting g, recycling the log) is an error of an open whose mode has changed.
+A database that does not fit in memory is refused memory mode (Q753).
+
+`mode_switch_tests.sysl` takes each kind of database both ways, with restarts, clean and crashed endings, damaged pages
+that are not in use, the memory check and a directory that cannot be written. `mode_switch_fault_tests.sysl` has a fault
+at every I/O of every device (`SimFuse`) in each change and in the first checkpoint and the first snapshot after it, and
+a random run that changes modes between writes, captures, faults and crashes, against a model.
+`tests/acceptance/mode_change_sigkill.sh` kills real servers as they change it, and `tests/capi/driver.c`
+(`dir_mode_change`, `dir_sigkill_mode_change`) does the same to the library.
 
 ### Stage 8 — startup, shutdown and failure in the server
 

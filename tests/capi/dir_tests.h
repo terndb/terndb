@@ -225,7 +225,12 @@ static void test_dir_default_mode(void) {
     terndb_db *db = open_with(sub, NULL); /* missing, so it is made */
     CHECK(terndb_db_is_memory(db));
     close_ok(db);
-    refused(sub, config("mode", "disk", NULL), "C1007", "reason", "mode_change");
+    db = open_mode(sub, "disk");
+    CHECK(!terndb_db_is_memory(db));
+    close_ok(db);
+    db = open_with(sub, NULL); /* found on disk now */
+    CHECK(!terndb_db_is_memory(db));
+    close_ok(db);
     drop_dir(path);
 }
 
@@ -320,7 +325,8 @@ static void test_dir_settings_refused(void) {
     drop_dir(path);
 }
 
-static void test_dir_mode_change_refused(void) {
+/* There and back, a row written in each mode, and each time found by an open that names none. */
+static void test_dir_mode_change(void) {
     init();
     EACH_MODE(m) {
         char path[256];
@@ -329,10 +335,67 @@ static void test_dir_mode_change_refused(void) {
         terndb_db *db = made(path, MODES[m], &c);
         terndb_conn_close(c);
         close_ok(db);
-        refused(path, config("mode", MODES[1 - m], NULL), "C1007", "reason", "mode_change");
-        CHECK(rows_in(path) == 3);
+        for (int i = 1; i <= 4; i++) {
+            const char *mode = MODES[(m + i) % 2];
+            db = open_mode(path, mode);
+            CHECK(terndb_db_is_memory(db) == (strcmp(mode, "memory") == 0));
+            CHECK(rows_of(db) == 2 + i);
+            c = session(db);
+            RUN(c, NULL, ENV_NEXT_T);
+            terndb_conn_close(c);
+            close_ok(db);
+            db = open_with(path, NULL);
+            CHECK(terndb_db_is_memory(db) == (strcmp(mode, "memory") == 0));
+            CHECK(rows_of(db) == 3 + i);
+            close_ok(db);
+        }
         drop_dir(path);
     }
+}
+
+/* The settings are those of the mode asked for, and a refused open changes no mode. */
+static void test_dir_mode_change_settings(void) {
+    init();
+    char path[256];
+    new_dir(path);
+    close_ok(open_mode(path, "disk"));
+    terndb_config *cfg = config("mode", "memory", "durability", "snapshot", "snapshot_interval_ms", "0", NULL);
+    terndb_db *db = open_with(path, cfg);
+    terndb_config_free(cfg);
+    CHECK(terndb_db_is_memory(db));
+    /* Locked, for an open in either mode. */
+    EACH_MODE(m) {
+        cfg = config("mode", MODES[m], NULL);
+        EXPECT_CODE("D4001", terndb_open(path, strlen(path), cfg, &(terndb_db *){NULL}, &err_));
+        terndb_config_free(cfg);
+    }
+    close_ok(db);
+    refused(path, config("mode", "disk", "durability", "log", NULL), "C1002", "key", "durability");
+    refused(path, config("mode", "disk", "create", "always", NULL), "D4003", NULL, NULL);
+    db = open_with(path, NULL);
+    CHECK(terndb_db_is_memory(db));
+    close_ok(db);
+    drop_dir(path);
+}
+
+/* A directory that takes no new file cannot go to disk, and is in memory mode still. */
+static void test_dir_mode_change_unwritable(void) {
+    init();
+    char path[256];
+    new_dir(path);
+    terndb_conn *c;
+    terndb_db *db = made(path, "memory", &c);
+    terndb_conn_close(c);
+    close_ok(db);
+    CHECK(chmod(path, 0500) == 0);
+    terndb_config *cfg = config("mode", "disk", NULL);
+    EXPECT_CODE("D4004", terndb_open(path, strlen(path), cfg, &(terndb_db *){NULL}, &err_));
+    terndb_config_free(cfg);
+    CHECK(chmod(path, 0700) == 0);
+    db = open_with(path, NULL);
+    CHECK(terndb_db_is_memory(db) && rows_of(db) == 3);
+    close_ok(db);
+    drop_dir(path);
 }
 
 static void test_dir_damaged_control(void) {
@@ -885,9 +948,11 @@ static void test_unsupported_calls(void) {
 /* ---- a process that ends without closing ------------------------------------------------------ */
 
 /* Inserts the next row of t for ever, writing a byte to `out` after each commit is acknowledged. */
-static void write_for_ever(const char *path, const char *durability, int out) {
+static void write_for_ever(const char *path, const char *mode, const char *durability, int out) {
     init();
-    terndb_config *cfg = durability ? config("durability", durability, "snapshot_interval_ms", "20", NULL) : NULL;
+    terndb_config *cfg = durability ? config("durability", durability, "snapshot_interval_ms", "20", NULL)
+                         : mode     ? config("mode", mode, NULL)
+                                    : NULL;
     terndb_conn *c = session(open_with(path, cfg));
     for (;;) {
         RUN(c, NULL, ENV_NEXT_T);
@@ -895,15 +960,15 @@ static void write_for_ever(const char *path, const char *durability, int out) {
     }
 }
 
-/* Runs `write_for_ever` in a child killed `after_us` past its `acks`th commit; how many commits it
- * was answered in all. */
-static int64_t killed_writing(const char *path, const char *durability, int acks, useconds_t after_us) {
+/* Runs `write_for_ever` in a child, in `mode` when that is not null, killed `after_us` past its `acks`th
+ * commit; how many commits it was answered in all. */
+static int64_t killed_writing_in(const char *path, const char *mode, const char *durability, int acks, useconds_t after_us) {
     int p[2];
     CHECK(pipe(p) == 0);
     pid_t pid = fork();
     if (pid == 0) {
         close(p[0]);
-        write_for_ever(path, durability, p[1]);
+        write_for_ever(path, mode, durability, p[1]);
     }
     close(p[1]);
     char b[4096];
@@ -920,6 +985,36 @@ static int64_t killed_writing(const char *path, const char *durability, int acks
     for (ssize_t k; (k = read(p[0], b, sizeof b)) > 0;) n += k;
     close(p[0]);
     return n;
+}
+
+static int64_t killed_writing(const char *path, const char *durability, int acks, useconds_t after_us) {
+    return killed_writing_in(path, NULL, durability, acks, after_us);
+}
+
+/* Killed in or soon after an open that changes the mode, the other way each time. A round with no commit to
+ * wait for is killed at a time after the start that covers the whole open. */
+static void test_dir_sigkill_mode_change(void) {
+    init();
+    EACH_MODE(m) {
+        char path[256];
+        new_dir(path);
+        terndb_conn *c;
+        terndb_db *db = made(path, MODES[m], &c);
+        terndb_conn_close(c);
+        close_ok(db);
+        int64_t rows = 3;
+        for (int round = 0; round < 40; round++) {
+            int waits = round % 4 == 3;
+            int64_t acks = killed_writing_in(path, MODES[(m + 1 + round) % 2], NULL, waits, (useconds_t)(waits ? round * 50 : round * 12000));
+            int64_t now = rows_in(path);
+            if (now < rows + acks || now > rows + acks + 1)
+                fprintf(stderr, "%s round %d: %lld rows, %lld acknowledged, %lld after\n", MODES[m], round, (long long)rows,
+                        (long long)acks, (long long)now);
+            CHECK(now >= rows + acks && now <= rows + acks + 1);
+            rows = now;
+        }
+        drop_dir(path);
+    }
 }
 
 static void test_dir_sigkill_mid_write(void) {
@@ -1127,9 +1222,13 @@ static void test_dir_many_opens(void) {
             EXPECT_CODE("D4001", terndb_open(path, strlen(path), NULL, &(terndb_db *){NULL}, &err_));
             close_ok(db);
             terndb_op_free(terndb_open_async(path, strlen(path), NULL, NULL, 0));
-            terndb_config *other = config("mode", MODES[1 - m], NULL);
-            EXPECT_CODE("C1007", terndb_open(path, strlen(path), other, &(terndb_db *){NULL}, &err_));
-            terndb_config_free(other);
+            if (i % 8 == 7) {
+                /* To the other mode and back. */
+                db = open_mode(path, MODES[1 - m]);
+                CHECK(rows_of(db) == 3);
+                close_ok(db);
+                close_ok(open_mode(path, MODES[m]));
+            }
             if (i == 2) {
                 threads = threads_now();
                 fds = fds_now();

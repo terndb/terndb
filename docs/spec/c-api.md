@@ -204,11 +204,15 @@ in the server together.
    `C1002`: a database that would be lost at its close is opened only by asking for it. Memory mode loads the
    directory's generation and recovers ([DISK] §8.3). `snapshot_interval_ms` with `durability = none` is `C1002`,
    since nothing is snapshotted.
-4. **Promotion by open.** A directory written in memory mode under `snapshot` or `log` durability MUST open in disk
-   mode with no conversion ([DISK] §8.3), and a disk-mode directory MUST open in memory mode. `durability` given
-   with `mode = disk`, or for a directory found to be kept on disk, is `C1002`, as is `snapshot_interval_ms`, with
-   `details.key` and with nothing made or written. A release that cannot yet change a directory's mode refuses the
-   open with `C1007` (`details.reason = "mode_change"`) and leaves the directory as it was.
+4. **Promotion by open.** A directory written in memory mode under `snapshot` or `log` durability opens in disk mode
+   when `mode = disk` is given, and a disk-mode directory in memory mode with `mode = memory`: the open changes the
+   directory's mode, which it then keeps ([DISK] §8.3). It recovers the directory first, whichever way it goes. An
+   open that fails before the mode has changed leaves a directory that opens in its old mode with every committed
+   transaction. Going to disk copies the database into new files before the old ones are deleted, so the
+   filesystem needs room for both. A database too large for the machine's memory is refused memory mode with `C2001`,
+   `details.needed` and `details.memory` in octets, and stays on disk. `durability` given with `mode = disk`, or
+   with no `mode` for a directory found to be kept on disk, is `C1002`, as is `snapshot_interval_ms`, with
+   `details.key` and with nothing made or written; with `mode = memory` both apply whichever mode was found.
 5. A format newer than the library is `D3001`; an older one it can only read opens read-only and every write fails
    with `D3002` ([DISK] §7.2). `read_only = true` opens with every transaction read-only (`T4001` on a write).
 6. Any other failure to read or create the files is `D4004` (`io_error`), with `details.errno` and `details.file`.
@@ -220,13 +224,12 @@ in the server together.
    it has ended**, so that afterwards no thread of it runs and the directory is unlocked. Freeing the queue of a
    pending open discards its completion only (§6.2 rule 6): the operation still completes and yields its database.
 9. **A refused open** leaves `*db` unwritten, no thread running and the directory unlocked, and a directory refused
-   for its mode, its settings, its lock or its `CONTROL` exactly as it was.
+   for its settings, its lock or its `CONTROL` exactly as it was.
 10. **What this release lacks** fails with `C1007` (`not_supported`), `details.reason` naming it, once the call's own
    argument and configuration checks have passed and with nothing made or written:
 
 | Call | `details.reason` |
 |---|---|
-| open in the mode the directory is not kept in (rule 4) | `mode_change` |
 | open of a directory with `durability = none` | `durability_none` |
 | `terndb_snapshot` with a directory given (§4.4 rule 1) | `snapshot_to` |
 | `terndb_clone` (§4.4 rule 2) | `clone` |
@@ -283,7 +286,9 @@ in the server together.
    for a memory-mode `src` it writes a snapshot to `dir` (rule 1) and opens `dir` in disk mode; `src` stays open
    and unchanged. A disk-mode `src` is `C1007`. *Rationale: promotion is defined by the format as "open in the
    other mode" ([DISK] §8.3); the function is that composition, so that an anonymous test database can become a
-   real one without the caller choosing an intermediate directory protocol.*
+   real one without the caller choosing an intermediate directory protocol.* This release does not have it
+   (§4.2 rule 10): the open in the other mode is there, and the snapshot to another directory is not. A memory-mode
+   database that has a directory is promoted by closing it and opening the directory with `mode = disk`.
 4. Each has an `_async` form. All three are thread-safe and may run while sessions on `src` are working: the
    barrier they take is the brief one of [DISK] §8.2 step 1.
 
@@ -518,7 +523,8 @@ knowledge of buffer offsets.
 2. No function returns memory the caller frees with anything but a `terndb_*_free`.
 3. `memory_limit` bounds the engine's own memory (frames, undo, execution state); a request that would pass it
    fails with `T1008` (`resource_exhausted`), and an open whose database cannot fit in memory mode fails with
-   `C2001`. In `mode` `disk` it is how much of the database is held in memory at once, never less than 1 MiB: the
+   `C2001`; this release compares it with the machine's memory, and only when the open changes the mode (§4.2
+   rule 4). In `mode` `disk` it is how much of the database is held in memory at once, never less than 1 MiB: the
    database itself may be larger, and `T1008` then means that one operation needs more pages at once than that.
    Batches the caller holds count against it until freed. *Rationale: a caller holding a million batches
    is holding the engine's memory, and should see the limit rather than the operating system's OOM killer.*

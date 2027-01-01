@@ -56,7 +56,8 @@ A database is a directory. Its contents:
 1. File names are lowercase hexadecimal, zero-padded to the widths shown: data segment number 8 digits, undo
    segment number 12 digits, WAL timeline 8 digits and WAL first-LSN 16 digits.
 2. A file not named here MUST be ignored on open, with one exception: a `data.<g>` or `undo.<g>` directory whose
-   generation is not the one in CONTROL is garbage from an interrupted snapshot (§8.3) and MUST be deleted on open.
+   generation is not the one in CONTROL is garbage from an interrupted snapshot (§8.2) or change of mode (§8.3) and
+   MUST be deleted on open.
    `<g>` is lowercase hexadecimal; a name that does not parse as one (`data.x`, `data.0.bak`) is not a generation.
 3. Every create, rename or delete of a file MUST be followed by a sync of its parent directory before the change is
    relied on.
@@ -111,7 +112,7 @@ one with the higher `sequence`. If neither is valid, the open MUST fail.
 | 80  | 8  | `next_oid` | a lower bound on the next object id |
 | 88  | 8  | `undo_low` | the oldest undo address still retained (§5.5) |
 | 96  | 8  | `min_recovery_lsn` | a replica or restored backup is not consistent before this LSN |
-| 104 | 8  | `snapshot_lsn` | memory mode: the LSN at which the live generation was captured |
+| 104 | 8  | `snapshot_lsn` | memory mode: the LSN at which the live generation was captured, which is `redo_lsn`; on-disk mode: 0 |
 | 112 | 1  | `state` | 0 = shut down cleanly, 1 = open, 2 = in recovery, 3 = replica |
 | 113 | 7  | reserved | |
 | 120 | 8  | `feature_flags` | bit 0 = columnar projections present (reserved, §3.10); bit 1 = encryption at rest (reserved, §3.1); others reserved |
@@ -1542,15 +1543,41 @@ until it is synced in full, so no page of it can be torn.
 Opening a memory-mode database (in memory mode) loads generation g into frames, then runs recovery exactly as
 §6.9 describes: redo from `redo_lsn` (empty in `snapshot` mode), then undo of the transactions in the active table.
 
+**The pages in use.** Only these of a generation are loaded: of the data space, each page its segment's allocation
+bitmap marks; of the undo space, each page from the one that holds `undo_low` to the one that holds `undo_high`, both
+of the checkpoint CONTROL names. An allocated page that is all zeros was never written and is made by redo. A segment
+may hold other pages: a generation that on-disk mode has worked on keeps freed pages and the undo below `undo_low`,
+and a crash may have torn any of them. They MUST be passed over, not read as part of the database and not checked.
+
 **Promotion invariant:** a directory written in memory mode, under `snapshot` or `log` durability, MUST open in
-on-disk mode with no conversion step, and MUST then show exactly the committed state memory mode would have
+on-disk mode with no step its user takes, and MUST then show exactly the committed state memory mode would have
 recovered. It holds because the generation is the §2 layout, its pages are in the §3 formats with PIDs and no
 swizzled bits, the WAL is the §6 format, and redo over an untorn image with `page_lsn` checks is idempotent. The
-only change on promotion is CONTROL `mode` (0) and `durability` (2), written by the first on-disk open. The reverse
-(an on-disk database opened in memory mode) MUST also work, as a load of every page into frames.
+reverse (an on-disk database opened in memory mode) MUST also work, as a load of every page in use into frames.
 
-This release does neither: an open in the mode CONTROL's `mode` does not name is `not_supported` (`C1007`,
-`details.reason` = `"mode_change"`), and changes nothing on disk (Q714).
+An open asked for the mode that CONTROL's `mode` does not name changes it, and **the mode changes at one atomic write
+of CONTROL** (§2.2). Before it the directory is the old mode's and opens in it; after it, the new one's.
+
+*Memory to disk* (Q750). A memory-mode WAL holds no page images, so no page of a memory-mode generation may be written
+in place: torn, it could not be restored. The open therefore:
+
+1. Copies the pages in use of generation g into new segments, generation g + 1, and syncs them.
+2. Recovers (§6.9) over those copies through the buffer pool.
+3. Takes a checkpoint into them: writes every changed page, syncs them and makes its `CHECKPOINT_END` durable.
+4. Writes CONTROL with `generation` g + 1, `mode` 0, `durability` 2, `snapshot_lsn` 0 and that checkpoint.
+5. Deletes generation g and recycles the WAL below `redo_lsn`.
+
+What steps 2 and 3 log MUST be what recovery in memory mode can redo, since until step 4 that is who would read it.
+The database need not fit in memory. The files take the space of two generations until step 5.
+
+*Disk to memory* (Q752). The open recovers on disk and takes a checkpoint there; loads the pages in use into frames;
+and writes CONTROL with `mode` 1, the `durability` asked for, `snapshot_lsn` = `redo_lsn`, and the same generation and
+checkpoint. Until that write, the first change of a page after `redo_lsn` still logs its `FPI` (§6.5 rule 3). No page
+of the generation is written again: the first snapshot makes the next one.
+
+A database whose pages in use do not fit in the machine's memory MUST NOT be changed to memory mode: the open is
+`out_of_memory` (`C2001`), and the database stays on disk. One that was closed cleanly (`state` 0) is refused before
+anything is written when its data pages alone do not fit; another is recovered first and closed cleanly (Q753).
 
 ### 8.4 Clones
 

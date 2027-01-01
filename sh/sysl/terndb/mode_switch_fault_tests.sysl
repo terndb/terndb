@@ -1,0 +1,430 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.rand.{Rng, rng}
+
+// What a change of a directory's mode leaves when something fails under it (`on-disk-format.md` §8.3,
+// §9 D14, D23): a crash at every I/O of the change, whichever device it is on, every write torn, every
+// write and every sync failing, with and without a power loss after them. Each time the directory must
+// open, in one mode or the other, with every committed transaction and nothing else, and then in the
+// other mode with the same. The same for the first checkpoint after a change to disk, whose pages are the
+// first written in place, and the first snapshot after a change to memory mode; and a random run that
+// changes modes between writes, checkpoints, snapshots, faults and crashes, against a model.
+//
+// The fixture is `mode_switch_tests.sysl`'s. One fuse (`SimFuse`) counts the I/Os of every device, so the
+// faults reach those on the segments the change makes as well.
+
+/** A database that crashed: its disks, what to ask of it and what it must answer. */
+private struct MfDead
+    k: &MsDisks
+    queries: Buf[string]
+    want: Buf[Buf[Value]]
+
+/** Rows before and after a checkpoint, a value in an overflow chain, a dropped table whose pages are still
+ * in the segments, undo truncated past a page, and a transaction open at the crash with its records in the
+ * durable log.
+ */
+private mf_dead(had: u8, power: bool = true, durability: u8 = ControlDurabilityLog) -> MfDead
+    val k = ms_disks("fault", 300)
+    if !power then k.log.leave_unsynced()
+    var db = ms_open(k, Some(had), 0, durability)
+    db.s.ok(s"CREATE TABLE t (id int64 PRIMARY KEY, v text); CREATE INDEX t_v ON t (id) WHERE id < 3; INSERT INTO t VALUES (1, 'one'), (2, 'two')")
+    db.s.ok(s"CREATE TABLE x (id int64 PRIMARY KEY, v text); INSERT INTO x VALUES (1, '${dr_text(20000, 1)}')")
+
+    for i in 0..<6
+        db.s.ok(s"UPDATE t SET v = '${dr_text(3500, i)}' WHERE id = 2")
+
+    ms_checkpoint(&db)
+    db.s.ok(s"INSERT INTO t VALUES (4, '${dr_text(40000, 4)}'); DROP TABLE x; INSERT INTO t VALUES (5, 'five')")
+    val queries = buf[string]()
+    queries.push("SELECT * FROM t ORDER BY id")
+    queries.push("SELECT id FROM t WHERE id < 3 ORDER BY id")
+    val want = ms_seen(&db, queries)
+
+    if durability == ControlDurabilitySnapshot
+        // The last snapshot is what a crash leaves: everything committed, and a transaction's changes.
+        var x = db.other()
+        x.ok(s"BEGIN; INSERT INTO t VALUES (900, '${dr_text(20000, 7)}'); DELETE FROM t WHERE id = 1")
+        db.dir.snapshot().unwrap()
+        db.s.ok("INSERT INTO t VALUES (6, 'after it')")
+        db.dir.abandon()
+        k.die(KeepNone)
+    else
+        ms_end(&db, Some(KeepNone), true)
+
+    MfDead(k, queries, want)
+
+private mf_clean_up(k: &MsDisks) = sysl.fs.remove_dir_all(k.path).unwrap()
+
+/** The database of `f` opens, asked for `first`, with what it must hold, takes a write, and after a crash
+ * opens in the other mode with the same.
+ */
+private mf_opens_both_ways(f: MfDead, first: Option[u8], what: string, file: string = __FILE__, line: long = __LINE__)
+    var db = ms_open(f.k, first)
+    ms_whole(&db, f.queries, f.want, what, file, line)
+    db.s.ok("INSERT INTO t VALUES (80, 'more'); DELETE FROM t WHERE id = 80")
+    val other = ms_other(db.dir.control.mode)
+    db.dir.abandon()
+    f.k.die(KeepDrawn)
+    db = ms_open(f.k, Some(other))
+    ms_whole(&db, f.queries, f.want, s"$what, then in ${ms_word(other)} mode", file, line)
+    ms_done(&db)
+
+/** What each fault of `faults` leaves at each I/O it can be at of `act`, run on what `make` makes: the
+ * directory is let go, the machine loses power (or, without `power`, the process alone restarts), and it
+ * opens both ways. Answers how many faults left each of the modes, `had` first.
+ */
+private mf_at_each_io(had: u8, power: bool, faults: []const DiskFault, prepare: (MfDead) -> Result[MsDb, CodecError], act: (*MsDb) -> Result[unit, CodecError]) -> (u64, u64)
+    val whole = mf_dead(had, power)
+    val count = sim_fuse(0xFFFFFFFF, DkCrash(KeepNone))
+    mf_run(whole, count, prepare, act).unwrap()
+    whole.k.die(KeepAll)
+    mf_clean_up(whole.k)
+    assert(count.count >= 8, s"${count.count} I/Os")
+    var kept: u64 = 0
+    var changed: u64 = 0
+
+    for fault in faults
+        for at in 0..<count.count
+            if !count.fits_at(at, fault) then continue
+            val f = mf_dead(had, power)
+            val fuse = sim_fuse(at, fault)
+            val how = ms_code(mf_run(f, fuse, prepare, act))
+            val what = s"I/O $at of ${count.count}, ${fuse.where}"
+            assert(fuse.blown, s"$what came")
+            assert(how == "D4004", s"$what: $how")
+            if power then f.k.die(KeepDrawn) else f.k.disarm()
+            if f.k.mode() == had then kept += 1 else changed += 1
+
+            val first: Option[u8] = at % 3 match
+                0 -> None
+                1 -> Some(had)
+                _ -> Some(ms_other(had))
+
+            mf_opens_both_ways(f, first, what)
+
+    (kept, changed)
+
+// `act` on what `prepare` opens of `f`, every I/O from here on counted by `fuse`, and the process's end.
+private mf_run(f: MfDead, fuse: &SimFuse, prepare: (MfDead) -> Result[MsDb, CodecError], act: (*MsDb) -> Result[unit, CodecError]) -> Result[unit, CodecError]
+    prepare(f) match
+        Err(e) -> Err(e)
+        Ok(d) ->
+            var db = d
+            f.k.arm(fuse)
+            val r = act(&db)
+            db.dir.abandon()
+            r
+
+/** A change of `had`'s mode under each fault. Before `CONTROL` is written the mode is the old one, so
+ * nearly every fault leaves it.
+ */
+private mf_change(had: u8, power: bool, faults: []const DiskFault, durability: u8 = ControlDurabilityLog)
+    var kept: u64 = 0
+    var changed: u64 = 0
+    var passed: u64 = 0
+    val whole = mf_dead(had, power, durability)
+    val count = sim_fuse(0xFFFFFFFF, DkCrash(KeepNone))
+    whole.k.arm(count)
+    ms_open(whole.k, Some(ms_other(had))).dir.abandon()
+    whole.k.die(KeepAll)
+    mf_clean_up(whole.k)
+    assert(count.count >= 8, s"${count.count} I/Os")
+
+    for fault in faults
+        for at in 0..<count.count
+            if !count.fits_at(at, fault) then continue
+            val f = mf_dead(had, power, durability)
+            val fuse = sim_fuse(at, fault)
+            f.k.arm(fuse)
+            val r = ms_try(f.k, Some(ms_other(had)))
+            val how = ms_code(r)
+            val what = s"from ${ms_word(had)} mode, I/O $at of ${count.count}, ${fuse.where}"
+            assert(fuse.blown, s"$what came")
+
+            // An open goes on without an index it cannot compute, or a page only a purge wanted, and tries
+            // again at their next use (Q696): the change is then made, over a segment that failed once.
+            r match
+                Ok(d) ->
+                    d.dir.abandon()
+                    assert(!fuse.dead && fuse.where.contains("segment 0/"), s"$what: $how")
+                    assert(f.k.mode() != had, s"$what: changed")
+                    passed += 1
+                Err(_) -> assert(how == "D4004", s"$what: $how")
+
+            if power then f.k.die(KeepDrawn) else f.k.disarm()
+
+            if r.is_ok()
+                ()
+            else if f.k.mode() == had
+                kept += 1
+            else
+                changed += 1
+                assert(at + 8 >= count.count, s"$what: only the end of a change leaves the new mode")
+
+            val first: Option[u8] = at % 3 match
+                0 -> None
+                1 -> Some(had)
+                _ -> Some(ms_other(had))
+
+            mf_opens_both_ways(f, first, what)
+
+    assert(kept > changed + passed, s"$kept faults left the old mode, $changed the new, and $passed changes went on")
+
+private mf_tears() -> Buf[DiskFault]
+    val out = buf[DiskFault]()
+    out.push(DkTornWrite(mf_order([0, 1, 2, 3]), 1, KeepDrawn))
+    out.push(DkTornWrite(mf_order([3, 1, 0, 2]), 2, KeepAll))
+    out
+
+private mf_order(sectors: []const u8) -> Buf[u8]
+    val out = buf[u8]()
+    out.extend(sectors)
+    out
+
+
+// -- the change ------------------------------------------------------------------------------------------
+
+@test
+a_crash_at_each_io_of_a_change_to_disk_leaves_one_mode_or_the_other()
+    mf_change(ControlModeMemory, true, [DkCrash(KeepNone), DkCrash(KeepDrawn)])
+
+@test
+a_crash_at_each_io_of_a_change_to_memory_mode_leaves_one_mode_or_the_other()
+    mf_change(ControlModeDisk, true, [DkCrash(KeepNone), DkCrash(KeepDrawn)])
+
+@test
+a_crash_at_each_io_of_a_change_to_disk_keeps_the_last_snapshot_under_snapshot_durability()
+    mf_change(ControlModeMemory, true, [DkCrash(KeepNone), DkCrash(KeepDrawn)], ControlDurabilitySnapshot)
+
+@test
+a_write_torn_at_each_place_of_a_change_to_disk_loses_nothing()
+    mf_change(ControlModeMemory, true, mf_tears().view())
+
+@test
+a_write_torn_at_each_place_of_a_change_to_memory_mode_loses_nothing()
+    mf_change(ControlModeDisk, true, mf_tears().view())
+
+@test
+a_write_that_fails_at_each_place_of_a_change_to_disk_leaves_memory_mode()
+    mf_change(ControlModeMemory, true, [DkWriteError(0), DkWriteError(5)])
+    mf_change(ControlModeMemory, false, [DkWriteError(15)])
+
+@test
+a_write_that_fails_at_each_place_of_a_change_to_memory_mode_leaves_the_database_on_disk()
+    mf_change(ControlModeDisk, true, [DkWriteError(0), DkWriteError(5)])
+    mf_change(ControlModeDisk, false, [DkWriteError(15)])
+
+@test
+a_sync_that_fails_at_each_place_of_a_change_to_disk_loses_nothing()
+    for power in [true, false]
+        mf_change(ControlModeMemory, power, [DkSyncFail(KeepNone), DkSyncFail(KeepDrawn)])
+
+@test
+a_sync_that_fails_at_each_place_of_a_change_to_memory_mode_loses_nothing()
+    for power in [true, false]
+        mf_change(ControlModeDisk, power, [DkSyncFail(KeepNone), DkSyncFail(KeepDrawn)])
+
+@test
+a_read_that_fails_at_each_place_of_a_change_leaves_the_old_mode()
+    for had in [ControlModeMemory, ControlModeDisk]
+        mf_change(had, false, [DkReadError])
+
+
+// -- what comes after it ------------------------------------------------------------------------------------
+
+/** The change made, and rows written since that are the first changes to their pages after it. */
+private mf_changed(f: MfDead) -> Result[MsDb, CodecError]
+    var db = ms_open(f.k, Some(ms_other(f.k.mode())))
+    db.s.ok(s"UPDATE t SET v = '${dr_text(3000, 50)}' WHERE id = 1; INSERT INTO t VALUES (81, '${dr_text(30000, 51)}')")
+    db.s.ok(s"BEGIN; DELETE FROM t WHERE id = 81; COMMIT")
+
+    // What `f` must hold from here on.
+    for i in 0..<f.queries.len()
+        f.want[i] = db.s.rows(f.queries[i])
+
+    var x = db.other()
+    x.ok("BEGIN; INSERT INTO t VALUES (901, 'open')")
+    db.dir.wal.flush().unwrap()
+
+    if !db.dir.on_disk()
+        val s = sim_snap_disks(f.k.seed + 9, NoSnapFault, DkCrash(KeepNone), NoSnapFault, DkCrash(KeepNone))
+        f.k.snap = Some(s)
+        db.dir.snap_sim = Some(s)
+
+    Ok(db)
+
+private mf_capture(db: *MsDb) -> Result[unit, CodecError]
+    if db.dir.on_disk() then _ = db.dir.checkpoint()? else _ = db.dir.snapshot()?
+    Ok(())
+
+private mf_first_capture(had: u8, faults: []const DiskFault)
+    val (kept, changed) = mf_at_each_io(had, true, faults, mf_changed, mf_capture)
+    assert(kept == 0 && changed > 0, "the change had been made")
+
+@test
+a_crash_at_each_io_of_the_first_checkpoint_after_a_change_to_disk_loses_nothing()
+    mf_first_capture(ControlModeMemory, [DkCrash(KeepNone), DkCrash(KeepDrawn)])
+
+@test
+a_page_torn_by_the_first_checkpoint_after_a_change_to_disk_is_restored_whichever_it_is()
+    mf_first_capture(ControlModeMemory, mf_tears().view())
+
+@test
+a_failed_write_or_sync_of_the_first_checkpoint_after_a_change_to_disk_loses_nothing()
+    mf_first_capture(ControlModeMemory, [DkWriteError(5), DkSyncFail(KeepNone), DkSyncFail(KeepDrawn)])
+
+@test
+a_crash_at_each_io_of_the_first_snapshot_after_a_change_to_memory_mode_loses_nothing()
+    mf_first_capture(ControlModeDisk, [DkCrash(KeepNone), DkCrash(KeepDrawn)])
+
+@test
+a_page_torn_by_the_first_snapshot_after_a_change_to_memory_mode_is_of_no_account()
+    mf_first_capture(ControlModeDisk, mf_tears().view())
+
+@test
+a_failed_write_or_sync_of_the_first_snapshot_after_a_change_to_memory_mode_loses_nothing()
+    mf_first_capture(ControlModeDisk, [DkWriteError(5), DkSyncFail(KeepNone), DkSyncFail(KeepDrawn)])
+
+@test
+a_change_that_fails_again_and_again_leaves_a_database_each_time_and_then_succeeds()
+    // Each attempt goes one I/O further over the log and the leavings of those before it.
+    for had in [ControlModeMemory, ControlModeDisk]
+        val f = mf_dead(had)
+        var at: u64 = 0
+        var tries: u64 = 0
+
+        loop
+            val fuse = sim_fuse(at, DkCrash(KeepDrawn))
+            f.k.arm(fuse)
+            val r = ms_try(f.k, Some(ms_other(had)))
+
+            if r.is_ok()
+                r.unwrap().dir.abandon()
+                f.k.die(KeepDrawn)
+                break
+
+            f.k.die(KeepDrawn)
+            tries += 1
+            at += 3 + tries
+            assert(tries < 200, s"still failing at I/O $at")
+            if f.k.mode() != had then break
+
+        assert(tries >= 5, s"$tries attempts")
+        mf_opens_both_ways(f, None, s"from ${ms_word(had)} mode after $tries attempts")
+
+
+// -- a random run ------------------------------------------------------------------------------------------
+
+private mf_keep(g: *Rng) -> CrashKeep = g.below(3) match
+    0 -> KeepNone
+    1 -> KeepAll
+    _ -> KeepDrawn
+
+private mf_fault(g: *Rng) -> DiskFault = g.below(4) match
+    0 -> DkWriteError(u8(g.below(16)))
+    1 -> DkSyncFail(mf_keep(g))
+    2 -> DkTornWrite(mf_order([2, 0, 3, 1]), usize(1 + g.below(3)), mf_keep(g))
+    _ -> DkCrash(mf_keep(g))
+
+// One run; how many times it changed modes.
+private mf_random(seed: u64) -> u64
+    var g = rng(seed, 0x6d73)
+    val k = ms_disks("random", 4000 + 97 * seed)
+    var db = ms_open(k, Some(if seed % 2 == 0 then ControlModeMemory else ControlModeDisk))
+    db.s.ok("CREATE TABLE m (id int64 PRIMARY KEY, v text); CREATE INDEX m_v ON m (id, v) WHERE length(v) < 20")
+    db.dir.wal.flush().unwrap()
+    var m = buf[Option[string]]()
+    var extra = false
+    var tag: usize = 0
+    var changes: u64 = 0
+
+    for _ in 0..<30
+        m.push(None)
+
+    for round in 0..<12
+        for _ in 0..<1 + usize(g.below(8))
+            tag += 1
+            val next = m.copy()
+
+            g.below(9) match
+                0 -> ms_checkpoint(&db)
+                1 ->
+                    db.s.ok(if extra then "DROP TABLE x" else s"CREATE TABLE x (id int64 PRIMARY KEY, v text); INSERT INTO x VALUES (1, '${dr_text(30000, tag)}')")
+                    extra = !extra
+                2 -> db.store().purge().unwrap()
+                3 ->
+                    db.s.ok("BEGIN")
+                    dr_write(&g, &db.s, next, tag)
+                    db.s.ok("ROLLBACK")
+                4 ->
+                    db.s.ok("BEGIN")
+                    dr_write(&g, &db.s, next, tag)
+                    db.s.ok("SAVEPOINT p")
+                    dr_write(&g, &db.s, next.copy(), tag + 500)
+                    db.s.ok("ROLLBACK TO SAVEPOINT p; COMMIT")
+                    m = next
+                _ ->
+                    db.s.ok("BEGIN")
+
+                    for i in 0..<1 + usize(g.below(4))
+                        dr_write(&g, &db.s, next, tag + 100 * i)
+
+                    db.s.ok("COMMIT")
+                    m = next
+
+        // A clean close now and then, else a crash with a transaction open, a snapshot or a checkpoint
+        // part of the way at times.
+        if g.below(4) == 0
+            db.dir.close().unwrap()
+            if g.below(2) == 0 then k.die(mf_keep(&g))
+        else
+            var x = db.other()
+            x.ok("BEGIN")
+            dr_write(&g, &x, m.copy(), tag + 9000)
+            if g.below(3) == 0 then _ = if db.dir.on_disk() then db.dir.checkpoint_until(u8(1 + g.below(6))).is_ok() else db.dir.snapshot_until(u8(1 + g.below(5))).is_ok()
+            if g.below(2) == 0 then db.dir.wal.flush().unwrap()
+            db.dir.abandon()
+            k.die(mf_keep(&g))
+
+        val limit: u64 = if g.below(2) == 0 then 1 else 0
+
+        // Up to two opens that a fault may cut short, and one that none does.
+        for left in 0..<3
+            val mode: Option[u8] = g.below(5) match
+                0 -> None
+                n -> if n % 2 == 0 then Some(ControlModeDisk) else Some(ControlModeMemory)
+
+            if left < 2
+                if g.below(2) == 0 then continue
+                k.arm(sim_fuse(g.below(120), mf_fault(&g)))
+                val before = k.mode()
+
+                ms_try(k, mode, limit) match
+                    Ok(d) -> d.dir.abandon()
+                    Err(e) -> assert_eq(e.code, "D4004", s"seed $seed, round $round")
+
+                k.die(mf_keep(&g))
+                if k.mode() != before then changes += 1
+                continue
+
+            val before = k.mode()
+            db = ms_open(k, mode, limit)
+            if db.dir.control.mode != before then changes += 1
+
+        assert(db.s.rows("SELECT * FROM m ORDER BY id") == dr_model_rows(m), s"seed $seed, round $round")
+        assert_eq(db.s.code("SELECT id FROM x"), if extra then "ok" else "Q2001")
+        ms_sound(&db)
+
+    ms_done(&db)
+    changes
+
+@test
+a_random_run_that_changes_modes_between_writes_snapshots_checkpoints_and_faults_agrees_with_a_model()
+    var changes: u64 = 0
+
+    for seed in 0..<12
+        changes += mf_random(u64(seed))
+
+    assert(changes >= 40, s"$changes changes of mode")

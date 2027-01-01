@@ -251,7 +251,9 @@ R:
 
 Redo evicts as well, so a database larger than the pool can be opened: a redone page is dirty, the log it came from is
 durable, and a crash during recovery redoes from the same `redo_lsn`. Redo takes pages before their segment has been grown to
-hold them; such a page stays until `keep_live` has made the room.
+hold them; such a page stays until `keep_live` has made the room. The log of a memory-mode database has no record of any
+segment, so redo that changes one to disk would keep every page it makes: there redo makes the room itself, unlogged,
+in files no `CONTROL` names yet (`PagePool.redo_grows`, Q751).
 
 ### The smallest pool
 

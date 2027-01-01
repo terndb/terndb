@@ -160,11 +160,13 @@ it is `D4001`), recovered from its log before anything listens, and durable ther
   memory at once: 1 GiB at 0, the default, and never under 1 MiB (Q730). Memory mode accepts it and ignores it.
   Giving `--durability` or `--snapshot-interval` is refused with `C1002` (Q718).
 
-Without `--mode`, an existing directory opens in the mode it was made in and a new one is made in memory mode, the
-default until disk mode has eviction (Q201, Q717). The other mode than the directory's own is refused
-with `C1007` (Q714). Every refusal of the open leaves the directory as it was and exits 1. A word other than `disk` or
+Without `--mode`, an existing directory opens in the mode it is in and a new one is made in memory mode (Q201, Q717).
+Naming the other mode changes the directory to it, before anything listens, and the line printed at the start says so
+(`disk mode, changed from memory mode, after a clean shutdown, …`); the settings given with it are those of the mode
+asked for (`durable-serve-plan.md` § A change of mode, Q750-Q755). Every refusal of the open leaves the directory as it was and exits 1. A word other than `disk` or
 `memory`, no word, `--mode` given twice (Q719) or without `--data` exits 2. `open_serve_dir` (`serve_data.sysl`)
-is the open; `serve_data_tests.sysl` tests it, and `tests/acceptance/serve_mode.sh` the program.
+is the open; `serve_data_tests.sysl` tests it, and `tests/acceptance/serve_mode.sh` the program, with
+`mode_change_sigkill.sh` for servers killed as they change the mode.
 
 `--socket` defaults to `terndb.sock` in the working directory (a file left there by an earlier run is
 replaced); `--database` is the one database's name, default `terndb`; the password comes from
