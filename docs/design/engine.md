@@ -143,7 +143,7 @@ which `sysl.net` does not report yet, so `peer` fails (`W3001`).
 ```
 TERNDB_PASSWORD=… terndb serve [--socket <path>] [--listen <host:port>] [--tls-cert <path>] [--tls-key <path>]
     [--database <name>] [--password-file <path>] [--shutdown-grace <ms>] [--data <dir>]
-    [--mode disk|memory] [--durability log|snapshot] [--snapshot-interval <ms>]
+    [--mode disk|memory] [--memory-limit <octets>] [--durability log|snapshot] [--snapshot-interval <ms>]
 ```
 
 `--data` names the database's directory (`on-disk-format.md` §2): created if absent, locked (a second server on
@@ -156,7 +156,8 @@ it is `D4001`), recovered from its log before anything listens, and durable ther
   (§8). `--durability` (default `log`) and `--snapshot-interval` (default 60000) are for this mode.
 - **`disk`**: the database is in the directory's page files, read as they are needed. Checkpoints
   write its changed pages back and truncate its log (§6.8, Q720), and a stop takes a last one, so the start after it
-  redoes nothing. At most 1 GiB of its pages is in memory at once, the default of `memory_limit` (Q730).
+  redoes nothing. `--memory-limit`, the `memory_limit` of `c-api.md` §4.1, is how many octets of its pages are in
+  memory at once: 1 GiB at 0, the default, and never under 1 MiB (Q730). Memory mode accepts it and ignores it.
   Giving `--durability` or `--snapshot-interval` is refused with `C1002` (Q718).
 
 Without `--mode`, an existing directory opens in the mode it was made in and a new one is made in memory mode, the

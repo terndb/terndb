@@ -189,6 +189,34 @@ static void test_dir_roundtrip(void) {
     }
 }
 
+/* `memory_limit` is taken in both modes, and is the open's and not the directory's. */
+static void test_dir_memory_limit(void) {
+    init();
+    EACH_MODE(m) {
+        static const char *const limits[] = {"1", "1048576", "268435456", "0"};
+        char path[256];
+        new_dir(path);
+        terndb_conn *c;
+        terndb_db *db = made(path, MODES[m], &c);
+        terndb_conn_close(c);
+        close_ok(db);
+        for (size_t i = 0; i < sizeof limits / sizeof *limits; i++) {
+            terndb_config *cfg = config("mode", MODES[m], "memory_limit", limits[i], NULL);
+            db = open_with(path, cfg);
+            terndb_config_free(cfg);
+            CHECK(rows_of(db) == (i == 0 ? 3 : 4));
+            if (i == 0) {
+                c = session(db);
+                RUN(c, NULL, ENV_INSERT_4);
+                terndb_conn_close(c);
+            }
+            close_ok(db);
+        }
+        CHECK(rows_in(path) == 4);
+        drop_dir(path);
+    }
+}
+
 static void test_dir_default_mode(void) {
     init();
     char path[256], sub[300];

@@ -233,8 +233,9 @@ in the server together.
 | `terndb_promote` (§4.4 rule 3) | `promote` |
 | `terndb_connect`, after checking the URL's form | `network` |
 
-   `threads`, `memory_limit` and `max_snapshot_age_ms` are checked and accepted, and do not yet change anything: a
-   database runs on one engine thread.
+   `threads` and `max_snapshot_age_ms` are checked and accepted, and do not yet change anything: a database runs on
+   one engine thread. `memory_limit` bounds the pages a disk-mode database holds in memory (§9 rule 3); memory mode
+   accepts it and keeps the whole database in memory.
 
 ### 4.3 Close
 

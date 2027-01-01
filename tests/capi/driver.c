@@ -2423,6 +2423,7 @@ static const struct test tests[] = {
     {"metrics", test_metrics, NULL},
     {"event_loop_integration", test_event_loop_integration, NULL},
     {"dir_roundtrip", test_dir_roundtrip, NULL},
+    {"dir_memory_limit", test_dir_memory_limit, NULL},
     {"dir_default_mode", test_dir_default_mode, NULL},
     {"dir_create", test_dir_create, NULL},
     {"dir_relative_path", test_dir_relative_path, NULL},
