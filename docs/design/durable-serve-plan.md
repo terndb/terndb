@@ -245,7 +245,7 @@ Six slices, each landable with its tests:
    the first change and not the second, the boundary LSNs, a new horizon, `PAGE_INIT` pages, refused changes, inner
    nodes imaged with PIDs, a torn page rebuilt from the image.
 2. **Pool-backed page space.** Pool frames are `PageFrame`s; the data and undo spaces reach pages through
-   `fix`/`unfix` with a pool that never evicts, swizzling a child reference on fix (`buffer.md` § Swizzling);
+   `fix`/`unfix`, with no limit until the eviction of item 5, swizzling a child reference on fix (`buffer.md` § Swizzling);
    `FILE_CREATE`/`FILE_EXTEND` when allocation opens a segment. **Tests:** empty database, one page, splits and
    merges through the pool, fix of an unloaded page, fix/unfix balance.
 3. **`--mode disk|memory`.** The disk-mode open reads CONTROL, redoes over the pool and sets the horizon; `--data`
