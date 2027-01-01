@@ -991,7 +991,8 @@ for each one:
   descends only into pages that are allocated and whose `owner` is the dropped oid, and frees each page with
   `PAGE_FREE` after its children, one mini-transaction per page. Because an oid is never reused, a walk restarted
   after a crash skips what it already freed. No snapshot can still read the tree, because the record is below the
-  horizon.
+  horizon. The end of a transaction frees such trees before it purges, and an open frees the ones a crash left
+  (§6.9, Q724), so the walk finds nothing left to free.
 
 A record whose page cannot be loaded (D15), its own undo page or a page of the row, entry or overflow chain it names,
 ends the walk as a record above the horizon does: `undo_low` advances to it and no further, and the next purge begins
@@ -1115,7 +1116,9 @@ depend on another page's contents, on memory addresses, or on the time.
 
 ### 6.5 The WAL protocol and full-page images
 
-1. **WAL before data:** a page MUST NOT be written to its segment until the WAL is durable up to its `page_lsn`.
+1. **WAL before data:** a page MUST NOT be written to its segment until the WAL is durable through the end of the
+   mini-transaction its `page_lsn` lies in: a page holding part of a mini-transaction the log then loses would break
+   D4.
 2. **Commit:** a transaction is committed when its `TXN_COMMIT` record is durable, and not before. The commit
    order of transactions is the LSN order of their commit records.
 3. **Full-page images:** when a mini-transaction first modifies a page whose `page_lsn` is below the current
@@ -1172,28 +1175,44 @@ recycled, its header, its preallocation and its name in the directory MUST all b
 
 A checkpoint is fuzzy, in the Postgres manner: work continues while it runs.
 
-1. Write `CHECKPOINT_BEGIN` at LSN B. From then on the current `redo_lsn` is B, and rule 6.5.3 is measured
-   against it.
-2. Write every page that was dirty at B (`page_lsn` < B and not yet written), at a rate that spreads the I/O.
-   Then sync every segment that was written.
-3. Write `CHECKPOINT_END` with `begin_lsn` = B and `redo_lsn` = B, and the active-transaction table as of B, and
-   make it durable.
+1. Write `CHECKPOINT_BEGIN` at LSN B, between mini-transactions. From then on the current `redo_lsn` is B, and rule
+   6.5.3 is measured against it. No mini-transaction may be open across this step: one that read the older horizon
+   and appended its records above B would change a page with no image (Q721).
+2. Write every page that was dirty at B (changed by a record below B and not written since), at a rate that spreads
+   the I/O, each as it is when it is written. A page freed or truncated away since B is passed over. Then sync every
+   segment written to since its last sync, by an earlier checkpoint that failed as well.
+3. Write `CHECKPOINT_END` with `begin_lsn` = B and `redo_lsn` = B, and the active-transaction table and counters as
+   of B, and make it durable. That makes durable the record that freed each page passed over, too.
 4. Write CONTROL with `checkpoint_lsn` = the END record's LSN, `redo_lsn` = B, `undo_low` and the counters, and
    sync it.
+5. Only then recycle the WAL segments wholly below B (§6.6).
 
 A checkpoint is **complete** only once step 4 is durable. Recovery always starts from the last complete one.
+
+**The dirty page table** holds each changed page its segment lacks, with its `rec_lsn`, the LSN of the first record
+of the mini-transaction that first changed it since it was last written. At step 1 every `rec_lsn` is below B; at
+step 4 none may be, so that `redo_lsn` is no later than the lowest `rec_lsn`. It is B and not that lowest value, since
+only from B on is each page's first record an `FPI` or a `PAGE_INIT` (D7).
+
+**A failure.** A page write that fails, or a log that does before it, ends the checkpoint: the page stays dirty,
+CONTROL is not written, and a later checkpoint writes the page again. A failed sync of a segment or of the log, or
+a failed write or sync of CONTROL, stops the engine as well (D14). Where a segment's growth fails its sync, which
+refuses only the change that needed the room (§6.3 rule 4), every page written to that segment since its last good
+sync is dirty again with the `rec_lsn` it had (Q723).
+
+**When.** On-disk mode takes a checkpoint 60 seconds after the last one if the WAL grew or a transaction committed
+since, after 1 GiB of WAL since the last whatever the time, and at a clean close; a due one is spread over the
+server's turns. After a recovery that had pages to redo, the WAL is counted from `redo_lsn` (Q720).
+
+**A clean close** takes a last checkpoint, with nothing running beside it, and its step 4 writes `state` 0: every
+page is in its segment and the next open finds nothing to redo. A checkpoint still running is dropped for it. When a
+transaction that has written is still open, `state` stays 1, because its undo is still to run (Q710, Q722).
 
 After a recovery, every page that a record at or after `redo_lsn` names is dirty until a checkpoint has written it,
 whether redo applied the record or skipped it because the page's `page_lsn` was already as high (§6.9 redo step 3).
 Such a page may only read back, the sync of its write having failed (D14), and a checkpoint that passed over it would
 move `redo_lsn` past the records that rebuild it. Its write is a new write of the whole page and not a sync alone
 (Q715).
-
-**A database in on-disk mode that takes no checkpoint** keeps every change in its log. No page is written to a segment,
-which holds the zeros it was grown with, or what the last checkpoint wrote; `redo_lsn` does not move; and no WAL
-segment is ever removed, so the log grows without bound and each open redoes all of it. This release takes none: a
-clean close makes the log durable, releases the lock and MUST NOT write `state` 0, which would say that the
-segments hold what the log does (Q710).
 
 ### 6.9 Recovery
 
@@ -1271,8 +1290,8 @@ recovery after a crash during undo takes the remaining steps in the order the in
 Each step is the run-time rollback's own step (§6.10, Q207). A table or secondary index a loser wrote that the
 committed catalog does not name is one a loser created and no reader ever saw: before any step or `TXN_ABORT`,
 recovery reads each loser's whole rollback chain for such relations and frees every allocated data page whose
-`owner` is one of them, with `PAGE_FREE`, one mini-transaction per page, non-inner pages first and then inner nodes
-from the lowest level up; the steps on those relations' rows then change nothing (Q538). In on-disk mode it reads
+`owner` is one of them, with `PAGE_FREE`, one mini-transaction per page, overflow pages first, then leaves, and then
+inner nodes from the lowest level up; the steps on those relations' rows then change nothing (Q538). In on-disk mode it reads
 every allocated page to find them, only when there is such a relation; a page that cannot be read or fails its checks
 is passed over and stays allocated, and the open goes on (Q711). An undo record is logged in
 a mini-transaction before the one that changes its row, so the log can end between them: when a loser's resume point
@@ -1283,6 +1302,14 @@ the record's `prev_version` as its value; Q700). Losers' rows stay write-locked 
 their `txn` throughout, so the database MAY open for new transactions as soon as redo finishes, with undo running
 in the background (as InnoDB does). A crash during undo leaves COMPENSATION records whose `undo_next` keeps undo
 from being repeated (ARIES's CLRs).
+
+**Dropped relations.** A committed drop frees a tree only once no snapshot can read it, so a process can end between
+the two. Every open therefore, after the undo and before it makes any tree, looks at each `sys.objects` row whose
+undo record is at or above `undo_low`: a ghost of a dropped table or index stays until its DELETE is purged, which
+is never before its tree is freed (one a damaged page kept aside, Q697). Each older version of a row names a `root_pid`; when that page is still
+allocated and its `owner` is no tree the committed catalog holds, every allocated page of that owner is freed as a
+loser's relation is, the root last, so an open cut short leaves the root for the next to find. A root taken again
+since then belongs to an attached tree, and is left (Q724).
 
 **A creation cut short.** The first transaction to commit in a database is the one that writes its first catalog. So
 in either mode a log read from LSN 4,096 with no checkpoint and no committed transaction holds no database, whatever
@@ -1296,7 +1323,7 @@ before the engine changes anything. The data space is then the segments' bitmap 
 undo space runs from analysis' `undo_low` to its `undo_high`; every other page is read on its first use. The horizon of
 §6.5 rule 3 is `redo_lsn` before the undo phase changes a page. The transaction table, counters, catalog and trees are as in
 memory mode, and the same log and segments recover to the same pages in both. Redo and undo change frames, and no
-page is written to a segment.
+page is written to a segment until the next checkpoint (§6.8).
 
 **Opening in memory mode** (§8.1) redoes onto zero pages, every page coming from the log. The store
 is rebuilt from the redone pages: the data space from each segment's bitmap and the pages it marks allocated; the
@@ -1541,7 +1568,8 @@ sync, and reorder writes issued before one sync. "Recover" means run §6.9 (or �
 
 **Logging**
 
-- **D5.** No page reaches its segment with a `page_lsn` above the durable WAL end at the time of the write.
+- **D5.** No page reaches its segment holding a change of a mini-transaction that ends above the durable WAL end at
+  the time of the write.
 - **D6.** `durable_lsn` never decreases, and no block wholly below it is ever written again, but
   by an open, with the bytes it already holds (§6.9).
 - **D7.** For every page modified after a checkpoint's `redo_lsn`, the first record touching it at or after

@@ -108,15 +108,15 @@ refused "log named for a new directory on disk" 1 "C1002" --data "$none" --mode 
 refused "a snapshot interval for a new directory on disk" 1 "C1002" --data "$none" --mode disk --snapshot-interval 5
 if [ -e "$none" ]; then bad "a refused start makes no directory" "$none is there"; else ok "a refused start makes no directory"; fi
 
-if "$bin" serve --help >"$scratch/help" 2>&1 && grep -q -e "--mode <disk|memory>" "$scratch/help" && tr -s ' \n' '  ' <"$scratch/help" | grep -q "log grows without limit"; then
-    ok "the help names the option and the log's growth"
+if "$bin" serve --help >"$scratch/help" 2>&1 && grep -q -e "--mode <disk|memory>" "$scratch/help" && tr -s ' \n' '  ' <"$scratch/help" | grep -q "every page read staying in memory"; then
+    ok "the help names the option and what disk mode keeps in memory"
 else
-    bad "the help names the option and the log's growth" "$(tr '\n' ' ' <"$scratch/help")"
+    bad "the help names the option and what disk mode keeps in memory""$(tr '\n' ' ' <"$scratch/help")"
 fi
 
 served "a new directory on disk" "disk mode, created" --data "$disk" --mode disk
-served "found on disk without the option" "disk mode, from its log" --data "$disk"
-served "on disk with the option" "disk mode, from its log" --data "$disk" --mode disk
+served "found on disk without the option" "disk mode, after a clean shutdown" --data "$disk"
+served "on disk with the option" "disk mode, after a clean shutdown" --data "$disk" --mode disk
 served "a new directory without the option" "memory mode, created" --data "$memory"
 served "found in memory mode without the option" "memory mode, after a clean shutdown" --data "$memory"
 served "in memory mode with the option" "memory mode, after a clean shutdown" --data "$memory" --mode memory

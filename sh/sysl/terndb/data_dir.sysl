@@ -280,6 +280,10 @@ struct DataDir
     cow: &SnapCow
     /** The snapshot running alongside writers, between `snapshot_begin` and its end. */
     taking: Option[&SnapRun]
+    /** The checkpoint of a database kept on disk running alongside writers, between
+     * `checkpoint_begin` and its end.
+     */
+    checkpointing: Option[&CkptRun]
     /** Simulated disks the next snapshot's segment files go to in place of files, for the tests
      * of a crash inside a step (Q683); `None` writes the files.
      */
@@ -321,6 +325,10 @@ struct DataDir
                 None -> ()
 
             self.opened = Some(r)
+            // The log's growth is measured from where redo began when it found pages to write, so a
+            // database that keeps crashing still comes to its checkpoint (Q720).
+            val from = if self.pool().dirty.count() > 0 then self.control.redo_lsn else self.wal.end_lsn()
+            self.trigger.taken(self.clock.now_ms(), from, r.store.rows.last_commit)
             return Ok(r)
 
         val pages = load_generation(self.path, self.control.generation)?
@@ -382,18 +390,10 @@ struct DataDir
             None -> ()
 
         val s = self.opened.unwrap().store
-        val rows = s.rows
         val g = self.control.generation + 1
-        val actives = buf[WalActiveTxn]()
-
-        for i in 0..<rows.txns.len()
-            val t = rows.txns[i]
-            if t.state == UndoTxnActive && t.last != 0 then actives.push(WalActiveTxn(u64(i) + 1, t.last, 0))
-
-        val begin = self.wal.end_lsn()
-        val cp = WalCheckpoint(begin, begin, s.next_txid, s.cat.next_oid, rows.space.low, rows.space.end(), rows.last_commit, rows.purge_horizon, actives)
+        val cp = checkpoint_record(s, self.wal.end_lsn())
         val segs = generation_begin(self.path, g, self.snap_sim)?
-        self.cow.start(snapshot_plan(rows))
+        self.cow.start(snapshot_plan(s.rows))
         val r: &SnapRun = SnapRun(g, cp, segs, 0)
         self.taking = Some(r)
         Ok(g)
@@ -476,11 +476,186 @@ struct DataDir
         self.trigger.taken(self.clock.now_ms(), base, r.cp.last_commit_seq)
         Ok(SnapshotTaken(g, snap, lsn, r.pages, recycled, copied))
 
-    /** Whether a snapshot is due now (`SnapshotTrigger.due`), and why; `SnapDueNone` before
-     * `recover` and after a close, and always for a database kept on disk.
+    /** A whole checkpoint of a database kept on disk (§6.8): `checkpoint_until(CkptAll)`. */
+    checkpoint(*self) -> Result[CheckpointTaken, CodecError] = self.checkpoint_until(CkptAll)
+
+    /** A whole checkpoint, stopping after the step `stop` names (`CkptAll`: none): `checkpoint_begin`,
+     * then `checkpoint_finish(stop)`. With `CkptAfterBegin` and `CkptAfterHalf` it is left running, no
+     * page or half of them written, as a crash there leaves it.
+     */
+    checkpoint_until(*self, stop: u8) -> Result[CheckpointTaken, CodecError]
+        val begin = self.checkpoint_begin()?
+        if stop == CkptAfterBegin then return Ok(CheckpointTaken(begin, 0, 0, 0))
+
+        if stop == CkptAfterHalf
+            val r = self.checkpointing.unwrap()
+            _ = self.checkpoint_step(u64(r.plan.len() / 2))?
+            return Ok(CheckpointTaken(begin, 0, r.pages, 0))
+
+        self.checkpoint_finish(stop)
+
+    /** Step 1 of a checkpoint (§6.8), the one part writers wait for, taken between mini-transactions:
+     * `CHECKPOINT_BEGIN` is appended, and its LSN B is what the checkpoint's `redo_lsn` will be. The
+     * full-page-image horizon moves to B, so the first change to each page from here on logs its image
+     * (§6.5 rule 3); the counters and the active transactions are captured for `CHECKPOINT_END`; and the
+     * pages now in the dirty page table, every one of them last clean before B, are the ones to write.
+     * Answers B. One checkpoint runs at a time. On a log that has stopped, or once a sync of a segment
+     * has failed, none is begun and the error is answered (D14). A database in memory mode takes
+     * snapshots instead: `not_supported` (`C1007`).
+     */
+    checkpoint_begin(*self) -> Result[u64, CodecError]
+        if !self.on_disk()
+            return Err(refusal("C1007", s"${self.path} is kept in memory: a checkpoint is of a database kept on disk", [Detail("reason", "memory_mode"), Detail("file", self.path)]))
+
+        self.checkpoint_barrier()
+
+    // `checkpoint_begin` for a database kept on disk.
+    private checkpoint_barrier(*self) -> Result[u64, CodecError]
+        require self.opened.is_some(), "a checkpoint is of the store `recover` opened"
+        require self.checkpointing.is_none(), "one checkpoint runs at a time"
+        val s = self.opened.unwrap().store
+
+        s.rows.log_failure() match
+            Some(e) -> return Err(e)
+            None -> ()
+
+        val sink = s.rows.space.sink
+        val begin = sink.append([wal_record(0, WbCheckpointBegin)])?.lsns[0]
+        sink.set_fpi_horizon(begin)
+        val dirty = self.pool().dirty
+        val r: &CkptRun = CkptRun(begin, checkpoint_record(s, begin), dirty.older_than(begin), 0, 0, dirty.appended)
+        self.checkpointing = Some(r)
+        Ok(begin)
+
+    // The page pool of a database kept on disk, opened.
+    private pool(self) -> &PagePool = self.opened.unwrap().store.rows.data.pool.unwrap()
+
+    /** Part of step 2 (§6.8): up to `n` more of the running checkpoint's pages written, each as it is
+     * now, changes since B and all, once the log is durable through them (`PagePool.write_back`). A
+     * page freed since B is passed over. Answers how many are left to look at. A failure ends the
+     * checkpoint (`checkpoint_end`) and is answered: the page is still dirty, and `redo_lsn` is where it
+     * was.
+     */
+    checkpoint_step(*self, n: u64) -> Result[u64, CodecError]
+        require self.checkpointing.is_some(), "a step is of a running checkpoint"
+        val r = self.checkpointing.unwrap()
+        val pool = self.pool()
+        var done: u64 = 0
+
+        while done < n && r.next < r.plan.len()
+            pool.write_back(r.plan[r.next], r.begin) match
+                Ok(wrote) ->
+                    if wrote
+                        done += 1
+                        r.pages += 1
+                Err(e) ->
+                    self.checkpoint_end()
+                    return Err(e)
+
+            r.next += 1
+
+        Ok(u64(r.plan.len() - r.next))
+
+    /** Ends the running checkpoint, finished or not. What it wrote stays written and its segments
+     * still owe their sync, which the next checkpoint makes; `CONTROL` names the last complete one. The
+     * image horizon stays at this one's begin, which only logs more images than the older `redo_lsn`
+     * needs.
+     */
+    checkpoint_end(*self)
+        self.checkpointing = None
+
+    // Ends the running checkpoint after a failure nothing may be retried after (§9 D14): a sync, or a
+    // write of `CONTROL`, whose slot is then in an unknown state. The log stops with it, so nothing more
+    // is acknowledged and the next open recovers.
+    private checkpoint_fatal(*self, e: CodecError) -> Result[CheckpointTaken, CodecError]
+        self.checkpoint_end()
+        self.opened.unwrap().store.rows.stop_log(e)
+        Err(e)
+
+    /** The rest of the running checkpoint (§6.8), stopping after the step `stop` names (`CkptAll`:
+     * none):
+     *
+     * 2. Every page dirty since before B written, one a failed growth of its segment made dirty again
+     *    included, then every segment written to synced.
+     * 3. `CHECKPOINT_END` holding what the begin captured appended and made durable. That also makes
+     *    durable the record that freed each page passed over.
+     * 4. `CONTROL` written with `redo_lsn` B, `checkpoint_lsn` and the counters, and synced: the moment
+     *    the checkpoint is complete. `closing` says that nothing runs any more, and `state` is then 0
+     *    unless a transaction is still open, whose undo the next open must run (Q722).
+     * 5. The WAL segments wholly below B recycled (§6.6).
+     *
+     * A crash before step 4 leaves `CONTROL` naming the last checkpoint, whose log is all still there. A
+     * failed sync, or write of `CONTROL`, stops the log (D14).
+     */
+    checkpoint_finish(*self, stop: u8, closing: bool = false) -> Result[CheckpointTaken, CodecError]
+        require self.checkpointing.is_some(), "a checkpoint to finish is running"
+        val r = self.checkpointing.unwrap()
+        val pool = self.pool()
+
+        while true
+            _ = self.checkpoint_step(0xFFFFFFFFFFFFFFFF)?
+            r.plan = pool.dirty.older_than(r.begin)
+            r.next = 0
+            if r.plan.len() == 0 then break
+
+        if stop == CkptAfterWrite then return Ok(CheckpointTaken(r.begin, 0, r.pages, 0))
+
+        pool.sync_segments() match
+            Ok(_) -> ()
+            Err(e) -> return self.checkpoint_fatal(e)
+
+        if stop == CkptAfterSync then return Ok(CheckpointTaken(r.begin, 0, r.pages, 0))
+        val rows = self.opened.unwrap().store.rows
+        val quiet = pool.dirty.appended == r.appended
+
+        val ended = self.checkpoint_sealed(rows, r.cp) match
+            Ok(x) -> x
+            Err(e) -> return self.checkpoint_fatal(e)
+
+        if stop == CkptAfterEnd then return Ok(CheckpointTaken(r.begin, ended, r.pages, 0))
+        var c = self.control
+        c.checkpoint_lsn = ended
+        c.redo_lsn = r.begin
+        c.next_txn_id = r.cp.next_txn_id
+        c.next_oid = r.cp.next_oid
+        c.undo_low = r.cp.undo_low
+        if closing && r.cp.txns.len() == 0 then c.state = ControlStateClean
+
+        self.write_control(c) match
+            Ok(_) -> ()
+            Err(e) -> return self.checkpoint_fatal(e)
+
+        if stop == CkptAfterControl then return Ok(CheckpointTaken(r.begin, ended, r.pages, 0))
+        self.checkpoint_end()
+        val recycled = self.wal.recycle(r.begin)?
+        // As after a snapshot (Q666): what was logged since the begin counts towards the next one, and
+        // with nothing logged the checkpoint's own records are no change.
+        self.trigger.taken(self.clock.now_ms(), if quiet then self.wal.end_lsn() else r.begin, r.cp.last_commit_seq)
+        Ok(CheckpointTaken(r.begin, ended, r.pages, recycled))
+
+    // `CHECKPOINT_END` holding `cp`, appended and durable: its LSN.
+    private checkpoint_sealed(*self, rows: &UndoRows, cp: WalCheckpoint) -> Result[u64, CodecError]
+        val a = rows.space.sink.append([wal_record(0, WbCheckpointEnd(cp))])?
+        rows.wait_durable(a.end)?
+        Ok(a.lsns[0])
+
+    // One server turn's share of the checkpoints: `snapshot_tick` for a database kept on disk.
+    private checkpoint_tick(*self) -> Result[u8, CodecError]
+        var why = SnapDueNone
+        if self.checkpointing.is_none()
+            why = self.snapshot_due()
+            if why == SnapDueNone then return Ok(SnapDueNone)
+            _ = self.checkpoint_begin()?
+
+        val left = self.checkpoint_step(if self.trigger.step_pages == 0 then 0xFFFFFFFFFFFFFFFF else self.trigger.step_pages)?
+        if left == 0 then _ = self.checkpoint_finish(CkptAll)?
+        Ok(why)
+
+    /** Whether a snapshot, or the checkpoint of a database kept on disk, is due now
+     * (`SnapshotTrigger.due`), and why; `SnapDueNone` before `recover` and after a close.
      */
     snapshot_due(self) -> u8
-        if self.shut || self.on_disk() || self.opened.is_none() then return SnapDueNone
+        if self.shut || self.opened.is_none() then return SnapDueNone
         self.trigger.due(self.clock.now_ms(), self.wal.end_lsn(), self.opened.unwrap().store.rows.last_commit)
 
     /** One server turn's share of the snapshots (Q665): with one running, up to
@@ -493,8 +668,13 @@ struct DataDir
      * The server calls this between turns, on its one thread, so no writer is inside a
      * mini-transaction (Q620); a transaction left open across turns is no reason to wait (Q644). A
      * failure ends the snapshot (`snapshot_end`) and is answered (`D4004`).
+     *
+     * For a database kept on disk the same triggers and the same share a turn drive its checkpoints
+     * (§6.8, Q720): `checkpoint_begin`, `checkpoint_step` and `checkpoint_finish` in place of the
+     * snapshot's.
      */
     snapshot_tick(*self) -> Result[u8, CodecError]
+        if self.on_disk() then return self.checkpoint_tick()
         var why = SnapDueNone
         if self.taking.is_none()
             why = self.snapshot_due()
@@ -539,10 +719,10 @@ struct DataDir
      * as a crash at that moment would leave it. On a log that has already failed nothing more is
      * written, a snapshot still running included, and its error is answered (D14, Q694).
      *
-     * A database kept on disk has no checkpoint to take, so no page it changed is in its segments, and
-     * its close says so (Q710): the log is made durable and the lock released, and `CONTROL` is not
-     * written. It still reads `state` 1 and the `redo_lsn` the open found, and the next open redoes the
-     * log from there.
+     * A database kept on disk takes a final checkpoint in the snapshot's place, a running one being
+     * dropped for it, since that one's `redo_lsn` lies before the newest changes. It writes `CONTROL`
+     * with `state` 0, and the next open has nothing to redo. With a transaction still open the state
+     * stays 1, since its undo is still to run (Q710, Q722).
      */
     close(*self) -> Result[unit, CodecError]
         if self.shut then return Ok(())
@@ -559,12 +739,13 @@ struct DataDir
                 Some(r) -> r.store.rows.log_failure()
                 None -> None
 
-            val flushed: Result[unit, CodecError] = stopped match
+            // With no store opened, what the log holds is not recovered: it stays the next open's.
+            val done: Result[unit, CodecError] = stopped match
                 Some(e) -> Err(e)
-                None -> self.wal.flush()
+                None -> if self.opened.is_some() then self.final_checkpoint() else self.wal.flush()
 
             self.abandon()
-            return flushed
+            return done
 
         if self.opened.is_some()
             val taken = if self.taking.is_some() then self.snapshot_finish(SnapAll) else self.snapshot()
@@ -590,6 +771,13 @@ struct DataDir
         val written = self.write_control(c)
         _ = self.file.close()
         written
+
+    // The checkpoint of a clean close of a database kept on disk.
+    private final_checkpoint(*self) -> Result[unit, CodecError]
+        self.checkpoint_end()
+        _ = self.checkpoint_begin()?
+        _ = self.checkpoint_finish(CkptAll, true)?
+        Ok(())
 
     /** Lets go of the directory as a crash would: `CONTROL` is closed, which releases the lock, and
      * nothing more is written. What the WAL had not made durable is lost.
@@ -768,7 +956,7 @@ private opened_as(path: string, file: File, control_at: Option[&SimDisk], contro
         None -> FileSegments(path, control.generation)
 
     var d: &DataDir = DataDir(path, file, control, slot, wal, wal_dir, control.state == ControlStateClean, created, false, wal_shift, None,
-        ControlDurabilityLog, snapshot_trigger(), MonotonicClock(), snap_cow(), None, None, control_at, segments)
+        ControlDurabilityLog, snapshot_trigger(), MonotonicClock(), snap_cow(), None, None, None, control_at, segments)
     var c = control
     c.state = ControlStateOpen
     d.write_control(c)?

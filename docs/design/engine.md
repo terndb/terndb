@@ -154,13 +154,12 @@ it is `D4001`), recovered from its log before anything listens, and durable ther
 
 - **`memory`**: the whole database is in memory, and the directory holds snapshots of it with the log since the last
   (§8). `--durability` (default `log`) and `--snapshot-interval` (default 60000) are for this mode.
-- **`disk`**: the database is in the directory's page files, read as they are needed. **Its log grows without limit
-  until checkpoints exist**: no page is written back yet, so nothing is ever removed from the log, each start redoes
-  all of it, and every page touched stays in memory (Q710). A stop makes the log durable and takes no snapshot.
-  Giving `--durability` or `--snapshot-interval` is refused with `C1002` (Q718).
+- **`disk`**: the database is in the directory's page files, read as they are needed. Checkpoints
+  write its changed pages back and truncate its log (§6.8, Q720), and a stop takes a last one, so the start after it
+  redoes nothing. There is no eviction yet: every page touched stays in memory until the server stops. Giving `--durability` or `--snapshot-interval` is refused with `C1002` (Q718).
 
 Without `--mode`, an existing directory opens in the mode it was made in and a new one is made in memory mode, the
-default until disk mode has checkpoints and eviction (Q201, Q717). The other mode than the directory's own is refused
+default until disk mode has eviction (Q201, Q717). The other mode than the directory's own is refused
 with `C1007` (Q714). Every refusal of the open leaves the directory as it was and exits 1. A word other than `disk` or
 `memory`, no word, `--mode` given twice (Q719) or without `--data` exits 2. `open_serve_dir` (`serve_data.sysl`)
 is the open; `serve_data_tests.sysl` tests it, and `tests/acceptance/serve_mode.sh` the program.

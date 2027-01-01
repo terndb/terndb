@@ -24,8 +24,18 @@ struct PagePool
     sizes: Map[u64, u64]
     devices: Map[u64, &BlockDevice]
     files: &SegmentFiles
-    /** Where `FILE_CREATE` and `FILE_EXTEND` are logged, and the page spaces' changes. */
+    /** Where `FILE_CREATE` and `FILE_EXTEND` are logged, and the page spaces' changes, whose pages it
+     * enters into `dirty` (`DirtySink`).
+     */
     sink: &RedoSink
+    /** The dirty page table: resident pages changed since they were last written. */
+    dirty: &DirtyPages
+    /** Pages written to their segments and not yet synced, with the entries they had while dirty. */
+    unsynced: &DirtyPages
+    /** The segments, by key, written to since their last sync, a write that failed included. */
+    owing: Map[u64, bool]
+    /** The sync of a segment that failed: nothing is written or synced after it (D14). */
+    sync_failure: Option[CodecError]
     /** Pages read from their segments. */
     loads: u64
     /** Probes of the frame table. */
@@ -217,6 +227,78 @@ struct PagePool
             None -> return
 
         val _ = self.frames.remove(pid)
+        self.dirty.forget(pid)
+        self.unsynced.forget(pid)
+
+    /** Writes page `pid` to its segment if it has been dirty since before LSN `before`, and answers
+     * whether it did; a page changed only since is left for a later checkpoint. The log is first made
+     * durable through the last mini-transaction that changed the page (§6.5 rule 1, D5), and the write is
+     * of a copy, child references as PIDs, sealed with its checksum (`page_image`, §3.1 rule 3, §3.8
+     * rule 4). The segment then owes a sync (`sync_segments`). A failed log or write is answered and
+     * leaves the page dirty; the segment owes the sync all the same, since it may have taken part of the
+     * page.
+     */
+    write_back(*self, pid: u64, before: u64) -> Result[bool, CodecError]
+        self.refuse_after_failed_sync()?
+
+        val d = self.dirty.entry(pid) match
+            Some(d) -> d
+            None -> return Ok(false)
+
+        if d.rec_lsn >= before then return Ok(false)
+        val f = self.frames.get(pid).expect("a dirty page is resident")
+        self.sink.wait_durable(d.end)?
+        val key = segment_of(pid)?
+        val io = page_io(self.device(key)?)
+        var img = page_image(&*f)
+        self.owing.put(key, true)
+        io.write(pid, img.view_mut())?
+        self.dirty.forget(pid)
+        self.unsynced.note(pid, d.rec_lsn, d.end)
+        Ok(true)
+
+    /** Syncs every segment written since its last sync, in key order. A failure is fatal (D14): it is
+     * answered, and by every later `write_back` and `sync_segments` too.
+     */
+    sync_segments(*self) -> Result[unit, CodecError]
+        self.refuse_after_failed_sync()?
+        var keys = buf[u64]()
+
+        for (key, _) in self.owing
+            keys.push(key)
+
+        sort_by(keys.view_mut(), (a, b) -> a < b)
+
+        for key in keys
+            page_io(self.device(key)?).sync() match
+                Ok(_) -> ()
+                Err(e) ->
+                    self.sync_failure = Some(e.fresh())
+                    return Err(e)
+
+        self.owing = map()
+        self.unsynced.pages = map()
+        Ok(())
+
+    private refuse_after_failed_sync(self) -> Result[unit, CodecError] = self.sync_failure match
+        Some(e) -> Err(e.fresh())
+        None -> Ok(())
+
+    // A sync of segment `key` made outside `sync_segments`, by its growth, failed. The system may have
+    // dropped the pages written there since the last sync and report the next one good (§9 D14), so each
+    // is dirty again and is written again.
+    private rewrite_written(*self, key: u64) -> Result[unit, CodecError]
+        val back = buf[u64]()
+
+        for (pid, _) in self.unsynced.pages
+            if segment_of(pid)? == key then back.push(pid)
+
+        for pid in back
+            val d = self.unsynced.entry(pid).unwrap()
+            self.unsynced.forget(pid)
+            self.dirty.note(pid, d.rec_lsn, d.end)
+
+        Ok(())
 
     /** Whether the segment of `pid` is known to hold it, so that `fix_new` of it cannot fail. */
     has_room(self, pid: u64) -> bool = segment_of(pid) match
@@ -246,7 +328,13 @@ struct PagePool
         val step = if space == UndoSpace then segment_max_pages(space) else DataSegmentStep
         val pages = (slot / step + 1) * step
         val _ = log_and_create_segment(self.sink, self.files, space, number)?
-        val _ = log_and_grow_segment(self.sink, self.files, space, number, pages)?
+
+        log_and_grow_segment(self.sink, self.files, space, number, pages) match
+            Ok(_) -> ()
+            Err(e) ->
+                self.rewrite_written(key)?
+                return Err(e)
+
         self.sizes.put(key, pages)
         Ok(())
 
@@ -261,8 +349,12 @@ struct PagePool
         Ok(d)
 end PagePool
 
-/** An empty pool over `files`, logging its file records into `sink`. */
-page_pool(files: &SegmentFiles, sink: &RedoSink) -> &PagePool = PagePool(map(), map(), map(), files, sink, 0, 0)
+/** An empty pool over `files`, logging its file records into `sink`. The pool's own sink, which the
+ * spaces over it take, is `sink` keeping the pool's dirty page table.
+ */
+page_pool(files: &SegmentFiles, sink: &RedoSink) -> &PagePool
+    val dirty = dirty_pages()
+    PagePool(map(), map(), map(), files, dirty_sink(sink, dirty), dirty, dirty_pages(), map(), None, 0, 0)
 
 /** A frame for new page `pid` from `pool`, fixed and handed straight back: with no eviction it stays
  * resident, and the space that asked holds it in its own map. Its room was reserved before the change

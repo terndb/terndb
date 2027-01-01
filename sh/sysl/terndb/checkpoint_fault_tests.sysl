@@ -1,0 +1,440 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.rand.{Rng, rng}
+
+// What a checkpoint of a database kept on disk leaves when something fails under it
+// (`on-disk-format.md` §6.8, §9 D5, D7, D11, D14): a crash at every I/O it makes on every device, a page
+// write torn at every page, page writes that fail, syncs of a segment, of `CONTROL` and of the log that
+// fail, with and without a power loss after them, a segment's growth that fails between a page's write
+// and its sync, and a random run of writes, checkpoints, faults and crashes against a model and memory
+// mode. The fixture is `checkpoint_tests.sysl`'s.
+
+/** The device a test breaks. */
+private const CfData: u8 = 0
+private const CfUndo: u8 = 1
+private const CfLog: u8 = 2
+private const CfControl: u8 = 3
+
+private cf_disk(db: *CkDb, which: u8) -> &SimDisk = which match
+    CfData -> db.segs.disk(DataSpace, 0).unwrap()
+    CfUndo -> db.segs.disk(UndoSpace, 0).unwrap()
+    CfLog -> db.log.disk(wal_segment_name(1, (db.dir.wal.durable_lsn() >> CkShift) << CkShift)).unwrap()
+    _ -> db.ctl
+
+/** A database one checkpoint has been taken of, changed since: rows 1 to 5, a value in an overflow
+ * chain, a page freed, and a transaction left open whose records the commits after it made durable.
+ */
+private cf_changed(seed: u64) -> CkDb
+    var db = ck_new("fault", seed)
+    db.s.ok(s"CREATE TABLE x (id int64 PRIMARY KEY, v text); INSERT INTO x VALUES (1, '${dr_text(20000, 1)}')")
+    db.dir.checkpoint().unwrap()
+    var x = db.other()
+    x.ok("BEGIN; INSERT INTO t VALUES (50, 'open'); UPDATE t SET v = 'gone' WHERE id = 1")
+    db.s.ok(s"INSERT INTO t VALUES (4, '${dr_text(40000, 4)}')")
+    db.s.ok("DROP TABLE x")
+    db.s.ok("INSERT INTO t VALUES (5, 'five')")
+    db
+
+/** `db` holds what `cf_changed` committed, and goes on: a write, a checkpoint and a power loss. */
+private cf_whole(db: *CkDb, file: string = __FILE__, line: long = __LINE__)
+    assert_eq(ck_ids(db), " 1 2 3 4 5", "the committed rows", file, line)
+    assert_eq(db.s.rows("SELECT id FROM t WHERE v = 'one'").len(), usize(1), "the open update is undone", file, line)
+    assert(db.s.rows("SELECT v FROM t WHERE id = 4") == db.s.rows(s"SELECT '${dr_text(40000, 4)}'"), "the long value", file, line)
+    ck_sound(db, file, line)
+    db.s.ok("INSERT INTO t VALUES (6, 'six')")
+    db.dir.checkpoint().unwrap()
+    var again = ck_crash(db, KeepNone, file, line)
+    assert_eq(again.dir.opened.unwrap().redo.seen, u64(0), "nothing to redo", file, line)
+    assert_eq(ck_ids(&again), " 1 2 3 4 5 6", "after the next checkpoint", file, line)
+    ck_done(&again)
+
+/** How many I/Os a checkpoint of `cf_changed` makes on each device. */
+private cf_ios(which: u8) -> u64
+    var db = cf_changed(100)
+    val d = cf_disk(&db, which)
+    val before = d.next_op()
+    db.dir.checkpoint().unwrap()
+    val n = d.next_op() - before
+    ck_done(&db)
+    n
+
+
+// -- crashes ---------------------------------------------------------------------------------------
+
+private cf_crash_at_each_io(which: u8)
+    val n = cf_ios(which)
+    assert(n >= 2, "a write and a sync at least")
+
+    for k in 0..<n
+        var db = cf_changed(100)
+        val old = db.control().redo_lsn
+        val d = cf_disk(&db, which)
+        d.schedule(d.next_op() + k, DkCrash(KeepDrawn))
+        assert_eq(ck_code(db.dir.checkpoint()), "D4004", s"the crash at I/O $k is answered")
+        ck_die(&db, KeepDrawn)
+        val at = db.control().redo_lsn
+        assert(at == old || which == CfControl, "only a crash at CONTROL may leave the new one there")
+        db = ck_open_again(&db)
+        cf_whole(&db)
+
+@test
+a_crash_at_each_io_of_the_data_segment_is_recovered_from()
+    cf_crash_at_each_io(CfData)
+
+@test
+a_crash_at_each_io_of_the_undo_segment_is_recovered_from()
+    cf_crash_at_each_io(CfUndo)
+
+@test
+a_crash_at_each_io_of_the_log_is_recovered_from()
+    cf_crash_at_each_io(CfLog)
+
+@test
+a_crash_at_each_io_of_control_is_recovered_from()
+    cf_crash_at_each_io(CfControl)
+
+
+// -- torn and failed page writes -------------------------------------------------------------------
+
+/** The sector orders a tear is tried with, and after how many sectors. */
+private cf_tears() -> Buf[(Buf[u8], usize)]
+    val out = buf[(Buf[u8], usize)]()
+    out.push((cf_order([0, 1, 2, 3]), 1))
+    out.push((cf_order([3, 1, 0, 2]), 2))
+    out
+
+private cf_order(sectors: []const u8) -> Buf[u8]
+    val out = buf[u8]()
+    out.extend(sectors)
+    out
+
+private cf_tear_each_page(which: u8)
+    // The last I/O is the segment's sync.
+    val writes = cf_ios(which) - 1
+
+    for (order, cut) in cf_tears()
+        for k in 0..<writes
+            var db = cf_changed(100)
+            val d = cf_disk(&db, which)
+            d.schedule(d.next_op() + k, DkTornWrite(order, cut, KeepDrawn))
+            assert_eq(ck_code(db.dir.checkpoint()), "D4004")
+            ck_die(&db, KeepDrawn)
+            db = ck_open_again(&db)
+            cf_whole(&db)
+
+@test
+a_data_page_torn_by_a_checkpoint_is_restored_from_its_image_whichever_it_is()
+    cf_tear_each_page(CfData)
+
+@test
+an_undo_page_torn_by_a_checkpoint_is_restored_whichever_it_is()
+    cf_tear_each_page(CfUndo)
+
+@test
+a_page_write_that_fails_leaves_redo_lsn_and_the_next_checkpoint_writes_the_page_again()
+    for which in [CfData, CfUndo]
+        for took in [u8(0), u8(0x05), u8(0x0f)]
+            for crashes in [false, true]
+                var db = cf_changed(100)
+                val old = db.control().redo_lsn
+                val d = cf_disk(&db, which)
+                d.schedule(d.next_op(), DkWriteError(took))
+                val b = db.dir.checkpoint_begin().unwrap()
+                assert_eq(ck_code(db.dir.checkpoint_finish(CkptAll)), "D4004")
+                assert(db.dir.checkpointing.is_none(), "the failure ended it")
+                assert_eq(db.control().redo_lsn, old)
+                assert(db.pool().dirty.oldest().unwrap() < b, "the page is dirty still")
+                assert_eq(db.s.code("SELECT id FROM t"), "ok", "a failed write stops nothing")
+
+                if crashes
+                    db = ck_crash(&db, KeepAll)
+                else
+                    var x = db.other()
+                    x.ok("INSERT INTO t VALUES (7, 'after'); DELETE FROM t WHERE id = 7")
+                    db.dir.checkpoint().unwrap()
+                    assert(db.control().redo_lsn > b)
+                    db = ck_crash(&db)
+
+                cf_whole(&db)
+
+@test
+pages_a_failed_checkpoint_wrote_are_synced_by_the_next_one()
+    var db = cf_changed(100)
+    val data = cf_disk(&db, CfData)
+    // The data pages are all written and the first undo page fails: no segment is synced.
+    val undo = cf_disk(&db, CfUndo)
+    undo.schedule(undo.next_op(), DkWriteError(0))
+    assert_eq(ck_code(db.dir.checkpoint()), "D4004")
+    assert(data.unsynced() > 0, "written and not synced")
+    assert_eq(db.pool().unsynced.count(), data.unsynced())
+    db.dir.checkpoint().unwrap()
+    assert_eq(data.unsynced(), usize(0))
+    assert_eq(db.pool().unsynced.count(), usize(0))
+    db = ck_crash(&db)
+    cf_whole(&db)
+
+
+// -- failed syncs ----------------------------------------------------------------------------------
+
+/** A checkpoint whose sync of device `which` fails: the database stops, `CONTROL`'s durable slot names
+ * the old `redo_lsn`, and the next open has every commit, whether the machine lost power (`power`) or
+ * the process alone restarted, reading back what the sync did not write.
+ */
+private cf_failed_sync(which: u8, keep: CrashKeep, power: bool)
+    var db = cf_changed(100)
+    val old = db.control().redo_lsn
+    val d = cf_disk(&db, which)
+    d.keep_unwritten_readable()
+    d.fail_next_sync(keep)
+    assert_eq(ck_code(db.dir.checkpoint()), "D4004")
+    assert(db.dir.checkpointing.is_none())
+    assert(db.control().redo_lsn == old || which == CfControl, "redo_lsn is where it was")
+    assert_eq(db.s.code("INSERT INTO t VALUES (90, 'no')"), "D4004", "nothing more is acknowledged")
+    assert_eq(ck_code(db.dir.checkpoint()), "D4004", "the sync is not tried again")
+    assert_eq(ck_code(db.dir.close()), "D4004")
+
+    if power then ck_die(&db, KeepNone)
+    db = ck_serve(db.path, db.log, db.segs, db.ctl)
+    assert_eq(ck_ids(&db), " 1 2 3 4 5")
+    // What this open found may only read back: it is to be written again before redo_lsn passes it.
+    db.dir.checkpoint().unwrap()
+    db = ck_crash(&db)
+    cf_whole(&db)
+
+@test
+a_failed_sync_of_the_data_segment_stops_the_database_and_loses_nothing()
+    for keep in [KeepNone, KeepAll, KeepDrawn]
+        for power in [true, false]
+            cf_failed_sync(CfData, keep, power)
+
+@test
+a_failed_sync_of_the_undo_segment_stops_the_database_and_loses_nothing()
+    for keep in [KeepNone, KeepAll, KeepDrawn]
+        for power in [true, false]
+            cf_failed_sync(CfUndo, keep, power)
+
+@test
+a_failed_sync_of_control_stops_the_database_and_loses_nothing()
+    for keep in [KeepNone, KeepAll, KeepDrawn]
+        for power in [true, false]
+            cf_failed_sync(CfControl, keep, power)
+
+@test
+a_failed_sync_of_the_log_stops_the_database_and_loses_nothing()
+    for keep in [KeepNone, KeepAll, KeepDrawn]
+        for power in [true, false]
+            cf_failed_sync(CfLog, keep, power)
+
+@test
+the_sync_of_the_checkpoint_end_failing_leaves_the_old_redo_lsn()
+    for keep in [KeepNone, KeepAll, KeepDrawn]
+        var db = cf_changed(100)
+        val old = db.control().redo_lsn
+        db.dir.checkpoint_begin().unwrap()
+        while db.dir.checkpoint_step(4).unwrap() > 0
+            db.dir.wal.flush().unwrap()
+
+        cf_disk(&db, CfLog).fail_next_sync(keep)
+        assert_eq(ck_code(db.dir.checkpoint_finish(CkptAll)), "D4004")
+        assert_eq(db.control().redo_lsn, old)
+        assert_eq(ck_code(db.dir.close()), "D4004")
+        db = ck_crash(&db)
+        cf_whole(&db)
+
+@test
+a_failed_sync_ends_the_final_checkpoint_of_a_close_and_leaves_state_1()
+    for which in [CfData, CfUndo, CfLog, CfControl]
+        var db = cf_changed(100)
+        cf_disk(&db, which).fail_next_sync(KeepDrawn)
+        assert_eq(ck_code(db.dir.close()), "D4004")
+        assert_eq(db.control().state, ControlStateOpen)
+        db = ck_crash(&db)
+        cf_whole(&db)
+
+@test
+a_crash_at_each_io_of_a_close_is_recovered_from()
+    for which in [CfData, CfUndo, CfLog, CfControl]
+        var k: u64 = 0
+
+        loop
+            var db = cf_changed(100)
+            val d = cf_disk(&db, which)
+            d.schedule(d.next_op() + k, DkCrash(KeepDrawn))
+            val how = ck_code(db.dir.close())
+            // A fault past the close's last I/O never came.
+            val over = d.plan.len() > 0
+            d.plan.clear()
+            db = ck_crash(&db, KeepDrawn)
+            cf_whole(&db)
+            if over then break
+            assert_eq(how, "D4004")
+            k += 1
+
+        assert(k >= 2, "the close wrote and synced the device")
+
+@test
+no_checkpoint_begins_on_a_log_that_has_stopped()
+    var db = ck_new("stopped", 101)
+    val before = db.dir.wal.end_lsn()
+    db.rows().stop_log(refusal("D4004", "a rollback could not finish", []))
+    assert_eq(ck_code(db.dir.checkpoint_begin()), "D4004")
+    assert(db.dir.checkpointing.is_none())
+    assert_eq(db.dir.wal.end_lsn(), before, "nothing was logged")
+    ck_done(&db)
+
+@test
+a_log_that_fails_between_the_steps_ends_the_checkpoint_at_its_next_page()
+    var db = cf_changed(100)
+    db.dir.checkpoint_begin().unwrap()
+    cf_disk(&db, CfLog).fail_next_sync(KeepDrawn)
+    assert_eq(db.s.code("INSERT INTO t VALUES (6, 'x')"), "T2001")
+    assert(ck_code(db.dir.checkpoint_finish(CkptAll)) == "D4004")
+    assert_eq(ck_code(db.dir.close()), "D4004")
+    db = ck_crash(&db)
+    val ids = ck_ids(&db)
+    assert(ids == " 1 2 3 4 5" || ids == " 1 2 3 4 5 6", ids)
+    ck_done(&db)
+
+
+// -- a segment's growth beside a checkpoint --------------------------------------------------------
+
+@test
+a_failed_growth_makes_the_pages_written_since_the_last_sync_dirty_again()
+    // The growth's sync may have dropped the pages the checkpoint wrote to the same segment, and the
+    // checkpoint's own sync would then succeed over nothing.
+    var db = cf_changed(100)
+    val d = cf_disk(&db, CfData)
+    d.keep_unwritten_readable()
+    db.dir.checkpoint_begin().unwrap()
+    db.dir.checkpoint_step(3).unwrap()
+    val wrote = db.pool().unsynced.older_than(0xFFFFFFFFFFFFFFFF)
+    assert_eq(wrote.len(), usize(3))
+    d.fail_next_sync(KeepNone)
+    assert_eq(ck_code(db.pool().make_room(DataSegmentStep)), "D4004")
+
+    for pid in wrote
+        assert(db.pool().dirty.entry(pid).is_some(), s"page $pid is dirty again")
+        assert_eq(db.pool().unsynced.entry(pid), None)
+
+    db.dir.checkpoint_finish(CkptAll).unwrap()
+
+    for n in 0..<d.extent()
+        assert_eq(d.unwritten_sectors(n) != 0 && n != 2 * DataSegmentStep - 1, false, s"page $n only reads back")
+
+    db = ck_crash(&db)
+    cf_whole(&db)
+
+@test
+a_page_changed_since_its_write_keeps_its_older_rec_lsn_when_a_growth_fails()
+    var db = cf_changed(100)
+    val root = ck_root(&db, "t")
+    val b = db.dir.checkpoint_begin().unwrap()
+    db.dir.checkpoint_step(0xFFFFFFFFFFFFFFFF).unwrap()
+    db.s.ok("INSERT INTO t VALUES (7, 'x'); DELETE FROM t WHERE id = 7")
+    assert(db.pool().dirty.entry(root).unwrap().rec_lsn > b, "dirty from the later change")
+    cf_disk(&db, CfData).fail_next_sync(KeepNone)
+    assert_eq(ck_code(db.pool().make_room(DataSegmentStep)), "D4004")
+    assert(db.pool().dirty.entry(root).unwrap().rec_lsn < b, "dirty since before the checkpoint")
+    db.dir.checkpoint_finish(CkptAll).unwrap()
+    db = ck_crash(&db)
+    cf_whole(&db)
+
+
+// -- a random run ----------------------------------------------------------------------------------
+
+private cf_keep(g: *Rng) -> CrashKeep = g.below(3) match
+    0 -> KeepNone
+    1 -> KeepAll
+    _ -> KeepDrawn
+
+/** Faults drawn, or not, at the segments' and `CONTROL`'s I/Os. */
+private cf_rates(db: *CkDb, rates: FaultRates)
+    for (_, d) in db.segs.disks
+        d.rates = rates
+
+    db.ctl.rates = rates
+
+private cf_random(seed: u64)
+    var g = rng(seed, 0x636b)
+    var db = ck_empty("random", 2000 + seed)
+    db.s.ok("CREATE TABLE m (id int64 PRIMARY KEY, v text); CREATE INDEX m_v ON m (id, v) WHERE length(v) < 20")
+    var m = buf[Option[string]]()
+    var extra = false
+    var tag: usize = 0
+
+    for _ in 0..<30
+        m.push(None)
+
+    for round in 0..<14
+        var alive = true
+        val faulty = g.below(2) == 0
+        val rates = FaultRates(20000, 40000, 0, 60000, 0, 0)
+
+        for _ in 0..<10
+            if !alive then break
+            tag += 1
+            val next = m.copy()
+
+            g.below(10) match
+                0 ->
+                    if faulty then cf_rates(&db, rates)
+                    db.dir.checkpoint_end()
+                    alive = db.dir.checkpoint().is_ok()
+                    cf_rates(&db, no_disk_faults())
+                1 -> if db.dir.checkpointing.is_none() then db.dir.checkpoint_begin().unwrap()
+                2 ->
+                    if db.dir.checkpointing.is_some()
+                        if faulty then cf_rates(&db, rates)
+                        alive = db.dir.checkpoint_step(1 + g.below(6)).is_ok()
+                        cf_rates(&db, no_disk_faults())
+                3 ->
+                    if db.dir.checkpointing.is_some()
+                        if faulty then cf_rates(&db, rates)
+                        alive = db.dir.checkpoint_finish(CkptAll).is_ok()
+                        cf_rates(&db, no_disk_faults())
+                4 ->
+                    db.s.ok(if extra then "DROP TABLE x" else s"CREATE TABLE x (id int64 PRIMARY KEY, v text); INSERT INTO x VALUES (1, '${dr_text(30000, tag)}')")
+                    extra = !extra
+                5 -> db.store().purge().unwrap()
+                6 ->
+                    db.s.ok("BEGIN")
+                    dr_write(&g, &db.s, next, tag)
+                    db.s.ok("ROLLBACK")
+                _ ->
+                    db.s.ok("BEGIN")
+
+                    for i in 0..<1 + usize(g.below(4))
+                        dr_write(&g, &db.s, next, tag + 100 * i)
+
+                    db.s.ok("COMMIT")
+                    m = next
+
+        // A clean close now and then, else a crash with a transaction open.
+        if alive && g.below(4) == 0
+            db.dir.close().unwrap()
+            db = ck_open_again(&db)
+            assert_eq(db.dir.opened.unwrap().redo.seen, u64(0), s"seed $seed, round $round")
+        else
+            if alive
+                var x = db.other()
+                x.ok("BEGIN")
+                dr_write(&g, &x, m.copy(), tag + 9000)
+                if g.below(3) == 0 then db.dir.checkpoint_end()
+                if g.below(3) == 0 && db.dir.checkpointing.is_none() then db.dir.checkpoint_until(u8(1 + g.below(6))).unwrap()
+                if g.below(2) == 0 then db.dir.wal.flush().unwrap()
+
+            db = ck_crash(&db, cf_keep(&g))
+
+        assert(db.s.rows("SELECT * FROM m ORDER BY id") == dr_model_rows(m), s"seed $seed, round $round")
+        assert_eq(db.s.code("SELECT id FROM x"), if extra then "ok" else "Q2001")
+        assert(db.pool().dirty.count() == 0 || db.pool().dirty.oldest().unwrap() >= db.dir.control.redo_lsn)
+        ck_sound(&db)
+
+    ck_done(&db)
+
+@test
+a_random_run_of_writes_checkpoints_faults_and_crashes_agrees_with_a_model_and_memory_mode()
+    for seed in 0..<8
+        cf_random(u64(seed))
