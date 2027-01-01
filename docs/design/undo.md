@@ -92,7 +92,8 @@ layouts and rollback to a record) and `undo_model_tests.sysl` (a seeded model te
   savepoint): the records above `stop`, an earlier head of T's chain (`last_record`), are applied
   backward as rollback applies them, and `stop` becomes the head again. T stays active. The records
   rolled back stay in the log, off T's chain and named by no row, and are listed in `undone` until purge
-  passes them.
+  passes them. After a recovery the list is empty: for a record below `recovered.end`, `names_old_chains`
+  (`undo_recovered.sysl`) walks its row's version chain instead (Q740).
 - **Purge and truncation** (§5.5, §5.6). The horizon is the oldest live snapshot, or `h` with none.
   `purge(upto)` takes the older of the horizon and `upto`, but never less than the last purge's (the
   `PURGE_HORIZON` rule that it never decreases). From `undo_low` in address order a record is finished
@@ -109,9 +110,11 @@ the first broken rule: the live pages exactly `base` up to the high-water mark w
 the first (or, with none live, at the next page's first address), and the lane on the newest; each
 page's header (type, format, own PID, owner 0, no checksum, LSN or key version); every record decoding,
 the records packing each page to its end (or to the lane's position, with zero bytes after it), and
-`undo_low` a record boundary; each record's transaction known and its links running backward; each
+`undo_low` a record boundary; each record's transaction known, its links running backward and its
+`txn_prev` one of the same transaction's records; each
 transaction's rollback chain reaching exactly its records at or above `undo_low` but those rolled back to
-a savepoint, and a live transaction's never falling below it; the B+tree check of every table's tree
+a savepoint (for a transaction that recovery found committed, whose chain's head is not kept, the chain from the
+newest of its records that a row or an index entry holds reaching every other such record), and a live transaction's never falling below it; the B+tree check of every table's tree
 (`check_btrees`, which covers key order); and each row with no flag but `DELETED` and `LOCK_ONLY` (never
 both), an undo address, a writer that began and was not rolled back, no ghost whose DELETE was purged, and
 a version chain down to `undo_low` whose records are the row's own, of the kinds a chain holds, none rolled

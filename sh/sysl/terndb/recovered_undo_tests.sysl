@@ -1,0 +1,537 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.rand.{Rng, rng}
+
+// The undo log as a recovery leaves it, before any purge (`on-disk-format.md` §6.9, Q740): the check of
+// every rollback and version chain holds as it stands, in memory mode and on disk, and a purge then frees
+// exactly the old overflow chains its records still name. A record rolled back to a savepoint gave its old
+// value back to the row, and neither the log nor the undo log says so after a restart; the row's version
+// chain does. Cases: no loser, one, several, one with savepoints; transactions committed or rolled back
+// before the crash, before or after a checkpoint; savepoints rolled back last, in the middle, twice and
+// over a row written again; dropped tables; a truncated undo log; a second crash; an empty database; and
+// chains damaged after the recovery, which the check must report.
+
+/** `st`'s check, which must pass. */
+private ru_whole(st: &Store, what: string, file: string = __FILE__, line: long = __LINE__)
+    st.check_pages() match
+        Ok(_) -> ()
+        Err(e) -> assert(false, s"$what: ${e.message}", file, line)
+
+/** The machine dies with everything logged durable, and the database is opened again. The two modes must
+ * recover the same, and the undo of each be whole before a purge and, in memory mode, after one; the
+ * database on disk is left as the recovery made it.
+ */
+private ru_crash(db: *CkDb, file: string = __FILE__, line: long = __LINE__) -> CkDb
+    db.dir.wal.flush().unwrap()
+    ck_die(db, KeepAll)
+    val c = db.control()
+    val m = dr_memory_of(db.log, db.segs, wal_config_sized(c.db_uuid.view(), c.timeline, CkShift), c.redo_lsn, c.checkpoint_lsn, true)
+    val o = ck_serve(db.path, db.log, db.segs, db.ctl)
+    dr_same_as(o.dir.opened.unwrap(), m, file, line)
+    ru_whole(m.store, "memory mode, unpurged", file, line)
+    ru_whole(o.store(), "on disk, unpurged", file, line)
+    m.store.purge().unwrap()
+    ru_whole(m.store, "memory mode, purged", file, line)
+    assert_eq(m.store.rows.space.low, m.store.rows.space.end(), "memory mode's purge reached the end", file, line)
+    o
+
+/** A purge of `db`, which must leave nothing in the undo log and every page in its place. */
+private ru_purge(db: *CkDb, file: string = __FILE__, line: long = __LINE__)
+    db.store().purge().unwrap()
+    assert_eq(db.rows().space.low, db.rows().space.end(), "the purge reached the end", file, line)
+    ru_whole(db.store(), "on disk, purged", file, line)
+
+/** A second session of `db` holding a snapshot, which keeps every later record from being purged. */
+private ru_reader(db: *CkDb) -> SqSession
+    var x = db.other()
+    x.ok("BEGIN; SELECT id FROM t")
+    x
+
+/** A transaction that runs `script` in a second session of `db` and never ends. */
+private ru_loser(db: *CkDb, script: string)
+    var x = db.other()
+    x.ok(s"BEGIN; $script")
+
+/** That row `id` of `t` holds `dr_text(60000, seed)`. */
+private ru_big(db: *CkDb, id: int, seed: usize, file: string = __FILE__, line: long = __LINE__)
+    assert(db.s.rows(s"SELECT v FROM t WHERE id = $id")[0] == rec([Text(dr_text(60000, seed))]), s"row $id holds value $seed", file, line)
+
+/** The records at or above `undo_low` of the newest transaction of `u` that committed at least `n`, in
+ * address order, none of them rolled back.
+ */
+private ru_records(u: &UndoRows, n: usize) -> Buf[u64]
+    var txn = u64(u.txns.len())
+
+    while txn > 0
+        val out = buf[u64]()
+        var a = u.space.low
+
+        while a < u.space.end()
+            val r = u.space.read(a).unwrap()
+            if r.kind != UndoPad && r.txn == txn then out.push(a)
+            a = undo_next(a, r.len)
+
+        if out.len() >= n && u.txn_of(txn).unwrap().state == UndoTxnCommitted then return out
+        txn -= 1
+
+    assert(false, s"no committed transaction has $n records")
+    buf[u64]()
+
+/** Writes `to` as the 8-byte field at `off` of the undo record at `a`. */
+private ru_damage(u: &UndoRows, a: u64, off: usize, to: u64) = wr64(u.space.page(a / 16384).unwrap(), usize(a % 16384) + off, to)
+
+/** That the check of `u` fails, its message holding `want`. */
+private ru_bad(u: &UndoRows, want: string, file: string = __FILE__, line: long = __LINE__) = check_undo(u) match
+    Ok(_) -> assert(false, s"the check passes, and not: $want", file, line)
+    Err(e) ->
+        assert_eq(e.code, "D1001", e.message, file, line)
+        assert(e.message.contains(want), e.message, file, line)
+
+@test
+an_empty_database_recovers_with_its_undo_whole()
+    var db = ck_empty("ruempty", 9001)
+    db = ru_crash(&db)
+    ru_purge(&db)
+    ck_done(&db)
+
+@test
+transactions_committed_and_not_purged_recover_with_their_undo_whole()
+    var db = ck_new("runone", 9002)
+    val _ = ru_reader(&db)
+    db.s.ok("INSERT INTO t VALUES (4, 'a'), (5, 'b')")
+    db.s.ok("BEGIN; UPDATE t SET v = 'c' WHERE id = 1; DELETE FROM t WHERE id = 2; UPDATE t SET v = 'd' WHERE id = 1; COMMIT")
+    db.s.ok("BEGIN; UPDATE t SET v = 'e' WHERE id = 3; ROLLBACK")
+    db = ru_crash(&db)
+    assert_eq(db.dir.opened.unwrap().analysis.losers.len(), 0)
+    assert(db.rows().space.low < db.rows().space.end(), "the undo is still there")
+    ru_purge(&db)
+    assert_eq(ck_ids(&db), " 1 3 4 5")
+    ck_done(&db)
+
+@test
+one_loser_recovers_with_every_chain_whole()
+    var db = ck_new("ruone", 9003)
+    ru_loser(&db, "INSERT INTO t VALUES (4, 'a'); UPDATE t SET v = 'b' WHERE id = 1; DELETE FROM t WHERE id = 2")
+    db.s.ok("INSERT INTO t VALUES (5, 'c'), (6, 'd')")
+    db = ru_crash(&db)
+    assert_eq(db.dir.opened.unwrap().analysis.losers.len(), 1)
+    ru_purge(&db)
+    assert_eq(ck_ids(&db), " 1 2 3 5 6")
+    ck_done(&db)
+
+@test
+several_losers_recover_with_every_chain_whole()
+    var db = ck_new("rumany", 9004)
+
+    for i in 1..3
+        ru_loser(&db, s"UPDATE t SET v = '${dr_text(60000, usize(i))}' WHERE id = $i; INSERT INTO t VALUES (${i + 10}, 'x')")
+        db.s.ok(s"INSERT INTO t VALUES (${i + 20}, 'y'), (${i + 30}, 'z')")
+
+    db = ru_crash(&db)
+    assert_eq(db.dir.opened.unwrap().analysis.losers.len(), 3)
+    ru_purge(&db)
+    assert_eq(ck_ids(&db), " 1 2 3 21 22 23 31 32 33")
+    ck_done(&db)
+
+@test
+a_loser_with_savepoints_recovers_with_its_undo_whole()
+    val scripts = [
+        "INSERT INTO t VALUES (4, 'a'); SAVEPOINT p; INSERT INTO t VALUES (5, 'b'); UPDATE t SET v = 'c' WHERE id = 1; ROLLBACK TO SAVEPOINT p",
+        "SAVEPOINT p; INSERT INTO t VALUES (5, 'b'); ROLLBACK TO SAVEPOINT p",
+        "INSERT INTO t VALUES (4, 'a'); SAVEPOINT p; INSERT INTO t VALUES (5, 'b'); ROLLBACK TO SAVEPOINT p; INSERT INTO t VALUES (6, 'c')",
+        "INSERT INTO t VALUES (4, 'a'); SAVEPOINT p; UPDATE t SET v = 'b' WHERE id = 4; SAVEPOINT q; DELETE FROM t WHERE id = 4"]
+
+    for i in 0..<scripts.len
+        var db = ck_new("rusave", 9010 + u64(i))
+        ru_loser(&db, scripts[i])
+        db.s.ok("INSERT INTO t VALUES (7, 'd')")
+        db = ru_crash(&db)
+        ru_purge(&db)
+        assert_eq(ck_ids(&db), " 1 2 3 7")
+        ck_done(&db)
+
+@test
+a_big_value_given_back_by_a_savepoint_last_in_its_transaction_outlives_the_purge_after_a_crash()
+    var db = ck_new("rulast", 9020)
+    db.s.ok(s"UPDATE t SET v = '${dr_text(60000, 1)}' WHERE id = 1")
+    val _ = ru_reader(&db)
+    db.s.ok(s"BEGIN; INSERT INTO t VALUES (4, 'a'); SAVEPOINT p; UPDATE t SET v = '${dr_text(60000, 2)}' WHERE id = 1; ROLLBACK TO SAVEPOINT p; COMMIT")
+    db = ru_crash(&db)
+    ru_purge(&db)
+    ru_big(&db, 1, 1)
+    ck_done(&db)
+
+@test
+big_values_given_back_by_savepoints_and_replaced_again_are_each_freed_once_after_a_crash()
+    val up = "UPDATE t SET v = '"
+    // What one transaction does to row 1, which holds value 1, and the value it leaves.
+    val a = s"$up${dr_text(60000, 2)}' WHERE id = 1"
+    val b = s"$up${dr_text(60000, 3)}' WHERE id = 1"
+
+    val scripts = [
+        // Rolled back, then the row written: two records name value 1's chain, one of which stands.
+        (s"SAVEPOINT p; $a; ROLLBACK TO SAVEPOINT p; $b", 3),
+        // Rolled back twice, and nothing after.
+        (s"SAVEPOINT p; $a; ROLLBACK TO SAVEPOINT p; $b; ROLLBACK TO SAVEPOINT p", 1),
+        // Written, then written again and rolled back: the record that stands is the older one.
+        (s"$a; SAVEPOINT p; $b; ROLLBACK TO SAVEPOINT p", 2),
+        // Two records of one savepoint, the newer naming a chain that the rollback freed.
+        (s"SAVEPOINT p; $a; $b; ROLLBACK TO SAVEPOINT p; INSERT INTO t VALUES (4, '${dr_text(60000, 4)}')", 1),
+        // A delete rolled back, and an insert over a ghost rolled back.
+        (s"SAVEPOINT p; DELETE FROM t WHERE id = 1; ROLLBACK TO SAVEPOINT p; $b", 3),
+        (s"DELETE FROM t WHERE id = 3; SAVEPOINT p; INSERT INTO t VALUES (3, '${dr_text(60000, 5)}'); $a; ROLLBACK TO SAVEPOINT p", 1)]
+
+    for i in 0..<scripts.len
+        for checkpointed in [false, true]
+            var db = ck_new("rusaves", 9030 + u64(i))
+            db.s.ok(s"UPDATE t SET v = '${dr_text(60000, 1)}' WHERE id = 1")
+            val _ = ru_reader(&db)
+            val (script, want) = scripts[i]
+            db.s.ok(s"BEGIN; $script; COMMIT")
+            // The transaction has then ended before the redo range, and no log record names it.
+            if checkpointed then db.dir.checkpoint().unwrap()
+            db = ru_crash(&db)
+            ru_purge(&db)
+            ru_big(&db, 1, usize(want))
+            ck_done(&db)
+
+@test
+a_big_value_given_back_by_a_whole_rollback_before_a_checkpoint_outlives_the_purge_after_a_crash()
+    for dropped in [false, true]
+        var db = ck_new("ruwhole", 9036)
+        db.s.ok(s"UPDATE t SET v = '${dr_text(60000, 1)}' WHERE id = 1")
+        db.s.ok(s"CREATE TABLE b (id int64 PRIMARY KEY, v text); INSERT INTO b VALUES (1, '${dr_text(60000, 5)}')")
+        val _ = ru_reader(&db)
+        db.s.ok(s"BEGIN; UPDATE t SET v = '${dr_text(60000, 2)}' WHERE id = 1; UPDATE b SET v = 'x'; DELETE FROM t WHERE id = 2; ROLLBACK")
+        // No record in the redo range says the transaction rolled back: it is taken for committed at 0.
+        db.dir.checkpoint().unwrap()
+        db = ru_crash(&db)
+        if dropped then db.s.ok("DROP TABLE b")
+        ru_purge(&db)
+        ru_big(&db, 1, 1)
+        assert_eq(ck_ids(&db), " 1 2 3")
+        if !dropped then assert(db.s.rows("SELECT v FROM b")[0] == rec([Text(dr_text(60000, 5))]), "the other table's value")
+        ck_done(&db)
+
+@test
+versions_out_of_commit_order_are_reported_where_their_sequences_are_known()
+    var db = ck_new("ruorder", 9037)
+    val _ = ru_reader(&db)
+    db.s.ok("UPDATE t SET v = 'a' WHERE id = 1")
+    val older = ru_records(db.rows(), 1)[0]
+    db.s.ok("UPDATE t SET v = 'b' WHERE id = 1")
+    db = ru_crash(&db)
+    val u = db.rows()
+    val i = usize(u.space.read(older).unwrap().txn - 1)
+    val t = u.txns[i]
+    assert(t.commit != 0)
+    u.txns[i] = UndoTxn(UndoTxnCommitted, t.commit + 100, 0)
+    ru_bad(u, "its version chain is not in commit order")
+    u.txns[i] = t
+    ru_whole(db.store(), "mended")
+    ck_done(&db)
+
+@test
+a_row_s_big_values_are_freed_by_one_purge_however_many_it_had()
+    var db = ck_new("rulong", 9040)
+    val _ = ru_reader(&db)
+
+    for i in 1..8
+        db.s.ok(s"BEGIN; UPDATE t SET v = '${dr_text(60000, usize(i))}' WHERE id = 1; SAVEPOINT p; UPDATE t SET v = '${dr_text(60000, 20)}' WHERE id = 1; ROLLBACK TO SAVEPOINT p; COMMIT")
+
+    val full = db.rows().data.allocated()
+    db = ru_crash(&db)
+    ru_purge(&db)
+    assert(db.rows().data.allocated() + 20 < full, "the seven older values are gone")
+    ru_big(&db, 1, 8)
+    ck_done(&db)
+
+@test
+a_recovered_row_written_again_before_the_purge_frees_each_old_value_once()
+    var db = ck_new("ruagain", 9041)
+    db.s.ok(s"UPDATE t SET v = '${dr_text(60000, 1)}' WHERE id = 1")
+    val _ = ru_reader(&db)
+    db.s.ok(s"BEGIN; SAVEPOINT p; UPDATE t SET v = '${dr_text(60000, 2)}' WHERE id = 1; ROLLBACK TO SAVEPOINT p; COMMIT")
+    db = ru_crash(&db)
+    // Nothing is purged until this transaction ends, and its own records lie above the recovered ones.
+    db.s.ok(s"BEGIN; UPDATE t SET v = '${dr_text(60000, 3)}' WHERE id = 1; SAVEPOINT p; UPDATE t SET v = '${dr_text(60000, 4)}' WHERE id = 1; ROLLBACK TO SAVEPOINT p")
+    ru_whole(db.store(), "with a transaction open over the recovered undo")
+    db.s.ok("COMMIT")
+    ru_whole(db.store(), "once it has ended")
+    ru_purge(&db)
+    ru_big(&db, 1, 3)
+    db = ru_crash(&db)
+    ru_big(&db, 1, 3)
+    ck_done(&db)
+
+@test
+a_table_dropped_before_the_crash_with_old_big_values_holds_back_no_purge()
+    var db = ck_new("rudrop", 9050)
+    val before = db.rows().data.allocated()
+    val _ = ru_reader(&db)
+    db.s.ok(s"CREATE TABLE b (id int64 PRIMARY KEY, v text); INSERT INTO b VALUES (1, '${dr_text(60000, 1)}'), (2, '${dr_text(60000, 2)}')")
+    db.s.ok(s"UPDATE b SET v = '${dr_text(60000, 3)}' WHERE id = 1")
+    db.s.ok(s"BEGIN; SAVEPOINT p; UPDATE b SET v = '${dr_text(60000, 4)}' WHERE id = 2; ROLLBACK TO SAVEPOINT p; COMMIT")
+    db.s.ok("DROP TABLE b; INSERT INTO t VALUES (4, 'a')")
+    db = ru_crash(&db)
+    ru_purge(&db)
+    assert_eq(db.rows().data.allocated(), before, "every page of the table is free")
+    assert_eq(ck_ids(&db), " 1 2 3 4")
+    ck_done(&db)
+
+@test
+a_recovered_table_dropped_before_the_first_purge_gives_every_page_back_once()
+    var db = ck_new("rudrop2", 9051)
+    val before = db.rows().data.allocated()
+    val _ = ru_reader(&db)
+    db.s.ok(s"CREATE TABLE b (id int64 PRIMARY KEY, v text); INSERT INTO b VALUES (1, '${dr_text(60000, 1)}'), (2, '${dr_text(60000, 2)}'), (3, '${dr_text(60000, 3)}')")
+    // Row 1's old value stands; row 2's was given back; row 3's was given back and then replaced.
+    db.s.ok(s"UPDATE b SET v = '${dr_text(60000, 4)}' WHERE id = 1")
+    db.s.ok(s"BEGIN; SAVEPOINT p; UPDATE b SET v = '${dr_text(60000, 5)}' WHERE id > 1; ROLLBACK TO SAVEPOINT p; COMMIT")
+    db.s.ok(s"UPDATE b SET v = '${dr_text(60000, 6)}' WHERE id = 3")
+    db = ru_crash(&db)
+    db.s.ok("DROP TABLE b")
+    ru_whole(db.store(), "after the drop")
+    ru_purge(&db)
+    assert_eq(db.rows().data.allocated(), before, "every page of the table is free")
+    ck_done(&db)
+
+@test
+entries_of_an_index_recover_with_every_chain_whole()
+    var db = ck_new("ruindex", 9060)
+    db.s.ok("CREATE INDEX t_v ON t (v)")
+    val _ = ru_reader(&db)
+    db.s.ok("INSERT INTO t VALUES (4, 'a'), (5, NULL); UPDATE t SET v = 'b' WHERE id = 4; DELETE FROM t WHERE id = 5")
+    db.s.ok("BEGIN; UPDATE t SET v = 'c' WHERE id = 1; SAVEPOINT p; UPDATE t SET v = 'd'; DELETE FROM t WHERE id = 2; ROLLBACK TO SAVEPOINT p; COMMIT")
+    db.s.ok("BEGIN; SAVEPOINT p; UPDATE t SET v = 'e' WHERE id = 2; ROLLBACK TO SAVEPOINT p; UPDATE t SET v = 'f' WHERE id = 3; COMMIT")
+    ru_loser(&db, "INSERT INTO t VALUES (6, 'g'); SAVEPOINT p; UPDATE t SET v = 'h' WHERE id = 2; ROLLBACK TO SAVEPOINT p")
+    db = ru_crash(&db)
+    ru_purge(&db)
+    assert_eq(ck_ids(&db), " 1 2 3 4")
+    assert(db.store().check_indexes().is_ok(), "the index holds its table's entries")
+    ck_done(&db)
+
+@test
+a_row_locked_and_written_recovers_with_its_undo_whole()
+    var db = ck_new("rulock", 9061)
+    // A foreign key's check locks the row it finds.
+    db.s.ok("CREATE TABLE c (id int64 PRIMARY KEY, p int64 REFERENCES t)")
+    val _ = ru_reader(&db)
+    db.s.ok("BEGIN; INSERT INTO c VALUES (1, 1), (2, 2); UPDATE t SET v = 'a' WHERE id = 1; COMMIT")
+    db.s.ok("BEGIN; INSERT INTO t VALUES (4, 'b'); SAVEPOINT p; INSERT INTO c VALUES (3, 3), (4, 2); ROLLBACK TO SAVEPOINT p; COMMIT")
+    val u = db.rows()
+    var locks: usize = 0
+    var a = u.space.low
+
+    while a < u.space.end()
+        val r = u.space.read(a).unwrap()
+        if r.kind == UndoLock then locks += 1
+        a = undo_next(a, r.len)
+
+    assert(locks >= 3, s"$locks locks")
+    db = ru_crash(&db)
+    ru_purge(&db)
+    assert_eq(ck_ids(&db), " 1 2 3 4")
+    ck_done(&db)
+
+@test
+an_undo_log_truncated_before_the_crash_recovers_whole_from_where_it_then_began()
+    for checkpointed in [false, true]
+        var db = ck_new("rutrunc", 9070)
+        var x = ru_reader(&db)
+
+        for i in 0..<12
+            db.s.ok(s"UPDATE t SET v = '${dr_text(3000, i)}' WHERE id = 1")
+
+        val low = db.rows().space.low
+        x.ok("COMMIT")
+        assert(db.rows().space.low > low, "the undo log was truncated")
+        val _ = ru_reader(&db)
+        ru_loser(&db, "UPDATE t SET v = 'a' WHERE id = 2; SAVEPOINT p; UPDATE t SET v = 'b' WHERE id = 3; ROLLBACK TO SAVEPOINT p")
+        db.s.ok("UPDATE t SET v = 'c' WHERE id = 1")
+        if checkpointed then db.dir.checkpoint().unwrap()
+        val now = db.rows().space.low
+        db = ru_crash(&db)
+        assert_eq(db.rows().space.low, now)
+        ru_purge(&db)
+        assert_eq(ck_ids(&db), " 1 2 3")
+        ck_done(&db)
+
+@test
+a_second_crash_with_the_first_recovery_s_undo_unpurged_recovers_whole()
+    var db = ck_new("rutwice", 9080)
+    db.s.ok(s"UPDATE t SET v = '${dr_text(60000, 1)}' WHERE id = 1")
+    val _ = ru_reader(&db)
+    db.s.ok(s"BEGIN; INSERT INTO t VALUES (4, 'a'); SAVEPOINT p; UPDATE t SET v = '${dr_text(60000, 2)}' WHERE id = 1; ROLLBACK TO SAVEPOINT p; COMMIT")
+    ru_loser(&db, "INSERT INTO t VALUES (5, 'b'); SAVEPOINT p; UPDATE t SET v = 'c' WHERE id = 2; ROLLBACK TO SAVEPOINT p")
+    db = ru_crash(&db)
+    db = ru_crash(&db)
+    assert_eq(db.dir.opened.unwrap().analysis.losers.len(), 0, "the first recovery ended the loser")
+    // A third, with a loser of its own above all that.
+    ru_loser(&db, s"UPDATE t SET v = '${dr_text(60000, 3)}' WHERE id = 1; INSERT INTO t VALUES (6, 'd')")
+    db = ru_crash(&db)
+    ru_purge(&db)
+    ru_big(&db, 1, 1)
+    assert_eq(ck_ids(&db), " 1 2 3 4")
+    ck_done(&db)
+
+@test
+a_recovered_rollback_chain_that_misses_a_record_is_reported()
+    var db = ck_new("rubad", 9090)
+    val _ = ru_reader(&db)
+    db.s.ok("BEGIN; INSERT INTO t VALUES (4, 'a'), (5, 'b'); UPDATE t SET v = 'c' WHERE id = 1; COMMIT")
+    db = ru_crash(&db)
+    val u = db.rows()
+    val at = ru_records(u, 3)
+    assert_eq(at.len(), 3)
+    // The newest record passes over the one before it, then over both.
+    ru_damage(u, at[2], 24, at[0])
+    ru_bad(u, "its rollback chain misses some of its records")
+    ru_damage(u, at[2], 24, 0)
+    ru_bad(u, "its rollback chain misses some of its records")
+    ru_damage(u, at[2], 24, at[1])
+    // The one in the middle passes over the oldest.
+    ru_damage(u, at[1], 24, 0)
+    ru_bad(u, "its rollback chain misses some of its records")
+    ru_damage(u, at[1], 24, at[0])
+    ru_whole(db.store(), "mended")
+    ck_done(&db)
+
+@test
+a_recovered_rollback_chain_that_leaves_its_transaction_s_records_is_reported()
+    var db = ck_new("rubad2", 9091)
+    val _ = ru_reader(&db)
+    db.s.ok("INSERT INTO t VALUES (6, 'x')")
+    val other = ru_records(db.rows(), 1)[0]
+    db.s.ok("BEGIN; INSERT INTO t VALUES (4, 'a'), (5, 'b'); COMMIT")
+    db = ru_crash(&db)
+    val u = db.rows()
+    val at = ru_records(u, 2)
+    ru_damage(u, at[1], 24, other)
+    ru_bad(u, "its rollback chain names another transaction's record")
+    ru_damage(u, at[1], 24, at[0] + 8)
+    ru_bad(u, "its rollback chain names no record")
+    ru_damage(u, at[1], 24, at[1])
+    ru_bad(u, "a link that does not run backward")
+    ru_damage(u, at[1], 24, at[0])
+    ru_whole(db.store(), "mended")
+    ck_done(&db)
+
+@test
+a_loser_s_damaged_rollback_chain_is_reported_after_its_recovery()
+    var db = ck_new("rubad3", 9092)
+    ru_loser(&db, "INSERT INTO t VALUES (4, 'a'), (5, 'b')")
+    db = ru_crash(&db)
+    val u = db.rows()
+    val txn = db.dir.opened.unwrap().analysis.losers[0].txn
+    val last = db.dir.opened.unwrap().analysis.losers[0].last_undo
+    assert_eq(u.txn_of(txn).unwrap().state, UndoTxnAborted)
+    ru_damage(u, last, 24, u.space.read(last).unwrap().txn_prev + 8)
+    ru_bad(u, "its rollback chain names no record")
+    ck_done(&db)
+
+@test
+a_transaction_begun_after_a_recovery_is_checked_as_strictly_as_ever()
+    var db = ck_new("rulive", 9093)
+    val _ = ru_reader(&db)
+    db.s.ok("INSERT INTO t VALUES (4, 'a')")
+    db = ru_crash(&db)
+    db.s.ok("BEGIN; INSERT INTO t VALUES (5, 'b'), (6, 'c'); SAVEPOINT p; INSERT INTO t VALUES (7, 'd'); ROLLBACK TO SAVEPOINT p")
+    ru_whole(db.store(), "a live transaction with a savepoint rolled back")
+    val u = db.rows()
+    val i = u.txns.len() - 1
+    val t = u.txns[i]
+    assert_eq(t.state, UndoTxnActive)
+    u.txns[i] = UndoTxn(UndoTxnActive, 0, u.space.read(t.last).unwrap().txn_prev)
+    ru_bad(u, "its rollback chain misses some of its records")
+    u.txns[i] = t
+    ru_whole(db.store(), "mended")
+    db.s.ok("COMMIT")
+    ck_done(&db)
+
+@test
+a_recovered_old_value_s_chain_that_is_freed_is_reported_and_ends_the_purge()
+    var db = ck_new("rubad4", 9094)
+    db.s.ok(s"UPDATE t SET v = '${dr_text(60000, 1)}' WHERE id = 1")
+    val _ = ru_reader(&db)
+    db.s.ok("UPDATE t SET v = 'a' WHERE id = 1")
+    db = ru_crash(&db)
+    val u = db.rows()
+    val at = ru_records(u, 1)[0]
+    val stub = stub_of(u.space.read(at).unwrap().cols[0].col).unwrap()
+    // The chain's first page free while the record still names it.
+    var m = mtr(u.data.sink, 0)
+    m.free(&*u.data, stub.first_pid)
+    m.commit()
+    ru_bad(u, "")
+    assert_eq(ck_code(db.store().purge()), "D1001")
+    assert(u.space.low <= at, "the record is kept")
+    ck_done(&db)
+
+/** One write of a random run: row ids 0 to 7, one value in three big. */
+private ru_write(g: *Rng, s: *SqSession, t: string, tag: usize)
+    val k = g.below(8)
+    val v = dr_text(if g.below(3) == 0 then 20000 + usize(g.below(40000)) else usize(g.below(40)) + 1, tag)
+
+    // A write that finds no row, or a row already there, changes nothing or is undone to its statement.
+    g.below(4) match
+        0 -> s.ok(s"DELETE FROM $t WHERE id = $k")
+        1 -> s.ok(s"INSERT INTO $t SELECT $k, '$v' WHERE NOT EXISTS (SELECT 1 FROM $t WHERE id = $k)")
+        _ -> s.ok(s"UPDATE $t SET v = '$v' WHERE id = $k")
+
+/** Transactions with savepoints rolled back or kept, committed under an old snapshot, over two tables
+ * and an index; then a loser, a crash with or without a checkpoint before it, and the same rows back.
+ */
+private ru_random(seed: u64)
+    var g = rng(seed, 0x7275)
+    var db = ck_new("rurandom", 9200 + seed)
+    db.s.ok("CREATE INDEX t_v ON t (id, v) WHERE length(v) < 50")
+    var tag: usize = 0
+
+    for round in 0..<5
+        db.s.ok("CREATE TABLE b (id int64 PRIMARY KEY, v text)")
+        if g.below(4) != 0 then val _ = ru_reader(&db)
+
+        for _ in 0..<6
+            db.s.ok("BEGIN")
+
+            for _ in 0..<1 + g.below(4)
+                tag += 1
+                val t = if g.below(3) == 0 then "b" else "t"
+
+                if g.below(2) == 0
+                    db.s.ok("SAVEPOINT p")
+                    ru_write(&g, &db.s, t, tag)
+                    if g.below(2) == 0 then ru_write(&g, &db.s, t, tag + 1000)
+                    db.s.ok(if g.below(3) == 0 then "RELEASE SAVEPOINT p" else "ROLLBACK TO SAVEPOINT p")
+                else
+                    ru_write(&g, &db.s, t, tag)
+
+            db.s.ok(if g.below(6) == 0 then "ROLLBACK" else "COMMIT")
+            if g.below(6) == 0 then db.dir.checkpoint().unwrap()
+
+        val dropped = g.below(2) == 0
+        if dropped then db.s.ok("DROP TABLE b")
+        val rows = db.s.rows("SELECT id, v FROM t ORDER BY id")
+        var x = db.other()
+        x.ok("BEGIN")
+        ru_write(&g, &x, "t", tag + 2000)
+        x.ok("SAVEPOINT p")
+        ru_write(&g, &x, "t", tag + 3000)
+        if g.below(2) == 0 then x.ok("ROLLBACK TO SAVEPOINT p")
+        db = ru_crash(&db)
+        assert(db.s.rows("SELECT id, v FROM t ORDER BY id") == rows, s"seed $seed, round $round")
+        if !dropped then db.s.ok("DROP TABLE b")
+        ru_whole(db.store(), s"seed $seed, round $round, after a drop")
+        ru_purge(&db)
+        assert(db.s.rows("SELECT id, v FROM t ORDER BY id") == rows, s"seed $seed, round $round, purged")
+        assert(db.store().check_indexes().is_ok(), s"seed $seed, round $round, the index")
+
+    ck_done(&db)
+
+@test
+random_transactions_with_savepoints_recover_whole_and_purge_to_the_same_rows()
+    for seed in 0..<12
+        ru_random(u64(seed))
