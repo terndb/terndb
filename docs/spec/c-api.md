@@ -195,7 +195,7 @@ without new symbols.*
    recovers ([DISK] §8.3).
 4. **Promotion by open.** A directory written in memory mode under `snapshot` or `log` durability MUST open in disk
    mode with no conversion ([DISK] §8.3), and a disk-mode directory MUST open in memory mode. `durability` given
-   with `mode = disk` is `C1002`. A release that cannot yet change a directory's mode refuses the open with `C1007`
+   with `mode = disk` is `C1002`, as is `snapshot_interval_ms`, with nothing made or written. A release that cannot yet change a directory's mode refuses the open with `C1007`
    (`details.reason = "mode_change"`) and leaves the directory as it was.
 5. A format newer than the library is `D3001`; an older one it can only read opens read-only and every write fails
    with `D3002` ([DISK] §7.2). `read_only = true` opens with every transaction read-only (`T4001` on a write).

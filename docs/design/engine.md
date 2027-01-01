@@ -143,11 +143,27 @@ which `sysl.net` does not report yet, so `peer` fails (`W3001`).
 ```
 TERNDB_PASSWORD=… terndb serve [--socket <path>] [--listen <host:port>] [--tls-cert <path>] [--tls-key <path>]
     [--database <name>] [--password-file <path>] [--shutdown-grace <ms>] [--data <dir>]
+    [--mode disk|memory] [--durability log|snapshot] [--snapshot-interval <ms>]
 ```
 
 `--data` names the database's directory (`on-disk-format.md` §2): created if absent, locked (a second server on
 it is `D4001`), recovered from its log before anything listens, and durable there at each commit's
 `synchronous` level (Q615, Q616). Without it the database is anonymous and in memory, gone at exit (Q200).
+
+`--mode` says how that database is kept, and the line printed at the start names it:
+
+- **`memory`**: the whole database is in memory, and the directory holds snapshots of it with the log since the last
+  (§8). `--durability` (default `log`) and `--snapshot-interval` (default 60000) are for this mode.
+- **`disk`**: the database is in the directory's page files, read as they are needed. Checkpoints
+  write its changed pages back and truncate its log (§6.8, Q720), and a stop takes a last one, so the start after it
+  redoes nothing. There is no eviction yet: every page touched stays in memory until the server stops.
+  Giving `--durability` or `--snapshot-interval` is refused with `C1002` (Q718).
+
+Without `--mode`, an existing directory opens in the mode it was made in and a new one is made in memory mode, the
+default until disk mode has eviction (Q201, Q717). The other mode than the directory's own is refused
+with `C1007` (Q714). Every refusal of the open leaves the directory as it was and exits 1. A word other than `disk` or
+`memory`, no word, `--mode` given twice (Q719) or without `--data` exits 2. `open_serve_dir` (`serve_data.sysl`)
+is the open; `serve_data_tests.sysl` tests it, and `tests/acceptance/serve_mode.sh` the program.
 
 `--socket` defaults to `terndb.sock` in the working directory (a file left there by an earlier run is
 replaced); `--database` is the one database's name, default `terndb`; the password comes from

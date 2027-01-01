@@ -428,7 +428,11 @@ validation, runtime, a constraint, the store's — aborts the transaction with i
 - **The logged predicate** (`isolation.md` §4.4). A `Filter` directly over a `Scan` is the scan's
   logged predicate unless it holds a subquery: the store keeps it as a closure that evaluates the
   typed filter on a one-row vector of a write image, counting an error or an image of another schema
-  version as a match, which only widens it. The filter itself still runs vectorised as a `FilterOp`.
+  version as a match, which only widens it. A filter that calls a sequence function (`next_value`,
+  `current_value`, …) is logged as every row: evaluated again at validation it would draw a value, or
+  read one a later draw had moved. The closure holds the statement's parameters, timestamp and
+  catalog, never the store: the store holds the log of each open transaction, so a reference back
+  would keep a store dropped with a transaction open from ever being freed. The filter itself still runs vectorised as a `FilterOp`.
   Before planning, the statement is walked once for what each binder reads (`Uses`): the columns
   named through it (`C`), and whether its rows reach a result, a whole-row operator or a subquery
   whole, which reads every column. A projection, aggregate or nest above a scan narrows it to the

@@ -249,7 +249,8 @@ Six slices, each landable with its tests:
    `FILE_CREATE`/`FILE_EXTEND` when allocation opens a segment. **Tests:** empty database, one page, splits and
    merges through the pool, fix of an unloaded page, fix/unfix balance.
 3. **`--mode disk|memory`.** The disk-mode open reads CONTROL, redoes over the pool and sets the horizon; `--data`
-   defaults to `disk` (Q201). **Tests:** every stage-5 restart test in both modes.
+   opens a directory in its own mode and makes a new one in memory mode until slices 4 and 5 are in (Q201, Q717).
+   **Tests:** every stage-5 restart test in both modes.
 4. **The fuzzy checkpoint** of §6.8: the dirty page table from `rec_lsn`, `redo_lsn` its minimum, the horizon moved.
    **Tests:** a crash at each checkpoint step; redo starting at `redo_lsn`.
 5. **Eviction.** Unswizzling on evict, WAL-before-data (D5). **Tests:** a pool far smaller than the data; torn page
@@ -284,11 +285,15 @@ Slice 2 is built in pieces, each landing with its tests:
   demand too, and `open_undo_space_pooled` opens the undo space of existing segments (Q706–Q708,
   `pool_chain_tests.sysl`, `pool_undo_tests.sysl`, `pool_rows_model_tests.sysl`).
 
-Slice 3, the engine half (built): `open_data_dir_over` takes the mode, memory unless told otherwise, and a directory in
+Slice 3 (built, but for the C ABI): `open_data_dir_over` takes the mode, or finds it (Q717), and a directory in
 `ControlModeDisk` is created, recovered, served and closed through the pool (`DataDir.recover`,
 `recover_store_pooled`). `disk_recovery_tests.sysl` recovers each history in both modes and compares every page;
-`data_dir_disk_tests.sysl` runs the directory. **To build:** `--mode`, the C ABI's `mode`, and the stage-5 restart tests in
-both modes. What it leaves to the other slices:
+`data_dir_disk_tests.sysl` runs the directory. `terndb serve --data <dir> --mode disk|memory` opens it through
+`open_serve_dir` (`serve_data.sysl`), which refuses a memory-mode setting for a database on disk (Q718). The restart tests
+of `serve_data_tests.sysl`, `serve_stop_tests.sysl`, `server_tests.sysl` and `data_dir_tests.sysl` run in both modes, as do
+those of a failed commit in `data_dir_sync_failure_tests.sysl`; the ones about snapshots and generations are for memory
+mode alone. `tests/acceptance/serve_mode.sh` tests the option on the program, and `serve_data_sigkill.sh` takes the
+mode to run in. **To build:** the C ABI's `mode`. What it leaves to the other slices:
 - **Slice 6.** Opening a directory in the other mode is `C1007` (Q714). Memory mode logs no page images, so after a
   promotion the redo range holds changes with no `FPI` before them: a checkpoint that wrote those pages in place and was
   torn could not be recovered. The first checkpoint after a promotion must go to fresh files, as a generation does. The
@@ -354,7 +359,7 @@ cut short can end the log between an undo record and its row change, which recov
 | Id | Question | Recommended answer |
 |---|---|---|
 | Q200 | What does `terndb serve` do without `--data`? | The anonymous in-memory database, as today (memory mode, `durability = none`, CAPI §4.2 rule 3). |
-| Q201 | Which mode does `--data` open? | Memory mode with `log` durability from stage 5; `disk` becomes the default at stage 7, matching CAPI §4.1, with `--mode` to choose. |
+| Q201 | Which mode does `--data` open? | Memory mode with `log` durability for a new directory, an existing one in its own mode, with `--mode` to choose; `disk` becomes the default, matching CAPI §4.1, once it has checkpoints and eviction. |
 | Q202 | The fsync policy | `synchronous = on` waits for the commit record to be durable through group commit; `off` answers once published; the sync is `F_FULLFSYNC` on macOS and `fdatasync` elsewhere, as `block_device.sysl` already does. |
 | Q203 | How is a new database created without a race? | `CONTROL` is opened create-if-missing without truncation and locked before it is read; a zero-length `CONTROL` under the lock is a creation that never finished and is created again. |
 | Q204 | What does a new database's directory hold? | `CONTROL`, empty `data.0/` and `undo.0/`, and `wal/` with segment 0: generation 0 is an empty image. |
