@@ -1,0 +1,994 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.encoding.get_u64_le
+import sysl.fs.{make_temp_dir, remove_dir_all}
+
+// The fuzzy checkpoint of a database kept on disk (`checkpoint.sysl`, `DataDir.checkpoint_begin` and the
+// steps after it, `on-disk-format.md` §6.8), over a simulated log, simulated segments and a simulated
+// `CONTROL`. The database runs through SQL and dies with its unsynced writes kept, lost or drawn; each
+// open after that is compared page by page with memory mode's recovery of a copy of the same disks.
+//
+// Here: the dirty page table, what a checkpoint writes and where redo then begins, writers beside it,
+// open transactions and losers, page images after it, the log's truncation, the clean close, and the
+// triggers. `checkpoint_fault_tests.sysl` has the crashes at each I/O, the failed ones and a random run.
+
+/** The WAL segment size of these tests: 1 MiB, room for the page images one split logs. */
+const CkShift: u64 = 20
+
+/** A database directory on simulated disks, and a session over it. */
+struct CkDb
+    path: string
+    log: &SimWalDir
+    segs: &SimSegmentFiles
+    ctl: &SimDisk
+    clock: &ManualClock
+    dir: &DataDir
+    s: SqSession
+
+    store(self) -> &Store = self.dir.opened.unwrap().store
+    rows(self) -> &UndoRows = self.dir.opened.unwrap().store.rows
+    pool(self) -> &PagePool = self.dir.opened.unwrap().store.rows.data.pool.unwrap()
+
+    /** A second session over the same engine. */
+    other(self) -> SqSession = SqSession(self.s.e, ew_duo(self.s.e), 0)
+
+    /** The control data an open would read now. */
+    control(self) -> ControlData = control_pick(self.ctl.durable_page(0).view()[0..<ControlFileSize], "CONTROL").unwrap().0
+
+ck_try(path: string, log: &SimWalDir, segs: &SimSegmentFiles, ctl: &SimDisk) -> Result[&DataDir, CodecError]
+    val w: &WalDir = log
+    val f: &SegmentFiles = segs
+    open_data_dir_over(path, CreateIfMissing, CkShift, Some(w), Some(ctl), ControlModeDisk, Some(f))
+
+ck_serve(path: string, log: &SimWalDir, segs: &SimSegmentFiles, ctl: &SimDisk) -> CkDb
+    val d = ck_try(path, log, segs, ctl).unwrap()
+    val clock: &ManualClock = ManualClock(0)
+    val e = d.serve_engine(1700000000000000, clock).unwrap()
+    CkDb(path, log, segs, ctl, clock, d, SqSession(e, ew_duo(e), 0))
+
+/** A new database with no table. */
+ck_empty(name: string, seed: u64) -> CkDb = ck_serve(make_temp_dir(s"terndb-ck-$name").unwrap(), sim_wal_dir(seed), sim_segment_files(seed), sim_disk(seed + 500))
+
+/** A new database with table `t` holding rows 1 to 3. */
+ck_new(name: string, seed: u64) -> CkDb
+    var db = ck_empty(name, seed)
+    db.s.ok("CREATE TABLE t (id int64 PRIMARY KEY, v text)")
+    db.s.ok("INSERT INTO t VALUES (1, 'one'), (2, 'two')")
+    db.s.ok("INSERT INTO t VALUES (3, 'three')")
+    db
+
+/** The process and the machine die, unsynced writes resolved as `keep` says, and come back. */
+ck_die(db: *CkDb, keep: CrashKeep)
+    db.dir.abandon()
+    db.log.crash(keep)
+    db.log.restart()
+    db.log.rates = no_disk_faults()
+    db.segs.crash_and_restart(keep)
+    db.ctl.crash_now(keep)
+    db.ctl.restart()
+
+/** The database opened again, and what it recovered compared with memory mode's recovery of a copy of the
+ * same disks.
+ */
+ck_open_again(db: *CkDb, file: string = __FILE__, line: long = __LINE__) -> CkDb
+    val c = db.control()
+    val m = dr_memory_of(db.log, db.segs, wal_config_sized(c.db_uuid.view(), c.timeline, CkShift), c.redo_lsn, c.checkpoint_lsn, true)
+    val o = ck_serve(db.path, db.log, db.segs, db.ctl)
+    dr_same_as(o.dir.opened.unwrap(), m, file, line)
+    o
+
+ck_crash(db: *CkDb, keep: CrashKeep = KeepNone, file: string = __FILE__, line: long = __LINE__) -> CkDb
+    ck_die(db, keep)
+    ck_open_again(db, file, line)
+
+/** The first column of each row of table `t`, integers, as one string. */
+ck_ids(db: *CkDb, t: string = "t") -> string
+    var out = ""
+
+    for r in db.s.rows(s"SELECT id FROM $t ORDER BY id")
+        val n = r match
+            Value.Record(fs) -> st_int(fs[0])
+            _ -> -1
+
+        out = s"$out $n"
+
+    out
+
+ck_code[T](r: Result[T, CodecError]) -> string = r match
+    Ok(_) -> "ok"
+    Err(e) -> e.code
+
+/** Every structural check of the database's pages, after a purge (`Store.check_pages`). */
+ck_sound(db: *CkDb, file: string = __FILE__, line: long = __LINE__)
+    db.store().purge().unwrap()
+
+    db.store().check_pages() match
+        Ok(_) -> ()
+        Err(e) -> assert(false, e.message, file, line)
+
+ck_done(db: *CkDb)
+    db.dir.abandon()
+    remove_dir_all(db.path).unwrap()
+
+/** Every page image the segments' media or caches hold is one the durable log covers (D5). */
+private ck_wal_first(db: *CkDb, file: string = __FILE__, line: long = __LINE__)
+    val durable = db.dir.wal.durable_lsn()
+
+    for (key, d) in db.segs.disks
+        for w in d.cache
+            if zero_page(w.bytes.view()) then continue
+            val lsn = get_u64_le(w.bytes.view()[8..<16]).unwrap()
+            assert(lsn < durable, s"page ${w.page} of segment $key was written at LSN $lsn with the log durable to $durable", file, line)
+
+/** The root of the tree of the table named `t`. */
+ck_root(db: *CkDb, t: string) -> u64 =
+    db.rows().tree_of(db.store().catalog.tables[db.store().catalog.table_at(QualName(SqlDefaultSchema, t)).unwrap()].oid).unwrap().root
+
+/** The kind of the first record from LSN `from` that names page `pid`, 0 when there is none. */
+private ck_first_kind(db: *CkDb, pid: u64, from: u64) -> u8
+    db.dir.wal.flush().unwrap()
+    val c = db.dir.control
+    val r = wal_reader(db.log, wal_config_sized(c.db_uuid.view(), c.timeline, CkShift), from, 0)
+
+    loop
+        r.next().unwrap() match
+            None -> return 0
+            Some(rec) -> if redo_pid(rec.body) == Some(pid) then return wal_kind(rec.body)
+
+/** The records from LSN `from` that name a page, in log order, the log flushed first. */
+private ck_page_records(db: *CkDb, from: u64) -> Buf[WalRecord]
+    db.dir.wal.flush().unwrap()
+    val c = db.dir.control
+    val r = wal_reader(db.log, wal_config_sized(c.db_uuid.view(), c.timeline, CkShift), from, 0)
+    val out = buf[WalRecord]()
+
+    loop
+        r.next().unwrap() match
+            None -> return out
+            Some(rec) -> if redo_pid(rec.body).is_some() then out.push(rec)
+
+/** Whether page `pid` is one the database still uses: allocated, or an undo page not yet dropped. */
+private ck_in_use(db: *CkDb, pid: u64) -> bool
+    if pid & UndoSpaceTag == 0 then return pid % SegmentPages == 0 || db.rows().data.is_allocated(pid)
+    (pid & PidNumberMask) >= db.rows().space.low / 16384
+
+
+// -- the dirty page table --------------------------------------------------------------------------
+
+@test
+the_dirty_table_keeps_the_oldest_lsn_and_the_newest_end_of_a_page()
+    val d = dirty_pages()
+    assert_eq(d.oldest(), None)
+    d.note(7, 100, 150)
+    d.note(7, 200, 250)
+    assert_eq(d.entry(7), Some(DirtyPage(100, 250)))
+    d.note(7, 50, 60)
+    assert_eq(d.entry(7), Some(DirtyPage(50, 250)))
+    d.note(3, 80, 90)
+    assert_eq(d.oldest(), Some(u64(50)))
+    d.forget(7)
+    d.forget(7)
+    assert_eq(d.oldest(), Some(u64(80)))
+    assert_eq(d.count(), usize(1))
+
+@test
+pages_older_than_an_lsn_come_in_page_order_and_exclude_the_lsn_itself()
+    val d = dirty_pages()
+    assert_eq(d.older_than(1000).len(), usize(0))
+    d.note(UndoSpaceTag | 1, 10, 20)
+    d.note(9, 30, 40)
+    d.note(2, 50, 60)
+    d.note(5, 100, 110)
+    val got = d.older_than(100)
+    assert_eq(got.len(), usize(3))
+    assert(got[0] == 2 && got[1] == 9 && got[2] == UndoSpaceTag | 1, "data pages in order, then undo")
+
+@test
+a_change_makes_its_pages_dirty_from_the_first_record_of_its_mini_transaction()
+    var db = ck_new("dirty", 1)
+    db.dir.checkpoint().unwrap()
+    assert_eq(db.pool().dirty.count(), usize(0))
+    val at = db.dir.wal.end_lsn()
+    db.s.ok("INSERT INTO t VALUES (4, 'four')")
+    val root = ck_root(&db, "t")
+    val d = db.pool().dirty.entry(root).unwrap()
+    assert(d.rec_lsn >= at && d.rec_lsn < d.end, "changed since")
+    val first = d.rec_lsn
+    var named = 0
+
+    for r in ck_page_records(&db, at)
+        val pid = redo_pid(r.body).unwrap()
+
+        // A page freed since has nothing to write.
+        db.pool().dirty.entry(pid) match
+            Some(x) ->
+                assert(x.rec_lsn <= r.lsn && r.lsn < x.end, s"page $pid, dirty from ${x.rec_lsn} to ${x.end}, has a record at ${r.lsn}")
+                named += 1
+            None -> assert(!ck_in_use(&db, pid), s"page $pid has a record at ${r.lsn} and is not dirty")
+
+    assert(named >= 2, s"the leaf and its undo page at least, not $named")
+    db.s.ok("INSERT INTO t VALUES (5, 'five')")
+    val e = db.pool().dirty.entry(root).unwrap()
+    assert(e.rec_lsn == first && e.end > d.end)
+    ck_done(&db)
+
+@test
+a_page_freed_leaves_the_dirty_table_and_no_entry_has_lost_its_frame()
+    var db = ck_new("freed", 2)
+    db.s.ok(s"CREATE TABLE x (id int64 PRIMARY KEY, v text); INSERT INTO x VALUES (1, '${dr_text(60000, 1)}')")
+    val root = ck_root(&db, "x")
+    assert(db.pool().dirty.entry(root).is_some())
+    db.s.ok("DROP TABLE x")
+    db.store().purge().unwrap()
+    assert(!db.rows().data.is_allocated(root), "the purge freed it")
+    assert_eq(db.pool().dirty.entry(root), None)
+
+    for (pid, _) in db.pool().dirty.pages
+        assert(db.pool().resident(pid), s"page $pid is dirty and has no frame")
+
+    ck_done(&db)
+
+
+// -- what a checkpoint does ------------------------------------------------------------------------
+
+@test
+redo_begins_at_the_checkpoint_and_finds_nothing_before_it()
+    var db = ck_new("begin", 10)
+    val dirty = db.pool().dirty.count()
+    val t = db.dir.checkpoint().unwrap()
+    assert_eq(t.pages, u64(dirty), "every dirty page was written once")
+    val c = db.control()
+    assert_eq(c.redo_lsn, t.redo_lsn)
+    assert_eq(c.checkpoint_lsn, t.checkpoint_lsn)
+    assert(t.checkpoint_lsn > t.redo_lsn, "the end follows the begin")
+    assert_eq(c.state, ControlStateOpen)
+    db = ck_crash(&db)
+    val r = db.dir.opened.unwrap()
+    assert_eq(r.analysis.redo_lsn, t.redo_lsn)
+    assert_eq(r.redo, RedoCount(0, 0), "no page record follows the begin")
+    assert_eq(ck_ids(&db), " 1 2 3")
+    ck_sound(&db)
+    ck_done(&db)
+
+@test
+only_what_followed_the_checkpoint_is_redone()
+    var db = ck_new("after", 11)
+    val t = db.dir.checkpoint().unwrap()
+    db.s.ok("INSERT INTO t VALUES (4, 'four'); UPDATE t SET v = 'ein' WHERE id = 1; DELETE FROM t WHERE id = 2")
+    db = ck_crash(&db)
+    val r = db.dir.opened.unwrap()
+    assert_eq(r.analysis.redo_lsn, t.redo_lsn)
+    assert(r.redo.applied > 0)
+    assert_eq(r.analysis.winners.len(), usize(3))
+    assert_eq(ck_ids(&db), " 1 3 4")
+    ck_sound(&db)
+    ck_done(&db)
+
+@test
+a_crash_after_each_step_recovers_from_the_checkpoint_control_names()
+    for stop in [CkptAfterBegin, CkptAfterHalf, CkptAfterWrite, CkptAfterSync, CkptAfterEnd, CkptAfterControl]
+        for keep in [KeepNone, KeepAll, KeepDrawn]
+            var db = ck_new("step", 20 + u64(stop))
+            val first = db.dir.checkpoint().unwrap()
+            db.s.ok(s"INSERT INTO t VALUES (4, '${dr_text(40000, 4)}')")
+            var x = db.other()
+            x.ok("BEGIN; INSERT INTO t VALUES (50, 'open'); UPDATE t SET v = 'gone' WHERE id = 1")
+            val t = db.dir.checkpoint_until(stop).unwrap()
+            db.s.ok("INSERT INTO t VALUES (5, 'five')")
+            db = ck_crash(&db, keep)
+            val want = if stop == CkptAfterControl then t.redo_lsn else first.redo_lsn
+            assert_eq(db.dir.control.redo_lsn, want, s"after step $stop")
+            assert_eq(ck_ids(&db), " 1 2 3 4 5")
+            assert_eq(db.s.rows("SELECT id FROM t WHERE v = 'one'").len(), usize(1), "the open update is undone")
+            ck_sound(&db)
+            db.dir.checkpoint().unwrap()
+            db = ck_crash(&db)
+            assert_eq(ck_ids(&db), " 1 2 3 4 5")
+            ck_done(&db)
+
+@test
+two_checkpoints_in_a_row_the_second_with_nothing_to_write()
+    var db = ck_new("twice", 30)
+    val a = db.dir.checkpoint().unwrap()
+    val b = db.dir.checkpoint().unwrap()
+    assert_eq(b.pages, u64(0))
+    assert(b.redo_lsn > a.checkpoint_lsn, "the second begins after the first ended")
+    assert_eq(db.control().redo_lsn, b.redo_lsn)
+    db = ck_crash(&db)
+    assert_eq(ck_ids(&db), " 1 2 3")
+    assert_eq(db.dir.opened.unwrap().redo.seen, u64(0))
+    ck_done(&db)
+
+@test
+a_new_database_with_no_table_is_checkpointed()
+    var db = ck_empty("empty", 31)
+    val t = db.dir.checkpoint().unwrap()
+    assert(t.pages > 0, "the catalog's pages")
+    db = ck_crash(&db)
+    assert(!db.dir.opened.unwrap().fresh, "a database with a checkpoint is no unfinished creation")
+    db.s.ok("CREATE TABLE t (id int64 PRIMARY KEY, v text); INSERT INTO t VALUES (1, 'a')")
+    db = ck_crash(&db)
+    assert_eq(ck_ids(&db), " 1")
+    ck_done(&db)
+
+@test
+no_page_is_written_before_the_log_through_its_last_change()
+    var db = ck_new("wal-first", 32)
+    var x = db.other()
+    // Nothing waits for the log here: the transaction is open and its records are in memory alone.
+    x.ok(s"BEGIN; INSERT INTO t VALUES (7, '${dr_text(50000, 7)}')")
+    assert(db.dir.wal.durable_lsn() < db.dir.wal.end_lsn(), "records not yet durable")
+    db.dir.checkpoint_begin().unwrap()
+
+    while db.dir.checkpoint_step(1).unwrap() > 0
+        ck_wal_first(&db)
+        x.ok("UPDATE t SET v = v || 'x' WHERE id = 7")
+
+    ck_wal_first(&db)
+    db.dir.checkpoint_finish(CkptAll).unwrap()
+    x.ok("COMMIT")
+    db = ck_crash(&db)
+    assert_eq(ck_ids(&db), " 1 2 3 7")
+    ck_done(&db)
+
+@test
+a_page_written_by_a_checkpoint_is_whole_and_names_no_frame()
+    var db = ck_new("whole", 33)
+
+    for i in 10..<60
+        db.s.ok(s"INSERT INTO t VALUES ($i, '${dr_text(3000, i)}')")
+
+    db.dir.checkpoint().unwrap()
+    var inner: usize = 0
+
+    for (key, d) in db.segs.disks
+        for n in 0..<d.durable_count()
+            val p = d.durable_page(n)
+            if zero_page(p.view()) then continue
+            val pid = (segment_space(key) << 60) | (segment_number(key) * segment_max_pages(segment_space(key)) + n)
+            check_page(pid, p.view()).unwrap()
+
+            if p[6] == PageTypeInner
+                inner += 1
+                val f: &PageFrame = PageFrame(pid, 0, 0, [0; 16384])
+
+                for i in 0..<DbPageSize
+                    f.page[i] = p[i]
+
+                for c in 0..node_count(&*f)
+                    assert(node_child(&*f, c) & SwizzleTag == 0, "a child reference is a PID")
+
+    assert(inner > 0, "the table's tree has an inner node")
+    ck_done(&db)
+
+
+// -- writers beside a checkpoint -------------------------------------------------------------------
+
+@test
+changes_between_the_steps_survive_a_crash_before_and_after_the_end()
+    for finished in [false, true]
+        var db = ck_new("beside", 40)
+        db.s.ok("ALTER TABLE t ADD COLUMN k text; CREATE INDEX t_k ON t (k)")
+        db.dir.checkpoint_begin().unwrap()
+        var i = 10
+
+        while db.dir.checkpoint_step(1).unwrap() > 0
+            db.s.ok(s"INSERT INTO t VALUES ($i, '${dr_text(if i % 3 == 0 then usize(20000) else usize(900), usize(i))}', 'k$i'); UPDATE t SET v = 'n$i' WHERE id = 1")
+            i += 1
+
+        if finished then db.dir.checkpoint_finish(CkptAll).unwrap()
+        val want = ck_ids(&db)
+        db = ck_crash(&db)
+        assert_eq(ck_ids(&db), want)
+        assert_eq(db.s.rows(s"SELECT id FROM t WHERE v = 'n${i - 1}'").len(), usize(1))
+        assert_eq(db.s.rows(s"SELECT id FROM t WHERE k = 'k${i - 1}'").len(), usize(1), "the index has the entry")
+        ck_sound(&db)
+        ck_done(&db)
+
+@test
+a_page_changed_after_the_begin_is_written_as_it_is_and_stays_whole()
+    var db = ck_new("changed", 41)
+    val root = ck_root(&db, "t")
+    val b = db.dir.checkpoint_begin().unwrap()
+    db.s.ok("INSERT INTO t VALUES (4, 'four')")
+    assert_eq(ck_first_kind(&db, root, b), WkFpi, "its first change after the begin logs its image")
+    db.dir.checkpoint_finish(CkptAll).unwrap()
+    assert_eq(db.pool().dirty.entry(root), None, "the write took the change too")
+    db = ck_crash(&db)
+    assert_eq(ck_ids(&db), " 1 2 3 4")
+    ck_done(&db)
+
+@test
+a_page_first_dirtied_after_the_begin_waits_for_the_next_checkpoint()
+    var db = ck_new("later", 42)
+    db.dir.checkpoint().unwrap()
+    val b = db.dir.checkpoint_begin().unwrap()
+    db.s.ok("INSERT INTO t VALUES (4, 'four')")
+    val t = db.dir.checkpoint_finish(CkptAll).unwrap()
+    assert_eq(t.pages, u64(0))
+    val d = db.pool().dirty.entry(ck_root(&db, "t")).unwrap()
+    assert(d.rec_lsn > b)
+    assert(db.pool().dirty.oldest().unwrap() >= db.control().redo_lsn, "redo_lsn is no later than the oldest dirty page")
+    db = ck_crash(&db)
+    assert_eq(ck_ids(&db), " 1 2 3 4")
+    ck_done(&db)
+
+@test
+a_table_dropped_during_a_checkpoint_has_its_pages_passed_over()
+    for finished in [false, true]
+        for keep in [KeepNone, KeepAll, KeepDrawn]
+            var db = ck_new("drop", 43)
+            db.s.ok(s"CREATE TABLE x (id int64 PRIMARY KEY, v text); INSERT INTO x VALUES (1, '${dr_text(90000, 1)}')")
+            db.dir.checkpoint_begin().unwrap()
+            val planned = db.dir.checkpointing.unwrap().plan.len()
+            db.s.ok("DROP TABLE x")
+            db.store().purge().unwrap()
+
+            if finished
+                val t = db.dir.checkpoint_finish(CkptAll).unwrap()
+                assert(t.pages < u64(planned), "the freed pages are not written")
+
+            db = ck_crash(&db, keep)
+            assert_eq(db.s.code("SELECT * FROM x"), "Q2001")
+            assert_eq(ck_ids(&db), " 1 2 3")
+            ck_sound(&db)
+            ck_done(&db)
+
+@test
+pages_freed_and_used_again_during_a_checkpoint_hold_what_came_last()
+    var db = ck_new("reuse", 44)
+    db.s.ok(s"CREATE TABLE x (id int64 PRIMARY KEY, v text); INSERT INTO x VALUES (1, '${dr_text(60000, 1)}')")
+    db.dir.checkpoint_begin().unwrap()
+    db.dir.checkpoint_step(2).unwrap()
+    val root = ck_root(&db, "x")
+    db.s.ok("DROP TABLE x")
+    db.store().purge().unwrap()
+    db.s.ok(s"CREATE TABLE y (id int64 PRIMARY KEY, v text); INSERT INTO y VALUES (1, '${dr_text(60000, 2)}')")
+    assert(db.rows().data.is_allocated(root), "a freed page is in use again")
+    db.dir.checkpoint_finish(CkptAll).unwrap()
+    db = ck_crash(&db)
+    assert(db.s.rows("SELECT v FROM y") == db.s.rows(s"SELECT '${dr_text(60000, 2)}'"), "the later table's value")
+    ck_sound(&db)
+    ck_done(&db)
+
+@test
+undo_truncated_during_a_checkpoint_stays_truncated()
+    var db = ck_new("undo", 45)
+    // An open snapshot keeps the undo log whole until the checkpoint is running.
+    var x = db.other()
+    x.ok("BEGIN; SELECT id FROM t")
+
+    for i in 0..<12
+        db.s.ok(s"UPDATE t SET v = '${dr_text(3000, i)}' WHERE id = 1")
+
+    db.dir.checkpoint_begin().unwrap()
+    val low = db.rows().space.low
+    x.ok("COMMIT")
+    assert(db.rows().space.low > low, "the purge truncated the undo log")
+    val now = db.rows().space.low
+    db.dir.checkpoint_finish(CkptAll).unwrap()
+    db = ck_crash(&db)
+    assert_eq(db.rows().space.low, now)
+    assert_eq(ck_ids(&db), " 1 2 3")
+    ck_sound(&db)
+    ck_done(&db)
+
+@test
+a_segment_grown_during_a_checkpoint_is_recovered_with_its_pages()
+    var db = ck_new("grow", 46)
+    db.dir.checkpoint_begin().unwrap()
+    db.dir.checkpoint_step(1).unwrap()
+    // The next page of the data space is made one past what segment 0 holds.
+    db.rows().data.first_free = DataSegmentStep
+    db.s.ok(s"INSERT INTO t VALUES (4, '${dr_text(50000, 4)}')")
+    assert(db.segs.disk(DataSpace, 0).unwrap().extent() > DataSegmentStep, "the segment grew")
+    db.dir.checkpoint_finish(CkptAll).unwrap()
+    db.dir.checkpoint().unwrap()
+    db = ck_crash(&db)
+    assert_eq(ck_ids(&db), " 1 2 3 4")
+    ck_sound(&db)
+    ck_done(&db)
+
+
+// -- transactions open across a checkpoint ---------------------------------------------------------
+
+@test
+a_loser_whose_every_change_is_below_redo_lsn_is_undone_from_the_segments()
+    var db = ck_new("loser", 50)
+    var x = db.other()
+    x.ok(s"BEGIN; UPDATE t SET v = '${dr_text(30000, 1)}' WHERE id = 1; DELETE FROM t WHERE id = 2; INSERT INTO t VALUES (9, 'nine'); CREATE TABLE y (id int64 PRIMARY KEY)")
+    db.dir.checkpoint().unwrap()
+    db.dir.checkpoint().unwrap()
+    db = ck_crash(&db)
+    val r = db.dir.opened.unwrap()
+    assert_eq(r.redo.seen, u64(0), "its records are all below redo_lsn")
+    assert_eq(r.analysis.losers.len(), usize(1))
+    assert(r.undo.steps > 0)
+    assert_eq(ck_ids(&db), " 1 2 3")
+    assert_eq(db.s.rows("SELECT id FROM t WHERE v = 'one' OR v = 'two'").len(), usize(2))
+    assert_eq(db.s.code("SELECT * FROM y"), "Q2001")
+    ck_sound(&db)
+    ck_done(&db)
+
+@test
+a_checkpoint_taken_right_after_a_recovery_that_undid_a_loser_may_end_at_any_step()
+    for stop in [CkptAfterBegin, CkptAfterHalf, CkptAfterWrite, CkptAfterSync, CkptAfterEnd, CkptAfterControl]
+        var db = ck_new("relose", 52)
+        var x = db.other()
+        x.ok(s"BEGIN; UPDATE t SET v = '${dr_text(30000, 1)}' WHERE id = 1; DELETE FROM t WHERE id = 2; CREATE TABLE y (id int64 PRIMARY KEY)")
+        db.dir.checkpoint().unwrap()
+        // The first open's undo is never flushed, so the second undoes the loser again.
+        db = ck_crash(&db)
+        db = ck_crash(&db)
+        assert_eq(db.dir.opened.unwrap().analysis.losers.len(), usize(1))
+        db.dir.checkpoint_until(stop).unwrap()
+        db = ck_crash(&db)
+        assert_eq(ck_ids(&db), " 1 2 3", s"after step $stop")
+        assert_eq(db.s.rows("SELECT id FROM t WHERE v = 'one' OR v = 'two'").len(), usize(2), s"after step $stop")
+        ck_sound(&db)
+        ck_done(&db)
+
+@test
+a_table_dropped_under_an_old_snapshot_before_a_checkpoint_gives_its_pages_back_at_the_next_open()
+    var db = ck_new("dropped", 53)
+    db.s.ok(s"CREATE TABLE y (id int64 PRIMARY KEY, v text); INSERT INTO y VALUES (1, '${dr_text(40000, 1)}')")
+    var x = db.other()
+    x.ok("BEGIN; SELECT id FROM t")
+    db.s.ok("DROP TABLE y")
+    val held = db.rows().data.allocated()
+    db.dir.checkpoint().unwrap()
+    db = ck_crash(&db)
+    assert_eq(db.dir.opened.unwrap().redo.seen, u64(0), "the drop is below redo_lsn")
+    assert(db.rows().data.allocated() < held, "its pages are free")
+    ck_sound(&db)
+    db.dir.checkpoint().unwrap()
+    db = ck_crash(&db)
+    ck_sound(&db)
+    assert_eq(ck_ids(&db), " 1 2 3")
+    ck_done(&db)
+
+@test
+no_id_or_address_is_used_again_after_a_checkpoint_that_leaves_nothing_to_redo()
+    var db = ck_new("counters", 54)
+    db.s.ok("DELETE FROM t WHERE id = 3")
+    db.s.ok("BEGIN; INSERT INTO t VALUES (7, 'x'); ROLLBACK")
+    db.dir.checkpoint().unwrap()
+    val txns = db.rows().txns.len()
+    val commit = db.rows().last_commit
+    val oid = db.store().catalog.next_oid
+    val undo = db.rows().space.end()
+    val lsn = db.dir.wal.end_lsn()
+    db = ck_crash(&db)
+    assert_eq(db.dir.opened.unwrap().redo.seen, u64(0))
+    assert(db.rows().txns.len() >= txns, "transaction ids")
+    assert_eq(db.rows().last_commit, commit)
+    assert(db.store().catalog.next_oid >= oid, "object ids")
+    assert(db.rows().space.end() >= undo, "undo addresses")
+    assert(db.dir.wal.end_lsn() >= lsn, "LSNs")
+    db.s.ok("CREATE TABLE y (id int64 PRIMARY KEY); INSERT INTO y VALUES (1)")
+    db = ck_crash(&db)
+    assert_eq(ck_ids(&db, "y"), " 1")
+    assert_eq(ck_ids(&db), " 1 2")
+    ck_sound(&db)
+    ck_done(&db)
+
+@test
+a_transaction_open_across_a_checkpoint_commits_or_rolls_back_after_it()
+    for commits in [true, false]
+        var db = ck_new("across", 51)
+        var x = db.other()
+        x.ok("BEGIN; INSERT INTO t VALUES (8, 'before')")
+        db.dir.checkpoint_begin().unwrap()
+        x.ok("INSERT INTO t VALUES (9, 'during')")
+        db.dir.checkpoint_finish(CkptAll).unwrap()
+        x.ok("INSERT INTO t VALUES (10, 'after')")
+        x.ok(if commits then "COMMIT" else "ROLLBACK")
+        db.dir.wal.flush().unwrap()
+        db = ck_crash(&db)
+        assert_eq(db.dir.opened.unwrap().analysis.losers.len(), usize(0))
+        assert_eq(ck_ids(&db), if commits then " 1 2 3 8 9 10" else " 1 2 3")
+        ck_sound(&db)
+        ck_done(&db)
+
+@test
+a_transaction_that_ends_during_a_checkpoint_is_no_loser()
+    for commits in [true, false]
+        var db = ck_new("ends", 52)
+        var x = db.other()
+        x.ok("BEGIN; INSERT INTO t VALUES (8, 'x')")
+        db.dir.checkpoint_begin().unwrap()
+        x.ok(if commits then "COMMIT" else "ROLLBACK")
+        db.dir.checkpoint_finish(CkptAll).unwrap()
+        db = ck_crash(&db)
+        assert_eq(db.dir.opened.unwrap().analysis.losers.len(), usize(0))
+        assert_eq(ck_ids(&db), if commits then " 1 2 3 8" else " 1 2 3")
+        ck_done(&db)
+
+@test
+a_savepoint_rolled_back_before_a_checkpoint_stays_rolled_back_for_a_loser_and_a_winner()
+    for commits in [true, false]
+        var db = ck_new("savepoint", 53)
+        var x = db.other()
+        x.ok("BEGIN; INSERT INTO t VALUES (8, 'x'); SAVEPOINT p; UPDATE t SET v = 'no' WHERE id = 1; INSERT INTO t VALUES (9, 'y'); ROLLBACK TO SAVEPOINT p")
+        db.dir.checkpoint().unwrap()
+        if commits then x.ok("COMMIT")
+        db = ck_crash(&db)
+        assert_eq(ck_ids(&db), if commits then " 1 2 3 8" else " 1 2 3")
+        assert_eq(db.s.rows("SELECT id FROM t WHERE v = 'one'").len(), usize(1))
+        ck_sound(&db)
+        ck_done(&db)
+
+
+// -- page images -----------------------------------------------------------------------------------
+
+@test
+the_first_change_to_a_page_after_a_checkpoint_logs_its_image_and_the_next_does_not()
+    var db = ck_new("image", 60)
+    val root = ck_root(&db, "t")
+
+    for i in 0..<2
+        val t = db.dir.checkpoint().unwrap()
+        assert_eq(db.rows().data.sink.fpi_horizon(), t.redo_lsn)
+        assert_eq(ck_first_kind(&db, root, t.redo_lsn), u8(0), "the checkpoint logs none itself")
+        db.s.ok(s"UPDATE t SET v = 'u$i' WHERE id = 1")
+        assert_eq(ck_first_kind(&db, root, t.redo_lsn), WkFpi)
+        val second = db.dir.wal.end_lsn()
+        db.s.ok(s"UPDATE t SET v = 'w$i' WHERE id = 1")
+        assert(ck_first_kind(&db, root, second) != WkFpi, "one image a checkpoint")
+
+    ck_done(&db)
+
+@test
+the_horizon_after_a_recovery_is_the_redo_lsn_of_control()
+    var db = ck_new("horizon", 61)
+    val t = db.dir.checkpoint().unwrap()
+    db.dir.checkpoint_begin().unwrap()
+    assert(db.rows().data.sink.fpi_horizon() > t.redo_lsn)
+    db = ck_crash(&db)
+    assert_eq(db.rows().data.sink.fpi_horizon(), t.redo_lsn)
+    ck_done(&db)
+
+
+// -- after a recovery ------------------------------------------------------------------------------
+
+@test
+every_page_a_record_of_the_redo_range_names_is_dirty_after_an_open_redone_or_skipped()
+    var db = ck_new("skipped", 62)
+    db.dir.checkpoint().unwrap()
+    db.s.ok("UPDATE t SET v = 'x' WHERE id = 1")
+    // Every page is written and synced, and CONTROL never says so.
+    db.dir.checkpoint_until(CkptAfterEnd).unwrap()
+    db = ck_crash(&db)
+    val r = db.dir.opened.unwrap()
+    assert(r.redo.applied < r.redo.seen, "records already in their pages were skipped")
+    var held = 0
+
+    for rec in ck_page_records(&db, db.dir.control.redo_lsn)
+        val pid = redo_pid(rec.body).unwrap()
+
+        // A page freed before the checkpoint has old bytes on disk, and redo passes through them.
+        if rec.lsn < r.analysis.end_lsn && ck_in_use(&db, pid)
+            val key = segment_of(pid).unwrap()
+            val disk = db.segs.disk(segment_space(key), segment_number(key)).unwrap()
+            val lsn = get_u64_le(disk.durable_page(pid_slot(pid).unwrap()).view()[8..<16]).unwrap()
+            assert(lsn >= rec.lsn, s"page $pid is on disk at LSN $lsn, older than its record at ${rec.lsn}")
+            assert(db.pool().dirty.entry(pid).unwrap().rec_lsn <= rec.lsn, "and still dirty from there")
+            held += 1
+
+    assert(held > 0)
+    assert(db.pool().dirty.entry(ck_root(&db, "t")).is_some(), "and still dirty")
+    assert(db.pool().dirty.oldest().unwrap() >= db.dir.control.redo_lsn)
+    val t = db.dir.checkpoint().unwrap()
+    assert(t.pages > 0, "the next checkpoint writes them again")
+    assert_eq(db.pool().dirty.count(), usize(0))
+    db = ck_crash(&db)
+    assert_eq(db.dir.opened.unwrap().redo.seen, u64(0))
+    assert_eq(ck_ids(&db), " 1 2 3")
+    ck_done(&db)
+
+@test
+crashes_with_no_checkpoint_between_keep_redoing_from_the_same_lsn()
+    var db = ck_new("same", 63)
+    val t = db.dir.checkpoint().unwrap()
+
+    for i in 4..<8
+        db.s.ok(s"INSERT INTO t VALUES ($i, 'x')")
+        db = ck_crash(&db)
+        assert_eq(db.dir.opened.unwrap().analysis.redo_lsn, t.redo_lsn)
+
+    assert_eq(ck_ids(&db), " 1 2 3 4 5 6 7")
+    ck_done(&db)
+
+
+// -- the log's truncation --------------------------------------------------------------------------
+
+/** The numbers of the WAL segments the log directory holds. */
+private ck_segments(db: *CkDb) -> Buf[u64]
+    val out = buf[u64]()
+
+    for f in db.log.files
+        for k in 0..<u64(400)
+            if f.name == wal_segment_name(1, k << CkShift) then out.push(k)
+
+    out
+
+@test
+the_log_segments_wholly_below_redo_lsn_go_and_the_one_holding_it_stays()
+    var db = ck_new("truncate", 70)
+
+    for i in 10..<60
+        db.s.ok(s"INSERT INTO t VALUES ($i, '${dr_text(60000, i)}')")
+
+    assert(db.dir.wal.end_lsn() > u64(3) << CkShift, "the log is some segments long")
+    val t = db.dir.checkpoint().unwrap()
+    val holds = t.redo_lsn >> CkShift
+    assert(t.recycled >= 2)
+    var kept = false
+
+    for k in ck_segments(&db)
+        assert(k >= holds, s"segment $k is below redo_lsn")
+        if k == holds then kept = true
+
+    assert(kept, "the segment redo begins in")
+    db = ck_crash(&db)
+    assert_eq(db.s.rows("SELECT id FROM t").len(), usize(53))
+    ck_done(&db)
+
+@test
+no_log_segment_goes_before_control_names_the_new_redo_lsn()
+    var db = ck_new("before-control", 71)
+
+    for i in 10..<50
+        db.s.ok(s"INSERT INTO t VALUES ($i, '${dr_text(60000, i)}')")
+
+    val before = ck_segments(&db).len()
+
+    for stop in [CkptAfterWrite, CkptAfterSync, CkptAfterEnd, CkptAfterControl]
+        db.dir.checkpoint_until(stop).unwrap()
+        db.dir.checkpoint_end()
+        assert(ck_segments(&db).len() >= before, s"after step $stop")
+        assert(ck_segments(&db)[0] == 0, "the first segment is there")
+
+    val t = db.dir.checkpoint().unwrap()
+    assert(t.recycled > 0)
+    assert(ck_segments(&db)[0] > 0)
+    ck_done(&db)
+
+@test
+a_checkpoint_beginning_at_a_segments_first_record_keeps_that_segment_and_drops_the_one_before()
+    var db = ck_new("boundary", 72)
+    db.dir.checkpoint().unwrap()
+    // Begin records are appended until the log moves on to the next segment's first record.
+    val seg = db.dir.wal.end_lsn() >> CkShift
+    val next = (seg + 1) << CkShift
+
+    while db.dir.wal.end_lsn() < next
+        db.dir.wal.append(wal_record(0, WbCheckpointBegin)).unwrap()
+
+    val t = db.dir.checkpoint().unwrap()
+    assert_eq(t.redo_lsn, wal_segment_first_record(seg + 1, CkShift), "the checkpoint begins at a segment's first record")
+    val held = ck_segments(&db)
+    assert_eq(held[0], seg + 1, "it is kept, and the one it leaves no record in is not")
+    db = ck_crash(&db)
+    assert_eq(ck_ids(&db), " 1 2 3")
+    ck_done(&db)
+
+@test
+the_log_stays_short_however_long_the_database_runs()
+    var db = ck_new("bounded", 73)
+    var most: usize = 0
+
+    for round in 0..<30
+        for i in 0..<6
+            db.s.ok(s"UPDATE t SET v = '${dr_text(60000, round * 10 + i)}' WHERE id = 1")
+
+        db.dir.checkpoint().unwrap()
+        db.store().purge().unwrap()
+        if ck_segments(&db).len() > most then most = ck_segments(&db).len()
+
+    assert(db.dir.wal.end_lsn() > u64(8) << CkShift, "far more was logged than is kept")
+    assert(most <= 5, s"$most segments")
+    db = ck_crash(&db)
+    assert_eq(ck_ids(&db), " 1 2 3")
+    ck_done(&db)
+
+
+// -- the clean close -------------------------------------------------------------------------------
+
+@test
+a_clean_close_leaves_state_0_and_the_next_open_redoes_nothing()
+    var db = ck_new("close", 80)
+
+    for i in 4..<8
+        db.dir.close().unwrap()
+        assert_eq(db.control().state, ControlStateClean)
+        assert_eq(ck_code(db.dir.close()), "ok", "a second close does nothing")
+        db = ck_open_again(&db)
+        assert(db.dir.clean && !db.dir.created)
+        val r = db.dir.opened.unwrap()
+        assert(!r.fresh)
+        assert_eq(r.redo, RedoCount(0, 0))
+        assert_eq(r.undo, UndoCount(0, 0))
+        assert_eq(db.pool().dirty.count(), usize(0))
+        assert_eq(db.control().state, ControlStateOpen, "an open says so")
+        db.s.ok(s"INSERT INTO t VALUES ($i, 'x')")
+
+    assert_eq(ck_ids(&db), " 1 2 3 4 5 6 7")
+    ck_done(&db)
+
+@test
+a_clean_close_survives_a_power_loss_after_it()
+    var db = ck_new("close-power", 81)
+    db.dir.close().unwrap()
+    db = ck_crash(&db)
+    assert(db.dir.clean)
+    assert_eq(ck_ids(&db), " 1 2 3")
+    ck_done(&db)
+
+@test
+an_open_closed_with_nothing_changed_stays_clean()
+    var db = ck_new("idle", 82)
+    db.dir.close().unwrap()
+
+    for _ in 0..<3
+        db = ck_open_again(&db)
+        db.dir.close().unwrap()
+        assert_eq(db.control().state, ControlStateClean)
+
+    assert(db.log.files.len() <= 4, "and its log does not grow")
+    db = ck_open_again(&db)
+    assert_eq(ck_ids(&db), " 1 2 3")
+    ck_done(&db)
+
+@test
+a_close_with_a_transaction_open_leaves_state_1_and_the_next_open_undoes_it()
+    var db = ck_new("close-open", 83)
+    var x = db.other()
+    x.ok("BEGIN; INSERT INTO t VALUES (9, 'nine'); UPDATE t SET v = 'no' WHERE id = 1")
+    db.dir.close().unwrap()
+    assert_eq(db.control().state, ControlStateOpen, "an undo is still to run")
+    db = ck_open_again(&db)
+    val r = db.dir.opened.unwrap()
+    assert(!db.dir.clean)
+    assert_eq(r.redo.seen, u64(0), "nothing is redone all the same")
+    assert_eq(r.analysis.losers.len(), usize(1))
+    assert_eq(ck_ids(&db), " 1 2 3")
+    ck_done(&db)
+
+@test
+a_close_with_a_transaction_open_that_wrote_nothing_is_clean()
+    var db = ck_new("close-reader", 84)
+    var x = db.other()
+    x.ok("BEGIN; SELECT * FROM t")
+    db.dir.close().unwrap()
+    assert_eq(db.control().state, ControlStateClean)
+    ck_done(&db)
+
+@test
+a_close_while_a_checkpoint_runs_takes_its_own()
+    var db = ck_new("close-running", 85)
+    val b = db.dir.checkpoint_begin().unwrap()
+    db.dir.checkpoint_step(2).unwrap()
+    db.s.ok("INSERT INTO t VALUES (4, 'four')")
+    db.dir.close().unwrap()
+    val c = db.control()
+    assert(c.redo_lsn > b, "the running one's redo_lsn lies before the last insert")
+    assert_eq(c.state, ControlStateClean)
+    db = ck_crash(&db)
+    assert_eq(db.dir.opened.unwrap().redo.seen, u64(0))
+    assert_eq(ck_ids(&db), " 1 2 3 4")
+    ck_sound(&db)
+    ck_done(&db)
+
+@test
+a_crash_after_a_clean_close_and_an_open_is_a_crash()
+    var db = ck_new("close-crash", 86)
+    db.dir.close().unwrap()
+    db = ck_open_again(&db)
+    db.s.ok("INSERT INTO t VALUES (4, 'four')")
+    db = ck_crash(&db)
+    assert(!db.dir.clean)
+    assert_eq(ck_ids(&db), " 1 2 3 4")
+    ck_done(&db)
+
+
+// -- the triggers ----------------------------------------------------------------------------------
+
+@test
+a_checkpoint_falls_due_at_the_interval_when_something_changed()
+    var db = ck_new("interval", 90)
+    db.dir.trigger.interval_ms = 1000
+    db.dir.checkpoint().unwrap()
+    db.clock.ms = 5000
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueNone, "nothing changed since")
+    db.s.ok("INSERT INTO t VALUES (4, 'four')")
+    val before = db.control().redo_lsn
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueInterval)
+    assert(db.control().redo_lsn > before)
+    db.s.ok("INSERT INTO t VALUES (5, 'five')")
+    db.clock.ms = 5999
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueNone, "the interval began again")
+    db.clock.ms = 6000
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueInterval)
+    db.clock.ms = 60000
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueNone, "an idle database takes no more")
+    ck_done(&db)
+
+@test
+a_checkpoint_falls_due_after_so_much_log()
+    var db = ck_new("size", 91)
+    db.dir.checkpoint().unwrap()
+    db.dir.trigger.interval_ms = 0
+    db.dir.trigger.wal_bytes = 100000
+    db.s.ok("INSERT INTO t VALUES (4, 'four')")
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueNone)
+    db.s.ok(s"INSERT INTO t VALUES (5, '${dr_text(120000, 5)}')")
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueWal)
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueNone)
+    ck_done(&db)
+
+@test
+a_due_checkpoint_runs_a_step_a_turn_and_no_second_begins_beside_it()
+    var db = ck_new("turns", 92)
+    db.dir.trigger.interval_ms = 0
+    db.dir.trigger.wal_bytes = 1
+    db.dir.trigger.step_pages = 2
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueWal)
+    val r = db.dir.checkpointing.unwrap()
+    assert_eq(r.pages, u64(2))
+    var turns: u64 = 1
+    var i = 10
+
+    while db.dir.checkpointing.is_some()
+        db.s.ok(s"INSERT INTO t VALUES ($i, 'x')")
+        assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueNone, "the one running goes on")
+        i += 1
+        turns += 1
+
+    assert(turns >= u64(r.plan.len()) / 2, "two pages a turn")
+    assert_eq(db.control().redo_lsn, r.begin)
+    val want = ck_ids(&db)
+    db = ck_crash(&db)
+    assert_eq(ck_ids(&db), want)
+    ck_done(&db)
+
+@test
+a_database_that_keeps_crashing_comes_to_its_checkpoint()
+    var db = ck_new("crash-loop", 93)
+    db.dir.checkpoint().unwrap()
+    var due = SnapDueNone
+
+    for i in 0..<8
+        db.s.ok(s"UPDATE t SET v = '${dr_text(30000, i)}' WHERE id = 1")
+        db = ck_crash(&db)
+        db.dir.trigger.interval_ms = 0
+        db.dir.trigger.wal_bytes = 3 << CkShift
+        due = db.dir.snapshot_tick().unwrap()
+        if due != SnapDueNone then break
+
+    assert_eq(due, SnapDueWal, "the log's growth is counted across the crashes")
+    ck_done(&db)
+
+@test
+no_checkpoint_is_due_before_the_recovery_or_after_the_close()
+    var db = ck_new("not-open", 94)
+    db.dir.trigger.wal_bytes = 1
+    db.dir.close().unwrap()
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueNone)
+    val d = ck_try(db.path, db.log, db.segs, db.ctl).unwrap()
+    d.trigger.wal_bytes = 1
+    assert_eq(d.snapshot_tick().unwrap(), SnapDueNone)
+    d.abandon()
+    ck_done(&db)
+
+@test
+a_database_in_memory_mode_takes_no_checkpoint()
+    val path = make_temp_dir("terndb-ck-memory").unwrap()
+    val d = open_data_dir_sized(path, CreateIfMissing, CkShift).unwrap()
+    d.recover().unwrap()
+    assert_eq(ck_code(d.checkpoint()), "C1007")
+    assert_eq(ck_code(d.checkpoint_begin()), "C1007")
+    d.close().unwrap()
+    remove_dir_all(path).unwrap()

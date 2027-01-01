@@ -289,15 +289,18 @@ Slice 3, the engine half (built): `open_data_dir_over` takes the mode, memory un
 `recover_store_pooled`). `disk_recovery_tests.sysl` recovers each history in both modes and compares every page;
 `data_dir_disk_tests.sysl` runs the directory. **To build:** `--mode`, the C ABI's `mode`, and the stage-5 restart tests in
 both modes. What it leaves to the other slices:
-- **Slice 4.** A close makes the log durable and leaves `state` 1 and `redo_lsn` as they were (Q710), so the log grows
-  without bound and every open redoes all of it. The checkpoint must treat every page named by a record at or after
-  `redo_lsn` as dirty after a recovery, redone or skipped (Q715), and the clean close is then a final checkpoint
-  and `state` 0.
 - **Slice 6.** Opening a directory in the other mode is `C1007` (Q714). Memory mode logs no page images, so after a
   promotion the redo range holds changes with no `FPI` before them: a checkpoint that wrote those pages in place and was
   torn could not be recovered. The first checkpoint after a promotion must go to fresh files, as a generation does. The
   other way, a segment keeps the undo pages below `undo_low`, which a generation never holds: the memory-mode load
   must pass over them, since it takes the undo space from the pages it finds.
+
+Slice 4 is built (`buffer.md` § Checkpoints, which has the argument for its order): `DataDir.checkpoint_begin`, `_step`,
+`_finish` and `_end` over `PagePool.write_back` and `sync_segments`, with the dirty page table of `checkpoint.sysl`. It
+runs on the snapshot's triggers, a share a turn (Q720), and a clean close takes a last one and writes `state` 0 (Q710,
+Q722). `checkpoint_tests.sysl` covers the steps, writers, drops, growth and open transactions beside a checkpoint,
+truncation, the close and the triggers; `checkpoint_fault_tests.sysl` a crash at every I/O on every device, every page
+torn, failed writes and syncs, and a random run against a model and memory mode.
 
 ### Stage 8 — startup, shutdown and failure in the server
 

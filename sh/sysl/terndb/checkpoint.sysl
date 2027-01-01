@@ -1,0 +1,162 @@
+module sh.sysl.terndb
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.slices.sort_by
+
+// The parts of the fuzzy checkpoint of a database kept on disk (`on-disk-format.md` §6.8,
+// `docs/design/buffer.md` § Checkpoints): the dirty page table, the sink that keeps it, and what a
+// checkpoint records at its begin. `PagePool` writes the pages (`write_back`, `sync_segments`) and
+// `DataDir` runs the steps in order (`checkpoint_begin`, `checkpoint_step`, `checkpoint_finish`).
+
+/** The steps a checkpoint can be stopped after (`DataDir.checkpoint_until`), as a crash there would
+ * leave it; `CkptAll` stops after none.
+ */
+const CkptAll: u8 = 0
+const CkptAfterBegin: u8 = 1
+const CkptAfterHalf: u8 = 2
+const CkptAfterWrite: u8 = 3
+const CkptAfterSync: u8 = 4
+const CkptAfterEnd: u8 = 5
+const CkptAfterControl: u8 = 6
+
+/** What a checkpoint did: its `redo_lsn`, which is the LSN of its `CHECKPOINT_BEGIN`, the LSN of its
+ * `CHECKPOINT_END` (0 when it stopped before), how many pages it wrote and how many WAL segments it
+ * recycled.
+ */
+struct CheckpointTaken derives Eq
+    redo_lsn: u64
+    checkpoint_lsn: u64
+    pages: u64
+    recycled: u64
+
+/** One entry of the dirty page table: the page's segment may lack every change from `rec_lsn` on, and
+ * the page may be written once the log is durable through `end`, the end of the last mini-transaction
+ * that changed it (§6.5 rule 1, D4).
+ */
+struct DirtyPage derives Eq
+    rec_lsn: u64
+    end: u64
+
+/** The dirty page table: the changed pages whose segments do not hold them, by PID. */
+struct DirtyPages
+    pages: Map[u64, DirtyPage]
+    /** Mini-transactions and single records appended through the sink that keeps this table. */
+    appended: u64
+
+    /** Page `pid` was changed by records from `rec_lsn` up to `end`. A page already dirty keeps the
+     * lower `rec_lsn` and the higher `end`.
+     */
+    note(*self, pid: u64, rec_lsn: u64, end: u64)
+        val d = self.pages.get(pid) match
+            None -> DirtyPage(rec_lsn, end)
+            Some(d) -> DirtyPage(if d.rec_lsn < rec_lsn then d.rec_lsn else rec_lsn, if d.end > end then d.end else end)
+
+        self.pages.put(pid, d)
+
+    /** Page `pid` is dirty no longer: written, or gone. */
+    forget(*self, pid: u64)
+        val _ = self.pages.remove(pid)
+
+    /** The entry of page `pid`, if it is dirty. */
+    entry(self, pid: u64) -> Option[DirtyPage] = self.pages.get(pid)
+
+    /** How many pages are dirty. */
+    count(self) -> usize = self.pages.len()
+
+    /** The lowest `rec_lsn`: redo from there, or below, misses no change. `None` when nothing is
+     * dirty.
+     */
+    oldest(self) -> Option[u64]
+        var low: Option[u64] = None
+
+        for (_, d) in self.pages
+            low = low match
+                Some(x) -> if d.rec_lsn < x then Some(d.rec_lsn) else low
+                None -> Some(d.rec_lsn)
+
+        low
+
+    /** The pages whose `rec_lsn` is below `lsn`, in PID order, so that each segment is written in the
+     * order of its pages.
+     */
+    older_than(self, lsn: u64) -> Buf[u64]
+        var out = buf[u64]()
+
+        for (pid, d) in self.pages
+            if d.rec_lsn < lsn then out.push(pid)
+
+        sort_by(out.view_mut(), (a, b) -> a < b)
+        out
+end DirtyPages
+
+/** An empty dirty page table. */
+dirty_pages() -> &DirtyPages = DirtyPages(map(), 0)
+
+/** A sink that enters every page a mini-transaction changed into a dirty page table, and otherwise is
+ * the sink it wraps. A page's `rec_lsn` is the LSN of the mini-transaction's first record, so that redo
+ * from it never begins inside one. A page freed by the mini-transaction has no frame left and is not
+ * entered (`Mtr.commit`).
+ */
+struct DirtySink
+    inner: &RedoSink
+    dirty: &DirtyPages
+    /** The first LSN and the end of the last append, whose pages `committed` names next. */
+    first: u64
+    end: u64
+
+impl RedoSink for DirtySink
+    logging(self) -> bool = self.inner.logging()
+
+    append(*self, recs: []const WalRecord) -> Result[WalAppended, CodecError]
+        val a = self.inner.append(recs)?
+        self.first = if a.lsns.len() == 0 then a.end else a.lsns[0]
+        self.end = a.end
+        self.dirty.appended += 1
+        Ok(a)
+
+    committed(*self, pages: []const *PageFrame)
+        for p in pages
+            self.dirty.note(p.pid, self.first, self.end)
+
+        self.inner.committed(pages)
+
+    durable_lsn(*self) -> u64 = self.inner.durable_lsn()
+    failure(*self) -> Option[CodecError] = self.inner.failure()
+    wait_durable(*self, lsn: u64) -> Result[unit, CodecError] = self.inner.wait_durable(lsn)
+    compensating(self) -> Option[Compensation] = self.inner.compensating()
+    compensate(*self, c: Option[Compensation]) = self.inner.compensate(c)
+    before_change(*self, p: *PageFrame) = self.inner.before_change(p)
+    fpi_horizon(self) -> u64 = self.inner.fpi_horizon()
+    set_fpi_horizon(*self, lsn: u64) = self.inner.set_fpi_horizon(lsn)
+
+/** `inner`, entering the pages changed through it into `dirty` (`DirtySink`). */
+dirty_sink(inner: &RedoSink, dirty: &DirtyPages) -> &RedoSink
+    val s: &RedoSink = DirtySink(inner, dirty, 0, 0)
+    s
+
+/** A checkpoint under way: where it began, what its `CHECKPOINT_END` will hold, and the pages that were
+ * dirty at its begin, of which those before `next` have been dealt with.
+ */
+struct CkptRun
+    begin: u64
+    cp: WalCheckpoint
+    plan: Buf[u64]
+    next: usize
+    pages: u64
+    /** `DirtyPages.appended` just after `CHECKPOINT_BEGIN`. */
+    appended: u64
+
+/** What a checkpoint or a snapshot of `s` captured at LSN `at` records in its `CHECKPOINT_END` (§6.4):
+ * the counters, the undo log's bounds, and every active transaction that has written, resuming at the
+ * head of its rollback chain. Taken between mini-transactions.
+ */
+checkpoint_record(s: &Store, at: u64) -> WalCheckpoint
+    val rows = s.rows
+    val actives = buf[WalActiveTxn]()
+
+    for i in 0..<rows.txns.len()
+        val t = rows.txns[i]
+        if t.state == UndoTxnActive && t.last != 0 then actives.push(WalActiveTxn(u64(i) + 1, t.last, 0))
+
+    WalCheckpoint(at, at, s.next_txid, s.cat.next_oid, rows.space.low, rows.space.end(), rows.last_commit, rows.purge_horizon, actives)
