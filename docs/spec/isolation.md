@@ -469,6 +469,10 @@ it answers with the error `status_horizon_passed` (`W2010`, `errors.md` §5), an
 the client. A client MUST resolve an unknown outcome this way before retrying
 a non-idempotent transaction. The harness uses the same query to resolve `info` records.
 
+This release answers for every transaction of the current run, and, after a restart, for those whose end is in the
+log it recovered: `status_horizon` is then the first id given out after the last checkpoint or snapshot, which a
+clean close takes, so it may pass sooner than 24 hours (Q748).
+
 ### 5.5 Read-only transactions
 
 - A transaction declared `READ ONLY`, or one that commits with an empty write set, MUST NOT abort with

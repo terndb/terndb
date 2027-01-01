@@ -285,7 +285,7 @@ Slice 2 is built in pieces, each landing with its tests:
   demand too, and `open_undo_space_pooled` opens the undo space of existing segments (Q706–Q708,
   `pool_chain_tests.sysl`, `pool_undo_tests.sysl`, `pool_rows_model_tests.sysl`).
 
-Slice 3 (built, but for the C ABI): `open_data_dir_over` takes the mode, or finds it (Q717), and a directory in
+Slice 3 (built): `open_data_dir_over` takes the mode, or finds it (Q717), and a directory in
 `ControlModeDisk` is created, recovered, served and closed through the pool (`DataDir.recover`,
 `recover_store_pooled`). `disk_recovery_tests.sysl` recovers each history in both modes and compares every page;
 `data_dir_disk_tests.sysl` runs the directory. `terndb serve --data <dir> --mode disk|memory` opens it through
@@ -293,7 +293,9 @@ Slice 3 (built, but for the C ABI): `open_data_dir_over` takes the mode, or find
 of `serve_data_tests.sysl`, `serve_stop_tests.sysl`, `server_tests.sysl` and `data_dir_tests.sysl` run in both modes, as do
 those of a failed commit in `data_dir_sync_failure_tests.sysl`; the ones about snapshots and generations are for memory
 mode alone. `tests/acceptance/serve_mode.sh` tests the option on the program, and `serve_data_sigkill.sh` takes the
-mode to run in. **To build:** the C ABI's `mode`. What it leaves to the other slices:
+mode to run in. The C ABI opens a directory by the same rules (`open_serve_dir`), on the database's engine thread, which
+takes its snapshots and checkpoints between requests (`capi/capi_dir.sysl`, Q742-Q747); `tests/capi/driver.c` runs it in
+both modes. What it leaves to the other slices:
 - **Slice 6.** Opening a directory in the other mode is `C1007` (Q714). Memory mode logs no page images, so after a
   promotion the redo range holds changes with no `FPI` before them: a checkpoint that wrote those pages in place and was
   torn could not be recovered. The first checkpoint after a promotion must go to fresh files, as a generation does. The

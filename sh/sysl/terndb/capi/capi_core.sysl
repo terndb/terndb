@@ -7,7 +7,7 @@ import sysl.sync.Atomic
 import sysl.threads.{Condvar, Mutex, Thread, spawn}
 import sh.sysl.terndb.{Authority, Closed, Engine, ErrorReply, Goodbye, MinMessageSize, MonotonicClock, Message, OverUnix,
     Primary, RawMessage, ReadyMsg, ScramVerifier, ServerConfig, ServerSession, Step, TxnEffect, Whole, catalog_authority,
-    encode_payload, engine, server_session, server_tree_versions, server_wire_versions, sql_catalog}
+    encode_payload, server_session, server_tree_versions, server_wire_versions}
 
 // The machinery under every handle that waits (`c-api.md` §2.3, §6): the shared state of a database,
 // a connection, an operation and a completion queue, and the engine thread that runs a database.
@@ -251,14 +251,20 @@ enum Req
     ToConn(conn: u64, stream: u64, w: Wire)
     /** The connection has been closed: its session rolls everything back. */
     CloseConn(conn: u64)
+    /** A snapshot of the database into its own directory (§4.4 rule 1). */
+    TakeSnapshot(op: &sync OpCore)
 
 /** An equal request that shares no count with `r`: its message is a `fresh_wire` copy. */
 fresh_req(r: Req) -> Req = r match
     OpenConn(conn, hello) -> OpenConn(conn, fresh_wire(hello))
     ToConn(conn, stream, w) -> ToConn(conn, stream, fresh_wire(w))
     CloseConn(conn) -> CloseConn(conn)
+    TakeSnapshot(op) -> TakeSnapshot(op)
 
 struct DbQueue
+    /** What to open and the operation the open completes, until the engine thread takes them. */
+    ask: OpenAsk
+    open_op: Option[&sync OpCore]
     reqs: Buf[Req]
     /** Close was asked for: the thread ends its sessions and stops. */
     stop: bool
@@ -281,6 +287,14 @@ struct DbCore
     cv: Condvar
     /** Set once by `terndb_close`: every later call on a dependant is `C1006` (§4.3 rule 3). */
     closed: Atomic[u32]
+    /** Set to give the open up: nobody wants the database any more (`cancel_open`). */
+    open_cancelled: Atomic[u32]
+    /** No directory backs the database. */
+    anonymous: bool
+    /** Whether the database is kept on disk, known once it is open. */
+    on_disk: Atomic[u32]
+    /** The octets logged since the open, for `terndb.wal.bytes`. */
+    wal_bytes: Atomic[u64]
     read_only: bool
     memory_limit: u64
     threads: u64
@@ -303,6 +317,12 @@ struct DbCore
         self.m.unlock_raw()
         if ok then self.cv.notify_all()
         ok
+
+    /** Asks for an open still running to be given up: one not yet begun touches nothing, and one that
+     * has recovered its directory by then closes it again, and the open's operation fails with `T1007`
+     * (§4.2 rule 8). An open that has completed is not affected.
+     */
+    cancel_open(&sync self) = self.open_cancelled.store(1)
 
     /** Asks the engine thread to stop, completing `op` once it has (§4.3). */
     stop(&sync self, op: &sync OpCore)
@@ -350,13 +370,25 @@ struct DbCore
 
 var next_db: Atomic[u64] = Atomic(0)
 
-/** A database whose engine thread is running, or the failure to start one. */
-start_db(read_only: bool, memory_limit: u64, threads: u64) -> Result[&sync DbCore, ErrorData]
-    val core: &sync DbCore = DbCore(next_db.add(1) + 1, Mutex.new(DbQueue(buf(), false, false, None, None, 0)),
-        Condvar.new(), Atomic(0), read_only, memory_limit, threads, u64(sysl.time.monotonic().us / 1000), Atomic(0),
-        Atomic(0), Atomic(0), Mutex.new(buf[AbortCount]()))
+/** What a database starts as, before its engine thread: `op` is the open it is to complete. */
+new_db_core(ask: OpenAsk, op: Option[&sync OpCore], read_only: bool, memory_limit: u64, threads: u64) -> &sync DbCore =
+    DbCore(next_db.add(1) + 1, Mutex.new(DbQueue(fresh_ask(ask), op, buf(), false, false, None, None, 0)), Condvar.new(),
+        Atomic(0), Atomic(0), ask.anonymous(), Atomic(0), Atomic(0), read_only, memory_limit, threads,
+        u64(sysl.time.monotonic().us / 1000), Atomic(0), Atomic(0), Atomic(0), Mutex.new(buf[AbortCount]()))
+
+/** The stack of an engine thread: what the main thread, on which `terndb` serves, commonly has, so a
+ * statement or a recovery that the server has room for has it in the library too.
+ */
+const EngineStack: usize = 8388608
+
+/** A database whose engine thread has been started to open what `ask` says and then to complete `op`,
+ * with the database or with the open's failure; or the failure to start the thread, with `op` left
+ * pending. After a failed open the thread ends by itself and is still to be joined (`DbCore.join`).
+ */
+start_db(ask: OpenAsk, op: &sync OpCore, read_only: bool, memory_limit: u64, threads: u64) -> Result[&sync DbCore, ErrorData]
+    val core = new_db_core(ask, Some(op), read_only, memory_limit, threads)
     val p = core.into_raw()
-    val t = spawn(&engine_main, p) match
+    val t = spawn(&engine_main, p, EngineStack) match
         Some(t) -> t
         None ->
             val back: &sync DbCore = from_raw(p)
@@ -389,19 +421,90 @@ struct EngSession
     conn: &sync ConnCore
     gone: bool
 
-/** The engine thread of one database. */
+/** The longest an engine thread sleeps on a timer, an hour: a wait is counted in nanoseconds, which the
+ * longest `snapshot_interval_ms` does not fit.
+ */
+const LongestWaitMs: u64 = 3600000
+
+/** Opens the database `core` was started for (§4.2) and completes the open's operation with it, or
+ * with the failure, after which the thread has nothing to do and `None` is answered.
+ */
+open_on_thread(core: &sync DbCore, clock: &MonotonicClock) -> Option[Opened]
+    val (ask, op) = core.m.with((s) ->
+        val op = s.open_op
+        s.open_op = None
+        (fresh_ask(s.ask), op))
+
+    val opened = if core.open_cancelled.load() != 0 then Err(error_from_octets(cancelled_octets(""))) else open_asked(ask, clock)
+    val kept = if opened.is_ok() && core.open_cancelled.load() != 0 then give_up(opened.unwrap()) else opened
+
+    kept match
+        Ok(o) ->
+            o.dir match
+                Some(w) ->
+                    if w.dir.on_disk() then core.on_disk.store(1)
+                    log_emit2(LogInfo, "db", "database opened", "database", core.id.to_string(), "directory", ask.path)
+                None -> log_emit(LogInfo, "db", "database opened", "database", core.id.to_string())
+            op match
+                Some(x) -> x.succeed(DbOut(core))
+                None -> ()
+            Some(o)
+        Err(e) ->
+            core.m.with((s) -> s.stopped = true)
+            op match
+                Some(x) -> x.fail(e)
+                None -> ()
+            None
+
+/** An open given up after it recovered its directory, which is closed again (`DbCore.cancel_open`). */
+give_up(o: Opened) -> Result[Opened, ErrorData]
+    o.dir match
+        Some(w) ->
+            var dir = w
+            dir.close() match
+                Ok(_) -> ()
+                Err(e) -> return Err(codec_error(e))
+        None -> ()
+    Err(error_from_octets(cancelled_octets("")))
+
+/** The engine thread of one database: it opens the database, serves it until it is asked to stop, and
+ * closes it.
+ *
+ * Between requests it takes the snapshots or checkpoints that fall due, a bounded step a turn
+ * (`DirWork.turn`), and it sleeps when there is nothing to do, until the next one is due or a request
+ * arrives. When the log, a snapshot or a checkpoint fails the database stops being served, as `terndb
+ * serve` stops: every session ends, the directory is let go as a crash would let it go, and a new
+ * session and the close both answer that failure (§4.3 rule 5).
+ */
 engine_main(p: *DbCore)
     on_engine_thread = true
     val core: &sync DbCore = from_raw(p)
     val clock: &MonotonicClock = MonotonicClock()
-    val e = engine(sql_catalog(), sysl.time.now().us, clock)
+    val opened = open_on_thread(core, clock) match
+        Some(o) -> o
+        None -> return
+    val e = opened.engine
     val sessions = buf[&EngSession]()
+    var work = opened.dir
+    val wal_from = work match
+        Some(w) -> w.dir.wal.end_lsn()
+        None -> 0
+    var failure: Option[ErrorData] = None
     var busy = false
 
     loop
+        val idle: Option[u64] = if busy then Some(1) else None
+        val due = work match
+            Some(w) -> w.idle_ms()
+            None -> None
+        val wait = if due.is_some() && (idle.is_none() || due.unwrap() < idle.unwrap()) then due else idle
+
         val s = core.m.lock_raw()
         if s.reqs.len() == 0 && !s.stop
-            if busy then core.cv.wait_for(&core.m, 1000000) else core.cv.wait(&core.m)
+            wait match
+                None -> core.cv.wait(&core.m)
+                Some(0) -> ()
+                Some(ms) -> core.cv.wait_for(&core.m, i64(if ms < LongestWaitMs then ms else LongestWaitMs) * 1000000)
         val reqs = s.reqs
         s.reqs = buf()
         val stop = s.stop
@@ -413,6 +516,9 @@ engine_main(p: *DbCore)
         for r in reqs
             r match
                 OpenConn(conn, hello) ->
+                    if failure.is_some()
+                        conn.end_with(error_octets(failure.unwrap()))
+                        continue
                     val cfg = ServerConfig(server_wire_versions(), server_tree_versions(), "terndb 0.0.1", 16777216,
                         conn.max_in_flight, conn.max_open_txns, MinMessageSize, conn.id, Primary, OverUnix, "", buf(),
                         Some(conn.user), buf(), 60000, None)
@@ -431,14 +537,17 @@ engine_main(p: *DbCore)
                         if ss.id == id && !ss.gone
                             ss.s.lost()
                             end_session(core, ss)
+                TakeSnapshot(op) ->
+                    if failure.is_some() then op.fail(failure.unwrap())
+                    else
+                        work match
+                            Some(w) ->
+                                var dir = w
+                                dir.ask(op)
+                            None -> op.fail(closed_error("the database"))
 
         if stop
-            for ss in sessions
-                if !ss.gone
-                    route(core, ss, ss.s.shutdown(now, 0))
-                    route(core, ss, ss.s.tick(now))
-                    ss.conn.close_by_database()
-                    end_session(core, ss)
+            end_sessions(core, sessions, now)
             break
 
         busy = false
@@ -451,6 +560,37 @@ engine_main(p: *DbCore)
         while i < sessions.len()
             if sessions[i].gone then sessions.remove(i) else i += 1
 
+        work match
+            None -> ()
+            Some(w) ->
+                var dir = w
+                val met = if dir.log_failure(e).is_some() then None else dir.turn().err()
+                core.wal_bytes.store(dir.dir.wal.end_lsn() - wal_from)
+                // A log that failed is what is answered, whatever met it.
+                val bad = if dir.log_failure(e).is_some() then dir.log_failure(e) else met
+                bad match
+                    None -> ()
+                    Some(x) ->
+                        val err = codec_error(x)
+                        log_emit2(LogError, "db", "database stopped: its storage failed", "database", core.id.to_string(),
+                            "code", x.code)
+                        end_sessions(core, sessions, now)
+                        sessions.clear()
+                        dir.fail_asked(error_octets(err))
+                        dir.abandon()
+                        failure = Some(err)
+                        work = None
+                        busy = false
+
+    work match
+        None -> ()
+        Some(w) ->
+            var dir = w
+            dir.fail_asked(cancelled_octets("shutdown"))
+            dir.close() match
+                Ok(_) -> ()
+                Err(x) -> failure = Some(codec_error(x))
+
     log_emit(LogInfo, "db", "database closed", "database", core.id.to_string())
     val op = core.m.with((s) ->
         s.stopped = true
@@ -458,8 +598,19 @@ engine_main(p: *DbCore)
         s.close_op = None
         op)
     op match
-        Some(o) -> o.succeed(NoOut)
+        Some(o) -> if failure.is_some() then o.fail(failure.unwrap()) else o.succeed(NoOut)
         None -> ()
+
+/** Ends every session of a database that stops (§4.3 rule 1): its transactions are rolled back and its
+ * requests cancelled.
+ */
+private end_sessions(core: &sync DbCore, sessions: Buf[&EngSession], now: u64)
+    for ss in sessions
+        if !ss.gone
+            route(core, ss, ss.s.shutdown(now, 0))
+            route(core, ss, ss.s.tick(now))
+            ss.conn.close_by_database()
+            end_session(core, ss)
 
 private end_session(core: &sync DbCore, ss: &EngSession)
     if !ss.gone

@@ -1106,7 +1106,7 @@ static void test_queue_fd_level(void) {
     int fd = terndb_queue_fd(q);
     CHECK(fd >= 0);
     CHECK(!readable(fd));
-    terndb_op *a = terndb_open_async("", 0, NULL, q, 1); /* fails: disk mode is the default */
+    terndb_op *a = terndb_open_async("", 0, NULL, q, 1); /* fails: it names no directory */
     terndb_op *b = terndb_open_async("", 0, NULL, q, 2);
     CHECK(terndb_op_wait(a, -1) == 1 && terndb_op_wait(b, -1) == 1);
     CHECK(readable(fd));
@@ -1340,10 +1340,6 @@ static void test_cancel_commit_ignored(void) {
 
 static void test_prefetch_bound(void) {
     SKIP("the octets an embedded request holds unpulled are not observable through the ABI");
-}
-
-static void test_implicit_commit_fails(void) {
-    SKIP("no statement makes an embedded implicit commit fail: commit_unknown needs a WAL device (§5.3 rule 4)");
 }
 
 static void test_cursor_past_end(void) {
@@ -1993,27 +1989,27 @@ static void test_open_modes(void) {
     init();
     terndb_db *db = NULL;
     terndb_error *e = NULL;
-    /* Disk mode, the default, is not in this build: C1007 with details.reason. */
-    CHECK(terndb_open("dir", 3, NULL, &db, &e) == -1 && strcmp(code_of(e), "C1007") == 0);
+    /* No directory: only memory mode at durability none, which has to be asked for (§4.2 rule 3). */
+    EXPECT_CODE("C1002", terndb_open("", 0, NULL, &db, &err_));
+    EXPECT_CODE("C1002", terndb_open("", 0, config("mode", "disk", NULL), &db, &err_));
+    EXPECT_CODE("C1002", terndb_open("", 0, config("mode", "memory", NULL), &db, &err_));
+    EXPECT_CODE("C1002", terndb_open("", 0, config("mode", "memory", "durability", "snapshot", NULL), &db, &err_));
+    /* durability none in a directory: C1007 with details.reason; anonymous: opens, mode named or not. */
+    terndb_config *none = config("mode", "memory", "durability", "none", "create", "always", "read_only", "false",
+                                 "threads", "2", "memory_limit", "0", "max_snapshot_age_ms", "0", NULL);
+    CHECK(terndb_open("dir", 3, none, &db, &e) == -1 && strcmp(code_of(e), "C1007") == 0);
     const char *k, *v;
     size_t kl, vl;
     CHECK(terndb_error_detail_count(e, 0) == 1);
     terndb_error_detail(e, 0, 0, &k, &kl, &v, &vl);
-    CHECK(kl == 6 && memcmp(k, "reason", 6) == 0);
+    CHECK(kl == 6 && memcmp(k, "reason", 6) == 0 && vl == 15 && memcmp(v, "durability_none", 15) == 0);
     terndb_error_free(e);
-    EXPECT_CODE("C1007", terndb_open("", 0, NULL, &db, &err_));
-    terndb_config *disk = config("mode", "disk", NULL);
-    EXPECT_CODE("C1007", terndb_open("dir", 3, disk, &db, &err_));
-    /* Memory mode needs durability none: log is the default. */
-    terndb_config *m = config("mode", "memory", NULL);
-    EXPECT_CODE("C1007", terndb_open("", 0, m, &db, &err_));
-    terndb_config *snap = config("mode", "memory", "durability", "snapshot", NULL);
-    EXPECT_CODE("C1007", terndb_open("dir", 3, snap, &db, &err_));
-    /* durability none in a directory: C1007; anonymous: opens. */
-    terndb_config *none = config("mode", "memory", "durability", "none", "create", "always", "read_only", "false",
-                                 "threads", "2", "memory_limit", "0", "snapshot_interval_ms", "1000",
-                                 "max_snapshot_age_ms", "0", NULL);
-    EXPECT_CODE("C1007", terndb_open("dir", 3, none, &db, &err_));
+    CHECK(access("dir", F_OK) != 0);
+    EXPECT_CODE("C1002", terndb_open("", 0, config("durability", "none", "snapshot_interval_ms", "1000", NULL), &db, &err_));
+    CHECK(db == NULL);
+    EXPECT_OK(terndb_open("", 0, config("durability", "none", NULL), &db, &err_));
+    CHECK(terndb_db_is_memory(db));
+    EXPECT_OK(terndb_close(db, &err_));
     EXPECT_OK(terndb_open("", 0, none, &db, &err_));
     CHECK(terndb_db_is_memory(db));
     /* Two anonymous databases are independent. */
@@ -2039,36 +2035,9 @@ static void test_read_only_db(void) {
     CHECK(rc == -1 && strcmp(code_of(e), "T4001") == 0);
 }
 
-static void test_disk_only_calls(void) {
-    init();
-    terndb_db *db = open_db();
-    terndb_db *out = NULL;
-    EXPECT_CODE("C1007", terndb_snapshot(db, "", 0, &err_));
-    EXPECT_CODE("C1007", terndb_snapshot(db, "snapdir", 7, &err_));
-    EXPECT_CODE("C1007", terndb_clone(db, "", 0, NULL, &out, &err_));
-    EXPECT_CODE("C1007", terndb_promote(db, "promoted", 8, NULL, &out, &err_));
-    terndb_config *bad = config("user", "x", NULL);
-    EXPECT_CODE("C1002", terndb_clone(db, "", 0, bad, &out, &err_));
-    terndb_queue *q = NULL;
-    EXPECT_OK(terndb_queue_new(&q, &err_));
-    terndb_op *ops[3] = {terndb_snapshot_async(db, "", 0, q, 1), terndb_clone_async(db, "", 0, NULL, q, 2),
-                         terndb_promote_async(db, "p", 1, NULL, q, 3)};
-    for (int i = 0; i < 3; i++) {
-        CHECK(terndb_op_wait(ops[i], -1) == 1);
-        EXPECT_CODE("C1007", terndb_op_error(ops[i], &err_));
-        if (i > 0) CHECK(terndb_op_take_db(ops[i]) == NULL); /* a snapshot yields no database */
-    }
-    uint64_t tags[4];
-    CHECK(terndb_queue_drain(q, tags, 4) == 3);
-    CHECK(out == NULL);
-}
-
-static void test_promote_roundtrip(void) { SKIP("disk storage is not in this build (terndb_promote is C1007, test_disk_only_calls)"); }
-static void test_clone_isolation(void) { SKIP("clone is not in this build (C1007, test_disk_only_calls)"); }
-static void test_clone_constant_time(void) { SKIP("clone is not in this build (C1007, test_disk_only_calls)"); }
-static void test_lock_in_process(void) { SKIP("disk storage, and so CONTROL's lock, is not in this build"); }
-static void test_lock_child_process(void) { SKIP("disk storage, and so CONTROL's lock, is not in this build"); }
-static void test_transaction_status_after_crash(void) { SKIP("an embedded crash leaves nothing to reopen without disk storage"); }
+static void test_promote_roundtrip(void) { SKIP("promotion is not in this release (C1007, unsupported_calls and dir_mode_change_refused)"); }
+static void test_clone_isolation(void) { SKIP("clone is not in this release (C1007, unsupported_calls)"); }
+static void test_clone_constant_time(void) { SKIP("clone is not in this release (C1007, unsupported_calls)"); }
 
 static void test_connect(void) {
     init();
@@ -2369,6 +2338,8 @@ struct test {
     const char *abort_code; /* expected to abort a debug build, naming this code */
 };
 
+#include "dir_tests.h"
+
 static const struct test tests[] = {
     {"init_order", test_init_order, NULL},
     {"init_version", test_init_version, NULL},
@@ -2437,7 +2408,7 @@ static const struct test tests[] = {
     {"max_in_flight", test_max_in_flight, NULL},
     {"open_modes", test_open_modes, NULL},
     {"read_only_db", test_read_only_db, NULL},
-    {"disk_only_calls", test_disk_only_calls, NULL},
+    {"unsupported_calls", test_unsupported_calls, NULL},
     {"promote_roundtrip", test_promote_roundtrip, NULL},
     {"clone_isolation", test_clone_isolation, NULL},
     {"clone_constant_time", test_clone_constant_time, NULL},
@@ -2451,6 +2422,35 @@ static const struct test tests[] = {
     {"close_order_permutations", test_close_order_permutations, NULL},
     {"metrics", test_metrics, NULL},
     {"event_loop_integration", test_event_loop_integration, NULL},
+    {"dir_roundtrip", test_dir_roundtrip, NULL},
+    {"dir_default_mode", test_dir_default_mode, NULL},
+    {"dir_create", test_dir_create, NULL},
+    {"dir_relative_path", test_dir_relative_path, NULL},
+    {"dir_paths_refused", test_dir_paths_refused, NULL},
+    {"dir_settings_refused", test_dir_settings_refused, NULL},
+    {"dir_mode_change_refused", test_dir_mode_change_refused, NULL},
+    {"dir_damaged_control", test_dir_damaged_control, NULL},
+    {"dir_read_only", test_dir_read_only, NULL},
+    {"lock_not_kept_by_a_fork", test_lock_not_kept_by_a_fork, NULL},
+    {"dir_open_async", test_dir_open_async, NULL},
+    {"dir_open_async_race", test_dir_open_async_race, NULL},
+    {"dir_open_cancelled", test_dir_open_cancelled, NULL},
+    {"dir_open_freed", test_dir_open_freed, NULL},
+    {"dir_close_with_handles_open", test_dir_close_with_handles_open, NULL},
+    {"dir_close_fails", test_dir_close_fails, NULL},
+    {"dir_snapshot", test_dir_snapshot, NULL},
+    {"dir_snapshot_fails", test_dir_snapshot_fails, NULL},
+    {"dir_sigkill_mid_write", test_dir_sigkill_mid_write, NULL},
+    {"dir_sigkill_again", test_dir_sigkill_again, NULL},
+    {"dir_sigkill_snapshot_durability", test_dir_sigkill_snapshot_durability, NULL},
+    {"dir_timed_snapshot", test_dir_timed_snapshot, NULL},
+    {"dir_exit_without_close", test_dir_exit_without_close, NULL},
+    {"dir_many_opens", test_dir_many_opens, NULL},
+    {"dir_two_at_once", test_dir_two_at_once, NULL},
+    {"dir_close_while_writing", test_dir_close_while_writing, NULL},
+    {"dir_close_during_snapshot", test_dir_close_during_snapshot, NULL},
+    {"dir_symlink", test_dir_symlink, NULL},
+    {"dir_wal_metric", test_dir_wal_metric, NULL},
 };
 
 /* Runs one test in a child; answers 0 passed, 1 failed, 2 skipped. */
