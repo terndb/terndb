@@ -156,7 +156,8 @@ it is `D4001`), recovered from its log before anything listens, and durable ther
   (§8). `--durability` (default `log`) and `--snapshot-interval` (default 60000) are for this mode.
 - **`disk`**: the database is in the directory's page files, read as they are needed. Checkpoints
   write its changed pages back and truncate its log (§6.8, Q720), and a stop takes a last one, so the start after it
-  redoes nothing. There is no eviction yet: every page touched stays in memory until the server stops. Giving `--durability` or `--snapshot-interval` is refused with `C1002` (Q718).
+  redoes nothing. There is no eviction yet: every page touched stays in memory until the server stops.
+  Giving `--durability` or `--snapshot-interval` is refused with `C1002` (Q718).
 
 Without `--mode`, an existing directory opens in the mode it was made in and a new one is made in memory mode, the
 default until disk mode has eviction (Q201, Q717). The other mode than the directory's own is refused

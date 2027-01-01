@@ -3,8 +3,8 @@
 # after an acknowledged commit serves the row on restart; a transaction open at the kill
 # is gone after restart; a second server on a directory in use is refused; a server
 # stopped with SIGTERM closes cleanly, writing a snapshot generation, and serves its rows
-# from it on restart. In disk mode the clean close writes no generation, and the restart
-# serves the rows from the log.
+# from it on restart. In disk mode the clean close takes a final checkpoint instead,
+# writing no generation, and the restart redoes nothing.
 #
 # Usage: sh tests/acceptance/serve_data_sigkill.sh <terndb binary> [scratch dir] [disk|memory]
 # The scratch dir (default, or when empty: a fresh one under $TMPDIR) is removed at exit.
@@ -173,8 +173,11 @@ else report "11 clean close wrote a snapshot generation ($files)" FAIL; fi
 if start_server 3; then report "12 restart serve --data after the clean close" ok
 else report "12 restart serve --data after the clean close" FAIL; exit 1; fi
 
+if grep -q ", after a clean shutdown, .* 0 redone, 0 rolled back" "$scratch/serve-3.log"; then report "12a the restart redid nothing" ok
+else report "12a the restart redid nothing: $(tr '\n' ' ' <"$scratch/serve-3.log")" FAIL; fi
+
 got=$(native "SELECT id, v FROM t ORDER BY id;" 2>&1) || true
-if echo "$got" | grep -q kept && echo "$got" | grep -q snapshotted && ! echo "$got" | grep -q lost; then
+if echo "$got" | grep -q kept && echo "$got" | grep -q snapshotted&& ! echo "$got" | grep -q lost; then
     report "13 rows 1 and 3 served after the clean close, row 2 still gone" ok
 else report "13 rows 1 and 3 served after the clean close: $(echo "$got" | tr '\n' ' ')" FAIL; fi
 
