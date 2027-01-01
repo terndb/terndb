@@ -1,0 +1,1026 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.rand.{Rng, rng}
+import sysl.text.from_utf8
+
+// Recovery of a database kept on disk (`recover_store_pooled`, `on-disk-format.md` §6.9) over a
+// simulated log and simulated segments. The database runs through SQL, dies with its unsynced writes
+// kept, lost or drawn, and is opened again; each time the memory mode recovers a copy of the same log
+// and segments, and the two must hold the same rows and the same pages.
+//
+// `dr_checkpoint` writes every page to its segment and a `CHECKPOINT_END` after them, so that an open
+// after it finds pages that no record in its redo range names. Cases: an empty database, one row,
+// overflow chains, secondary indexes, splits, a second data segment, open transactions and savepoints
+// at the crash, dropped and purged tables, relations a loser created (Q711), a creation cut short at
+// any mini-transaction (Q713), a log cut at any mini-transaction of a statement, crashes during
+// recovery, torn, damaged and unreadable pages, failed syncs, segments made and not opened (Q712), and
+// a random run against a model.
+
+/** A database on simulated disks: its log and segments, where redo starts, and a session over it. */
+private struct DrDb
+    dir: &SimWalDir
+    files: &SimSegmentFiles
+    wal: &Wal
+    redo: u64
+    cp: u64
+    r: Recovered
+    s: SqSession
+
+    store(self) -> &Store = self.r.store
+    rows(self) -> &UndoRows = self.r.store.rows
+    pool(self) -> &PagePool = self.r.store.rows.data.pool.unwrap()
+
+    /** A second session over the same engine. */
+    other(self) -> SqSession = SqSession(self.s.e, ew_duo(self.s.e), 0)
+
+private dr_session(st: &Store) -> SqSession
+    val e = engine_over(st, 1700000000000000, ManualClock(0))
+    SqSession(e, ew_duo(e), 0)
+
+private dr_open(dir: &SimWalDir, files: &SimSegmentFiles, redo: u64 = 0, cp: u64 = 0) -> Result[DrDb, CodecError]
+    val w = wal_open(dir, rp_cfg(), if redo == 0 then WalFirstLsn else redo, cp)?
+    val r = recover_store_pooled(dir, rp_cfg(), w, redo, cp, files)?
+    w.flush()?
+    Ok(DrDb(dir, files, w, redo, cp, r, dr_session(r.store)))
+
+private dr_new(seed: u64) -> DrDb
+    val dir = sim_wal_dir(seed)
+    val files = sim_segment_files(seed)
+    val w = wal_create(dir, rp_cfg()).unwrap()
+    val r = recover_store_pooled(dir, rp_cfg(), w, 0, 0, files).unwrap()
+    assert(r.fresh, "an empty log opens as a new database")
+    w.flush().unwrap()
+    DrDb(dir, files, w, 0, 0, r, dr_session(r.store))
+
+/** The process and the machine die, unsynced writes resolved as `keep` says, and come back. */
+private dr_die(db: DrDb, keep: CrashKeep)
+    db.dir.crash(keep)
+    db.dir.restart()
+    db.files.crash_and_restart(keep)
+
+/** `dr_die`, then the database opened again, which is checked page by page and against memory mode. */
+private dr_reopen(db: DrDb, keep: CrashKeep = KeepNone, file: string = __FILE__, line: long = __LINE__) -> DrDb
+    dr_die(db, keep)
+    val mem = dr_memory(db)
+    val o = dr_open(db.dir, db.files, db.redo, db.cp).unwrap()
+    assert(!o.r.fresh, "a reopened database is not new", file, line)
+    dr_same(o, mem, file, line)
+    o
+
+/** A copy of the simulated log `dir`, as its media hold it. */
+private dr_copy_log(dir: &SimWalDir) -> &SimWalDir
+    val out = sim_wal_dir(dir.seed + 7000)
+
+    for f in dir.files
+        val d = out.create(f.name).unwrap()
+
+        for n in 0..<f.disk.durable_count()
+            d.write_page(n, f.disk.durable_page(n).view()).unwrap()
+
+        d.sync().unwrap()
+
+    out
+
+/** A copy of the simulated segments, as their media hold them. */
+private dr_copy_files(files: &SimSegmentFiles) -> &SimSegmentFiles
+    val out = sim_segment_files(files.seed + 7000)
+
+    for (key, d) in files.disks
+        out.create_segment(segment_space(key), segment_number(key)).unwrap()
+        val c = out.disk(segment_space(key), segment_number(key)).unwrap()
+
+        for n in 0..<d.durable_count()
+            val p = d.durable_page(n)
+            if n + 1 == d.durable_count() || !zero_page(p.view()) then c.write_page(n, p.view()).unwrap()
+
+        c.sync().unwrap()
+
+    out
+
+/** Memory mode's recovery of a copy of what `db`'s disks hold, every segment's pages loaded first. */
+private dr_memory(db: DrDb) -> Recovered
+    val dir = dr_copy_log(db.dir)
+    val pages = redo_pages()
+
+    val low: u64 = if db.cp == 0 then 0 else wal_reader(dir, rp_cfg(), db.cp, 0).next().unwrap().unwrap().body match
+        WbCheckpointEnd(c) -> c.undo_low
+        _ -> 0
+
+    for (key, d) in db.files.disks
+        val tag = segment_space(key) << 60
+
+        for n in 0..<d.durable_count()
+            val p = d.durable_page(n)
+            if zero_page(p.view()) then continue
+            val number = segment_number(key) * segment_max_pages(segment_space(key)) + n
+            // A generation holds only live undo, where a segment keeps pages truncated away.
+            if segment_space(key) == UndoSpace && number < low / 16384 then continue
+            val pid = tag | number
+            check_page(pid, p.view()).unwrap()
+            val f: &PageFrame = PageFrame(pid, 0, 0, [0; 16384])
+
+            for i in 4..<DbPageSize
+                f.page[i] = p[i]
+
+            pages.map = pages.map.set(pid, f)
+
+    val w = wal_open(dir, rp_cfg(), if db.redo == 0 then WalFirstLsn else db.redo, db.cp).unwrap()
+    recover_store_over(dir, rp_cfg(), w, db.redo, db.cp, pages).unwrap()
+
+/** Where images `a` and `b` of one page differ, their checksums and LSNs apart. */
+private dr_differ(a: *PageFrame, b: *PageFrame) -> Option[usize]
+    val x = page_image(a)
+    val y = page_image(b)
+
+    for i in 16..<DbPageSize
+        if x[i] != y[i] then return Some(i)
+
+    None
+
+/** `o`, just opened, holds what memory mode recovered: the counters, every transaction's end, the same
+ * data pages allocated and the same bytes on each, and the same live undo.
+ */
+private dr_same(o: DrDb, m: Recovered, file: string = __FILE__, line: long = __LINE__)
+    val a = o.rows()
+    val b = m.store.rows
+    assert_eq(o.r.undo, m.undo, "the losers undone", file, line)
+    assert_eq(a.last_commit, b.last_commit, "last_commit", file, line)
+    assert_eq(a.purge_horizon, b.purge_horizon, "the purge horizon", file, line)
+    assert_eq(o.store().next_txid, m.store.next_txid, "next_txn_id", file, line)
+    assert_eq(o.store().cat.next_oid, m.store.cat.next_oid, "next_oid", file, line)
+    assert(a.txns == b.txns, "the transaction table", file, line)
+    assert_eq(a.space.low, b.space.low, "undo_low", file, line)
+    assert_eq(a.space.end(), b.space.end(), "the undo log's end", file, line)
+    assert_eq(a.data.bitmaps.len(), b.data.bitmaps.len(), "the data segments", file, line)
+    assert_eq(a.data.allocated(), b.data.allocated(), "the pages allocated", file, line)
+    val scratch: &PageFrame = PageFrame(0, 0, 0, [0; 16384])
+    var from: u64 = 0
+
+    loop
+        val pid = a.data.next_allocated(from) match
+            Some(n) -> n
+            None -> break
+
+        from = pid + 1
+        assert(b.data.is_allocated(pid), s"page $pid is allocated in both", file, line)
+
+        b.data.frame(pid) match
+            Some(g) ->
+                val f = a.data.peek(pid, &*scratch).unwrap()
+                assert_eq(dr_differ(f, &*g), None, s"page $pid", file, line)
+            None -> ()
+
+    for n in b.space.base..<b.space.next_page
+        assert_eq(dr_differ(a.space.page(n).unwrap(), b.space.page(n).unwrap()), None, s"undo page $n", file, line)
+
+/** Every structural check of the database's pages, none allocated and unreachable (D20, D21). Recovery
+ * keeps no rollback chain of a transaction that ended, which the check would walk, so a purge first
+ * takes their records out of the undo log.
+ */
+private dr_check(db: DrDb, file: string = __FILE__, line: long = __LINE__)
+    db.store().purge().unwrap()
+
+    db.store().check_pages() match
+        Ok(_) -> ()
+        Err(e) -> assert(false, e.message, file, line)
+
+    assert_eq(db.pool().fixed_pages(), 0, "no fix is left", file, line)
+
+/** Writes every resident page to its segment and syncs them, then a `CHECKPOINT_END` over them, from
+ * which the next open redoes: the state a checkpoint with no writer beside it leaves.
+ */
+private dr_checkpoint(db: *DrDb)
+    db.wal.flush().unwrap()
+    val st = db.store()
+    val rows = st.rows
+    val at = db.wal.end_lsn()
+
+    for (pid, f) in db.pool().frames
+        val key = segment_of(pid).unwrap()
+        var img = page_image(&*f)
+        page_io(db.files.segment_device(segment_space(key), segment_number(key)).unwrap()).write(pid, img.view_mut()).unwrap()
+
+    for (_, d) in db.files.disks
+        d.sync().unwrap()
+
+    val actives = buf[WalActiveTxn]()
+
+    for i in 0..<rows.txns.len()
+        val t = rows.txns[i]
+        if t.state == UndoTxnActive && t.last != 0 then actives.push(WalActiveTxn(u64(i) + 1, t.last, 0))
+
+    val cp = WalCheckpoint(at, at, st.next_txid, st.cat.next_oid, rows.space.low, rows.space.end(), rows.last_commit, rows.purge_horizon, actives)
+    db.cp = db.wal.append(wal_record(0, WbCheckpointEnd(cp))).unwrap().lsns[0]
+    db.wal.flush().unwrap()
+    db.redo = at
+    rows.space.sink.set_fpi_horizon(at)
+
+/** The first column of each row `sql` answers, an integer, as one string. */
+private dr_ints(db: *DrDb, sql: string) -> string
+    var out = ""
+
+    for r in db.s.rows(sql)
+        val n = r match
+            Value.Record(fs) -> st_int(fs[0])
+            _ -> -1
+
+        out = s"$out $n"
+
+    out
+
+private dr_ids(db: *DrDb, t: string = "a") -> string = dr_ints(db, s"SELECT id FROM $t ORDER BY id")
+
+/** Text of `n` letters that differ from place to place and from seed to seed. */
+private dr_text(n: usize, seed: usize) -> string
+    val b = buf[u8]()
+
+    for i in 0..<n
+        b.push(u8(97 + (i / 50 + i * 7 + seed * 5) % 26))
+
+    from_utf8(b.view()).unwrap()
+
+/** Whether page `pid`'s segment holds something other than zeros at its place, durable. */
+private dr_stored(db: DrDb, pid: u64) -> bool
+    val key = segment_of(pid).unwrap()
+
+    db.files.disk(segment_space(key), segment_number(key)) match
+        Some(d) -> pid_slot(pid).unwrap() < d.durable_count() && !zero_page(d.durable_page(pid_slot(pid).unwrap()).view())
+        None -> false
+
+/** Flips a bit in the middle of page `pid` on its segment. */
+private dr_damage(db: DrDb, pid: u64)
+    val key = segment_of(pid).unwrap()
+    db.files.disk(segment_space(key), segment_number(key)).unwrap().flip_bit(pid_slot(pid).unwrap(), 9000 * 8)
+
+/** The code opening `db`'s disks again fails with, and its message. */
+private dr_refused(db: DrDb) -> (string, string) = dr_open(db.dir, db.files, db.redo, db.cp) match
+    Ok(_) -> ("ok", "")
+    Err(e) -> (e.code, e.message)
+
+private dr_refused_code(db: DrDb) -> string
+    val (code, _) = dr_refused(db)
+    code
+
+private dr_with_rows(seed: u64) -> DrDb
+    var db = dr_new(seed)
+    db.s.ok("CREATE TABLE a (id int64 PRIMARY KEY, v text)")
+    db.s.ok("INSERT INTO a VALUES (1, 'one'), (2, 'two')")
+    db.s.ok("INSERT INTO a VALUES (3, 'three')")
+    db
+
+/** Begins a transaction in a second session of `db`, runs `script` in it and leaves it open, its
+ * records durable.
+ */
+private dr_loser(db: DrDb, script: string)
+    var other = db.other()
+    other.ok(s"BEGIN; $script")
+    db.wal.flush().unwrap()
+
+/** The root of the tree of the table named `t`. */
+private dr_root(db: DrDb, t: string) -> u64 =
+    db.rows().tree_of(db.store().catalog.tables[db.store().catalog.table_at(QualName(SqlDefaultSchema, t)).unwrap()].oid).unwrap().root
+
+
+// -- opening again ---------------------------------------------------------------------------------
+
+@test
+a_new_database_on_disk_is_found_again_empty()
+    val db = dr_new(1)
+    assert(db.files.disk(DataSpace, 0).is_some() && db.files.disk(UndoSpace, 0).is_some(), "the first segments are made")
+    var o = dr_reopen(db)
+    dr_check(o)
+    assert_eq(o.r.undo, UndoCount(0, 0))
+    o.s.ok("CREATE TABLE a (id int64 PRIMARY KEY, v text)")
+    assert_eq(dr_ids(&o), "")
+    o = dr_reopen(o)
+    assert_eq(dr_ids(&o), "")
+
+@test
+one_row_is_found_again()
+    var db = dr_new(2)
+    db.s.ok("CREATE TABLE a (id int64 PRIMARY KEY, v text)")
+    db.s.ok("INSERT INTO a VALUES (1, 'one')")
+    var o = dr_reopen(db)
+    dr_check(o)
+    assert(o.s.rows("SELECT * FROM a")[0] == rec([Int(1), Text("one")]), "the row")
+
+@test
+nothing_but_zeros_is_written_to_a_segment_without_a_checkpoint()
+    var db = dr_with_rows(3)
+    db.wal.flush().unwrap()
+
+    for (key, d) in db.files.disks
+        assert_eq(d.durable_count(), u64(4096), "the segment has its room")
+
+        for n in 0..<d.durable_count()
+            assert(zero_page(d.durable_page(n).view()), s"page $n of segment $key is unwritten")
+
+    var o = dr_reopen(db)
+    assert_eq(dr_ids(&o), " 1 2 3")
+    assert_eq(o.pool().loads, u64(0), "every page came from the log")
+
+@test
+pages_no_record_names_are_loaded_when_they_are_needed()
+    var db = dr_with_rows(4)
+    db.s.ok("CREATE TABLE b (id int64 PRIMARY KEY, v text)")
+
+    for i in 0..<40
+        db.s.ok(s"INSERT INTO b VALUES ($i, '${dr_text(3000, i)}')")
+
+    dr_checkpoint(&db)
+    db.s.ok("INSERT INTO a VALUES (4, 'four')")
+    dr_die(db, KeepNone)
+    var o = dr_open(db.dir, db.files, db.redo, db.cp).unwrap()
+    val root = dr_root(o, "b")
+    val allocated = o.rows().data.allocated()
+    assert(u64(o.pool().size()) < allocated, "the open left most pages on disk")
+    assert_eq(dr_ids(&o), " 1 2 3 4")
+    assert(o.r.redo.seen > 0 && o.r.redo.seen < 20, "redo began at the checkpoint")
+    val before = o.pool().loads
+    assert(o.s.rows("SELECT v FROM b WHERE id = 39")[0] == rec([Text(dr_text(3000, 39))]), "a row of a page on disk")
+    assert(o.pool().loads > before && o.pool().resident(root), "its page was loaded")
+    dr_check(dr_reopen(o))
+
+@test
+splits_overflow_chains_and_indexes_survive_with_and_without_a_checkpoint()
+    for mark in [false, true]
+        var db = dr_new(5)
+        db.s.ok("CREATE TABLE a (id int64 PRIMARY KEY, v text, k int64)")
+        db.s.ok("CREATE INDEX a_k ON a (k)")
+
+        for i in 0..<120
+            db.s.ok(s"INSERT INTO a VALUES (${i * 7 % 120}, '${dr_text(if i % 10 == 0 then 40000 else 900, i)}', ${i % 5})")
+            if mark && i == 60 then dr_checkpoint(&db)
+
+        db.s.ok("UPDATE a SET v = 'short' WHERE id = 70")
+        db.s.ok("DELETE FROM a WHERE id = 7")
+        db.s.ok("UPDATE a SET k = 9 WHERE k = 3")
+        val want = db.s.rows("SELECT * FROM a ORDER BY id")
+        val hit = dr_ints(&db, "SELECT id FROM a WHERE k = 9 ORDER BY id")
+        var o = dr_reopen(db)
+        assert(o.s.rows("SELECT * FROM a ORDER BY id") == want, "every row")
+        assert_eq(dr_ints(&o, "SELECT id FROM a WHERE k = 9 ORDER BY id"), hit)
+        dr_check(o)
+
+@test
+transactions_open_at_the_crash_are_undone_with_and_without_a_checkpoint_between()
+    for mark in [false, true]
+        var db = dr_with_rows(6)
+        db.s.ok("CREATE INDEX a_v ON a (v) WHERE length(v) < 100")
+        var x = db.other()
+        var y = db.other()
+        x.ok(s"BEGIN; INSERT INTO a VALUES (10, '${dr_text(30000, 1)}'); SAVEPOINT p; UPDATE a SET v = 'uno' WHERE id = 1; ROLLBACK TO SAVEPOINT p; UPDATE a SET v = 'eins' WHERE id = 1")
+        y.ok("BEGIN; DELETE FROM a WHERE id = 2")
+        if mark then dr_checkpoint(&db)
+        x.ok("INSERT INTO a VALUES (11, 'x')")
+        y.ok("INSERT INTO a VALUES (12, 'y')")
+        db.wal.flush().unwrap()
+        var o = dr_reopen(db)
+        assert_eq(o.r.analysis.losers.len(), 2)
+        assert_eq(dr_ids(&o), " 1 2 3")
+        assert_eq(dr_ints(&o, "SELECT id FROM a WHERE v = 'one'"), " 1")
+        dr_check(o)
+        o = dr_reopen(o)
+        assert_eq(o.r.undo.steps, u64(0), "undone once")
+        assert_eq(dr_ids(&o), " 1 2 3")
+
+@test
+a_savepoint_rolled_back_before_a_commit_stays_rolled_back()
+    var db = dr_with_rows(7)
+    db.s.ok("BEGIN; INSERT INTO a VALUES (4, 'x'); SAVEPOINT p; INSERT INTO a VALUES (5, 'y'); ROLLBACK TO SAVEPOINT p; INSERT INTO a VALUES (6, 'z'); COMMIT")
+    var o = dr_reopen(db)
+    assert_eq(dr_ids(&o), " 1 2 3 4 6")
+    dr_check(o)
+
+@test
+a_dropped_table_stays_dropped_and_its_pages_are_used_again()
+    var db = dr_with_rows(8)
+    db.s.ok("CREATE TABLE b (id int64 PRIMARY KEY, v text)")
+
+    for i in 0..<20
+        db.s.ok(s"INSERT INTO b VALUES ($i, '${dr_text(9000, i)}')")
+
+    dr_checkpoint(&db)
+    val full = db.rows().data.allocated()
+    db.s.ok("DROP TABLE b")
+    db.store().purge().unwrap()
+    var o = dr_reopen(db)
+    assert(o.rows().data.allocated() < full, "the drop freed its pages")
+    assert_eq(o.s.code("SELECT * FROM b"), "Q2001")
+    dr_check(o)
+    // The freed pages' old bytes are still on disk, and nothing may read them.
+    o.s.ok("CREATE TABLE b (id int64 PRIMARY KEY, v text)")
+
+    for i in 0..<20
+        o.s.ok(s"INSERT INTO b VALUES ($i, '${dr_text(9000, i + 100)}')")
+
+    o = dr_reopen(o)
+    assert(o.s.rows("SELECT v FROM b WHERE id = 7")[0] == rec([Text(dr_text(9000, 107))]), "the new row")
+    dr_check(o)
+
+@test
+undo_truncated_by_a_purge_stays_truncated()
+    var db = dr_with_rows(9)
+
+    for i in 0..<30
+        db.s.ok(s"UPDATE a SET v = '${dr_text(3000, i)}' WHERE id = 1")
+
+    dr_checkpoint(&db)
+    db.store().purge().unwrap()
+    val low = db.rows().space.low
+    assert(low > 3 * 16384, "pages of undo were dropped")
+    db.wal.flush().unwrap()
+    var o = dr_reopen(db)
+    assert_eq(o.rows().space.low, low)
+    assert_eq(dr_ids(&o), " 1 2 3")
+    o.s.ok("UPDATE a SET v = 'again' WHERE id = 1")
+    dr_check(dr_reopen(o))
+
+@test
+a_second_data_segment_is_opened_again()
+    var db = dr_with_rows(10)
+    val data = db.rows().data
+
+    // Every page of segment 0 taken, so that the next one is in segment 1.
+    while data.first_free < SegmentPages
+        data.reserve(1).unwrap()
+        val _ = data.allocate()
+
+    db.s.ok(s"INSERT INTO a VALUES (4, '${dr_text(40000, 4)}')")
+    assert_eq(data.bitmaps.len(), 2)
+    var o = dr_open_big(db)
+    assert_eq(o.rows().data.bitmaps.len(), 2)
+    assert(o.s.rows("SELECT v FROM a WHERE id = 4")[0] == rec([Text(dr_text(40000, 4))]), "the row in segment 1")
+    dr_checkpoint(&o)
+    o = dr_open_big(o)
+    assert(o.s.rows("SELECT v FROM a WHERE id = 4")[0] == rec([Text(dr_text(40000, 4))]), "the row in segment 1, from disk")
+    o.s.ok(s"INSERT INTO a VALUES (5, '${dr_text(20000, 5)}')")
+    o = dr_open_big(o)
+    assert_eq(dr_ids(&o), " 1 2 3 4 5")
+
+/** `dr_reopen` with no comparison: the pages a test only took name no frame of memory mode's. */
+private dr_open_big(db: DrDb) -> DrDb
+    dr_die(db, KeepNone)
+    dr_open(db.dir, db.files, db.redo, db.cp).unwrap()
+
+
+// -- relations a loser created (Q711) --------------------------------------------------------------
+
+private dr_ddl() -> string = s"CREATE TABLE b (id int64 PRIMARY KEY, v text, k text); CREATE INDEX b_k ON b (k); INSERT INTO b VALUES (1, 'x', 'p'), (2, '${dr_text(60000, 2)}', 'q'), (3, 'z', NULL)"
+
+@test
+a_loser_s_table_is_freed_whole_whether_its_pages_are_resident_or_not()
+    for mark in [false, true]
+        var db = dr_with_rows(20)
+        val before = db.rows().data.allocated()
+        dr_loser(db, dr_ddl())
+        assert(db.rows().data.allocated() > before + 4, "its trees and chain take pages")
+        if mark then dr_checkpoint(&db)
+        // Something for redo to do, of no page of the loser's.
+        db.s.ok("INSERT INTO a VALUES (4, 'four')")
+        var o = dr_reopen(db)
+        assert_eq(o.rows().data.allocated(), before, "every page of it is free")
+        assert_eq(dr_ids(&o), " 1 2 3 4")
+        dr_check(o)
+        o.s.ok("CREATE TABLE b (id int64 PRIMARY KEY, v text); INSERT INTO b VALUES (9, 'new')")
+        o = dr_reopen(o)
+        assert_eq(dr_ids(&o, "b"), " 9")
+        dr_check(o)
+
+@test
+a_loser_s_table_of_many_leaves_is_freed_from_disk()
+    var db = dr_with_rows(21)
+    val before = db.rows().data.allocated()
+    var x = db.other()
+    x.ok("BEGIN; CREATE TABLE b (id int64 PRIMARY KEY, v text)")
+
+    for i in 0..<60
+        x.ok(s"INSERT INTO b (id, v) VALUES ($i, '${dr_text(3000, i)}')")
+
+    dr_checkpoint(&db)
+    dr_die(db, KeepNone)
+    val o = dr_open(db.dir, db.files, db.redo, db.cp).unwrap()
+    assert_eq(o.rows().data.allocated(), before)
+    assert(u64(o.pool().size()) < before, "the search kept none of the pages it read")
+    dr_check(o)
+
+@test
+a_damaged_page_of_another_table_does_not_stop_a_loser_s_table_from_being_freed()
+    var db = dr_with_rows(22)
+    db.s.ok("CREATE TABLE c (id int64 PRIMARY KEY); INSERT INTO c VALUES (1)")
+    val before = db.rows().data.allocated()
+    dr_loser(db, dr_ddl())
+    val pid = dr_root(db, "c")
+    dr_checkpoint(&db)
+    dr_die(db, KeepNone)
+    dr_damage(db, pid)
+    var o = dr_open(db.dir, db.files, db.redo, db.cp).unwrap()
+    assert_eq(o.rows().data.allocated(), before)
+    assert_eq(dr_ids(&o), " 1 2 3")
+    assert_eq(o.s.code("SELECT * FROM c"), "D1001")
+    assert_eq(dr_ids(&o), " 1 2 3", "only the damaged table is out of reach")
+
+@test
+a_loser_s_own_damaged_page_stays_allocated_and_the_rest_are_freed()
+    var db = dr_with_rows(23)
+    val before = db.rows().data.allocated()
+    dr_loser(db, dr_ddl())
+    var chain: u64 = 0
+
+    for (pid, f) in db.pool().frames
+        if pid & UndoSpaceTag == 0 && f.page[6] == PageTypeOverflow then chain = pid
+
+    assert(chain != 0, "the loser wrote a chain")
+    dr_checkpoint(&db)
+    dr_die(db, KeepNone)
+    dr_damage(db, chain)
+    var o = dr_open(db.dir, db.files, db.redo, db.cp).unwrap()
+    assert_eq(o.rows().data.allocated(), before + 1, "one page is left")
+    assert(o.rows().data.is_allocated(chain), "the damaged one")
+    o.s.ok(dr_ddl())
+    assert_eq(dr_ids(&o, "b"), " 1 2 3")
+
+@test
+an_index_a_loser_created_over_pages_on_disk_is_freed()
+    var db = dr_with_rows(24)
+
+    for i in 10..<60
+        db.s.ok(s"INSERT INTO a VALUES ($i, '${dr_text(600, i)}')")
+
+    val before = db.rows().data.allocated()
+    dr_loser(db, "CREATE INDEX a_v ON a (v); INSERT INTO a VALUES (100, 'q')")
+    dr_checkpoint(&db)
+    var o = dr_reopen(db)
+    assert_eq(o.rows().data.allocated(), before)
+    dr_check(o)
+    o.s.ok("CREATE INDEX a_v ON a (v)")
+    assert_eq(dr_ints(&o, "SELECT id FROM a WHERE v = 'two'"), " 2")
+    dr_check(dr_reopen(o))
+
+
+// -- logs cut short --------------------------------------------------------------------------------
+
+/** `dir`'s log ends at `lsn`, a record's start: its 32-byte header reads as zeros on the media. */
+private dr_cut(dir: &SimWalDir, lsn: u64)
+    val size = u64(1) << rp_cfg().shift
+    val disk = dir.disk(wal_segment_name(1, lsn / size * size)).unwrap()
+    val n = lsn % size / u64(DbPageSize)
+    val page = disk.durable_page(n)
+    val at = usize(lsn % u64(DbPageSize))
+
+    for i in 0..<32
+        if at + i < DbPageSize then page[at + i] = 0
+
+    disk.write_page(n, page.view()).unwrap()
+    disk.sync().unwrap()
+
+/** The start of each mini-transaction of the log in `dir` at or after `from`, and of its last commit. */
+private dr_cuts(dir: &SimWalDir, from: u64) -> (Buf[u64], u64)
+    val cuts = buf[u64]()
+    var commit: u64 = 0
+    var cont = false
+
+    for r in wal_reader(dir, rp_cfg(), WalFirstLsn, 0).rest().unwrap()
+        if r.lsn >= from && !cont then cuts.push(r.lsn)
+        if wal_kind(r.body) == WkTxnCommit then commit = r.lsn
+        cont = r.flags & WalMtrCont != 0
+
+    (cuts, commit)
+
+/** Of `n` cuts, whether to try number `i`: the first and last ten, and about twenty between. */
+private dr_tried(i: usize, n: usize) -> bool = i < 10 || i + 10 >= n || i % (n / 20 + 1) == 0
+
+@test
+a_creation_cut_short_at_any_point_is_done_again()
+    val whole = dr_new(30)
+    val (cuts, commit) = dr_cuts(whole.dir, 0)
+    assert(cuts.len() > 20 && commit > 0, "a creation is many mini-transactions")
+
+    for i in 0..<cuts.len()
+        if !dr_tried(i, cuts.len()) then continue
+        val dir = dr_copy_log(whole.dir)
+        dr_cut(dir, cuts[i])
+        // Every other time the segments the first try made are gone.
+        val files = if i % 2 == 0 then dr_copy_files(whole.files) else sim_segment_files(3000 + u64(i))
+        var db = dr_open(dir, files).unwrap()
+        assert_eq(db.r.fresh, cuts[i] <= commit, s"the log cut at ${cuts[i]}")
+        dr_check(db)
+        db.s.ok("CREATE TABLE a (id int64 PRIMARY KEY, v text); INSERT INTO a VALUES (1, 'one')")
+        db = dr_reopen(db)
+        assert_eq(dr_ids(&db), " 1")
+        dr_check(db)
+
+@test
+a_creation_cut_short_twice_is_done_a_third_time()
+    val whole = dr_new(31)
+    val (cuts, _) = dr_cuts(whole.dir, 0)
+    val dir = dr_copy_log(whole.dir)
+    dr_cut(dir, cuts[cuts.len() * 3 / 4])
+    val second = dr_open(dir, dr_copy_files(whole.files)).unwrap()
+    assert(second.r.fresh)
+    val start = second.r.analysis.end_lsn
+    val (again, _) = dr_cuts(dir, start)
+    dr_cut(dir, again[again.len() / 3])
+    var db = dr_open(dir, second.files).unwrap()
+    assert(db.r.fresh, "neither try committed")
+    db.s.ok("CREATE TABLE a (id int64 PRIMARY KEY, v text); INSERT INTO a VALUES (1, 'one')")
+    db = dr_reopen(db)
+    assert_eq(dr_ids(&db), " 1")
+    dr_check(db)
+
+@test
+a_creation_cut_short_in_memory_mode_is_done_again()
+    val dir = sim_wal_dir(32)
+    val w = wal_create(dir, rp_cfg()).unwrap()
+    val _ = recover_store(dir, rp_cfg(), w, 0, 0).unwrap()
+    w.flush().unwrap()
+    val (cuts, commit) = dr_cuts(dir, 0)
+
+    for i in 0..<cuts.len()
+        if !dr_tried(i, cuts.len()) then continue
+        val d = dr_copy_log(dir)
+        dr_cut(d, cuts[i])
+        val w1 = wal_open(d, rp_cfg(), WalFirstLsn, 0).unwrap()
+        val r1 = recover_store(d, rp_cfg(), w1, 0, 0).unwrap()
+        assert_eq(r1.fresh, cuts[i] <= commit, s"the log cut at ${cuts[i]}")
+        var s = dr_session(r1.store)
+        s.ok("CREATE TABLE a (id int64 PRIMARY KEY); INSERT INTO a VALUES (1)")
+        w1.flush().unwrap()
+        val w2 = wal_open(d, rp_cfg(), WalFirstLsn, 0).unwrap()
+        val r2 = recover_store(d, rp_cfg(), w2, 0, 0).unwrap()
+        assert(!r2.fresh)
+        r2.store.check_pages().unwrap()
+        var t = dr_session(r2.store)
+        assert_eq(t.rows("SELECT id FROM a").len(), 1)
+
+@test
+a_log_cut_at_any_mini_transaction_is_undone_over_pages_on_disk()
+    var base = dr_with_rows(33)
+    base.s.ok("CREATE INDEX a_v ON a (v) WHERE length(v) < 100")
+    dr_checkpoint(&base)
+    val from = base.wal.end_lsn()
+    base.s.ok(s"BEGIN; INSERT INTO a VALUES (4, '${dr_text(20000, 4)}'); UPDATE a SET v = 'uno' WHERE id = 1; DELETE FROM a WHERE id = 2; CREATE TABLE b (id int64 PRIMARY KEY); INSERT INTO b VALUES (7); COMMIT")
+    base.wal.flush().unwrap()
+    val (cuts, commit) = dr_cuts(base.dir, from)
+    assert(cuts.len() > 10)
+
+    for i in 0..<cuts.len()
+        if !dr_tried(i, cuts.len()) then continue
+        val dir = dr_copy_log(base.dir)
+        dr_cut(dir, cuts[i])
+        val at = DrDb(dir, dr_copy_files(base.files), base.wal, base.redo, base.cp, base.r, base.s)
+        var o = dr_reopen(at)
+        val whole = cuts[i] > commit
+        assert_eq(dr_ids(&o), if whole then " 1 3 4" else " 1 2 3", s"the log cut at ${cuts[i]}")
+        assert_eq(dr_ints(&o, "SELECT id FROM a WHERE v = 'uno'"), if whole then " 1" else "")
+        assert_eq(o.s.code("SELECT id FROM b"), if whole then "ok" else "Q2001")
+        dr_check(o)
+
+@test
+crashes_during_recovery_come_to_the_same_state()
+    for keep in [KeepNone, KeepAll, KeepDrawn]
+        var db = dr_with_rows(34)
+        dr_checkpoint(&db)
+        dr_loser(db, s"INSERT INTO a VALUES (4, '${dr_text(30000, 4)}'); UPDATE a SET v = 'uno' WHERE id = 1; DELETE FROM a WHERE id = 3; ${dr_ddl()}")
+        db.s.ok("UPDATE a SET v = 'zwei' WHERE id = 2")
+
+        for _ in 0..<4
+            dr_die(db, keep)
+            // Recovery's records are written and not synced when the machine dies again.
+            val w = wal_open(db.dir, rp_cfg(), db.redo, db.cp).unwrap()
+            val _ = recover_store_pooled(db.dir, rp_cfg(), w, db.redo, db.cp, db.files).unwrap()
+
+        var o = dr_reopen(db, keep)
+        assert_eq(dr_ids(&o), " 1 2 3")
+        assert_eq(dr_ints(&o, "SELECT id FROM a WHERE v = 'zwei'"), " 2")
+        assert_eq(dr_ints(&o, "SELECT id FROM a WHERE v = 'one'"), " 1")
+        dr_check(o)
+
+@test
+recovering_the_same_disks_twice_gives_the_same_pages()
+    var db = dr_with_rows(35)
+    dr_checkpoint(&db)
+    dr_loser(db, "INSERT INTO a VALUES (4, 'x'); DELETE FROM a WHERE id = 1")
+    dr_die(db, KeepNone)
+    val dir = dr_copy_log(db.dir)
+    val files = dr_copy_files(db.files)
+    val x = dr_open(db.dir, db.files, db.redo, db.cp).unwrap()
+    val y = dr_open(dir, files, db.redo, db.cp).unwrap()
+    dr_same(x, y.r)
+
+
+// -- full-page images ------------------------------------------------------------------------------
+
+/** The kind of the first record of page `pid` in `db`'s log at or after `from`, 0 when there is none. */
+private dr_first_kind(db: DrDb, pid: u64, from: u64) -> u8
+    db.wal.flush().unwrap()
+
+    for r in wal_reader(db.dir, rp_cfg(), WalFirstLsn, 0).rest().unwrap()
+        if r.lsn >= from && redo_pid(r.body) == Some(pid) then return wal_kind(r.body)
+
+    0
+
+@test
+the_first_change_to_a_page_after_an_open_logs_its_image()
+    var db = dr_with_rows(40)
+    dr_checkpoint(&db)
+    var o = dr_open_big(db)
+    assert_eq(o.rows().space.sink.fpi_horizon(), db.redo, "the horizon is the checkpoint's redo_lsn")
+    val pid = dr_root(o, "a")
+    val from = o.wal.end_lsn()
+    o.s.ok("INSERT INTO a VALUES (4, 'four')")
+    assert_eq(dr_first_kind(o, pid, from), WkFpi)
+    val next = o.wal.end_lsn()
+    o.s.ok("INSERT INTO a VALUES (5, 'five')")
+    assert_eq(dr_first_kind(o, pid, next), WkNodeInsert, "once per checkpoint")
+
+@test
+the_undo_of_a_loser_logs_the_image_of_a_page_it_first_changes()
+    var db = dr_with_rows(41)
+    dr_loser(db, "INSERT INTO a VALUES (4, 'x')")
+    val pid = dr_root(db, "a")
+    dr_checkpoint(&db)
+    val from = db.wal.end_lsn()
+    var o = dr_reopen(db)
+    assert_eq(dr_first_kind(o, pid, from), WkFpi)
+    assert_eq(dr_ids(&o), " 1 2 3")
+
+@test
+a_page_torn_after_its_image_was_logged_is_restored()
+    var db = dr_with_rows(42)
+    dr_checkpoint(&db)
+    db.s.ok("INSERT INTO a VALUES (4, 'four')")
+    val pid = dr_root(db, "a")
+    dr_die(db, KeepNone)
+    dr_damage(db, pid)
+    var o = dr_open(db.dir, db.files, db.redo, db.cp).unwrap()
+    assert_eq(dr_ids(&o), " 1 2 3 4")
+    dr_check(o)
+
+@test
+a_page_newer_on_disk_than_a_record_skips_it()
+    var db = dr_with_rows(43)
+    dr_checkpoint(&db)
+    val redo = db.redo
+    val cp = db.cp
+    db.s.ok("INSERT INTO a VALUES (4, 'four')")
+    db.s.ok("INSERT INTO a VALUES (5, 'five')")
+    // The changed pages reach the disk before the checkpoint that would say so is complete.
+    dr_checkpoint(&db)
+    dr_die(db, KeepNone)
+    var o = dr_open(db.dir, db.files, redo, cp).unwrap()
+    // Only records of undo pages truncated away since, which no checkpoint wrote, are applied.
+    assert(o.r.redo.applied < o.r.redo.seen, "records already on their pages are skipped")
+    assert_eq(dr_ids(&o), " 1 2 3 4 5")
+    dr_check(o)
+
+
+// -- damage and failures at open -------------------------------------------------------------------
+
+@test
+a_damaged_page_the_log_cannot_rebuild_stops_recovery_naming_it()
+    var db = dr_with_rows(50)
+    dr_checkpoint(&db)
+    // With the horizon at 0 the page's first record is a change and not its image.
+    db.rows().space.sink.set_fpi_horizon(0)
+    db.s.ok("INSERT INTO a VALUES (4, 'four')")
+    val pid = dr_root(db, "a")
+    dr_die(db, KeepNone)
+    dr_damage(db, pid)
+    val (code, message) = dr_refused(db)
+    assert_eq(code, "D1001")
+    assert(message.contains(s"page $pid"), message)
+
+@test
+a_damaged_page_no_record_names_fails_only_what_reads_it()
+    var db = dr_with_rows(51)
+    db.s.ok("CREATE TABLE c (id int64 PRIMARY KEY); INSERT INTO c VALUES (1)")
+    val pid = dr_root(db, "c")
+    dr_checkpoint(&db)
+    dr_die(db, KeepNone)
+    dr_damage(db, pid)
+    var o = dr_open(db.dir, db.files, db.redo, db.cp).unwrap()
+    assert_eq(o.s.code("SELECT * FROM c"), "D1001")
+    assert_eq(dr_ids(&o), " 1 2 3")
+    o.s.ok("INSERT INTO a VALUES (4, 'four')")
+    o = dr_open_big(o)
+    assert_eq(dr_ids(&o), " 1 2 3 4")
+
+@test
+a_page_that_cannot_be_read_during_redo_fails_the_open_and_the_next_one_recovers()
+    var db = dr_with_rows(52)
+    dr_checkpoint(&db)
+    db.s.ok("INSERT INTO a VALUES (4, 'four')")
+    dr_die(db, KeepNone)
+    val d = db.files.disk(DataSpace, 0).unwrap()
+    d.schedule(d.next_op(), DkReadError)
+    assert_eq(dr_refused_code(db), "D4004")
+    var o = dr_reopen(db)
+    assert_eq(dr_ids(&o), " 1 2 3 4")
+
+@test
+a_damaged_bitmap_or_system_tree_fails_the_open()
+    for pid in [u64(0), u64(1)]
+        var db = dr_with_rows(53)
+        dr_checkpoint(&db)
+        dr_die(db, KeepNone)
+        dr_damage(db, pid)
+        val (code, message) = dr_refused(db)
+        assert_eq(code, "D1001")
+        assert(message.contains(s"page $pid"), message)
+
+@test
+a_missing_segment_after_a_checkpoint_fails_the_open()
+    var db = dr_with_rows(54)
+    dr_checkpoint(&db)
+    dr_die(db, KeepNone)
+    db.files.disks.remove(DataSpace << 60)
+    assert_eq(dr_refused_code(db), "D4004")
+
+@test
+a_segment_made_and_never_opened_is_passed_over_and_opened_later()
+    for grown in [false, true]
+        val db = dr_with_rows(55)
+        val sink = db.rows().space.sink
+        val _ = log_and_create_segment(sink, db.files, DataSpace, 1).unwrap()
+        if grown then val _ = log_and_grow_segment(sink, db.files, DataSpace, 1, 4096).unwrap()
+        var o = dr_reopen(db)
+        assert_eq(o.rows().data.bitmaps.len(), 1)
+        assert_eq(dr_ids(&o), " 1 2 3")
+        dr_check(o)
+        val data = o.rows().data
+
+        while data.first_free < SegmentPages
+            data.reserve(1).unwrap()
+            val _ = data.allocate()
+
+        o.s.ok(s"INSERT INTO a VALUES (4, '${dr_text(20000, 4)}')")
+        o = dr_open_big(o)
+        assert_eq(o.rows().data.bitmaps.len(), 2)
+        assert_eq(dr_ids(&o), " 1 2 3 4")
+
+@test
+a_segment_whose_bitmap_is_gone_and_a_later_one_s_is_not_is_corrupt()
+    val files = sim_segment_files(56)
+    val pool = page_pool(files, null_sink())
+
+    for n in 0..<3
+        files.create_segment(DataSpace, u64(n)).unwrap()
+        if n == 1 then continue
+        val f: &PageFrame = PageFrame(u64(n) * SegmentPages, 0, 0, [0; 16384])
+        page_init(&*f, PageTypeBitmap, 0, 0, 0, None, None)
+        page_io(files.segment_device(DataSpace, u64(n)).unwrap()).write(f.pid, f.page[..]).unwrap()
+
+    assert_eq(pc_code(open_page_space_pooled(pool)), "D1001")
+
+@test
+a_failed_sync_of_a_new_segment_refuses_the_creation_and_the_next_open_makes_it()
+    for keep in [KeepNone, KeepAll, KeepDrawn]
+        for step in 0..<3
+            val dir = sim_wal_dir(57)
+            val files = sim_segment_files(57)
+            val w = wal_create(dir, rp_cfg()).unwrap()
+
+            if step == 0
+                files.fail_create = true
+            elif step == 1
+                files.fail_dir_sync = true
+            else
+                // The segment is there, and its growth cannot be made durable.
+                files.create_segment(DataSpace, 0).unwrap()
+                val d = files.disk(DataSpace, 0).unwrap()
+                d.keep_unwritten_readable()
+                d.fail_next_sync(keep)
+
+            recover_store_pooled(dir, rp_cfg(), w, 0, 0, files) match
+                Ok(_) -> assert(false, "a creation with no segment")
+                Err(e) -> assert_eq(e.code, "D4004")
+
+            // The process restarts, the machine does not.
+            var db = dr_open(dir, files).unwrap()
+            assert(db.r.fresh)
+            db.s.ok("CREATE TABLE a (id int64 PRIMARY KEY); INSERT INTO a VALUES (1)")
+            db = dr_reopen(db, keep)
+            assert_eq(dr_ids(&db), " 1")
+            assert_eq(db.files.disk(DataSpace, 0).unwrap().durable_count(), u64(4096), "the length is durable")
+            dr_check(db)
+
+@test
+a_loser_s_undo_page_that_cannot_be_read_fails_the_open_and_changes_nothing()
+    var db = dr_with_rows(58)
+
+    for i in 0..<20
+        db.s.ok(s"UPDATE a SET v = '${dr_text(3000, i)}' WHERE id = 1")
+
+    dr_loser(db, "DELETE FROM a WHERE id = 2")
+    val n = db.rows().space.end() / 16384
+    // The lane leaves the page, so that nothing after the checkpoint names it.
+    db.rows().space.leave_page()
+    dr_checkpoint(&db)
+    dr_die(db, KeepNone)
+    val kept = dr_copy_files(db.files)
+    dr_damage(db, UndoSpaceTag | n)
+    assert_eq(dr_refused_code(db), "D1001")
+    val mended = DrDb(db.dir, kept, db.wal, db.redo, db.cp, db.r, db.s)
+    var o = dr_reopen(mended)
+    assert_eq(dr_ids(&o), " 1 2 3")
+    dr_check(o)
+
+
+// -- a random run against a model ------------------------------------------------------------------
+
+/** What each key of `m` holds, or `None`. */
+private dr_model_rows(m: Buf[Option[string]]) -> Buf[Value]
+    val out = buf[Value]()
+
+    for k in 0..<m.len()
+        m[k] match
+            Some(v) -> out.push(rec([Int(i128(k)), Text(v)]))
+            None -> ()
+
+    out
+
+/** One random write of `s`, applied to `m` as well: an insert, an update or a delete of a key. */
+private dr_write(g: *Rng, s: *SqSession, m: Buf[Option[string]], tag: usize)
+    val k = usize(g.below(u64(m.len())))
+    val sizes: [5]usize = [0, 12, 700, 3500, 26000]
+    val v = dr_text(sizes[usize(g.below(5))], tag)
+
+    if m[k].is_none()
+        s.ok(s"INSERT INTO m VALUES ($k, '$v')")
+        m[k] = Some(v)
+    elif g.below(3) == 0
+        s.ok(s"DELETE FROM m WHERE id = $k")
+        m[k] = None
+    else
+        s.ok(s"UPDATE m SET v = '$v' WHERE id = $k")
+        m[k] = Some(v)
+
+private dr_random(seed: u64)
+    var g = rng(seed, 0x6472)
+    var db = dr_new(1000 + seed)
+    db.s.ok("CREATE TABLE m (id int64 PRIMARY KEY, v text); CREATE INDEX m_v ON m (id, v) WHERE length(v) < 20")
+    var m = buf[Option[string]]()
+    var extra = false
+    var tag: usize = 0
+
+    for _ in 0..<40
+        m.push(None)
+
+    for round in 0..<12
+        for _ in 0..<6
+            tag += 1
+            val next = m.copy()
+
+            g.below(8) match
+                0 ->
+                    dr_checkpoint(&db)
+                1 ->
+                    if extra then db.s.ok("DROP TABLE x") else db.s.ok(s"CREATE TABLE x (id int64 PRIMARY KEY, v text); INSERT INTO x VALUES (1, '${dr_text(30000, tag)}')")
+                    extra = !extra
+                2 -> db.store().purge().unwrap()
+                3 ->
+                    db.s.ok("BEGIN")
+                    dr_write(&g, &db.s, next, tag)
+                    db.s.ok("ROLLBACK")
+                4 ->
+                    db.s.ok("BEGIN")
+                    dr_write(&g, &db.s, next, tag)
+                    db.s.ok("SAVEPOINT p")
+                    dr_write(&g, &db.s, next.copy(), tag + 500)
+                    db.s.ok("ROLLBACK TO SAVEPOINT p; COMMIT")
+                    m = next
+                _ ->
+                    db.s.ok("BEGIN")
+
+                    for i in 0..<1 + usize(g.below(4))
+                        dr_write(&g, &db.s, next, tag + 100 * i)
+
+                    db.s.ok("COMMIT")
+                    m = next
+
+        // A transaction left open, whose records a flush may take to the disk.
+        var x = db.other()
+        x.ok("BEGIN")
+        dr_write(&g, &x, m.copy(), tag + 9000)
+        if g.below(2) == 0 then x.ok(s"CREATE TABLE y (id int64 PRIMARY KEY, v text); INSERT INTO y VALUES (1, '${dr_text(20000, tag)}')")
+        if g.below(3) == 0 then dr_checkpoint(&db)
+        if g.below(2) == 0 then db.wal.flush().unwrap()
+
+        val keep = g.below(3) match
+            0 -> KeepNone
+            1 -> KeepAll
+            _ -> KeepDrawn
+
+        db = dr_reopen(db, keep)
+        assert(db.s.rows("SELECT * FROM m ORDER BY id") == dr_model_rows(m), s"seed $seed, round $round")
+        assert_eq(db.s.code("SELECT id FROM x"), if extra then "ok" else "Q2001")
+        assert_eq(db.s.code("SELECT id FROM y"), "Q2001")
+        dr_check(db)
+
+@test
+a_random_run_with_crashes_and_reopens_agrees_with_a_model_and_with_memory_mode()
+    for seed in 0..<6
+        dr_random(u64(seed))

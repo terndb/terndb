@@ -1,6 +1,8 @@
 module sh.sysl.terndb
 
+import sysl.buf.buf
 import sysl.container.{Map, map}
+import sysl.slices.{fill, sort_by}
 
 // The page pool of a database kept on disk (`on-disk-format.md` §2.3, §3.8, `docs/design/buffer.md`
 // § Swizzling): its frames are `PageFrame`s, the same frames the in-memory mode's trees run over, so a
@@ -63,19 +65,108 @@ struct PagePool
                 return Ok(f)
             None -> ()
 
-        val key = segment_of(pid)?
-        val dev = self.device(key)?
         val f: &PageFrame = PageFrame(pid, 0, 0, [0; 16384])
-        page_io(dev).read(pid, f.page[..])?
-        // The checksum belongs to the page as written; a frame does not maintain one (§3.1 rule 3).
-        wr32(&*f, 0, 0)
-        self.loads += 1
+        self.load(&*f)?
         f.fixes = 1
         self.frames.put(pid, f)
-        // The read proves the segment holds the page, so a page once resident always has room.
-        val slot = pid_slot(pid)?
-        if !self.has_room(pid) then self.sizes.put(key, slot + 1)
         Ok(f)
+
+    // Reads page `f.pid` from its segment into frame `f` and checks it. The read proves the segment
+    // holds the page, so a page once read always has room.
+    private load(*self, f: *PageFrame) -> Result[unit, CodecError]
+        val dev = self.device(segment_of(f.pid)?)?
+        page_io(dev).read(f.pid, f.page[..])?
+        self.loaded(f)
+
+    // Frame `f` holds its page as the segment does: the checksum belongs to the page as written, and a
+    // frame does not maintain one (§3.1 rule 3).
+    private loaded(*self, f: *PageFrame) -> Result[unit, CodecError]
+        wr32(f, 0, 0)
+        self.loads += 1
+        if !self.has_room(f.pid) then self.sizes.put(segment_of(f.pid)?, pid_slot(f.pid)? + 1)
+        Ok(())
+
+    /** Page `pid` to look at once: its frame when it is resident, else `scratch`, which it is read into
+     * without becoming resident. `None` when the page cannot be read or fails its checks. How recovery
+     * looks through every allocated page and keeps none (`UndoRows.free_unnamed`).
+     */
+    peek(*self, pid: u64, scratch: *PageFrame) -> Option[*PageFrame]
+        self.frames.get(pid) match
+            Some(f) -> return Some(&*f)
+            None -> ()
+
+        scratch.pid = pid
+        if self.load(scratch).is_err() then return None
+        Some(scratch)
+
+    // Page `f.pid`'s bytes as its segment holds them, unchecked, read into `f`, a frame of zeros: false
+    // when no page was ever written there, the segment being missing or ending before it, or the page
+    // being all zeros (§2.3).
+    private read_stored(*self, f: *PageFrame) -> Result[bool, CodecError]
+        val key = segment_of(f.pid)?
+
+        if !self.devices.has(key) && !self.files.segment_exists(segment_space(key), segment_number(key))?
+            return Ok(false)
+
+        val io = page_io(self.device(key)?)
+        if !io.holds(f.pid)? then return Ok(false)
+        io.read_unchecked(f.pid, f.page[..])?
+        Ok(!zero_page(f.page[..]))
+
+    /** Whether page `pid` was ever written: it is resident, or its segment holds something other than
+     * zeros there. A page that cannot be read is `io_error`.
+     */
+    written(*self, pid: u64) -> Result[bool, CodecError]
+        if self.frames.has(pid) then return Ok(true)
+        val f: &PageFrame = PageFrame(pid, 0, 0, [0; 16384])
+        self.read_stored(&*f)
+
+    /** The frame of page `pid` for redo of a record of it (§6.9 redo steps 1 and 2), made resident: the
+     * page its segment holds, or zeros when none was ever written there. A page that fails its checks
+     * is zeros too when `whole`, which says that the record is an `FPI` or a `PAGE_INIT` and so gives
+     * every byte of the page, and `data_corrupted` (`D1001`) naming the PID when not. A page that
+     * cannot be read is `io_error` (`D4004`).
+     */
+    redo_frame(*self, pid: u64, whole: bool) -> Result[&PageFrame, CodecError]
+        self.frames.get(pid) match
+            Some(f) -> return Ok(f)
+            None -> ()
+
+        val f: &PageFrame = PageFrame(pid, 0, 0, [0; 16384])
+
+        if self.read_stored(&*f)?
+            check_page(pid, f.page[..]) match
+                Ok(_) -> self.loaded(&*f)?
+                Err(e) ->
+                    if !whole then return Err(e)
+                    fill(f.page[..], 0)
+
+        self.frames.put(pid, f)
+        Ok(f)
+
+    /** Makes the pool after redo what a running one is: every resident page `live` answers false for
+     * (freed, or its undo truncated away) is dropped, and the segment of each other one is made to hold
+     * it (`make_room`), which a segment shorter than the pages its log names may not.
+     */
+    keep_live(*self, live: u64 -> bool) -> Result[unit, CodecError]
+        val gone = buf[u64]()
+        var short = buf[u64]()
+
+        for (pid, _) in self.frames
+            if !live(pid)
+                gone.push(pid)
+            elif !self.has_room(pid)
+                short.push(pid)
+
+        for pid in gone
+            self.drop(pid)
+
+        sort_by(short.view_mut(), (a, b) -> a < b)
+
+        for pid in short
+            self.make_room(pid)?
+
+        Ok(())
 
     /** Fixes child `c` of inner node `parent`. A swizzled reference names the child's frame, which is
      * fixed with no probe of the frame table and no read (§3.8 rule 3). A PID is fixed as `fix` does,

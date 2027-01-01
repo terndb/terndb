@@ -135,13 +135,25 @@ evicts (Q675). Its tests are `page_pool_tests.sysl`, and `page_reserve_tests.sys
   log's end are all its state, and it loads nothing. What a purge, a drop and a rollback do with a chain or an undo page
   they cannot read is Q707 and Q708. `pool_chain_tests.sysl` and `pool_undo_tests.sysl` test chains and undo, and
   `pool_rows_model_tests.sysl` a random run of both with failing reads against a model.
+- Recovery runs over the pool (`recover_store_pooled`, `recovery_open.sysl`). `redo_frame(pid, whole)` gives redo a page
+  as its segment holds it, zeros where none was written or, for an `FPI` or a `PAGE_INIT`, where it fails its checks.
+  `rows_from_pool` then opens both spaces over the pool and `keep_live` drops the freed and truncated pages redo
+  brought back. Child references stay PIDs until a descent swizzles them.
+- `peek(pid, scratch)` reads a page to look at without making it resident. `UndoRows.free_unnamed` looks through every
+  allocated page this way for those of a relation a loser created (Q711).
+- No page is ever written to a segment. `DataDir.close` therefore makes the log durable and leaves `CONTROL` alone
+  (Q710), and the next open redoes the log from the same `redo_lsn`.
+- A page redo skipped because its `page_lsn` was high enough may only read back, its write's sync having failed. Nothing
+  can be lost by it while no page is written: segments hold zeros, or a generation synced before `CONTROL` named
+  it, and `redo_lsn` never moves past the page's records. The checkpoint must count every page a redone or skipped
+  record names as dirty, and write it again (§6.8, Q715).
 - A loaded frame's `crc` is 0, as every frame's is: the checksum belongs to the page as written (§3.1 rule 3).
 
 ## Deferred
 
 - Threads: shared latches that really wait, optimistic latching with a version word, and a concurrent page
   table. The pool is single-threaded, as the store is.
-- A background writer and checkpoints: `rec_lsn` is kept for the dirty page table, but nothing reads it yet.
-- Creating segments (`FILE_EXTEND`, §6.4) and opening the file set from `CONTROL` (§2.2).
-- Wiring the pool into the store. `UndoRows.free_unnamed`, recovery's freeing of relations no committed catalog names,
-  still walks only the resident pages, so over a pool it would miss one that is not.
+- A background writer and checkpoints: `rec_lsn` is kept for the dirty page table, but nothing reads it yet. Until there
+  is a checkpoint the log of a database on disk grows without bound, and every open redoes all of it.
+- Eviction from the page pool: every page an open or a statement reaches stays in memory.
+- An index whose root page cannot be read fails the open, since the open reads each root for its tree's id.

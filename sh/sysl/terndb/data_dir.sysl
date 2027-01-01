@@ -282,15 +282,41 @@ struct DataDir
      * file, which holds the lock either way.
      */
     control_sim: Option[&SimDisk]
+    /** The live generation's segment files, which the page pool of a database kept on disk is over:
+     * the directory's own, or the ones the open was given. The in-memory mode does not use them.
+     */
+    segments: &SegmentFiles
+
+    /** Whether the database is kept on disk (`CONTROL`'s `mode`) rather than in memory. */
+    on_disk(self) -> bool = self.control.mode == ControlModeDisk
 
     /** The store of this database, opened through recovery (§6.9, §8.3): the live generation loaded
      * into frames (`load_generation`), then analysis from the checkpoint's `redo_lsn`, redo of what
      * followed it, undo of the losers, the store rebuilt, its indexes reattached and any
      * `build_index` job a crash cut short resumed (`recover_store_over`). After a clean shutdown the
      * same path finds no loser and undoes nothing; a database just created gets its bootstrap.
+     *
+     * A database kept on disk loads no generation: the same steps run over a page pool on the
+     * generation's segments (`recover_store_pooled`). A `durability` other than log is not for it
+     * (§8.1) and is `invalid_argument` (`C1002`), and a log that stopped on the way, as for a page an
+     * index job could not be given (Q686), is answered.
      */
     recover(*self) -> Result[Recovered, CodecError]
         val cfg = wal_config_sized(self.control.db_uuid.view(), self.control.timeline, self.wal_shift)
+
+        if self.on_disk()
+            if self.durability != ControlDurabilityLog
+                return Err(refusal("C1002", s"${self.path} is kept on disk, where every commit is logged: a durability is for memory mode", [Detail("file", self.path)]))
+
+            val r = recover_store_pooled(self.wal_dir, cfg, self.wal, self.control.redo_lsn, self.control.checkpoint_lsn, self.segments)?
+
+            r.store.rows.log_failure() match
+                Some(e) -> return Err(e)
+                None -> ()
+
+            self.opened = Some(r)
+            return Ok(r)
+
         val pages = load_generation(self.path, self.control.generation)?
         val r = recover_store_over(self.wal_dir, cfg, self.wal, self.control.redo_lsn, self.control.checkpoint_lsn, pages)?
 
@@ -332,8 +358,16 @@ struct DataDir
      * go on, and the first change to a page not yet streamed copies it first. Answers g + 1. One
      * snapshot runs at a time, and only between mini-transactions. On a log that has failed none is
      * begun, since no seal could follow it: the log's error is answered and no file is touched (D14).
+     * A database kept on disk takes none: `not_supported` (`C1007`), with nothing touched.
      */
     snapshot_begin(*self) -> Result[u32, CodecError]
+        if self.on_disk()
+            return Err(refusal("C1007", s"${self.path} is kept on disk: a snapshot is of a memory-mode database", [Detail("reason", "disk_mode"), Detail("file", self.path)]))
+
+        self.barrier()
+
+    // `snapshot_begin` for a database in memory mode.
+    private barrier(*self) -> Result[u32, CodecError]
         require self.opened.is_some(), "a snapshot is of the store `recover` opened"
         require self.taking.is_none(), "one snapshot runs at a time"
 
@@ -437,10 +471,10 @@ struct DataDir
         Ok(SnapshotTaken(g, snap, lsn, r.pages, recycled, copied))
 
     /** Whether a snapshot is due now (`SnapshotTrigger.due`), and why; `SnapDueNone` before
-     * `recover` and after a close.
+     * `recover` and after a close, and always for a database kept on disk.
      */
     snapshot_due(self) -> u8
-        if self.shut || self.opened.is_none() then return SnapDueNone
+        if self.shut || self.on_disk() || self.opened.is_none() then return SnapDueNone
         self.trigger.due(self.clock.now_ms(), self.wal.end_lsn(), self.opened.unwrap().store.rows.last_commit)
 
     /** One server turn's share of the snapshots (Q665): with one running, up to
@@ -498,6 +532,11 @@ struct DataDir
      * the lock released. A failure is `D4004`; the lock goes all the same, and the database is then
      * as a crash at that moment would leave it. On a log that has already failed nothing more is
      * written, a snapshot still running included, and its error is answered (D14, Q694).
+     *
+     * A database kept on disk has no checkpoint to take, so no page it changed is in its segments, and
+     * its close says so (Q710): the log is made durable and the lock released, and `CONTROL` is not
+     * written. It still reads `state` 1 and the `redo_lsn` the open found, and the next open redoes the
+     * log from there.
      */
     close(*self) -> Result[unit, CodecError]
         if self.shut then return Ok(())
@@ -507,6 +546,19 @@ struct DataDir
                 self.abandon()
                 return Err(e)
             None -> ()
+
+        if self.on_disk()
+            // The log may have stopped above the `Wal`, at a rollback that could not finish (Q686).
+            val stopped: Option[CodecError] = self.opened match
+                Some(r) -> r.store.rows.log_failure()
+                None -> None
+
+            val flushed: Result[unit, CodecError] = stopped match
+                Some(e) -> Err(e)
+                None -> self.wal.flush()
+
+            self.abandon()
+            return flushed
 
         if self.opened.is_some()
             val taken = if self.taking.is_some() then self.snapshot_finish(SnapAll) else self.snapshot()
@@ -602,7 +654,8 @@ open_data_dir(path: string, create: CreateMode) -> Result[&DataDir, CodecError] 
  *    then slot 0 written and synced, which is the moment the database exists. A `CONTROL` with bytes
  *    is `D4003` under `CreateAlways`, else its newest valid slot is read and checked (`control_pick`),
  *    and written again in place and synced, so that nothing below depends on a slot that only reads
- *    back (§9 D14).
+ *    back (§9 D14). Before it is written, a database last used in the other mode than the one asked
+ *    for is refused with `C1007` and left as it was (Q714).
  * 4. Any `data.<g>`/`undo.<g>` of another generation is deleted and the directory synced (§2 rule 2).
  * 5. The WAL is reopened at its end from the checkpoint's `redo_lsn` (or LSN 4,096), the end of the
  *    checkpoint record being what must be reached (§6.9).
@@ -614,8 +667,15 @@ open_data_dir_sized(path: string, create: CreateMode, wal_shift: u64) -> Result[
  * directory's own `wal/`: how a test runs a database over a simulated log (`SimWalDir`, Q693).
  * Everything else stays in `path`, but for `CONTROL`'s bytes when `control_at` gives a disk for them
  * (Q705). A creation empties `wal_at`, as it makes `wal/` afresh.
+ *
+ * `mode` is the mode the database is created in, and opened in: `ControlModeMemory`, what the opens
+ * above ask for, or `ControlModeDisk`, which keeps it in the generation's segments through a page pool
+ * (`recover`). `segs_at` gives segment files to use in place of the directory's own (`SimSegmentFiles`);
+ * a creation expects none of them to exist.
  */
-open_data_dir_over(path: string, create: CreateMode, wal_shift: u64, wal_at: Option[&WalDir], control_at: Option[&SimDisk] = None) -> Result[&DataDir, CodecError]
+open_data_dir_over(path: string, create: CreateMode, wal_shift: u64, wal_at: Option[&WalDir], control_at: Option[&SimDisk] = None, mode: u8 = ControlModeMemory, segs_at: Option[&SegmentFiles] = None) -> Result[&DataDir, CodecError]
+    require mode == ControlModeMemory || mode == ControlModeDisk, "a database is kept in memory or on disk"
+
     if !exists(path)
         if create == CreateNever
             return Err(refusal("D4002", s"$path holds no database", [Detail("file", path)]))
@@ -642,7 +702,7 @@ open_data_dir_over(path: string, create: CreateMode, wal_shift: u64, wal_at: Opt
 
     if !had_control then answered(dir_sync(path), "a sync", path)?
 
-    val opened = open_locked(path, f, create, wal_shift, wal_at, control_at)
+    val opened = open_locked(path, f, create, wal_shift, wal_at, control_at, mode, segs_at)
 
     opened match
         Ok(d) -> Ok(d)
@@ -650,7 +710,7 @@ open_data_dir_over(path: string, create: CreateMode, wal_shift: u64, wal_at: Opt
             _ = f.close()
             Err(e)
 
-private open_locked(path: string, f: File, create: CreateMode, wal_shift: u64, wal_at: Option[&WalDir], control_at: Option[&SimDisk]) -> Result[&DataDir, CodecError]
+private open_locked(path: string, f: File, create: CreateMode, wal_shift: u64, wal_at: Option[&WalDir], control_at: Option[&SimDisk], mode: u8, segs_at: Option[&SegmentFiles]) -> Result[&DataDir, CodecError]
     val control_file = s"$path/CONTROL"
     var file = f
     val bytes = read_control(&file, control_at, control_file)?
@@ -663,10 +723,15 @@ private open_locked(path: string, f: File, create: CreateMode, wal_shift: u64, w
         None -> file_wal_dir(s"$path/wal")
 
     if created
-        val (fresh, log) = create_database(path, &file, control_at, wal_shift, wal_dir, wal_at.is_some())?
-        return opened_as(path, file, control_at, fresh, 0, log, wal_dir, true, wal_shift)
+        val (fresh, log) = create_database(path, &file, control_at, wal_shift, wal_dir, wal_at.is_some(), mode)?
+        return opened_as(path, file, control_at, fresh, 0, log, wal_dir, true, wal_shift, segs_at)
 
     val (control, slot) = control_pick(bytes.view(), control_file)?
+
+    if control.mode != mode
+        val had = if control.mode == ControlModeDisk then "on disk" else "in memory mode"
+        val asked = if mode == ControlModeDisk then "on disk" else "in memory mode"
+        return Err(refusal("C1007", s"the database in $path is kept $had, and this release does not open it $asked", [Detail("reason", "mode_change"), Detail("file", control_file)]))
 
     // The slot may only read back, its own sync having failed (§9 D14). It is made durable, the same
     // bytes at the same place, before the generation the other slot may name is deleted and before
@@ -676,12 +741,16 @@ private open_locked(path: string, f: File, create: CreateMode, wal_shift: u64, w
     val cfg = wal_config_sized(control.db_uuid.view(), control.timeline, wal_shift)
     val from = if control.redo_lsn == 0 then WalFirstLsn else control.redo_lsn
     val wal = wal_open(wal_dir, cfg, from, control.checkpoint_lsn)?
-    opened_as(path, file, control_at, control, slot, wal, wal_dir, false, wal_shift)
+    opened_as(path, file, control_at, control, slot, wal, wal_dir, false, wal_shift, segs_at)
 
 /** The open directory, once `CONTROL` is written with `state` 1. */
-private opened_as(path: string, file: File, control_at: Option[&SimDisk], control: ControlData, slot: usize, wal: &Wal, wal_dir: &WalDir, created: bool, wal_shift: u64) -> Result[&DataDir, CodecError]
+private opened_as(path: string, file: File, control_at: Option[&SimDisk], control: ControlData, slot: usize, wal: &Wal, wal_dir: &WalDir, created: bool, wal_shift: u64, segs_at: Option[&SegmentFiles]) -> Result[&DataDir, CodecError]
+    val segments: &SegmentFiles = segs_at match
+        Some(s) -> s
+        None -> FileSegments(path, control.generation)
+
     var d: &DataDir = DataDir(path, file, control, slot, wal, wal_dir, control.state == ControlStateClean, created, false, wal_shift, None,
-        ControlDurabilityLog, snapshot_trigger(), MonotonicClock(), snap_cow(), None, None, control_at)
+        ControlDurabilityLog, snapshot_trigger(), MonotonicClock(), snap_cow(), None, None, control_at, segments)
     var c = control
     c.state = ControlStateOpen
     d.write_control(c)?
@@ -693,9 +762,9 @@ private opened_as(path: string, file: File, control_at: Option[&SimDisk], contro
  * database exists (§2 rule 5, Q204, Q212). The WAL goes to `wal_dir`: a directory the open was
  * `given`, which is emptied, or else `wal/`, which is made.
  */
-private create_database(path: string, f: *File, control_at: Option[&SimDisk], wal_shift: u64, wal_dir: &WalDir, given: bool) -> Result[(ControlData, &Wal), CodecError]
+private create_database(path: string, f: *File, control_at: Option[&SimDisk], wal_shift: u64, wal_dir: &WalDir, given: bool, mode: u8) -> Result[(ControlData, &Wal), CodecError]
     val id = answered(random_octets(16), "a read of random octets for", path)?
-    val c = control_new(id.view(), ControlModeMemory, ControlDurabilityLog)
+    val c = control_new(id.view(), mode, ControlDurabilityLog)
     make_fresh_dir(s"$path/${generation_dir_name("data", 0)}")?
     make_fresh_dir(s"$path/${generation_dir_name("undo", 0)}")?
 

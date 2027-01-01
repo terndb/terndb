@@ -1,0 +1,391 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{Other, entries, exists, make_temp_dir, remove_dir_all}
+
+// A data directory kept on disk (`DataDir` in `ControlModeDisk`, `on-disk-format.md` §2, §6.9): made,
+// recovered, used and closed over real files, and over a simulated log and segments for what fails.
+// What a close leaves in `CONTROL` (Q710): `state` 1 and the redo start the open found, so the next
+// open redoes the log. A directory last used in the other mode is refused and left as it was (Q714).
+// `disk_recovery_tests.sysl` tests the recovery itself.
+
+/** The WAL segment size of these tests: 1 MiB, room for the page images one split logs. */
+private const DkShift: u64 = 20
+
+private struct DkDb
+    dir: &DataDir
+    s: SqSession
+
+private dk_session(e: &Engine) -> SqSession = SqSession(e, ew_duo(e), 0)
+
+private dk_try(path: string, mode: u8 = ControlModeDisk, create: CreateMode = CreateIfMissing) -> Result[&DataDir, CodecError] =
+    open_data_dir_over(path, create, DkShift, None, None, mode)
+
+private dk_serve(d: &DataDir) -> DkDb = DkDb(d, dk_session(d.serve_engine(1700000000000000, ManualClock(0)).unwrap()))
+
+private dk_open(path: string, mode: u8 = ControlModeDisk) -> DkDb = dk_serve(dk_try(path, mode).unwrap())
+
+private dk_path(name: string) -> string = make_temp_dir(s"terndb-dk-$name").unwrap()
+
+private dk_new(path: string, mode: u8 = ControlModeDisk) -> DkDb
+    var db = dk_open(path, mode)
+    db.s.ok("CREATE TABLE t (id int64 PRIMARY KEY, v text)")
+    db.s.ok("INSERT INTO t VALUES (1, 'a')")
+    db
+
+private dk_ids(db: *DkDb) -> string
+    var out = ""
+
+    for r in db.s.rows("SELECT id FROM t ORDER BY id")
+        val n = r match
+            Value.Record(fs) -> st_int(fs[0])
+            _ -> -1
+
+        out = s"$out $n"
+
+    out
+
+/** The control data on disk now, read as an opener would. */
+private dk_control(path: string) -> ControlData = control_pick(dd_read(s"$path/CONTROL").view(), "CONTROL").unwrap().0
+
+/** Every file of the database in `path` but the sparse segments, with its bytes, and every segment's
+ * name.
+ */
+private dk_files(path: string) -> Buf[(string, Buf[u8])]
+    val out = buf[(string, Buf[u8])]()
+    out.push(("CONTROL", dd_read(s"$path/CONTROL")))
+
+    for sub in ["wal", "data.0", "undo.0", "data.1", "undo.1"]
+        if !exists(s"$path/$sub") then continue
+
+        for name in entries(s"$path/$sub").unwrap()
+            out.push((s"$sub/$name", if sub == "wal" then dd_read(s"$path/$sub/$name") else buf[u8]()))
+
+    out
+
+private dk_code[T](r: Result[T, CodecError]) -> string = r match
+    Ok(_) -> "ok"
+    Err(e) -> e.code
+
+
+// -- made, closed and opened again -----------------------------------------------------------------
+
+@test
+a_new_directory_on_disk_says_so_and_its_segments_are_files()
+    val path = dk_path("new")
+    var db = dk_new(path)
+    assert(db.dir.created && db.dir.on_disk())
+    val c = dk_control(path)
+    assert_eq(c.mode, ControlModeDisk)
+    assert_eq(c.durability, ControlDurabilityLog)
+    assert_eq(c.state, ControlStateOpen)
+    assert(exists(s"$path/data.0/00000000.tseg") && exists(s"$path/undo.0/000000000000.tund"), "both first segments are there")
+    db.dir.close().unwrap()
+    remove_dir_all(path).unwrap()
+
+@test
+a_directory_opened_and_closed_with_nothing_run_is_created_by_the_next_open()
+    val path = dk_path("bare")
+    dk_try(path).unwrap().close().unwrap()
+    var db = dk_open(path)
+    assert(!db.dir.created && db.dir.opened.unwrap().fresh, "the log held no database")
+    db.s.ok("CREATE TABLE t (id int64 PRIMARY KEY, v text)")
+    db.dir.close().unwrap()
+    db = dk_open(path)
+    assert(!db.dir.opened.unwrap().fresh)
+    assert_eq(dk_ids(&db), "")
+    db.dir.close().unwrap()
+    remove_dir_all(path).unwrap()
+
+@test
+a_clean_close_leaves_control_as_the_open_wrote_it_and_the_next_open_redoes_the_log()
+    val path = dk_path("close")
+    var db = dk_new(path)
+    val before = dd_read(s"$path/CONTROL")
+    db.dir.close().unwrap()
+    assert_eq(dd_read(s"$path/CONTROL"), before, "the close writes no CONTROL")
+    val c = dk_control(path)
+    assert_eq(c.state, ControlStateOpen, "no page is in its segment, so the state is not clean")
+    assert_eq(c.redo_lsn, u64(0))
+    assert_eq(c.checkpoint_lsn, u64(0))
+    assert(!exists(s"$path/data.1"), "no snapshot was written")
+
+    for i in 2..<5
+        db = dk_open(path)
+        assert(!db.dir.clean && db.dir.opened.unwrap().redo.applied > 0, "the log is redone from its start")
+        db.s.ok(s"INSERT INTO t VALUES ($i, 'x')")
+        db.dir.close().unwrap()
+
+    db = dk_open(path)
+    assert_eq(dk_ids(&db), " 1 2 3 4")
+    db.dir.close().unwrap()
+    db.dir.close().unwrap()
+    remove_dir_all(path).unwrap()
+
+@test
+a_crash_keeps_every_commit_and_none_of_an_open_transaction()
+    val path = dk_path("crash")
+    var db = dk_new(path)
+    var x = dk_session(db.s.e)
+    x.ok("BEGIN; INSERT INTO t VALUES (7, 'open'); CREATE TABLE u (id int64 PRIMARY KEY)")
+    db.s.ok("INSERT INTO t VALUES (2, 'b')")
+    db.dir.abandon()
+    db = dk_open(path)
+    assert_eq(db.dir.opened.unwrap().analysis.losers.len(), 1)
+    assert_eq(dk_ids(&db), " 1 2")
+    assert_eq(db.s.code("SELECT * FROM u"), "Q2001")
+    db.dir.close().unwrap()
+    remove_dir_all(path).unwrap()
+
+@test
+a_close_with_a_transaction_open_undoes_it_at_the_next_open()
+    val path = dk_path("open-txn")
+    var db = dk_new(path)
+    var x = dk_session(db.s.e)
+    x.ok("BEGIN; INSERT INTO t VALUES (7, 'open')")
+    db.dir.close().unwrap()
+    db = dk_open(path)
+    assert_eq(dk_ids(&db), " 1")
+    db.dir.close().unwrap()
+    remove_dir_all(path).unwrap()
+
+@test
+a_second_open_of_a_directory_on_disk_is_database_locked_until_the_close()
+    val path = dk_path("lock")
+    val db = dk_new(path)
+    assert_eq(dk_code(dk_try(path)), "D4001")
+    db.dir.close().unwrap()
+    dk_try(path).unwrap().abandon()
+    remove_dir_all(path).unwrap()
+
+@test
+the_startup_line_of_a_directory_on_disk_names_the_mode_and_its_log()
+    val path = dk_path("line")
+    var db = dk_new(path)
+    assert(startup_line(db.dir, 0).contains("disk mode, created"))
+    db.dir.close().unwrap()
+    db = dk_open(path)
+    val line = startup_line(db.dir, 0)
+    assert(line.contains("disk mode, from its log, recovered LSN 4096.."), line)
+    db.dir.close().unwrap()
+    remove_dir_all(path).unwrap()
+
+
+// -- what the mode does not do ---------------------------------------------------------------------
+
+@test
+a_directory_on_disk_takes_no_snapshot()
+    val path = dk_path("snap")
+    var db = dk_new(path)
+    val before = dk_files(path)
+    assert_eq(dk_code(db.dir.snapshot()), "C1007")
+    assert_eq(dk_code(db.dir.snapshot_begin()), "C1007")
+    db.dir.trigger.wal_bytes = 1
+    assert_eq(db.dir.snapshot_due(), SnapDueNone)
+    assert_eq(db.dir.snapshot_tick().unwrap(), SnapDueNone)
+    assert(dk_files(path) == before, "nothing was written")
+    db.s.ok("INSERT INTO t VALUES (2, 'b')")
+    db.dir.close().unwrap()
+    remove_dir_all(path).unwrap()
+
+@test
+a_durability_for_a_directory_on_disk_is_invalid()
+    val path = dk_path("durability")
+    dk_new(path).dir.close().unwrap()
+
+    for level in [ControlDurabilityNone, ControlDurabilitySnapshot]
+        val d = dk_try(path).unwrap()
+        d.durability = level
+        assert_eq(dk_code(d.recover()), "C1002")
+        d.abandon()
+
+    var db = dk_open(path)
+    assert_eq(dk_ids(&db), " 1")
+    db.dir.close().unwrap()
+    remove_dir_all(path).unwrap()
+
+@test
+a_directory_last_used_in_the_other_mode_is_refused_and_left_as_it_was()
+    for had in [ControlModeMemory, ControlModeDisk]
+        for crash in [false, true]
+            val path = dk_path("mode")
+            val other = if had == ControlModeDisk then ControlModeMemory else ControlModeDisk
+            val db = dk_new(path, had)
+            if crash then db.dir.abandon() else db.dir.close().unwrap()
+            val before = dk_files(path)
+
+            for create in [CreateIfMissing, CreateNever]
+                dk_try(path, other, create) match
+                    Ok(_) -> assert(false, "opened in the other mode")
+                    Err(e) ->
+                        assert_eq(e.code, "C1007")
+                        assert(e.message.contains(path), e.message)
+
+            assert_eq(dk_code(dk_try(path, other, CreateAlways)), "D4003")
+            assert(dk_files(path) == before, "the refused opens changed nothing")
+            // The lock went with the refusal, and the mode it has still opens it.
+            var o = dk_open(path, had)
+            assert_eq(dk_ids(&o), " 1")
+            o.dir.close().unwrap()
+            remove_dir_all(path).unwrap()
+
+@test
+the_opens_that_name_no_mode_open_in_memory_mode()
+    val path = dk_path("default")
+    val d = open_data_dir(path, CreateIfMissing).unwrap()
+    assert_eq(d.control.mode, ControlModeMemory)
+    d.close().unwrap()
+    remove_dir_all(path).unwrap()
+
+
+// -- a generation's pages in place -----------------------------------------------------------------
+
+@test
+pages_a_generation_holds_are_read_from_its_short_segments_and_grown_past()
+    // A generation is the segments of §2.3, each as long as its last page: with `mode` set to disk it
+    // is a database whose pages are on disk and whose segments are shorter than a step.
+    val path = dk_path("generation")
+    var m = dk_new(path, ControlModeMemory)
+
+    for i in 2..<40
+        m.s.ok(s"INSERT INTO t VALUES ($i, '${"abcdefgh".repeat(300)}')")
+
+    val _ = m.dir.snapshot().unwrap()
+    m.s.ok("INSERT INTO t VALUES (100, 'after')")
+    var x = dk_session(m.s.e)
+    x.ok("BEGIN; INSERT INTO t VALUES (200, 'open')")
+    m.s.ok("DELETE FROM t WHERE id = 3")
+    val want = m.s.rows("SELECT * FROM t ORDER BY id")
+    m.dir.abandon()
+    var c = dk_control(path)
+    c.mode = ControlModeDisk
+    c.sequence += 1
+    val bytes = control_encode(c)
+    bytes.extend(control_encode(c).view())
+    dd_write(s"$path/CONTROL", bytes.view())
+
+    for i in 0..<3
+        var db = dk_open(path)
+        assert_eq(db.dir.opened.unwrap().analysis.redo_lsn, c.redo_lsn)
+        assert(db.s.rows("SELECT * FROM t WHERE id < 1000 ORDER BY id") == want, "what memory mode held")
+        db.dir.opened.unwrap().store.check_pages().unwrap()
+        db.s.ok(s"INSERT INTO t VALUES (${1000 + i}, '${"xyz".repeat(9000)}')")
+        if i == 1 then db.dir.abandon() else db.dir.close().unwrap()
+
+    remove_dir_all(path).unwrap()
+
+
+// -- failures --------------------------------------------------------------------------------------
+
+private dk_sim(path: string, sim: &SimWalDir, segs: &SimSegmentFiles) -> Result[&DataDir, CodecError]
+    val w: &WalDir = sim
+    val f: &SegmentFiles = segs
+    open_data_dir_over(path, CreateIfMissing, DkShift, Some(w), None, ControlModeDisk, Some(f))
+
+private dk_die(d: &DataDir, sim: &SimWalDir, segs: &SimSegmentFiles, keep: CrashKeep)
+    d.abandon()
+    sim.crash(keep)
+    sim.restart()
+    sim.rates = no_disk_faults()
+
+    for f in sim.files
+        f.disk.rates = no_disk_faults()
+
+    segs.crash_and_restart(keep)
+
+@test
+a_commit_whose_sync_fails_is_whole_or_absent_and_the_acknowledged_ones_are_kept()
+    for keep in [KeepNone, KeepAll, KeepDrawn]
+        for power in [false, true]
+            val path = dk_path("sync")
+            val sim = sim_wal_dir(61)
+            sim.leave_unsynced()
+            val segs = sim_segment_files(61)
+            var db = dk_serve(dk_sim(path, sim, segs).unwrap())
+            db.s.ok("CREATE TABLE t (id int64 PRIMARY KEY, v text); INSERT INTO t VALUES (1, 'a')")
+            sim.disk(wal_segment_name(1, (db.dir.wal.durable_lsn() >> DkShift) << DkShift)).unwrap().fail_next_sync(keep)
+            assert_eq(db.s.code("INSERT INTO t VALUES (2, 'b')"), "T2001")
+            assert_eq(db.s.code("INSERT INTO t VALUES (3, 'c')"), "D4004")
+            assert_eq(dk_code(db.dir.close()), "D4004")
+            if power then dk_die(db.dir, sim, segs, KeepNone)
+            db = dk_serve(dk_sim(path, sim, segs).unwrap())
+            val ids = dk_ids(&db)
+            assert(ids == " 1" || ids == " 1 2", ids)
+            db.s.ok("INSERT INTO t VALUES (9, 'z')")
+            dk_die(db.dir, sim, segs, KeepNone)
+            db = dk_serve(dk_sim(path, sim, segs).unwrap())
+            assert_eq(dk_ids(&db), s"$ids 9", "what one open found is there after a power loss")
+            db.dir.close().unwrap()
+            remove_dir_all(path).unwrap()
+
+@test
+a_close_whose_flush_fails_answers_it_and_the_next_open_recovers()
+    val path = dk_path("close-fail")
+    val sim = sim_wal_dir(62)
+    val segs = sim_segment_files(62)
+    var db = dk_serve(dk_sim(path, sim, segs).unwrap())
+    db.s.ok("CREATE TABLE t (id int64 PRIMARY KEY, v text); INSERT INTO t VALUES (1, 'a')")
+    var x = dk_session(db.s.e)
+    x.ok("BEGIN; INSERT INTO t VALUES (7, 'open')")
+
+    for f in sim.files
+        f.disk.fail_next_sync(KeepDrawn)
+
+    assert_eq(dk_code(db.dir.close()), "D4004")
+    dk_die(db.dir, sim, segs, KeepDrawn)
+    db = dk_serve(dk_sim(path, sim, segs).unwrap())
+    assert_eq(dk_ids(&db), " 1")
+    db.dir.close().unwrap()
+    remove_dir_all(path).unwrap()
+
+@test
+a_close_after_a_rollback_that_stopped_the_log_answers_its_error_and_writes_nothing()
+    val path = dk_path("stopped")
+    var db = dk_new(path)
+    val end = db.dir.wal.durable_lsn()
+    var x = dk_session(db.s.e)
+    x.ok("BEGIN; INSERT INTO t VALUES (7, 'open')")
+    db.dir.opened.unwrap().store.rows.stop_log(wal_io_error("a write", "x", Other(28)))
+    assert_eq(dk_code(db.dir.close()), "D4004")
+    assert_eq(db.dir.wal.durable_lsn(), end, "nothing more was made durable")
+    db = dk_open(path)
+    assert_eq(dk_ids(&db), " 1")
+    db.dir.close().unwrap()
+    remove_dir_all(path).unwrap()
+
+@test
+a_creation_that_dies_while_its_first_catalog_is_written_is_done_again()
+    for keep in [KeepNone, KeepAll, KeepDrawn]
+        val path = dk_path("creation")
+        val sim = sim_wal_dir(63)
+        val segs = sim_segment_files(63)
+        val d = dk_sim(path, sim, segs).unwrap()
+        // The first catalog is in the log and its commit is not yet synced.
+        val _ = d.recover().unwrap()
+        dk_die(d, sim, segs, keep)
+        var db = dk_serve(dk_sim(path, sim, segs).unwrap())
+        db.s.ok("CREATE TABLE t (id int64 PRIMARY KEY, v text); INSERT INTO t VALUES (1, 'a')")
+        dk_die(db.dir, sim, segs, KeepNone)
+        db = dk_serve(dk_sim(path, sim, segs).unwrap())
+        assert_eq(dk_ids(&db), " 1")
+        db.dir.opened.unwrap().store.check_pages().unwrap()
+        db.dir.close().unwrap()
+        remove_dir_all(path).unwrap()
+
+@test
+a_creation_that_cannot_make_a_segment_answers_io_error_and_the_next_open_creates()
+    val path = dk_path("no-segment")
+    val sim = sim_wal_dir(64)
+    val segs = sim_segment_files(64)
+    segs.fail_create = true
+    val d = dk_sim(path, sim, segs).unwrap()
+    assert_eq(dk_code(d.recover()), "D4004")
+    d.close().unwrap()
+    var db = dk_serve(dk_sim(path, sim, segs).unwrap())
+    db.s.ok("CREATE TABLE t (id int64 PRIMARY KEY, v text); INSERT INTO t VALUES (1, 'a')")
+    dk_die(db.dir, sim, segs, KeepNone)
+    db = dk_serve(dk_sim(path, sim, segs).unwrap())
+    assert_eq(dk_ids(&db), " 1")
+    db.dir.close().unwrap()
+    remove_dir_all(path).unwrap()
