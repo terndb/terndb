@@ -271,7 +271,7 @@ Slice 2 is built in pieces, each landing with its tests:
   among the page records onto the given `SegmentFiles` (Q673). `PagePool.fix_new` calls them when a new page needs
   room. `segment_logging_tests.sysl` covers it.
 - **c. Pool frames behind the page space** (built). `PagePool` (`page_pool.sysl`, `buffer.md` § The page pool) holds
-  `PageFrame`s with a fix count and never evicts (Q675): `fix`, `unfix`, `fix_child` swizzling a child reference on
+  `PageFrame`s with a fix count (Q675): `fix`, `unfix`, `fix_child` swizzling a child reference on
   fix, `fix_new` creating and growing the page's segment through piece b (Q676), `drop` (Q677). `page_space_pooled`
   and `undo_space_pooled` take every frame of the data and undo spaces from it. A page that cannot be made refuses the
   change that needs it before it begins (Q677). `page_pool_tests.sysl` and `page_reserve_tests.sysl` cover it.
@@ -301,6 +301,12 @@ runs on the snapshot's triggers, a share a turn (Q720), and a clean close takes 
 Q722). `checkpoint_tests.sysl` covers the steps, writers, drops, growth and open transactions beside a checkpoint,
 truncation, the close and the triggers; `checkpoint_fault_tests.sysl` a crash at every I/O on every device, every page
 torn, failed writes and syncs, and a random run against a model and memory mode.
+
+Slice 5 is built (`buffer.md` § Eviction from the page pool, which has the argument for what keeps a page resident and
+for the order of its writes): `PagePool` takes a limit, `DataDir.memory_limit` (Q730), and evicts with a clock.
+`pool_evict_tests.sysl` covers the pool, trees, cursors, chains, undo, the smallest pool, failures and every step of a
+checkpoint; `pool_evict_model_tests.sysl` a crash at every I/O, torn writes, and a random run with a tiny pool, crashes
+and checkpoints against a model and memory mode.
 
 ### Stage 8 — startup, shutdown and failure in the server
 

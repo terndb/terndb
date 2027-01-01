@@ -31,12 +31,19 @@ const SwizzleTag: u64 = 0x8000000000000000
  * in the page's bytes. The store is single-threaded, so the word is kept but no latching protocol
  * advances it yet. `fixes` counts the fixes a page pool holds on the frame (`page_pool.sysl`); an
  * in-memory frame is never fixed, and it stays 0.
+ *
+ * The fields after the page are a page pool's alone. `slot` is the frame's place among the pool's, from
+ * 1, and 0 for a frame that is in no pool. `used` is the clock's reference bit. `parent` is the PID of
+ * the one inner node whose page may hold a swizzled reference to this frame, and 0 when none ever did.
  */
 struct PageFrame
     pid: u64
     latch: u64
     fixes: u32
     page: [16384]u8
+    slot: usize = 0
+    used: bool = false
+    parent: u64 = 0
 
 private[terndb] rd16(p: *PageFrame, off: usize) -> usize = usize(get_u16_le(p.page[off..<off + 2]).unwrap())
 
@@ -84,6 +91,12 @@ private[terndb] swizzle(p: *PageFrame) -> u64 = SwizzleTag | u64(usize(p))
  */
 private[terndb] unswizzle(r: u64) -> *PageFrame = ptr_cast(usize(r & ~SwizzleTag))
 
+/** The reference to `p` a change writes into an inner node: swizzled in memory mode, and the PID for a
+ * frame of a page pool, whose eviction must find every swizzled reference to it. Only a descent
+ * swizzles one there (`PageSpace.child_frame`), so each is in the page `PageFrame.parent` names.
+ */
+private[terndb] reference(p: *PageFrame) -> u64 = if p.slot == 0 then swizzle(p) else p.pid
+
 // -- the data space and its allocation bitmaps ------------------------------------------------------
 
 /** Pages per data segment: a segment is 1 GiB (§2.1). */
@@ -93,7 +106,14 @@ const SegmentPages: u64 = 65536
  * assigns every PID exactly as it would be assigned on disk (§8.1 rule 2), and the frames of the
  * allocated pages, found through the page map (§8.1 rule 4, `page_map.sysl`). A tree's root is found
  * through the map; a child reference is swizzled and needs it only the first time a page loaded from
- * a segment is reached (`child_frame`).
+ * a segment is reached (`child_frame`). Over a page pool the pool's frame table is the map and `map`
+ * stays empty: a frame leaves the one table when it is evicted.
+ *
+ * Over a pool, a frame `page_frame`, `child_frame`, `overflow_frame` or `new_frame` answers is fixed,
+ * and stays so until the scope it was reached in ends. `enter` begins a scope and `leave` ends it; they
+ * nest. Whatever keeps a pointer into a page keeps its scope open, and a mini-transaction ends before
+ * the scope its pages were reached in (`docs/design/buffer.md` § Eviction from the page pool). In memory
+ * mode no frame ever goes, and both do nothing.
  */
 struct PageSpace
     bitmaps: Buf[&PageFrame]
@@ -109,12 +129,43 @@ struct PageSpace
     /** The page pool every frame comes from in a database kept on disk; `None` in memory mode. */
     pool: Option[&PagePool]
 
+    /** Begins a scope: the frames reached from here on are fixed until `leave` is given the answer. */
+    @inline(always)
+    private[terndb] enter(self) -> PoolMark = self.pool match
+        None -> PoolMark(0, 0, 0)
+        Some(p) -> p.mark()
+
+    /** Ends the scope `enter` answered `m` for: every frame reached in it is unfixed, and every frame
+     * reserved in it and not taken is given back.
+     */
+    @inline(always)
+    private[terndb] leave(self, m: PoolMark) = self.pool match
+        None -> ()
+        Some(p) -> p.let_go(m)
+
+    /** What keeps frame `f`, which the open scope holds, past the scope's end: none in memory mode, where
+     * nothing needs to.
+     */
+    private[terndb] pin(self, f: *PageFrame) -> Option[&FramePin] = self.pool match
+        None -> None
+        Some(p) -> Some(p.pin(f))
+
+    /** From here until `relent`, no page is refused for want of a frame (`PagePool.insist`). */
+    private[terndb] insist(self) = self.pool match
+        None -> ()
+        Some(p) -> p.insist()
+
+    private[terndb] relent(self) = self.pool match
+        None -> ()
+        Some(p) -> p.relent()
+
     /** Makes room for the next `count` pages `take` will hand out, and for the bitmap page of any
      * segment they open, changing no page: a change that takes pages calls this before it begins, so
-     * that a refusal (`PagePool.make_room`'s `io_error`, `D4004`) leaves the space, and whatever the
-     * change is to, as they were (Q677). After it, taking up to `count` pages cannot fail: a held page
-     * let go meanwhile is taken instead, and it was resident, or a leaf whose room was made as its tree
-     * was freed (`tree_pages`), so it has room. In memory mode, which
+     * that a refusal (`PagePool.make_room`'s `io_error`, `D4004`, or `resource_exhausted`, `T1008`, when
+     * the pool has no frame for one) leaves the space, and whatever the change is to, as they were
+     * (Q677). After it, and until the scope it is called in ends, taking up to `count` pages cannot
+     * fail: a held page let go meanwhile is taken instead, and it was resident once, or a leaf whose room
+     * was made as its tree was freed (`tree_pages`), so its segment has room. In memory mode, which
      * has no pool, there is nothing to reserve and nothing can fail.
      */
     reserve(*self, count: u64) -> Result[unit, CodecError]
@@ -126,13 +177,16 @@ struct PageSpace
         self.release_held()
         var n = self.first_free
         var left = count
+        // First, since it makes no change that lasts.
+        pool.reserve_data(usize(count))?
 
         while left > 0
             val seg = usize(n / SegmentPages)
             val bit = usize(n % SegmentPages)
 
             if seg >= self.bitmaps.len()
-                // A segment not open yet: all free but its page 0, the bitmap page opening it makes.
+                // A segment not open yet: all free but its page 0, the bitmap page opening it makes,
+                // whose frame the pool's limit does not count (`PagePool.keep`).
                 pool.make_room(n)?
                 if bit != 0 then left -= 1
                 n += 1
@@ -259,7 +313,7 @@ struct PageSpace
      * without being kept (`PagePool.peek`). `None` when it has no frame and cannot be read.
      */
     private[terndb] peek(*self, pid: u64, scratch: *PageFrame) -> Option[*PageFrame]
-        self.map.get(pid) match
+        self.frame(pid) match
             Some(f) -> return Some(&*f)
             None -> ()
 
@@ -277,25 +331,38 @@ struct PageSpace
         total
 
     /** A zeroed frame for newly allocated page `pid`, entered in the page map; with a pool, the
-     * pool's frame, whose room `reserve` made before the change began (`pooled_new_frame`).
+     * pool's frame, whose room `reserve` made before the change began (`pooled_new_frame`), fixed until
+     * the scope ends.
      */
-    new_frame(*self, pid: u64) -> &PageFrame
-        val f: &PageFrame = self.pool match
-            None -> PageFrame(pid, 0, 0, [0; 16384])
-            Some(p) -> pooled_new_frame(p, pid)
-        self.map = self.map.set(pid, f)
-        f
+    new_frame(*self, pid: u64) -> &PageFrame = self.pool match
+        None ->
+            val f: &PageFrame = PageFrame(pid, 0, 0, [0; 16384])
+            self.map = self.map.set(pid, f)
+            f
+        Some(p) -> pooled_new_frame(p, pid)
 
-    /** The frame of page `pid`, if it has one. */
-    frame(self, pid: u64) -> Option[&PageFrame] = self.map.get(pid)
+    /** The frame of page `pid`, if it has one; with a pool, one that no scope keeps fixed for having been
+     * looked at here.
+     */
+    frame(self, pid: u64) -> Option[&PageFrame] = self.pool match
+        None -> self.map.get(pid)
+        Some(p) -> p.frames.get(pid)
+
+    /** The frame of allocated page `pid`, which a change is about to write afresh and whose bytes do not
+     * matter: with a pool, a page that is not resident is not read and its frame is zeros, and it is
+     * given one whatever the pool's limit (`PagePool.blank`), so this cannot fail.
+     */
+    private[terndb] blank_frame(*self, pid: u64) -> *PageFrame = self.pool match
+        None -> &*self.map.get(pid).unwrap()
+        Some(p) -> p.blank(pid)
 
     /** The frame of allocated page `pid`, a B+tree node, to read or change: the one the page map holds,
-     * or, with a pool, the page read from its segment and entered in the map. The pool never evicts, so
-     * its fix is handed straight back. A page that cannot be loaded answers `PagePool.fix`'s error
-     * (`io_error` or `data_corrupted`), and one that loads and is no B+tree node is `data_corrupted`;
-     * either is left not resident with no fix on it, so the next use reads it again (D15, Q690). In
+     * or, with a pool, the one the pool has or reads from the page's segment, fixed until the scope ends.
+     * A page that cannot be loaded answers `PagePool.fix`'s error (`io_error`, `data_corrupted` or
+     * `resource_exhausted`), and one that loads and is no B+tree node is `data_corrupted`; either is left
+     * not resident with no fix on it, so the next use reads it again (D15, Q690). In
      * memory mode every page has a frame, and one without stops the program. Its caller absorbs the look
-     * in the map, so that only a page to load has an answer built in memory.
+     * in the map, so that only a pool's page has an answer built in memory.
      */
     @inline(always)
     private[terndb] page_frame(*self, pid: u64) -> Result[*PageFrame, CodecError]
@@ -310,87 +377,94 @@ struct PageSpace
             Some(p) -> p
             None -> panic(s"page $pid has no frame")
 
-        self.load_node(pool, pid, None)
+        pooled_node(pool, pid, None)
 
-    // Page `pid`, which the map does not hold, read into it as a B+tree node, of level `level` when that
-    // is given.
-    private load_node(*self, pool: &PagePool, pid: u64, level: Option[usize]) -> Result[*PageFrame, CodecError]
-        val resident = pool.resident(pid)
-        val f = pool.fix(pid)?
-        val _ = pool.unfix(&*f)
-
-        node_fault(&*f, level) match
-            Some(why) ->
-                if !resident then pool.drop(pid)
-                Err(corrupted(pid, why))
-            None ->
-                self.map = self.map.set(pid, f)
-                Ok(&*f)
-
-    /** The frame of child `c` of inner node `parent` (the upper child when `c` is its slot count). A
-     * swizzled reference names it; a PID, which only a page loaded from its segment holds, is resolved
-     * as `page_frame` does and the reference swizzled (§3.8 rule 2), which is not logged. An error leaves
-     * the PID in place. A page not one level below its parent is `data_corrupted`.
+    /** The frame of child `c` of inner node `parent` (the upper child when `c` is its slot count), fixed
+     * until the scope ends when it is a pool's. A swizzled reference names it; a PID, which a page loaded
+     * from its segment or changed over a pool holds, is resolved as `page_frame` does and the reference
+     * swizzled (§3.8 rule 2), which is not logged. An error leaves the PID in place. A page not one level
+     * below its parent is `data_corrupted`. `parent` is fixed, as the scope it was reached in keeps it.
      */
     private[terndb] child_frame(*self, parent: *PageFrame, c: usize) -> Result[*PageFrame, CodecError]
         val r = node_child(parent, c)
-        if r & SwizzleTag != 0 then return Ok(unswizzle(r))
 
-        val level = Some(node_level(parent) - 1)
+        self.pool match
+            None ->
+                if r & SwizzleTag != 0 then return Ok(unswizzle(r))
 
-        val f: *PageFrame = self.map.get(r) match
-            Some(f) ->
-                node_fault(&*f, level) match
+                val f = self.map.get(r) match
+                    Some(f) -> f
+                    None -> panic(s"page $r has no frame")
+
+                node_fault(&*f, Some(node_level(parent) - 1)) match
                     Some(why) -> return Err(corrupted(r, why))
                     None -> ()
 
-                &*f
-            None -> self.pool match
-                Some(pool) -> self.load_node(pool, r, level)?
-                None -> panic(s"page $r has no frame")
+                set_node_child(parent, c, swizzle(&*f))
+                Ok(&*f)
+            Some(pool) ->
+                if r & SwizzleTag != 0
+                    val f = unswizzle(r)
+                    pool.hold_frame(f)
+                    return Ok(f)
 
-        set_node_child(parent, c, swizzle(f))
-        Ok(f)
+                val f = pooled_node(pool, r, Some(node_level(parent) - 1))?
+                pool.adopt(parent, c, f)
+                Ok(f)
 
     /** The frame of allocated page `pid`, an overflow page of object `owner`, to read: the one the page
-     * map holds, or, with a pool, the page read from its segment and entered in the map, its fix handed
-     * straight back. A page that cannot be loaded answers `PagePool.fix`'s error, and one that is no
+     * map holds, or, with a pool, the one the pool has or reads from the page's segment, fixed until the
+     * scope ends. A page that cannot be loaded answers `PagePool.fix`'s error, and one that is no
      * overflow page of `owner` is `data_corrupted`; a page loaded to find that is left not resident with
      * no fix on it, so the next use reads it again (D15, Q706). In memory mode a page with no frame is
      * `data_corrupted`.
      */
     private[terndb] overflow_frame(*self, pid: u64, owner: u64) -> Result[*PageFrame, CodecError]
-        self.map.get(pid) match
-            Some(f) ->
-                overflow_fault(&*f, owner) match
-                    Some(why) -> return Err(corrupted(pid, why))
-                    None -> return Ok(&*f)
-            None -> ()
-
         val pool = self.pool match
             Some(p) -> p
-            None -> return Err(corrupted(pid, "an overflow page with no frame"))
-
-        val resident = pool.resident(pid)
-        val f = pool.fix(pid)?
-        val _ = pool.unfix(&*f)
-
-        overflow_fault(&*f, owner) match
-            Some(why) ->
-                if !resident then pool.drop(pid)
-                Err(corrupted(pid, why))
             None ->
-                self.map = self.map.set(pid, f)
-                Ok(&*f)
+                val f = self.map.get(pid) match
+                    Some(f) -> f
+                    None -> return Err(corrupted(pid, "an overflow page with no frame"))
+
+                return overflow_fault(&*f, owner) match
+                    Some(why) -> Err(corrupted(pid, why))
+                    None -> Ok(&*f)
+
+        val loads = pool.loads
+        val f = pool.hold(pid)?
+
+        overflow_fault(f, owner) match
+            Some(why) ->
+                if pool.loads != loads then pool.discard(pid)
+                Err(corrupted(pid, why))
+            None -> Ok(f)
 
     /** Opens segment `bitmaps.len()`: its page 0 is its bitmap, which marks itself allocated
-     * (§3.7 rule 1). `PAGE_INIT` through `m`.
+     * (§3.7 rule 1). `PAGE_INIT` through `m`. A pool keeps a bitmap page as long as it lives
+     * (`PagePool.keep`).
      */
     private[terndb] add_segment(*self, m: *Mtr)
-        val seg = u64(self.bitmaps.len())
-        val f = self.new_frame(seg * SegmentPages)
+        val pid = u64(self.bitmaps.len()) * SegmentPages
+
+        val f: &PageFrame = self.pool match
+            None -> self.new_frame(pid)
+            Some(p) -> pooled_bitmap_frame(p, pid)
+
         m.init_page(&*f, PageTypeBitmap, 0)
         self.bitmaps.push(f)
+
+// Page `pid` of `pool` as a B+tree node, of level `level` when that is given, fixed until the open scope
+// ends. One read to find that it is not stays not resident.
+private pooled_node(pool: &PagePool, pid: u64, level: Option[usize]) -> Result[*PageFrame, CodecError]
+    val loads = pool.loads
+    val f = pool.hold(pid)?
+
+    node_fault(f, level) match
+        Some(why) ->
+            if pool.loads != loads then pool.discard(pid)
+            Err(corrupted(pid, why))
+        None -> Ok(f)
 
 /** An empty data space logging into the default sink (`default_redo_sink`): segment 0 and its
  * bitmap.
@@ -430,7 +504,7 @@ open_page_space_pooled(pool: &PagePool) -> Result[&PageSpace, CodecError]
         val f = pool.fix(pid)?
         val _ = pool.unfix(&*f)
         if f.page[6] != PageTypeBitmap then return fail("D1001", s"page $pid: the segment does not begin with its bitmap page")
-        s.map = s.map.set(pid, f)
+        pool.keep(f)
         s.bitmaps.push(f)
         seg += 1
 
@@ -438,6 +512,7 @@ open_page_space_pooled(pool: &PagePool) -> Result[&PageSpace, CodecError]
 
 private new_page_space(sink: &RedoSink, pool: Option[&PagePool]) -> &PageSpace
     val s: &PageSpace = PageSpace(buf(), page_map(), 0, sink, buf(), pool)
+    // Its one page is a bitmap page, which a pool keeps and no scope holds.
     var m = mtr(sink, 0)
     s.add_segment(&m)
     m.commit()

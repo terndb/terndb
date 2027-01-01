@@ -58,14 +58,15 @@ fix fails with that error and the victim stays resident and dirty.
 
 ## Writing pages back
 
-- **The WAL rule.** Before any page is written, the pool makes the log durable up to its `page_lsn` (§6.5 rule 1,
+- **The WAL rule.** Before any page is written, the pool makes the log durable through the end of the last
+  mini-transaction that changed it, which `unfix_dirty` is told and the descriptor keeps (`wal_end`, §6.5 rule 1,
   §9 D5): if `durable_lsn` is below it, it calls `flush_to`. A failed flush fails the write, which is not attempted:
   the page stays dirty. A log that reports success but is still short stops the program.
 - The write is made from a copy of the frame, and the copy is what `PageIo` seals with the checksum, so the frame's
   own bytes are never changed by a write (§3.1 rule 3). The same copy is where swizzled references would be
   replaced by PIDs (§3.8 rule 4).
 - `flush_page(pid)` writes one page if it is resident and dirty. `flush_all()` first makes the log durable to the
-  highest `page_lsn` among the dirty pages (one log flush), then writes every dirty page in frame order, then syncs.
+  highest `wal_end` among the dirty pages (one log flush), then writes every dirty page in frame order, then syncs.
   Flushing a page fixed exclusively stops the program: its caller is in the middle of changing it. A shared fix
   does not stop a flush.
 - `sync()` syncs every segment written since its last sync, in segment-key order. A write leaves its segment owing
@@ -97,8 +98,10 @@ which is where unswizzling happens, and the descriptor already records its PID (
 ## The page pool
 
 `PagePool` (`page_pool.sysl`) serves the trees and the undo log of a database kept on disk. Its frames are
-`PageFrame`s, the ones the in-memory mode uses, so a tree reaches a pooled page exactly as an in-memory one. It never
-evicts (Q675). Its tests are `page_pool_tests.sysl`, and `page_reserve_tests.sysl` for pages that cannot be made.
+`PageFrame`s, the ones the in-memory mode uses, so a tree reaches a pooled page exactly as an in-memory one (Q675). A
+pool with a limit evicts (§ Eviction from the page pool). Its tests are `page_pool_tests.sysl`,
+`page_reserve_tests.sysl` for pages that cannot be made, and `pool_evict_tests.sysl` with
+`pool_evict_model_tests.sysl` for eviction.
 
 - `fix(pid)` reads the page from its segment on its first fix, checks it as `PageIo.read` does, and counts the fix in
   `PageFrame.fixes`. The errors are those of the table above; a page never written reads as zeros and is `D1001`,
@@ -118,19 +121,19 @@ evicts (Q675). Its tests are `page_pool_tests.sysl`, and `page_reserve_tests.sys
   chains, split), `sec_change` (index tree, split, undo record), `write_catalog_diff` (every new tree). A new page
   made without a reservation stops the program (`pooled_new_frame`), as a fault of the caller's.
 - `unfix(f)` hands back one fix; a frame no fix holds is left alone and answered false (Q677). `drop(pid)` removes a
-  page freed or truncated away; a fixed one stops the program.
-- `page_space_pooled` and `undo_space_pooled` build a data and an undo space whose frames come from a pool. A space
-  keeps each frame in its own map and holds no fix on it.
+  page freed or truncated away, and the open scopes' fixes of it; one fixed otherwise stops the program.
+- `page_space_pooled` and `undo_space_pooled` build a data and an undo space whose frames come from a pool. The pool's
+  frame table is the only map: `PageSpace.map` is empty, and `UndoSpace.pages` has an empty slot for each live page.
 - `open_page_space_pooled` opens the data space the segment files already hold: it loads each segment's bitmap page
   and nothing else (Q691). A tree loads the rest as it reaches them: `PageSpace.page_frame` finds a root by its PID and
-  `PageSpace.child_frame` a child, whose reference it swizzles. Each hands its fix straight back, which the pool's
-  never evicting makes safe, so no tree operation leaves a page fixed. A page that cannot be loaded fails the operation
+  `PageSpace.child_frame` a child, whose reference it swizzles. Each page stays fixed until the operation's scope ends,
+  so no tree operation leaves a page fixed behind it. A page that cannot be loaded fails the operation
   that reached it, is not kept, and is read again at the next use (D15, Q690); a rollback, a purge and a drop have rules
   of their own (Q696, Q697). `pool_tree_tests.sysl` runs the B+tree over all of this.
 - Overflow pages and undo pages are loaded the same way (Q706). `chain_pages` finds each page of a chain through
-  `PageSpace.overflow_frame`, which checks its type and owner, so a chain is resident whole before anything reads or
-  frees it. `UndoSpace.page` finds an undo page; `UndoSpace.pages` has a slot for every live page, empty until the page
-  is loaded. `UndoSpace.reserve` loads the lane's page as well as making room for the next.
+  `PageSpace.overflow_frame`, which checks its type and owner, one page fixed at a time, so a chain longer than the pool
+  can be read, and is checked whole before anything frees it. `UndoSpace.page` finds an undo page.
+  `UndoSpace.reserve` loads the lane's page as well as making room for the next.
 - `open_undo_space_pooled(pool, low, end)` opens the undo space the segment files already hold. `undo_low` and the
   log's end are all its state, and it loads nothing. What a purge, a drop and a rollback do with a chain or an undo page
   they cannot read is Q707 and Q708. `pool_chain_tests.sysl` and `pool_undo_tests.sysl` test chains and undo, and
@@ -141,8 +144,121 @@ evicts (Q675). Its tests are `page_pool_tests.sysl`, and `page_reserve_tests.sys
   brought back. Child references stay PIDs until a descent swizzles them.
 - `peek(pid, scratch)` reads a page to look at without making it resident. `UndoRows.free_unnamed` looks through every
   allocated page this way for those of a relation a loser created (Q711).
-- Pages are written to their segments by checkpoints alone (`write_back`, below).
+- Pages are written to their segments by checkpoints (`write_back`, below) and by evictions, both through `write_page`.
 - A loaded frame's `crc` is 0, as every frame's is: the checksum belongs to the page as written (§3.1 rule 3).
+
+## Eviction from the page pool
+
+`page_pool(files, sink, capacity)` holds at most `capacity` frames; 0 is no limit. `DataDir.memory_limit`, the
+`memory_limit` of `c-api.md` §4.1, sets it (`pool_frames_for`, Q730): 1 GiB of frames when the setting is 0, and never
+fewer than 64. Memory mode has no pool and nothing here concerns it. The policy is the clock, as `BufferPool`'s is: a
+ring of frames, a hand, and a bit in each frame that a use sets and the hand clears.
+
+### What keeps a page resident
+
+A frame is a plain pointer to the code that uses it, so a page may leave only when nobody has one. Every holder takes
+a fix (`PageFrame.fixes`), and only a page with none is evicted. The holders are these.
+
+1. **An operation, until its scope ends.** `PageSpace.enter` opens a scope and `leave` ends it; `UndoSpace` has the same
+   two over the same pool. `page_frame`, `child_frame`, `overflow_frame`, `new_frame`, `blank_frame` and
+   `UndoSpace.page` fix the page they answer and enter it in `PagePool.held`, and the end of the scope takes back every
+   fix entered since it began. So a tree operation holds the whole path it descended, the siblings a merge takes and the
+   pages it made. An operation opens its scope with `defer`, so an error ends it too.
+2. **A mini-transaction.** It holds pointers to the pages it changed until it commits, and its commit stamps them. The
+   functions that take one (`insert_in`, `update_in`, `delete_in`, `write_chain`) open no scope, and nor do those that load
+   or reserve before a change (`pages_for`, `load_path`, `reserve`): their pages belong to the scope of the caller that
+   opened the mini-transaction, which ends after it commits. So "load everything first, then change" (Q677, Q690)
+   still holds: what was loaded cannot leave before the change is made.
+3. **A cursor.** `BtCursor.step` answers views into its leaf, and lives across calls. `BtCursor.pin` is a fix of that one
+   leaf with a destructor (`FramePin`): moving to the next leaf replaces it once the next is reached, and it goes with
+   the last copy of the cursor. `step` does no more than before, so there is no cost for an entry. The fence that leads
+   to the next leaf is read while the old leaf is still fixed.
+4. **The bitmap pages.** The data space keeps a pointer to each. Every allocation and every check of a reference reads
+   them, and there is one for each GiB, so they stay fixed for good and do not count towards the limit (Q731).
+
+Everything else copies: `UndoSpace.read` decodes a record, a chain's payload is copied a page at a time, `get`,
+`entry` and `BtCursor.next` answer copies. A scope left open would keep its pages for good; `fixed_pages` is 0 between
+operations, and the tests check it. A page freed while the scope that reached it is open leaves with that scope's
+fixes, and dropping one that a cursor still pins stops the program.
+
+### References
+
+A swizzled reference is the one pointer that is not a fix. `PagePool.adopt` alone makes them, on a descent, and writes
+the PID of the node that holds it in the child's frame (`PageFrame.parent`). A frame that leaves looks through that one
+node and puts its PID back (`detach`). That is enough because:
+
+- a change writes a reference as a PID (`reference`), and an inner node's image moved to another page (a split, a
+  merge, a root that grows) has its references unswizzled first (`Mtr.write_node`), so no reference comes to be
+  anywhere but where `adopt` put it;
+- a parent that leaves first takes its references with it: the page is written from an unswizzled copy, and read
+  back it holds PIDs. The child's `parent` then names a page that is not resident, or one that no longer holds its
+  address, and `detach` finds nothing to do;
+- a second parent, which only a damaged tree has, takes the address from the first.
+
+`check_pool` (`btree_check.sysl`) checks all of it: each swizzled reference names a resident frame that knows of it.
+
+### Frames set aside
+
+A change must not find the pool full half way. `PageSpace.reserve(n)` sets `n` frames aside as well as making room in
+the segment, `UndoSpace.reserve` one for an undo page, and `fix_new` takes from them; what is left is given back as
+the scope ends. So a pool with nothing to evict refuses a change before it begins, with `resource_exhausted` (`T1008`), or with
+the error of the dirty page that could not be written, and nothing is changed or logged. A value whose chain has more
+pages than the pool can free is refused the same way (Q735).
+
+Some steps cannot be refused: a rollback, recovery, and the catalog's own rewriting of counters and job rows. Refused,
+they would stop the log over a shortage that passes. They run between `insist` and `relent`, when a pool that can evict
+nothing goes past its limit instead; later evictions bring it back (Q733).
+
+### Writing an evicted page
+
+A clean page just goes. A dirty one is written first through `write_page`, which the checkpoint uses too: the log is
+made durable to the end of the last mini-transaction that changed the page (D5), then a copy is unswizzled, sealed and
+written, and the segment owes a sync. The write is not synced there. The page moves from the dirty table to `unsynced`.
+
+Until the segment's next sync the system may still lose that write, and the frame that could write it again is gone.
+`redo_lsn` cannot have passed the page's changes (below), so the log still has them, and a crash loses nothing. What
+must not happen is going on from the lost write:
+
+- `away` keeps the `page_lsn` of each page evicted since its segment's last sync. A read that gives another, or a page
+  that fails its checks, is a lost write met before the sync could report it;
+- a growth's own sync that fails may have dropped the write and leave the next sync to succeed (Q723). A page still
+  resident is made dirty again; one evicted cannot be.
+
+Each stops the pool and the log as a failed sync does (D14, Q732), and the next start redoes the page.
+
+Once the log or a sync has failed, nothing is evicted. A mini-transaction whose append failed has changed its pages and
+entered none in the dirty table, so a page that looks clean there may not be; and no write can be trusted. A page that
+needs a frame then gets the failure, and pages that are resident go on serving reads.
+
+### Eviction beside a checkpoint, and `redo_lsn`
+
+An eviction never moves `redo_lsn`, and needs nothing from a checkpoint. Take one that began at B while `CONTROL` names
+R:
+
+- *A page on the checkpoint's list is evicted before its turn.* It was written by the eviction, so the checkpoint finds
+  it gone from the dirty table and passes on. Its segment is in `owing`, and `sync_segments` syncs every segment there
+  before `CONTROL` names B, whoever wrote to it. So each change below B is in the segments and synced, as step 1 below
+  needs.
+- *It is read back and changed again, still before the sync.* It is dirty again with a `rec_lsn` above B, and what it
+  held below B was written. If that write is lost, redo from B needs only the first record after B, which is an `FPI`,
+  since the page's `page_lsn` was below B (step 2).
+- *A page evicted with changes above B.* The log has them durably, and redo skips or repeats them by `page_lsn`.
+- *The write is torn, or the process ends before the sync.* While `CONTROL` names R the first record after R of a dirty
+  page is an `FPI` or a `PAGE_INIT` (step 3), so redo starts from a whole image; a page not changed since R is not
+  dirty, and never written.
+- *A sync takes pages from more than one source.* `unsynced`, `owing` and `away` are emptied only when every segment
+  owed has been synced.
+
+Redo evicts as well, so a database larger than the pool can be opened: a redone page is dirty, the log it came from is
+durable, and a crash during recovery redoes from the same `redo_lsn`. Redo takes pages before their segment has been grown to
+hold them; such a page stays until `keep_live` has made the room.
+
+### The smallest pool
+
+An operation needs the frames it holds at once: a path from root to leaf, the siblings of a merge or the new pages
+of a split at each level, the lane's undo page and the next, and a leaf for each cursor open. The limit of 64 frames is
+beyond any single change but a long chain's. A smaller pool, which only a test makes, works as long as its largest
+operation fits, and refuses the operation that does not.
 
 ## Checkpoints
 
@@ -209,5 +325,5 @@ B and it, and written, would then have a next change with no image in the redo r
   table. The pool is single-threaded, as the store is.
 - A background writer: the server's one thread writes a checkpoint's pages, a bounded share a turn. `BufferPool` keeps a
   `rec_lsn` for each frame that nothing reads; the checkpoints are the page pool's.
-- Eviction from the page pool: every page an open or a statement reaches stays in memory.
+- `memory_limit` bounds the page pool alone. The transaction table, sorts and results are not counted.
 - An index whose root page cannot be read fails the open, since the open reads each root for its tree's id.

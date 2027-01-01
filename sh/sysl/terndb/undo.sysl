@@ -296,8 +296,8 @@ undo_next(a: u64, len: usize) -> u64
  * whole allocation state (`docs/design/undo.md` § Spec gaps).
  */
 struct UndoSpace
-    /** The frame of each live page, page `base` first; `None` for one not loaded from its segment yet,
-     * which only a space over a page pool has (`page`).
+    /** The frame of each live page, page `base` first. Over a page pool every one is `None`: the pool's
+     * frame table alone says which pages are resident (`page`).
      */
     pages: Buf[Option[&PageFrame]]
     base: u64
@@ -314,40 +314,54 @@ struct UndoSpace
     /** Where the log ends: the lane's position, or the first address of the next page. */
     end(self) -> u64 = if self.lane != 0 then self.lane else undo_page_first(self.next_page)
 
-    /** The frame of undo page `n`, if it is live and resident. */
-    frame(self, n: u64) -> Option[&PageFrame] =
-        if n >= self.base && n < self.next_page then self.pages[usize(n - self.base)] else None
+    /** Begins and ends a scope, as `PageSpace.enter` and `PageSpace.leave` do. */
+    private[terndb] enter(self) -> PoolMark = self.pool match
+        None -> PoolMark(0, 0, 0)
+        Some(p) -> p.mark()
 
-    /** The frame of live undo page `n`, to read or change: the one it has, or, with a pool, the page
-     * read from its segment. The pool never evicts, so its fix is handed straight back. A page that
-     * cannot be loaded answers `PagePool.fix`'s error (`io_error` or `data_corrupted`), and one that
-     * loads and is no undo page of owner 0 is `data_corrupted`; either is left not resident with no fix
-     * on it, so the next use reads it again (D15, Q706). A page that is not live is `data_corrupted`.
+    private[terndb] leave(self, m: PoolMark) = self.pool match
+        None -> ()
+        Some(p) -> p.let_go(m)
+
+    /** The frame of undo page `n`, if it is live and resident; with a pool, one that no scope keeps fixed
+     * for having been looked at here.
+     */
+    frame(self, n: u64) -> Option[&PageFrame]
+        if n < self.base || n >= self.next_page then return None
+
+        self.pool match
+            None -> self.pages[usize(n - self.base)]
+            Some(p) -> p.frames.get(UndoSpaceTag | n)
+
+    /** The frame of live undo page `n`, to read or change: the one it has, or, with a pool, the one the
+     * pool has or reads from the page's segment, fixed until the open scope ends. A page that
+     * cannot be loaded answers `PagePool.fix`'s error (`io_error`, `data_corrupted` or
+     * `resource_exhausted`), and one that loads and is no undo page of owner 0 is `data_corrupted`; either
+     * is left not resident with no fix on it, so the next use reads it again (D15, Q706). A page that is
+     * not live is `data_corrupted`.
      */
     private[terndb] page(*self, n: u64) -> Result[*PageFrame, CodecError]
         if n < self.base || n >= self.next_page then return corrupt("an undo address on a page that is not live")
 
         self.pages[usize(n - self.base)] match
             Some(f) -> Ok(&*f)
-            None -> self.load(n)
+            None -> self.pooled_page(n)
 
-    private load(*self, n: u64) -> Result[*PageFrame, CodecError]
+    private pooled_page(*self, n: u64) -> Result[*PageFrame, CodecError]
         val pid = UndoSpaceTag | n
 
         val pool = self.pool match
             Some(p) -> p
             None -> panic(s"undo page $n has no frame")
 
-        val resident = pool.resident(pid)
-        val f = pool.fix(pid)?
-        val _ = pool.unfix(&*f)
+        val loads = pool.loads
+        val f = pool.hold(pid)?
 
-        if f.page[6] != PageTypeUndo || page_owner(&*f) != 0
-            if !resident then pool.drop(pid)
+        if f.page[6] != PageTypeUndo || page_owner(f) != 0
+            if pool.loads != loads then pool.discard(pid)
             return Err(corrupted(pid, "not an undo page"))
 
-        self.pages[usize(n - self.base)] = Some(f)
-        Ok(&*f)
+        Ok(f)
 
     /** Appends record `rec` and answers its address. A record goes on the lane's page when it fills
      * the page exactly or leaves at least a PAD's room; otherwise the lane covers the tail with PAD
@@ -364,6 +378,8 @@ struct UndoSpace
     append_for(*self, txn: u64, rec: []const u8) -> Result[u64, CodecError]
         val n = rec.len
         if n > UndoPageRoom then return fail("D2002", "an undo record longer than an undo page holds")
+        val scope = self.enter()
+        defer self.leave(scope)
         self.reserve(n)?
         var m = mtr(self.sink, txn)
         if !self.lane_holds(n) then self.leave_page_in(&m)
@@ -385,9 +401,9 @@ struct UndoSpace
         n == room || n + UndoPadMin <= room
 
     /** Loads the lane's page, which a record of `n` bytes or the PAD before it goes on, and makes room
-     * for the page the record would take, if it takes one, changing no page: after it, appending that
-     * record cannot fail for want of a page (Q677, Q706). A refusal is the pool's error. In memory mode
-     * there is nothing to reserve.
+     * for the page the record would take, if it takes one, changing no page: after it, and until the
+     * scope it is called in ends, appending that record cannot fail for want of a page (Q677, Q706). A
+     * refusal is the pool's error. In memory mode there is nothing to reserve.
      */
     reserve(*self, n: usize) -> Result[unit, CodecError]
         val pool = self.pool match
@@ -396,12 +412,15 @@ struct UndoSpace
 
         if self.lane != 0 then val _ = self.page(self.lane / 16384)?
         if self.lane_holds(n) then return Ok(())
+        pool.reserve_undo()?
         pool.make_room(UndoSpaceTag | self.next_page)
 
     /** The lane leaves its page, which is resident, covering the unused tail with one PAD record (§5.1
      * rule 2), in a mini-transaction of its own.
      */
     leave_page(*self)
+        val scope = self.enter()
+        defer self.leave(scope)
         var m = mtr(self.sink, 0)
         self.leave_page_in(&m)
         m.commit()
@@ -424,7 +443,7 @@ struct UndoSpace
             None -> PageFrame(UndoSpaceTag | n, 0, 0, [0; 16384])
             Some(p) -> pooled_new_frame(p, UndoSpaceTag | n)
         m.init_page(&*f, PageTypeUndo, 0)
-        self.pages.push(Some(f))
+        self.pages.push(if self.pool.is_none() then Some(f) else None)
         self.next_page = n + 1
         self.lane = undo_page_first(n)
 
@@ -437,7 +456,8 @@ struct UndoSpace
         if a < self.low then return corrupt("an undo address below undo_low (rule D17)")
         if a >= self.end() then return corrupt("an undo address past the end of the undo log")
         val n = a / 16384
-
+        val scope = self.enter()
+        defer self.leave(scope)
         val f = self.page(n)?
         val stop = if self.lane != 0 && self.lane / 16384 == n then usize(self.lane % 16384) else DbPageSize
         decode_undo_record(f.page[usize(a % 16384)..<stop])
@@ -453,6 +473,8 @@ struct UndoSpace
      * changes nothing.
      */
     truncate_to(*self, a: u64)
+        val scope = self.enter()
+        defer self.leave(scope)
         var to = a
 
         if to == self.end() && to > self.low && self.lane_loads()
@@ -767,17 +789,21 @@ struct UndoRows
      * (`BTree.delete_in`, Q696).
      */
     private change_row(*self, oid: u64, key: []const u8, img: Option[RowImage], plan: []const bool, gone: []const ColumnImage) -> Result[unit, CodecError]
+        val scope = self.data.enter()
+        defer self.data.leave(scope)
         val freed = self.pages_of_chains(oid, gone)?
 
         img match
             Some(im) -> self.reserve_row(oid, key, im, plan, false)?
-            None -> if self.data.pool.is_some() then val _ = self.current(oid, key)?
+            None -> self.tree_of(oid) match
+                Some(t) -> t.load_path(key)?
+                None -> ()
 
         self.apply_row(oid, key, img, plan, freed.view(), false)
 
     /** The pages of the chains that the out-of-line columns among `cols`, of a row of `oid`, name, each
-     * chain checked as `chain_pages` does and its pages loaded: all that a change which frees them can
-     * fail on, found before it begins.
+     * chain checked as `chain_pages` does and its pages read: all that a change which frees them can
+     * fail on, found before it begins. Freeing a page does not read it again.
      */
     private pages_of_chains(*self, oid: u64, cols: []const ColumnImage) -> Result[Buf[u64], CodecError]
         val out = buf[u64]()
@@ -789,7 +815,8 @@ struct UndoRows
 
     /** Reserves the data pages storing `img` can take: the table's tree when it has none, each chain
      * `plan` calls for, and the leaf's split (Q677); and loads every page of the tree the change
-     * reaches, `strict` as `BTree.delete_in` says. Nothing in memory mode.
+     * reaches, `strict` as `BTree.delete_in` says. They stay fixed in the caller's scope, which the
+     * change ends within. Nothing in memory mode.
      */
     private reserve_row(*self, oid: u64, key: []const u8, img: RowImage, plan: []const bool, strict: bool) -> Result[unit, CodecError]
         if self.data.pool.is_none() then return Ok(())
@@ -817,6 +844,8 @@ struct UndoRows
      */
     private write_row(*self, txn: u64, rec: UndoRecord, img: RowImage, plan: []const bool) -> Result[UndoWrite, CodecError]
         val key = rec.key.view()
+        val scope = self.data.enter()
+        defer self.data.leave(scope)
         if self.space.pool.is_some() then self.space.reserve(encode_undo_record(rec).len())?
         self.reserve_row(rec.oid, key, img, plan, true)?
         val addr = self.log(txn, rec)?
@@ -900,6 +929,24 @@ struct UndoRows
      */
     put_row(*self, oid: u64, key: []const u8, img: RowImage)
         val _ = self.store_row(oid, key, img)
+
+    /** `put_row` of a row whose loss would be a fault, and which no statement is there to answer for: one
+     * that cannot be written stops the log (`stop_log`), and the next start takes the row from the log.
+     */
+    private[terndb] keep_row(*self, oid: u64, key: []const u8, img: RowImage)
+        self.data.insist()
+        val r = self.store_row(oid, key, img)
+        self.data.relent()
+
+        r match
+            Ok(_) -> ()
+            Err(e) -> self.stop_unread(s"a row of system table $oid", e)
+
+    /** Stops the log with the error `e` of a page that `what`, with no one to answer, needed (`stop_log`),
+     * as the `io_error` it then is to every later commit.
+     */
+    private[terndb] stop_unread(*self, what: string, e: CodecError)
+        self.stop_log(if e.code == "D4004" then e else refusal("D4004", s"$what: ${e.message}", e.details.view()))
 
     /** Every row of the leaf, by table and then key. */
     leaf_rows(self) -> Result[Buf[LeafRow], CodecError]
@@ -1043,11 +1090,14 @@ struct UndoRows
 
     /** Makes secondary index `index_oid` an empty tree on data page `root`, an allocated page no tree
      * holds (`drop_index_below`'s): what `index_tree_for` and `move_index` make together, taking no
-     * page, for when none can be made (Q677). `index_oid` must have no tree.
+     * page, for when none can be made (Q677), and reading none (`PageSpace.blank_frame`). `index_oid` must
+     * have no tree.
      */
     empty_index_on(*self, index_oid: u64, root: u64)
+        val scope = self.data.enter()
+        defer self.data.leave(scope)
         var m = mtr(self.data.sink, 0)
-        m.write_node(&*self.data.frame(root).unwrap(), index_oid, NodeImage(0, None, None, buf(), 0, true))
+        m.write_node(self.data.blank_frame(root), index_oid, NodeImage(0, None, None, buf(), 0, true))
         m.commit()
         var at: usize = 0
 
@@ -1105,6 +1155,9 @@ struct UndoRows
      * with nothing changed.
      */
     drop_index_below(*self, index_oid: u64) -> Result[u64, CodecError]
+        val scope = self.data.enter()
+        defer self.data.leave(scope)
+
         for i in 0..<self.indexes.len()
             if self.indexes[i].oid == index_oid
                 val t = self.indexes[i].tree
@@ -1137,6 +1190,9 @@ struct UndoRows
      * answered, with nothing changed.
      */
     move_index(*self, index_oid: u64, onto: u64) -> Result[unit, CodecError]
+        val scope = self.data.enter()
+        defer self.data.leave(scope)
+
         for i in 0..<self.indexes.len()
             if self.indexes[i].oid == index_oid
                 val t = self.indexes[i].tree
@@ -1195,6 +1251,8 @@ struct UndoRows
     // between the two has a record recovery passes over, never a change nothing takes back.
     private sec_change(*self, txn: u64, oid: u64, key: []const u8, index_oid: u64, entry: []const u8, mark: bool) -> Result[bool, CodecError]
         if !self.is_active(txn) then return fail("W2001", "the transaction is not active")
+        val scope = self.data.enter()
+        defer self.data.leave(scope)
         self.reserve_entry(txn, oid, key, index_oid, entry, mark)?
         val t = self.index_tree_for(index_oid)?
         var flags: u8 = 0
@@ -1555,10 +1613,13 @@ struct UndoRows
     // (§6.9, §6.10). A step that restores a longer row may split its leaf; when the page for that
     // cannot be made the rollback ends before the step, and since its caller must not go on over rows
     // half rolled back, the log stops: recovery takes the steps left (Q686). The same follows a step
-    // whose own row or entry cannot be read, whatever the error. The pages a transaction changed stay
-    // resident until it ends, so a damaged page elsewhere, a leaf's sibling included, stops none (Q696).
+    // whose own undo record, row or entry cannot be read, whatever the error: a page the transaction
+    // changed may have been evicted since. A damaged page elsewhere, a leaf's sibling included, stops none
+    // (Q696), and nor does a page pool with no frame to give, which goes past its limit (Q733).
     private roll_back(*self, txn: u64, stop: u64, partial: bool) -> Result[unit, CodecError]
+        self.data.insist()
         val r = self.roll_back_steps(txn, stop, partial)
+        self.data.relent()
         self.space.sink.compensate(None)
 
         r match
@@ -2182,6 +2243,8 @@ private holds_oid(oids: []const u64, oid: u64) -> bool
  * would have told it: a freed page may be taken again with no room reserved for it.
  */
 private[terndb] tree_pages(t: BTree) -> Result[Buf[u64], CodecError]
+    val scope = t.space.enter()
+    defer t.space.leave(scope)
     val out = buf[u64]()
     val root = t.root_frame()?
     if !node_is_leaf(root) then pages_below(t.space, root, out)?
@@ -2193,7 +2256,7 @@ private pages_below(space: &PageSpace, p: *PageFrame, out: Buf[u64]) -> Result[u
         val pid = ref_pid(node_child(p, c))
 
         if node_level(p) > 1
-            pages_below(space, space.child_frame(p, c)?, out)?
+            pages_below_child(space, p, c, out)?
         else
             space.pool match
                 Some(pool) ->
@@ -2204,6 +2267,13 @@ private pages_below(space: &PageSpace, p: *PageFrame, out: Buf[u64]) -> Result[u
         out.push(pid)
 
     Ok(())
+
+// `pages_below` of child `c` of `p`, which is fixed only meanwhile, so that no more nodes are fixed than
+// the tree has levels.
+private pages_below_child(space: &PageSpace, p: *PageFrame, c: usize, out: Buf[u64]) -> Result[unit, CodecError]
+    val scope = space.enter()
+    defer space.leave(scope)
+    pages_below(space, space.child_frame(p, c)?, out)
 
 /** Frees each of `pids` through `m`: once, though a damaged stub may name another chain's page. */
 private free_pages(space: &PageSpace, m: *Mtr, pids: []const u64)

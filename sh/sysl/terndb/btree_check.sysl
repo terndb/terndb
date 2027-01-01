@@ -55,14 +55,13 @@ struct ChainRoot
 
 /** Checks every tree of `trees` and every overflow chain of `chains`, all in `space`, and that
  * together with the bitmap pages they reach every allocated page exactly once and nothing else
- * (D21): no page leaked, none reached twice, none reached that is free. The trees' pages are to be
- * resident; the chains' are loaded first if they are not.
+ * (D21): no page leaked, none reached twice, none reached that is free. Over a page pool each page is
+ * loaded as it is reached, and kept fixed only while it is checked, so the pool may be far smaller than
+ * the space; the pool's own links are checked with it (`check_pool`).
  */
 check_space(space: &PageSpace, trees: []const BTree, chains: []const ChainRoot) -> Result[Buf[BtStats], CodecError]
-    if space.pool.is_some()
-        for c in chains
-            val _ = chain_pages(space, c.owner, c.stub)
-
+    val scope = space.enter()
+    defer space.leave(scope)
     var frames = buf[FrameAt]()
 
     for (pid, f) in space.map.iter()
@@ -70,11 +69,16 @@ check_space(space: &PageSpace, trees: []const BTree, chains: []const ChainRoot) 
         if !space.is_allocated(f.pid) then return corrupt(f.pid, "a free page still has a frame")
         frames.push(FrameAt(u64(usize(&*f)), f.pid))
 
+    space.pool match
+        Some(p) -> check_pool(space, p)?
+        None -> ()
+
     sort_by(frames.view_mut(), (a, b) -> a.addr < b.addr)
     val st: &CheckState = CheckState(space, 0, frames, buf(), 0, 0, 0, false)
+
     val mapped = space.map.last() match
         Some((pid, _)) -> usize(pid) + 1
-        None -> 0
+        None -> if space.pool.is_some() then end_of_space(space) else 0
 
     for i in 0..<mapped
         st.seen.push(false)
@@ -87,9 +91,12 @@ check_space(space: &PageSpace, trees: []const BTree, chains: []const ChainRoot) 
         st.pages = 0
         st.leaves = 0
         st.entries = 0
-        val root = t.space.frame(t.root) match
-            Some(f) -> &*f
-            None -> return corrupt(t.root, "the root has no frame")
+        val root = if space.pool.is_some()
+            t.root_frame()?
+        else
+            space.frame(t.root) match
+                Some(f) -> &*f
+                None -> return corrupt(t.root, "the root has no frame")
         if !lower_infinite(root) || !upper_infinite(root) then return corrupt(t.root, "the root's fences are not infinite")
         // A secondary index's tree carries node flags bit 3 on every node (§3.3), the root's saying which.
         st.secondary = node_secondary(root)
@@ -105,10 +112,7 @@ check_space(space: &PageSpace, trees: []const BTree, chains: []const ChainRoot) 
             if usize(pid) >= st.seen.len() then return corrupt(pid, "a reachable page has no frame")
             if st.seen[usize(pid)] then return corrupt(pid, s"the page is reached twice, the second time by the overflow chain ${c.named_by} names")
             st.seen[usize(pid)] = true
-            val p = &*space.frame(pid).unwrap()
-            val lsn_ok = rd64(p, 8) == 0 || space.sink.logging()
-            if rd32(p, 0) != 0 || rd16(p, 4) != DbPageFormat || !lsn_ok || p.page[7] != 0 || rd16(p, 30) != 0 || rd32(p, 44) != 0
-                return corrupt(pid, "the overflow page's header is wrong")
+            check_overflow_header(space, c.owner, pid)?
 
     for i in 0..<st.seen.len()
         if space.is_allocated(u64(i)) && !st.seen[i]
@@ -123,6 +127,64 @@ check_space(space: &PageSpace, trees: []const BTree, chains: []const ChainRoot) 
     Ok(out)
 
 private corrupt[T](pid: u64, message: string) -> Result[T, CodecError] = fail("D1001", s"page $pid: $message")
+
+private check_overflow_header(space: &PageSpace, owner: u64, pid: u64) -> Result[unit, CodecError]
+    val scope = space.enter()
+    defer space.leave(scope)
+    val p = space.overflow_frame(pid, owner)?
+    val lsn_ok = rd64(p, 8) == 0 || space.sink.logging()
+    if rd32(p, 0) != 0 || rd16(p, 4) != DbPageFormat || !lsn_ok || p.page[7] != 0 || rd16(p, 30) != 0 || rd32(p, 44) != 0
+        return corrupt(pid, "the overflow page's header is wrong")
+    Ok(())
+
+// One past the last allocated page of `space`.
+private end_of_space(space: &PageSpace) -> usize
+    var n = u64(space.bitmaps.len()) * SegmentPages
+
+    while n > 0 && !space.is_allocated(n - 1)
+        n -= 1
+
+    usize(n)
+
+/** Checks the links of the frames of `pool`, which `space` is over: each frame is where its `slot` and
+ * the frame table say, a resident data page is allocated, and every swizzled reference in a resident
+ * inner node names the frame of a resident page whose `parent` is that node, so that evicting the page
+ * finds the reference. A failure is `D1001`, naming the page.
+ */
+check_pool(space: &PageSpace, pool: &PagePool) -> Result[unit, CodecError]
+    if pool.frames.len() != pool.ring.len() then return corrupt(0, "the pool's ring and its frame table differ")
+    var frames = buf[FrameAt]()
+
+    for i in 0..<pool.ring.len()
+        val f = pool.ring[i]
+        if f.slot != i + 1 then return corrupt(f.pid, "the frame is not at its slot")
+        if !pool.resident(f.pid) then return corrupt(f.pid, "a frame of the ring is not in the frame table")
+        if f.pid & UndoSpaceTag == 0 && !space.is_allocated(f.pid) then return corrupt(f.pid, "a free page still has a frame")
+        frames.push(FrameAt(u64(usize(&*f)), f.pid))
+
+    sort_by(frames.view_mut(), (a, b) -> a.addr < b.addr)
+
+    for p in pool.ring
+        if p.page[6] != PageTypeInner then continue
+
+        for c in 0..node_count(&*p)
+            val r = node_child(&*p, c)
+            if r & SwizzleTag == 0 then continue
+            if !holds_addr(frames, r & ~SwizzleTag) then return corrupt(p.pid, s"child $c is a swizzled reference to no frame")
+            if unswizzle(r).parent != p.pid then return corrupt(p.pid, s"child $c is a swizzled reference its frame does not know of")
+
+    Ok(())
+
+// Whether one of `frames`, sorted by address, is at `addr`.
+private holds_addr(frames: Buf[FrameAt], addr: u64) -> bool
+    var lo: usize = 0
+    var hi = frames.len()
+
+    while lo < hi
+        val mid = lo + (hi - lo) / 2
+        if frames[mid].addr < addr then lo = mid + 1 else hi = mid
+
+    lo < frames.len() && frames[lo].addr == addr
 
 /** Each segment's bitmap page (§3.7): its header, its own bit, and its count. */
 private check_bitmaps(st: &CheckState) -> Result[unit, CodecError]
@@ -201,7 +263,9 @@ private check_node(st: &CheckState, p: *PageFrame, level: usize, lower: Option[B
             Some(u) -> if key.view() >= u.view() then return corrupt(pid, s"slot $i's key is not below the upper fence")
             None -> ()
         if level == 0 && key.len() + vlen > MaxLeafEntry then return corrupt(pid, s"slot $i's entry is larger than $MaxLeafEntry")
-        if level > 0 && (vlen != 8 || get_u64_le(slot_value(p, i)).unwrap() & SwizzleTag == 0)
+        if level > 0 && vlen != 8 then return corrupt(pid, s"slot $i is not a child reference")
+        // Over a pool a reference is a PID until a descent swizzles it.
+        if level > 0 && st.space.pool.is_none() && get_u64_le(slot_value(p, i)).unwrap() & SwizzleTag == 0
             return corrupt(pid, s"slot $i is not a swizzled child reference")
         prev = key
 
@@ -239,14 +303,18 @@ private check_node(st: &CheckState, p: *PageFrame, level: usize, lower: Option[B
     // The children: child `c` holds keys in [key(c − 1), key(c)), the upper child those at or above
     // the last key (§3.4), each one level down.
     for c in 0..n
-        val r = node_child(p, c)
-        val child = resolve(st, pid, r)?
-        val lo = if c == 0 then lower else Some(slot_key(p, c - 1))
-        val hi = if c == n then upper else Some(slot_key(p, c))
-        check_node(st, child, level - 1, lo, hi, false)?
+        check_child(st, p, c, level, lower, upper)?
 
     Ok(())
 end check_node
+
+private check_child(st: &CheckState, p: *PageFrame, c: usize, level: usize, lower: Option[Buf[u8]], upper: Option[Buf[u8]]) -> Result[unit, CodecError]
+    val scope = st.space.enter()
+    defer st.space.leave(scope)
+    val child = if st.space.pool.is_some() then st.space.child_frame(p, c)? else resolve(st, p.pid, node_child(p, c))?
+    val lo = if c == 0 then lower else Some(slot_key(p, c - 1))
+    val hi = if c == node_count(p) then upper else Some(slot_key(p, c))
+    check_node(st, child, level - 1, lo, hi, false)
 
 /** The frame child reference `r` of page `parent` names, refusing one that is not swizzled or names
  * no frame of the space.
@@ -254,14 +322,7 @@ end check_node
 private resolve(st: &CheckState, parent: u64, r: u64) -> Result[*PageFrame, CodecError]
     if r & SwizzleTag == 0 then return corrupt(parent, "a child reference is not swizzled")
     val addr = r & ~SwizzleTag
-    var lo: usize = 0
-    var hi = st.frames.len()
-
-    while lo < hi
-        val mid = lo + (hi - lo) / 2
-        if st.frames[mid].addr < addr then lo = mid + 1 else hi = mid
-
-    if lo == st.frames.len() || st.frames[lo].addr != addr then return corrupt(parent, "a child reference names no frame")
+    if !holds_addr(st.frames, addr) then return corrupt(parent, "a child reference names no frame")
     Ok(unswizzle(r))
 
 private check_fence(p: *PageFrame, want: Option[Buf[u8]], infinite: bool, at: usize, bytes: []const u8) -> Result[unit, CodecError]

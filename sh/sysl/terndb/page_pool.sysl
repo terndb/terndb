@@ -1,6 +1,6 @@
 module sh.sysl.terndb
 
-import sysl.buf.buf
+import sysl.buf.{Buf, buf}
 import sysl.container.{Map, map}
 import sysl.slices.{fill, sort_by}
 
@@ -8,11 +8,44 @@ import sysl.slices.{fill, sort_by}
 // § Swizzling): its frames are `PageFrame`s, the same frames the in-memory mode's trees run over, so a
 // tree reaches a pooled page exactly as it reaches an in-memory one. A page is fixed into its frame,
 // read from its segment when it is not resident, and unfixed; a new page's segment is created or
-// grown first, each change logged durably before the file changes (§6.9, Q660). The pool never
-// evicts (Q675): a frame, and every swizzled reference to it, stays valid while its page is resident.
+// grown first, each change logged durably before the file changes (§6.9, Q660). A pool with a limit
+// evicts: a page no fix holds gives its frame up, written to its segment first when it is dirty, and
+// the swizzled reference to it becomes its PID again (`docs/design/buffer.md` § Eviction from the page
+// pool). So a frame, and every pointer into it, stays valid only while a fix holds it.
 
 /** How far a data segment grows at a time: 4,096 pages, 64 MiB (§2.3, Q676). */
 const DataSegmentStep: u64 = 4096
+
+/** What a page pool is given when the database has no `memory_limit`: 1 GiB (Q730). */
+const DefaultPoolMemory: u64 = 1073741824
+
+/** The fewest frames a database's page pool has, whatever its `memory_limit`: 1 MiB (Q730). */
+const MinPoolFrames: u64 = 64
+
+/** How many frames the page pool of a database given `memory_limit` octets has; 0 is no limit, and
+ * then the pool has `DefaultPoolMemory` (Q730).
+ */
+pool_frames_for(memory_limit: u64) -> usize
+    val n = (if memory_limit == 0 then DefaultPoolMemory else memory_limit) / u64(DbPageSize)
+    usize(if n < MinPoolFrames then MinPoolFrames else n)
+
+/** Where a scope of a pool's fixes began (`PagePool.mark`): how many frames the scopes around it hold,
+ * and how many they have reserved for new data and undo pages.
+ */
+struct PoolMark derives Eq
+    held: usize
+    data: usize
+    undo: usize
+
+/** One fix of a frame that outlives the scope it was reached in, as a cursor's of its leaf does: the
+ * fix goes when the last reference to the pin does.
+ */
+struct FramePin
+    frame: &PageFrame
+
+impl Drop for FramePin
+    drop(self)
+        self.frame.fixes -= 1
 
 /** The frames of the pages resident from a database's segment files, found by PID through the frame
  * table. Each frame counts its own fixes (`PageFrame.fixes`), so a fix through a swizzled reference
@@ -20,6 +53,31 @@ const DataSegmentStep: u64 = 4096
  */
 struct PagePool
     frames: Map[u64, &PageFrame]
+    /** The same frames in the order the clock sweeps them; `PageFrame.slot` is a frame's place, from
+     * 1.
+     */
+    ring: Buf[&PageFrame]
+    /** The frame the clock looks at next. */
+    hand: usize
+    /** The most frames the pool has, those of `kept` not counted; 0 is no limit, and nothing is ever
+     * evicted.
+     */
+    capacity: usize
+    /** The frames fixed by the open scopes, oldest first, one entry for each fix. */
+    held: Buf[&PageFrame]
+    /** Frames set aside for new data pages, and for a new undo page, by the open scopes. */
+    reserved_data: usize
+    reserved_undo: usize
+    /** The bitmap pages, which the page space keeps fixed as long as the pool lives. */
+    kept: Map[u64, bool]
+    /** How many steps under way are never refused a frame (`insist`). */
+    insisting: usize
+    /** Pages evicted so far. */
+    evictions: u64
+    /** The `page_lsn` of each page evicted since its segment was last synced, as it was written: what
+     * reading it back must give.
+     */
+    away: Map[u64, u64]
     /** The page count each segment touched so far is known to hold, by segment key (`segment_of`). */
     sizes: Map[u64, u64]
     devices: Map[u64, &BlockDevice]
@@ -52,19 +110,23 @@ struct PagePool
         Some(f) -> f.fixes
         None -> 0
 
-    /** How many resident pages are fixed at all. */
+    /** How many resident pages are fixed at all, a bitmap page only when something besides the page
+     * space fixes it.
+     */
     fixed_pages(self) -> usize
         var n: usize = 0
 
-        for (_, f) in self.frames
-            if f.fixes > 0 then n += 1
+        for f in self.ring
+            if f.fixes > (if self.kept.has(f.pid) then 1 else 0) then n += 1
 
         n
 
     /** Fixes page `pid`, reading it from its segment if it is not resident. A PID with the swizzle
      * tag or of a reserved space, or a page that fails its checks (a page never written included), is
      * `data_corrupted` (`D1001`); a segment that cannot be opened or read, or that ends before the
-     * page, is `io_error` (`D4004`). Either leaves the page not resident.
+     * page, is `io_error` (`D4004`); and a pool at its limit with no page to evict is
+     * `resource_exhausted` (`T1008`), or that page's `io_error` when it is dirty and cannot be written.
+     * Each leaves the page not resident.
      */
     fix(*self, pid: u64) -> Result[&PageFrame, CodecError]
         self.probes += 1
@@ -72,21 +134,225 @@ struct PagePool
         self.frames.get(pid) match
             Some(f) ->
                 f.fixes += 1
+                f.used = true
                 return Ok(f)
             None -> ()
 
+        val _ = segment_of(pid)?
+        self.free_frames(1)?
         val f: &PageFrame = PageFrame(pid, 0, 0, [0; 16384])
         self.load(&*f)?
         f.fixes = 1
-        self.frames.put(pid, f)
+        self.enter_frame(f)
         Ok(f)
+
+    // Frame `f`, in none, becomes one of the pool's.
+    private enter_frame(*self, f: &PageFrame)
+        self.ring.push(f)
+        f.slot = self.ring.len()
+        f.used = true
+        self.frames.put(f.pid, f)
+
+    // Frame `f` is the pool's no longer. No page refers to it by address from here on.
+    private leave_frame(*self, f: &PageFrame)
+        self.detach(&*f)
+        val i = f.slot - 1
+        val last = self.ring.pop().unwrap()
+
+        if i < self.ring.len()
+            self.ring[i] = last
+            last.slot = i + 1
+
+        f.slot = 0
+        val _ = self.frames.remove(f.pid)
+
+    // -- scopes -------------------------------------------------------------------------------------
+
+    /** Begins a scope: the frames `hold` and `hold_frame` answer from here on stay fixed, and the frames
+     * reserved stay reserved, until `let_go` is given the answer. Scopes nest.
+     */
+    mark(self) -> PoolMark = PoolMark(self.held.len(), self.reserved_data, self.reserved_undo)
+
+    /** Ends the scope `m` began. */
+    let_go(*self, m: PoolMark)
+        while self.held.len() > m.held
+            val f = self.held.pop().unwrap()
+            // A page dropped meanwhile took its fixes with it.
+            if f.fixes > 0 then f.fixes -= 1
+
+        if self.reserved_data > m.data then self.reserved_data = m.data
+        if self.reserved_undo > m.undo then self.reserved_undo = m.undo
+
+    /** `fix`, handed back when the innermost open scope ends. */
+    hold(*self, pid: u64) -> Result[*PageFrame, CodecError]
+        val f = self.fix(pid)?
+        self.held.push(f)
+        Ok(&*f)
+
+    /** `hold` of the page in frame `f`, one of the pool's, which a swizzled reference names: no probe of
+     * the frame table, and nothing that can fail.
+     */
+    hold_frame(*self, f: *PageFrame)
+        f.fixes += 1
+        f.used = true
+        self.held.push(self.ring[f.slot - 1])
+
+    /** A fix of the page in frame `f`, one of the pool's, that lives as long as the answer does. */
+    pin(*self, f: *PageFrame) -> &FramePin
+        f.fixes += 1
+        FramePin(self.ring[f.slot - 1])
+
+    /** Keeps the page in frame `f` fixed as long as the pool lives, outside its limit: a bitmap page,
+     * one for each GiB of data, which every allocation and every check of a reference reads (Q731).
+     */
+    keep(*self, f: &PageFrame)
+        if self.kept.has(f.pid) then return
+        f.fixes += 1
+        self.kept.put(f.pid, true)
+
+    /** Until `relent`, a page that needs a frame gets one, past the pool's limit when nothing can be
+     * evicted: for a step that must not be refused for want of memory, as a rollback's (Q733). The pool
+     * is brought back under its limit by the evictions that follow.
+     */
+    insist(*self)
+        self.insisting += 1
+
+    relent(*self)
+        self.insisting -= 1
+
+    /** Sets aside frames for the next `count` new data pages of the open scope, those already set aside
+     * counted in, so that `fix_new` of each cannot fail for want of one.
+     */
+    reserve_data(*self, count: usize) -> Result[unit, CodecError]
+        if count <= self.reserved_data then return Ok(())
+        self.free_frames(count - self.reserved_data)?
+        self.reserved_data = count
+        Ok(())
+
+    /** `reserve_data` for the one undo page a record can take. */
+    reserve_undo(*self) -> Result[unit, CodecError]
+        if self.reserved_undo > 0 then return Ok(())
+        self.free_frames(1)?
+        self.reserved_undo = 1
+        Ok(())
+
+    // -- eviction -----------------------------------------------------------------------------------
+
+    // Evicts pages until `n` more frames are within the limit, beside those set aside. With nothing to
+    // evict it is `resource_exhausted` (`T1008`), and with a page that cannot be written that page's
+    // error; either has evicted only pages that were written first.
+    private free_frames(*self, n: usize) -> Result[unit, CodecError]
+        if self.capacity == 0 then return Ok(())
+
+        while self.ring.len() - self.kept.len() + self.reserved_data + self.reserved_undo + n > self.capacity
+            self.evict_one() match
+                Ok(true) -> ()
+                Ok(false) ->
+                    if self.insisting > 0 then return Ok(())
+                    return Err(refusal("T1008", s"every one of the page pool's ${self.capacity} frames is in use", [Detail("frames", s"${self.capacity}")]))
+                Err(e) ->
+                    if self.insisting > 0 then return Ok(())
+                    return Err(e)
+
+        Ok(())
+
+    // Evicts the page the clock chooses, and answers false when no page can go. The hand passes over a
+    // fixed page and gives one used since it last came by a second chance. A dirty page is written first,
+    // as a checkpoint writes it; one whose segment is not yet long enough to hold it, which only redo
+    // meets, is passed over. Once the log or a sync has failed nothing is evicted: a frame may then hold
+    // a change that neither the log nor the segment has (D14).
+    private evict_one(*self) -> Result[bool, CodecError]
+        self.refuse_after_failed_sync()?
+
+        self.sink.failure() match
+            Some(e) -> return Err(e)
+            None -> ()
+
+        // With no log there is no dirty page table to say what a frame alone holds.
+        if !self.sink.logging() then return Ok(false)
+
+        for _ in 0..<2 * self.ring.len() + 1
+            if self.hand >= self.ring.len() then self.hand = 0
+            val f = self.ring[self.hand]
+            self.hand += 1
+            if f.fixes > 0 then continue
+
+            if f.used
+                f.used = false
+                continue
+
+            self.dirty.entry(f.pid) match
+                Some(d) ->
+                    if !self.has_room(f.pid) then continue
+                    self.write_page(&*f, d)?
+                None -> ()
+
+            // What a read back must find, should the page's write not last until its sync.
+            if self.unsynced.entry(f.pid).is_some() then self.away.put(f.pid, rd64(&*f, 8))
+            // The frame that takes its place on the ring is the next one looked at.
+            self.hand -= 1
+            self.leave_frame(f)
+            self.evictions += 1
+            return Ok(true)
+
+        Ok(false)
+
+    /** Enters in inner node `parent` the address of `f`, the frame of its child `c`, in place of the
+     * child's PID (§3.8 rule 2). One page at a time holds a frame's address: a second parent, which only
+     * a damaged tree has, takes it from the first.
+     */
+    adopt(*self, parent: *PageFrame, c: usize, f: *PageFrame)
+        if f.parent != parent.pid then self.detach(f)
+        set_node_child(parent, c, swizzle(f))
+        f.parent = parent.pid
+
+    // Puts the PID of the page in frame `f` back in place of every swizzled reference to it. Each is in
+    // the page `f.parent` names: `adopt` is all that makes one, a change moves a reference to another
+    // page only as a PID (`reference`, `Mtr.write_node`), and a page that left the pool took the
+    // references it held with it.
+    private detach(*self, f: *PageFrame)
+        if f.parent == 0 then return
+
+        self.frames.get(f.parent) match
+            Some(p) ->
+                if p.page[6] == PageTypeInner
+                    for c in 0..node_count(&*p)
+                        if node_child(&*p, c) == swizzle(f) then set_node_child(&*p, c, f.pid)
+            None -> ()
+
+        f.parent = 0
 
     // Reads page `f.pid` from its segment into frame `f` and checks it. The read proves the segment
     // holds the page, so a page once read always has room.
     private load(*self, f: *PageFrame) -> Result[unit, CodecError]
         val dev = self.device(segment_of(f.pid)?)?
-        page_io(dev).read(f.pid, f.page[..])?
+        val r = page_io(dev).read(f.pid, f.page[..])
+
+        r match
+            Ok(_) -> self.read_back(f, true)?
+            Err(e) -> if e.code == "D1001" then self.read_back(f, false)?
+
+        r?
         self.loaded(f)
+
+    // Refuses page `f.pid` as read into frame `f`, `sound` saying whether it passed its checks, when it
+    // was evicted since its segment's last sync and is not as it was written. The write was lost, as it
+    // may be until the sync, and with it changes that are now in the log alone: the sync that follows
+    // could report nothing, so this is a failed sync met early, and the pool and the log stop (D14).
+    private read_back(*self, f: *PageFrame, sound: bool) -> Result[unit, CodecError]
+        self.away.get(f.pid) match
+            None -> Ok(())
+            Some(lsn) ->
+                if sound && rd64(f, 8) == lsn then return Ok(())
+                val e = refusal("D4004", s"page ${f.pid} does not read back as it was written: the database must be recovered from storage", [pid_detail(f.pid)])
+                self.stop(e)
+                Err(e)
+
+    // Stops the pool and the log with `e` (D14): nothing is written, synced or evicted from here on, and
+    // nothing more is acknowledged.
+    private stop(*self, e: CodecError)
+        if self.sync_failure.is_none() then self.sync_failure = Some(e.fresh())
+        if self.dirty.stopped.is_none() then self.dirty.stopped = Some(e.fresh())
 
     // Frame `f` holds its page as the segment does: the checksum belongs to the page as written, and a
     // frame does not maintain one (§3.1 rule 3).
@@ -120,6 +386,7 @@ struct PagePool
 
         val io = page_io(self.device(key)?)
         if !io.holds(f.pid)? then return Ok(false)
+        if !self.has_room(f.pid) then self.sizes.put(key, pid_slot(f.pid)? + 1)
         io.read_unchecked(f.pid, f.page[..])?
         Ok(!zero_page(f.page[..]))
 
@@ -135,24 +402,54 @@ struct PagePool
      * page its segment holds, or zeros when none was ever written there. A page that fails its checks
      * is zeros too when `whole`, which says that the record is an `FPI` or a `PAGE_INIT` and so gives
      * every byte of the page, and `data_corrupted` (`D1001`) naming the PID when not. A page that
-     * cannot be read is `io_error` (`D4004`).
+     * cannot be read is `io_error` (`D4004`). The frame is not fixed: it is the caller's until the next
+     * page is asked for. Redo is never refused a frame.
      */
     redo_frame(*self, pid: u64, whole: bool) -> Result[&PageFrame, CodecError]
         self.frames.get(pid) match
-            Some(f) -> return Ok(f)
+            Some(f) ->
+                f.used = true
+                return Ok(f)
             None -> ()
 
+        self.insist()
+        val room = self.free_frames(1)
+        self.relent()
+        room?
         val f: &PageFrame = PageFrame(pid, 0, 0, [0; 16384])
 
         if self.read_stored(&*f)?
             check_page(pid, f.page[..]) match
-                Ok(_) -> self.loaded(&*f)?
+                Ok(_) ->
+                    self.read_back(&*f, true)?
+                    self.loaded(&*f)?
                 Err(e) ->
+                    self.read_back(&*f, false)?
                     if !whole then return Err(e)
                     fill(f.page[..], 0)
+        else
+            self.read_back(&*f, false)?
 
-        self.frames.put(pid, f)
+        self.enter_frame(f)
         Ok(f)
+
+    /** The frame of page `pid`, held in the open scope, for a change that writes the whole page afresh: a
+     * page not resident is not read, and its frame is zeros. It is never refused a frame (`insist`).
+     */
+    blank(*self, pid: u64) -> *PageFrame
+        self.frames.get(pid) match
+            Some(f) ->
+                self.hold_frame(&*f)
+                return &*f
+            None -> ()
+
+        self.insist()
+        val _ = self.free_frames(1)
+        self.relent()
+        val f: &PageFrame = PageFrame(pid, 0, 1, [0; 16384])
+        self.enter_frame(f)
+        self.held.push(f)
+        &*f
 
     /** Makes the pool after redo what a running one is: every resident page `live` answers false for
      * (freed, or its undo truncated away) is dropped, and the segment of each other one is made to hold
@@ -190,25 +487,39 @@ struct PagePool
         if r & SwizzleTag != 0
             val f = unswizzle(r)
             f.fixes += 1
+            f.used = true
             return Ok(f)
 
         val f = self.fix(r)?
-        set_node_child(parent, c, swizzle(&*f))
+        self.adopt(parent, c, &*f)
         Ok(&*f)
 
     /** A zeroed frame for new page `pid`, fixed once, for its `PAGE_INIT`. First its segment is made
      * to hold it: a missing segment is created, and a segment too short grown to the next multiple of
      * `DataSegmentStep` pages (a new undo segment to its whole 4,096), each through
      * `log_and_create_segment` / `log_and_grow_segment`, so its record is durable before the file
-     * changes (Q676). A failed log or file change is answered and leaves the page not resident. A page
-     * already resident stops the program.
+     * changes (Q676). The frame is one set aside for it (`reserve_data`, `reserve_undo`) when there is
+     * one, and otherwise freed as `fix` does. A failure is answered and leaves the page not resident. A
+     * page already resident stops the program.
      */
     fix_new(*self, pid: u64) -> Result[&PageFrame, CodecError]
         if self.frames.has(pid) then panic(s"page $pid is new and is already resident")
         self.make_room(pid)?
+
+        if pid & UndoSpaceTag == 0 && self.reserved_data > 0
+            self.reserved_data -= 1
+        elif pid & UndoSpaceTag != 0 && self.reserved_undo > 0
+            self.reserved_undo -= 1
+        else
+            self.free_frames(1)?
+
+        Ok(self.new_page_frame(pid))
+
+    // A zeroed frame of the pool's for page `pid`, which is not resident, fixed once.
+    private[terndb] new_page_frame(*self, pid: u64) -> &PageFrame
         val f: &PageFrame = PageFrame(pid, 0, 1, [0; 16384])
-        self.frames.put(pid, f)
-        Ok(f)
+        self.enter_frame(f)
+        f
 
     /** Hands back one fix of frame `f`, with no probe of the frame table. A frame no fix holds is left
      * as it is, and the answer is false (Q677).
@@ -219,16 +530,31 @@ struct PagePool
         true
 
     /** Drops page `pid`, freed or truncated away, from the pool; a page not resident is left alone.
-     * A fixed page stops the program, since a fix would be left naming a dropped frame.
+     * The fixes of the open scopes go with it, since a change reaches the page it frees. Any other fix
+     * stops the program: it would be left naming a dropped frame.
      */
     drop(*self, pid: u64)
-        self.frames.get(pid) match
-            Some(f) -> if f.fixes != 0 then panic(s"page $pid is dropped while fixed")
-            None -> return
-
-        val _ = self.frames.remove(pid)
         self.dirty.forget(pid)
         self.unsynced.forget(pid)
+        val _ = self.away.remove(pid)
+        self.discard(pid)
+
+    /** `drop` of a page that is still in use and was read only to find that it is not what named it: its
+     * frame goes, and it is read again at its next use. What the pool knows of its last write stays.
+     */
+    discard(*self, pid: u64)
+        val f = self.frames.get(pid) match
+            Some(f) -> f
+            None -> return
+
+        var scoped: u32 = 0
+
+        for h in self.held
+            if h.slot == f.slot then scoped += 1
+
+        if f.fixes > scoped then panic(s"page $pid is dropped while fixed")
+        f.fixes = 0
+        self.leave_frame(f)
 
     /** Writes page `pid` to its segment if it has been dirty since before LSN `before`, and answers
      * whether it did; a page changed only since is left for a later checkpoint. The log is first made
@@ -247,15 +573,21 @@ struct PagePool
 
         if d.rec_lsn >= before then return Ok(false)
         val f = self.frames.get(pid).expect("a dirty page is resident")
-        self.sink.wait_durable(d.end)?
-        val key = segment_of(pid)?
-        val io = page_io(self.device(key)?)
-        var img = page_image(&*f)
-        self.owing.put(key, true)
-        io.write(pid, img.view_mut())?
-        self.dirty.forget(pid)
-        self.unsynced.note(pid, d.rec_lsn, d.end)
+        self.write_page(&*f, d)?
         Ok(true)
+
+    // Writes the dirty page in frame `f`, whose table entry is `d`, to its segment as `write_back` says:
+    // the one way a page reaches its segment, a checkpoint's and an eviction's alike.
+    private write_page(*self, f: *PageFrame, d: DirtyPage) -> Result[unit, CodecError]
+        self.sink.wait_durable(d.end)?
+        val key = segment_of(f.pid)?
+        val io = page_io(self.device(key)?)
+        var img = page_image(f)
+        self.owing.put(key, true)
+        io.write(f.pid, img.view_mut())?
+        self.dirty.forget(f.pid)
+        self.unsynced.note(f.pid, d.rec_lsn, d.end)
+        Ok(())
 
     /** Syncs every segment written since its last sync, in key order. A failure is fatal (D14): it is
      * answered, and by every later `write_back` and `sync_segments` too.
@@ -278,22 +610,28 @@ struct PagePool
 
         self.owing = map()
         self.unsynced.pages = map()
+        self.away = map()
         Ok(())
 
     private refuse_after_failed_sync(self) -> Result[unit, CodecError] = self.sync_failure match
         Some(e) -> Err(e.fresh())
         None -> Ok(())
 
-    // A sync of segment `key` made outside `sync_segments`, by its growth, failed. The system may have
-    // dropped the pages written there since the last sync and report the next one good (§9 D14), so each
-    // is dirty again and is written again.
-    private rewrite_written(*self, key: u64) -> Result[unit, CodecError]
+    // A sync of segment `key` made outside `sync_segments`, by its growth, failed with `e`. The system may
+    // have dropped the pages written there since the last sync and report the next one good (§9 D14), so
+    // each still resident is dirty again and is written again. One evicted since is nowhere but in the
+    // log, so the pool and the log stop, and the next start redoes it (Q732).
+    private rewrite_written(*self, key: u64, e: CodecError) -> Result[unit, CodecError]
         val back = buf[u64]()
 
         for (pid, _) in self.unsynced.pages
             if segment_of(pid)? == key then back.push(pid)
 
         for pid in back
+            if !self.frames.has(pid)
+                self.stop(e)
+                continue
+
             val d = self.unsynced.entry(pid).unwrap()
             self.unsynced.forget(pid)
             self.dirty.note(pid, d.rec_lsn, d.end)
@@ -332,7 +670,7 @@ struct PagePool
         log_and_grow_segment(self.sink, self.files, space, number, pages) match
             Ok(_) -> ()
             Err(e) ->
-                self.rewrite_written(key)?
+                self.rewrite_written(key, e)?
                 return Err(e)
 
         self.sizes.put(key, pages)
@@ -349,20 +687,30 @@ struct PagePool
         Ok(d)
 end PagePool
 
-/** An empty pool over `files`, logging its file records into `sink`. The pool's own sink, which the
- * spaces over it take, is `sink` keeping the pool's dirty page table.
+/** An empty pool over `files` of at most `capacity` frames (0: no limit), logging its file records into
+ * `sink`. The pool's own sink, which the spaces over it take, is `sink` keeping the pool's dirty page
+ * table.
  */
-page_pool(files: &SegmentFiles, sink: &RedoSink) -> &PagePool
+page_pool(files: &SegmentFiles, sink: &RedoSink, capacity: usize = 0) -> &PagePool
     val dirty = dirty_pages()
-    PagePool(map(), map(), map(), files, dirty_sink(sink, dirty), dirty, dirty_pages(), map(), None, 0, 0)
+    PagePool(map(), buf(), 0, capacity, buf(), 0, 0, map(), 0, 0, map(), map(), map(), files, dirty_sink(sink, dirty), dirty, dirty_pages(), map(), None, 0, 0)
 
-/** A frame for new page `pid` from `pool`, fixed and handed straight back: with no eviction it stays
- * resident, and the space that asked holds it in its own map. Its room was reserved before the change
- * that makes it began, where a failure is answered (Q677), so nothing here can fail; a page with no
- * room reserved is a fault of the caller's and stops the program.
+/** A frame for new page `pid` from `pool`, held in the open scope. Its room in the segment and its frame
+ * were reserved before the change that makes it began, where a failure is answered (Q677), so nothing
+ * here can fail; a page with no room reserved is a fault of the caller's and stops the program.
  */
 private[terndb] pooled_new_frame(pool: &PagePool, pid: u64) -> &PageFrame
     if !pool.has_room(pid) then panic(s"page $pid is made with no room reserved for it")
     val f = pool.fix_new(pid).expect("a page whose room is reserved")
+    pool.held.push(f)
+    f
+
+/** A frame for the new bitmap page `pid` from `pool`, kept (`PagePool.keep`) and so outside the pool's
+ * limit. Its room in the segment was reserved with that of the page that opens it.
+ */
+private[terndb] pooled_bitmap_frame(pool: &PagePool, pid: u64) -> &PageFrame
+    if !pool.has_room(pid) then panic(s"page $pid is made with no room reserved for it")
+    val f = pool.new_page_frame(pid)
     val _ = pool.unfix(&*f)
+    pool.keep(f)
     f

@@ -1,0 +1,1036 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.encoding.get_u64_le
+import sysl.rand.{Rng, rng}
+
+// Eviction from the page pool of a database kept on disk (`page_pool.sysl`, `docs/design/buffer.md`
+// § Eviction from the page pool), on simulated segment files and a log a test can hold back: pools far
+// smaller than what trees, overflow chains and undo hold, the smallest that works and one frame less,
+// what an eviction writes and when, which pages may not go, child references across the eviction of a
+// child and of its parent, cursors, frames set aside, and reads, writes, log flushes and syncs that
+// fail. `pool_evict_model_tests.sysl` runs whole databases through crashes.
+
+/** A log at LSNs 4096, 4160, …, durable to `durable`. A wait makes it durable as far as it asks, or
+ * fails while `refuse`, which is not the log's failure. `waits` is every LSN asked for that was not
+ * durable yet.
+ */
+struct PvLog
+    next: u64
+    durable: u64
+    refuse: bool
+    waits: Buf[u64]
+    broken: bool
+
+impl RedoSink for PvLog
+    logging(self) -> bool = true
+
+    append(*self, recs: []const WalRecord) -> Result[WalAppended, CodecError]
+        val lsns = buf[u64]()
+
+        for _ in recs
+            lsns.push(self.next)
+            self.next += 64
+
+        Ok(WalAppended(lsns, self.next))
+
+    committed(*self, pages: []const *PageFrame) = ()
+    durable_lsn(*self) -> u64 = self.durable
+
+    failure(*self) -> Option[CodecError] = if self.broken then Some(refusal("D4004", "the log is broken", [])) else None
+
+    wait_durable(*self, lsn: u64) -> Result[unit, CodecError]
+        if lsn <= self.durable then return Ok(())
+        self.waits.push(lsn)
+        if self.refuse then return Err(refusal("D4004", s"the log could not be synced to $lsn", []))
+        self.durable = lsn
+        Ok(())
+
+    compensating(self) -> Option[Compensation] = None
+    compensate(*self, c: Option[Compensation]) = ()
+    before_change(*self, p: *PageFrame) = ()
+    fpi_horizon(self) -> u64 = 0
+    set_fpi_horizon(*self, lsn: u64) = ()
+
+/** A tree over a pooled space, with the pool, segments and log below it. */
+struct PvDb
+    tree: BTree
+    pool: &PagePool
+    files: &SimSegmentFiles
+    log: &PvLog
+
+    disk(self) -> &SimDisk = self.files.disk(DataSpace, 0).unwrap()
+
+private pv_events() -> BtEvents = BtEvents(0, 0, 0, 0, 0, 0, 0, 0)
+
+/** An empty tree in a new database whose pool has `frames` frames. */
+private pv_new(frames: usize) -> PvDb
+    val files = sim_segment_files(0x7076)
+    val log: &PvLog = PvLog(4096, 0, false, buf(), false)
+    val pool = page_pool(files, log, frames)
+    PvDb(btree(page_space_pooled(pool).unwrap(), 42).unwrap(), pool, files, log)
+
+/** A tree of `n` wide keys (a power of two) with values of 700 bytes, made with no limit. */
+private pv_tree(n: usize, frames: usize = 0) -> PvDb
+    val d = pv_new(0)
+
+    for i in 0..<n
+        val x = i * 389 % n
+        assert_eq(d.tree.insert(pt_wide(x).view(), pt_value(700, x).view()), Ok(true))
+
+    d.pool.capacity = frames
+    d
+
+/** Evicts every page no fix holds. */
+pv_empty(p: &PagePool)
+    val cap = p.capacity
+    p.capacity = 1
+    val _ = p.reserve_data(1)
+    p.reserved_data = 0
+    p.capacity = cap
+
+/** Evicts page `pid` and every other page no fix holds but those of `keep`. */
+private pv_empty_but(p: &PagePool, keep: Buf[u64])
+    for k in keep
+        val _ = p.fix(k).unwrap()
+
+    pv_empty(p)
+
+    for k in keep
+        val _ = p.unfix(&*p.frames.get(k).unwrap())
+
+/** How many frames the pool has in use, those of the bitmap pages not counted. */
+private pv_used(p: &PagePool) -> usize = p.size() - p.kept.len()
+
+private pv_code[T](r: Result[T, CodecError]) -> string = r match
+    Ok(_) -> "ok"
+    Err(e) -> e.code
+
+/** The tree holds keys `from`..<`to` and no other, sound, read with what the pool has. */
+private pv_holds(d: PvDb, from: usize, to: usize, file: string = __FILE__, line: long = __LINE__)
+    for forward in [true, false]
+        val got = tree_scan(d.tree, KeyAny, KeyAny, forward)
+        assert_eq(got.len(), to - from, "the entries", file, line)
+
+        for i in 0..<got.len()
+            val x = if forward then from + i else to - 1 - i
+            assert(got[i].key == pt_wide(x) && got[i].value == pt_value(700, x), s"entry $i is key $x", file, line)
+
+    val one = buf[BTree]()
+    one.push(d.tree)
+
+    check_space(d.tree.space, one.view(), buf[ChainRoot]().view()) match
+        Ok(_) -> ()
+        Err(e) -> assert(false, e.message, file, line)
+
+    assert_eq(d.pool.fixed_pages(), 0, "no fix is left", file, line)
+
+/** The PID of the node a descent to wide key `x` passes `level` steps below the root. */
+private pv_pid_at(d: PvDb, x: usize, level: usize) -> u64
+    val path = buf[BtStep]()
+    val scope = d.tree.space.enter()
+    val leaf = d.tree.descend(pt_wide(x).view(), false, path).unwrap()
+    val pid = if level < path.len() then path[level].node.pid else leaf.pid
+    d.tree.space.leave(scope)
+    pid
+
+/** The page `pid` as the device reads it back, unsynced writes included. */
+private pv_on_disk(d: PvDb, pid: u64) -> Buf[u8]
+    var b = buf[u8]()
+
+    for _ in 0..<DbPageSize
+        b.push(0)
+
+    d.disk().read_page(pid, b.view_mut()).unwrap()
+    b
+
+
+// -- the limit -------------------------------------------------------------------------------------
+
+@test
+memory_limit_sizes_the_pool_in_pages()
+    assert_eq(pool_frames_for(0), 65536)
+    assert_eq(pool_frames_for(64 * 1048576), 4096)
+    assert_eq(pool_frames_for(100 * 16384 + 16383), 100)
+
+@test
+a_memory_limit_too_small_for_the_engine_is_raised_to_the_least_pool()
+    assert_eq(pool_frames_for(1), 64)
+    assert_eq(pool_frames_for(64 * 16384 - 1), 64)
+    assert_eq(pool_frames_for(64 * 16384), 64)
+    assert_eq(pool_frames_for(65 * 16384), 65)
+
+@test
+a_pool_with_no_limit_evicts_nothing()
+    val d = pv_tree(256)
+    assert_eq(d.pool.evictions, u64(0))
+    assert_eq(u64(d.pool.size()), d.tree.space.allocated())
+
+@test
+a_pool_exactly_as_large_as_the_tree_evicts_nothing()
+    val d = pv_tree(64)
+    d.pool.capacity = pv_used(d.pool)
+    pv_holds(d, 0, 64)
+    assert_eq(d.pool.evictions, u64(0))
+
+@test
+a_pool_one_frame_smaller_than_the_tree_evicts_and_still_holds_every_key()
+    val d = pv_tree(64)
+    d.pool.capacity = pv_used(d.pool) - 1
+    pv_holds(d, 0, 64)
+    assert(d.pool.evictions > 0)
+    assert(pv_used(d.pool) <= d.pool.capacity)
+
+@test
+the_bitmap_page_is_outside_the_limit_and_never_goes()
+    val d = pv_tree(256, 8)
+    pv_holds(d, 0, 256)
+    pv_empty(d.pool)
+    assert(d.pool.resident(0))
+    assert_eq(d.pool.size(), 1)
+
+
+// -- trees far larger than the pool ----------------------------------------------------------------
+
+@test
+a_tree_far_larger_than_its_pool_is_built_read_and_emptied_within_the_limit()
+    val d = pv_new(14)
+
+    for i in 0..<512
+        val x = usize(i) * 389 % 512
+        assert_eq(d.tree.insert(pt_wide(x).view(), pt_value(700, x).view()), Ok(true))
+        assert(pv_used(d.pool) <= 14, s"insert $x")
+        assert_eq(d.pool.fixed_pages(), 0)
+
+    assert(d.tree.space.allocated() > 5 * 14, "the tree is far larger than the pool")
+    assert_eq(root_level(d.tree), 2)
+    pv_holds(d, 0, 512)
+
+    for x in 0..<512
+        assert(tree_get(d.tree, pt_wide(x).view()) == Some(pt_value(700, x)))
+
+    for i in 0..<511
+        val x = usize(i) * 389 % 512
+        assert(tree_delete(d.tree, pt_wide(x).view()))
+        assert(pv_used(d.pool) <= 14, s"delete $x")
+        assert_eq(d.pool.fixed_pages(), 0)
+
+    assert(d.tree.events.leaf_merges > 0 && d.tree.events.inner_merges > 0)
+    assert_eq(tree_scan(d.tree, KeyAny, KeyAny, true).len(), 1)
+    assert_eq(d.tree.space.allocated(), u64(2), "the bitmap page and the root")
+
+@test
+a_tree_split_and_merged_while_evicting_is_the_tree_memory_mode_makes()
+    val d = pv_new(14)
+    val m = btree(page_space(), 42).unwrap()
+    var g = rng(77, 0x7076)
+
+    for i in 0..<3000
+        val k = pt_wide(usize(g.below(700)))
+        val v = pt_value(usize(g.below(1200)), i)
+
+        g.below(5) match
+            0 -> assert_eq(d.tree.delete(k.view()), m.delete(k.view()), s"step $i")
+            1 -> assert_eq(d.tree.update(k.view(), v.view()), m.update(k.view(), v.view()), s"step $i")
+            2 -> assert_eq(d.tree.get(k.view()), m.get(k.view()), s"step $i")
+            _ -> assert_eq(d.tree.insert(k.view(), v.view()), m.insert(k.view(), v.view()), s"step $i")
+
+        assert_eq(d.pool.fixed_pages(), 0)
+        assert(pv_used(d.pool) <= 14)
+
+    val e = d.tree.events
+    assert(e.leaf_splits > 0 && e.inner_splits > 0 && e.leaf_merges > 0, "the run splits and merges")
+    assert(d.pool.evictions > 1000)
+    assert_eq(tree_scan(d.tree, KeyAny, KeyAny, true), tree_scan(m, KeyAny, KeyAny, true))
+    // The same pages, in the same places.
+    d.pool.capacity = 0
+    assert_eq(d.tree.space.allocated(), m.space.allocated())
+    val scratch: &PageFrame = PageFrame(0, 0, 0, [0; 16384])
+
+    for (pid, f) in m.space.map.iter()
+        val a = page_image(d.tree.space.peek(pid, &*scratch).unwrap())
+        val b = page_image(&*f)
+
+        for i in 0..<16
+            a[i] = 0
+            b[i] = 0
+
+        assert(a == b, s"page $pid")
+
+@test
+two_trees_and_their_scans_share_a_small_pool()
+    val d = pv_tree(128)
+    val other = secondary_btree(d.tree.space, 43).unwrap()
+    d.pool.capacity = 10
+
+    for x in 0..<128
+        assert_eq(other.insert(pt_wide(x).view(), pt_value(8, x).view()), Ok(true))
+
+    var a = d.tree.cursor(KeyAny, KeyAny, true).unwrap()
+    var b = other.cursor(KeyAny, KeyAny, false).unwrap()
+
+    for x in 0..<128
+        assert(a.next().unwrap().unwrap().key == pt_wide(x))
+        assert(b.next().unwrap().unwrap().key == pt_wide(127 - x))
+
+    assert(a.next().unwrap().is_none() && b.next().unwrap().is_none())
+    assert(pv_used(d.pool) <= 10)
+
+
+// -- the smallest pool -----------------------------------------------------------------------------
+
+/** The fewest frames `act`, which answers its error's code, works with on a tree of 512 keys whose pages
+ * are all written out and evicted, checked to be refused with one fewer, with nothing changed or
+ * logged, and then to work once the pool has the frame.
+ */
+private pv_least(act: (BTree) -> string) -> usize
+    for frames in 1..<40
+        val d = pv_tree(512)
+        pv_empty(d.pool)
+        d.pool.capacity = frames
+        val at = d.log.next
+        val pages = d.tree.space.allocated()
+        val code = act(d.tree)
+        assert_eq(d.pool.fixed_pages(), 0, "no fix is left")
+        assert_eq(d.pool.reserved_data, 0, "no frame stays set aside")
+        if code == "ok" then return frames
+        assert_eq(code, "T1008", s"with $frames frames")
+        assert_eq(d.log.next, at, s"with $frames frames nothing is logged")
+        assert_eq(d.tree.space.allocated(), pages)
+        assert(pv_used(d.pool) <= frames)
+        d.pool.capacity = 40
+        pv_holds(d, 0, 512)
+        assert_eq(act(d.tree), "ok", "with frames enough")
+
+    assert(false, "a pool of 40 frames is enough")
+    0
+
+@test
+a_lookup_needs_a_frame_for_each_level_and_one_less_is_refused()
+    assert_eq(pv_least(t -> pv_code(t.get(pt_wide(300).view()))), 3)
+
+@test
+a_scan_needs_the_path_to_its_next_leaf_and_the_leaf_it_is_on()
+    assert_eq(pv_least(t -> pv_code(t.scan(KeyAny, KeyAny, true))), 4)
+    assert_eq(pv_least(t -> pv_code(t.scan(KeyAny, KeyAny, false))), 4)
+
+@test
+an_update_in_place_needs_the_path_alone()
+    assert_eq(pv_least(t -> pv_code(t.update(pt_wide(300).view(), pt_value(700, 9).view()))), 3)
+
+@test
+an_insert_that_splits_is_refused_with_a_frame_too_few()
+    // The value is as large as an entry may be, so some leaf must split.
+    val n = pv_least(t -> pv_code(t.update(pt_wide(300).view(), pt_value(2900, 9).view())))
+    assert(n >= 4, s"the path and the new leaf: $n")
+
+@test
+a_delete_that_merges_needs_the_siblings_too()
+    val n = pv_least(t -> pv_code(t.update(pt_wide(300).view(), [])))
+    assert(n >= 4, s"the path and the sibling: $n")
+
+@test
+a_pool_of_one_frame_holds_a_tree_of_one_page()
+    val d = pv_new(1)
+    assert_eq(d.tree.insert(pt_wide(1).view(), pt_value(10, 1).view()), Ok(true))
+    assert(tree_get(d.tree, pt_wide(1).view()) == Some(pt_value(10, 1)))
+    assert(tree_delete(d.tree, pt_wide(1).view()))
+    assert_eq(d.pool.size(), 2, "the bitmap page and the root")
+
+@test
+a_refusal_names_the_frames_and_the_pool_goes_on()
+    val d = pv_tree(64)
+    d.pool.capacity = 2
+    pv_empty(d.pool)
+    val a = d.pool.fix(pv_any(d, 0)).unwrap()
+    val b = d.pool.fix(pv_any(d, 1)).unwrap()
+    val e = d.pool.fix(pv_any(d, 2)).unwrap_err()
+    assert_eq(e.code, "T1008")
+    assert_eq(e.detail("frames"), Some("2"))
+    assert(!d.pool.resident(pv_any(d, 2)))
+    assert(d.pool.unfix(&*a))
+    assert(d.pool.fix(pv_any(d, 2)).is_ok())
+    assert(!d.pool.resident(a.pid), "the page no fix holds gave its frame up")
+    assert(d.pool.resident(b.pid))
+
+/** The `i`th page of the tree's space after the bitmap page. */
+private pv_any(d: PvDb, i: u64) -> u64
+    var pid: u64 = 0
+
+    for _ in 0..i
+        pid = d.tree.space.next_allocated(pid + 1).unwrap()
+
+    pid
+
+
+// -- what an eviction writes -----------------------------------------------------------------------
+
+@test
+a_dirty_page_is_written_once_whole_with_the_log_durable_first()
+    val d = pv_tree(64)
+    val leaf = pv_pid_at(d, 30, 1)
+    val want = page_image(&*d.pool.frames.get(leaf).unwrap())
+    val end = d.pool.dirty.entry(leaf).unwrap().end
+    assert_eq(d.log.durable_lsn(), u64(0) + d.log.durable)
+    d.log.waits.clear()
+    pv_empty(d.pool)
+    assert(!d.pool.resident(leaf))
+    assert(d.pool.dirty.entry(leaf).is_none())
+    assert(d.pool.unsynced.entry(leaf).is_some(), "the write is not synced yet")
+    assert(d.log.durable >= end, "the log is durable through the page's last mini-transaction")
+    val got = pv_on_disk(d, leaf)
+    assert_eq(check_page(leaf, got.view()), Ok(()))
+
+    for i in 4..<DbPageSize
+        assert(got[i] == want[i], s"byte $i")
+
+@test
+the_log_is_made_durable_to_the_end_of_the_mini_transaction_and_not_only_past_the_page_lsn()
+    val d = pv_new(0)
+    val n = d.log.next
+    assert_eq(d.tree.insert(pt_wide(1).view(), pt_value(10, 1).view()), Ok(true))
+    val root = d.tree.root
+    val at = get_u64_le(d.pool.frames.get(root).unwrap().page[8..<16]).unwrap()
+    val end = d.pool.dirty.entry(root).unwrap().end
+    assert(end > at && at >= n, "the mini-transaction ends past the page's LSN")
+    // Durable past the page's LSN, and not to the end.
+    d.log.durable = at + 1
+    d.log.waits.clear()
+    pv_empty(d.pool)
+    assert_eq(d.log.waits.len(), 1)
+    assert_eq(d.log.waits[0], end)
+
+@test
+a_clean_page_goes_with_no_write_and_no_wait()
+    val d = pv_tree(64)
+    pv_empty(d.pool)
+    pv_holds(d, 0, 64)
+    d.pool.sync_segments().unwrap()
+    d.log.refuse = true
+    val n = d.disk().next_op()
+    pv_empty(d.pool)
+    assert_eq(d.pool.size(), 1)
+    assert_eq(d.disk().next_op(), n, "no I/O")
+    assert_eq(d.pool.owing.len(), 0, "nothing to sync")
+
+@test
+a_page_just_loaded_goes_and_comes_back_as_it_was()
+    val d = pv_tree(64)
+    pv_empty(d.pool)
+    val pid = pv_any(d, 3)
+    val a = page_image(&*d.pool.fix(pid).unwrap())
+    assert(d.pool.unfix(&*d.pool.frames.get(pid).unwrap()))
+    pv_empty(d.pool)
+    assert(!d.pool.resident(pid))
+    assert(page_image(&*d.pool.fix(pid).unwrap()) == a)
+
+@test
+the_root_is_evicted_and_found_again_by_its_pid()
+    val d = pv_tree(256)
+    val loads = d.pool.loads
+    pv_empty(d.pool)
+    assert(!d.pool.resident(d.tree.root))
+    assert(tree_get(d.tree, pt_wide(7).view()) == Some(pt_value(700, 7)))
+    assert(d.pool.resident(d.tree.root))
+    assert(d.pool.loads > loads)
+    pv_holds(d, 0, 256)
+
+@test
+a_page_changed_again_after_it_came_back_is_written_again()
+    val d = pv_tree(64)
+    pv_empty(d.pool)
+    assert_eq(d.tree.update(pt_wide(30).view(), pt_value(700, 31).view()), Ok(true))
+    assert_eq(d.pool.dirty.count(), usize(1))
+    pv_empty(d.pool)
+    assert_eq(d.pool.dirty.count(), usize(0))
+    assert(tree_get(d.tree, pt_wide(30).view()) == Some(pt_value(700, 31)))
+
+@test
+a_page_used_since_the_hand_passed_outlives_one_that_was_not()
+    val d = pv_tree(64)
+    pv_empty(d.pool)
+    d.pool.capacity = 3
+
+    for i in 0..<3
+        val _ = d.pool.fix(pv_any(d, u64(i))).unwrap()
+
+    for i in 0..<3
+        assert(d.pool.unfix(&*d.pool.frames.get(pv_any(d, u64(i))).unwrap()))
+
+    // Every bit is set, so the first sweep clears them all and the first page goes.
+    val _ = d.pool.fix(pv_any(d, 3)).unwrap()
+    val left = buf[u64]()
+
+    for i in 0..<3
+        if d.pool.resident(pv_any(d, u64(i))) then left.push(pv_any(d, u64(i)))
+
+    assert_eq(left.len(), 2)
+    // One of the two is used again; the other goes next.
+    val _ = d.pool.fix(left[0]).unwrap()
+    assert(d.pool.unfix(&*d.pool.frames.get(left[0]).unwrap()))
+    val _ = d.pool.fix(pv_any(d, 4)).unwrap()
+    assert(d.pool.resident(left[0]))
+    assert(!d.pool.resident(left[1]))
+
+
+// -- child references ------------------------------------------------------------------------------
+
+/** How many swizzled references the resident nodes hold. */
+private pv_swizzled(p: &PagePool) -> usize
+    var n: usize = 0
+
+    for f in p.ring
+        if f.page[6] == PageTypeInner
+            for c in 0..node_count(&*f)
+                if node_child(&*f, c) & SwizzleTag != 0 then n += 1
+
+    n
+
+@test
+a_child_evicted_leaves_its_pid_in_its_parent()
+    val d = pv_tree(512)
+    pv_empty(d.pool)
+    val _ = tree_get(d.tree, pt_wide(300).view())
+    val (root, inner, leaf) = (pv_pid_at(d, 300, 0), pv_pid_at(d, 300, 1), pv_pid_at(d, 300, 2))
+    assert_eq(pv_swizzled(d.pool), 2)
+    val keep = buf[u64]()
+    keep.push(root)
+    keep.push(inner)
+    pv_empty_but(d.pool, keep)
+    assert(!d.pool.resident(leaf))
+    assert_eq(pv_swizzled(d.pool), 1, "the reference to the leaf is a PID")
+    check_pool(d.tree.space, d.pool).unwrap()
+    assert(tree_get(d.tree, pt_wide(300).view()) == Some(pt_value(700, 300)))
+    assert_eq(pv_swizzled(d.pool), 2, "and is swizzled again")
+
+@test
+a_parent_evicted_before_its_child_is_read_back_with_pids()
+    val d = pv_tree(512)
+    pv_empty(d.pool)
+    val _ = tree_get(d.tree, pt_wide(300).view())
+    val (root, inner, leaf) = (pv_pid_at(d, 300, 0), pv_pid_at(d, 300, 1), pv_pid_at(d, 300, 2))
+    val keep = buf[u64]()
+    keep.push(root)
+    keep.push(leaf)
+    pv_empty_but(d.pool, keep)
+    assert(!d.pool.resident(inner) && d.pool.resident(leaf))
+    assert_eq(pv_swizzled(d.pool), 0)
+    check_pool(d.tree.space, d.pool).unwrap()
+    val loads = d.pool.loads
+    assert(tree_get(d.tree, pt_wide(300).view()) == Some(pt_value(700, 300)))
+    assert_eq(d.pool.loads, loads + 1, "the leaf is still resident")
+    assert_eq(pv_swizzled(d.pool), 2)
+    check_pool(d.tree.space, d.pool).unwrap()
+
+@test
+a_child_evicted_after_its_parent_has_no_reference_to_take_back()
+    val d = pv_tree(512)
+    val (inner, leaf) = (pv_pid_at(d, 300, 1), pv_pid_at(d, 300, 2))
+    val keep = buf[u64]()
+    keep.push(leaf)
+    pv_empty_but(d.pool, keep)
+    assert_eq(d.pool.size(), 2)
+    pv_empty(d.pool)
+    assert_eq(d.pool.size(), 1)
+    val f = d.pool.fix(inner).unwrap()
+    assert_eq(pv_swizzled(d.pool), 0)
+    assert(d.pool.unfix(&*f))
+    pv_holds(d, 0, 512)
+
+@test
+a_child_whose_parent_split_since_is_detached_from_the_right_one()
+    val d = pv_tree(256)
+    val (a, b) = (pv_pid_at(d, 3, 1), pv_pid_at(d, 250, 1))
+
+    // Splits and merges move children between parents all through the tree.
+    for x in 256..<512
+        assert_eq(d.tree.insert(pt_wide(x).view(), pt_value(700, x).view()), Ok(true))
+
+    check_pool(d.tree.space, d.pool).unwrap()
+    assert(d.tree.events.inner_splits > 0)
+    d.pool.capacity = 20
+    pv_holds(d, 0, 512)
+
+    for x in 0..<200
+        assert(tree_delete(d.tree, pt_wide(x).view()))
+        check_pool(d.tree.space, d.pool).unwrap()
+
+    pv_holds(d, 200, 512)
+    assert(a != b)
+
+
+// -- cursors ---------------------------------------------------------------------------------------
+
+/** Walks the whole tree of 512 keys by steps, whose values are views into the leaf, every page that can go
+ * evicted between a step and the use of what it answered.
+ */
+private pv_walk(forward: bool)
+    val d = pv_tree(512)
+    d.pool.capacity = 6
+    var c = d.tree.cursor(KeyAny, KeyAny, forward).unwrap()
+    val key = buf[u8]()
+    var n: usize = 0
+
+    loop
+        c.step(key) match
+            Some(v) ->
+                val x = if forward then n else 511 - n
+                pv_empty(d.pool)
+                // Another reader takes every frame it can, over and over.
+                val _ = tree_get(d.tree, pt_wide((x + 256) % 512).view())
+                pv_empty(d.pool)
+                assert(key == pt_wide(x), s"step $n")
+                assert_eq(v.len, 700)
+                assert(v[0] == u8(x % 256) && v[699] == u8(x % 256), s"the value of step $n")
+                assert_eq(d.pool.fixed_pages(), 1, "the cursor holds its leaf")
+                n += 1
+            None -> if !c.next_leaf().unwrap() then break
+
+    assert_eq(n, 512)
+
+@test
+a_forward_cursor_held_across_evictions_reads_every_entry_where_it_is() = pv_walk(true)
+
+@test
+a_backward_cursor_held_across_evictions_reads_every_entry_where_it_is() = pv_walk(false)
+
+@test
+a_cursor_holds_one_leaf_and_gives_it_back_when_it_goes()
+    val d = pv_tree(256, 8)
+
+    pv_with_cursor(d)
+    assert_eq(d.pool.fixed_pages(), 0)
+    pv_empty(d.pool)
+    assert_eq(d.pool.size(), 1)
+
+private pv_with_cursor(d: PvDb)
+    var c = d.tree.cursor(KeyAny, KeyAny, true).unwrap()
+    val first = pv_pid_at(d, 0, 1)
+    assert_eq(d.pool.fix_count(first), u32(1))
+
+    for _ in 0..<40
+        val _ = c.next().unwrap().unwrap()
+
+    assert_eq(d.pool.fix_count(first), u32(0), "a leaf it has left")
+    assert_eq(d.pool.fixed_pages(), 1)
+    val e = c
+    assert_eq(d.pool.fixed_pages(), 1, "a copy shares the fix")
+    assert(!e.done)
+
+@test
+many_cursors_each_hold_a_leaf_and_the_one_too_many_is_refused()
+    val d = pv_tree(512)
+    d.pool.capacity = 6
+    val cs = buf[BtCursor]()
+
+    for i in 0..<3
+        cs.push(d.tree.cursor(KeyIncl(pt_wide(i * 150)), KeyAny, true).unwrap())
+
+    assert_eq(d.pool.fixed_pages(), 3)
+    cs.push(d.tree.cursor(KeyIncl(pt_wide(500)), KeyAny, true).unwrap())
+    val e = d.tree.cursor(KeyIncl(pt_wide(400)), KeyAny, true)
+    assert_eq(pv_code(e), "T1008", "four leaves and a path of three")
+    assert_eq(d.pool.fixed_pages(), 4)
+    cs.clear()
+    assert_eq(d.pool.fixed_pages(), 0)
+    assert(d.tree.cursor(KeyIncl(pt_wide(400)), KeyAny, true).is_ok())
+
+@test
+a_cursor_refused_its_next_leaf_stays_on_this_one_and_goes_on_later()
+    val d = pv_tree(512)
+    d.pool.capacity = 4
+    var c = d.tree.cursor(KeyAny, KeyAny, true).unwrap()
+    val key = buf[u8]()
+    var n: usize = 0
+
+    while c.step(key).is_some()
+        n += 1
+
+    d.pool.capacity = 3
+    assert_eq(pv_code(c.next_leaf()), "T1008")
+    assert_eq(d.pool.fixed_pages(), 1)
+    d.pool.capacity = 4
+    assert_eq(c.next_leaf(), Ok(true))
+    assert(c.step(key).is_some())
+    assert(key == pt_wide(n))
+
+
+// -- overflow chains -------------------------------------------------------------------------------
+
+@test
+a_chain_far_longer_than_the_pool_is_read_page_by_page()
+    val db = pc_db()
+    db.pool.capacity = 0
+    val v = pc_value(600000, 5)
+    pc_insert(db, 1, pc_one(v))
+    val pages = pc_chain(db, 1)
+    assert(pages.len() > 30)
+    db.pool.capacity = 4
+    pv_empty(db.pool)
+    pc_holds(db, 1, pc_one(v), "the long value")
+    assert(db.pool.size() - db.pool.kept.len() <= 4)
+    assert_eq(db.pool.fixed_pages(), 0)
+    db.pool.capacity = 64
+    pc_check(db)
+
+@test
+a_chain_far_longer_than_the_pool_is_freed()
+    val db = pc_db()
+    val before = db.u.data.allocated()
+    pc_insert(db, 1, pc_one(pc_value(600000, 5)))
+    pv_empty(db.pool)
+    db.pool.capacity = 8
+    pc_delete(db, 1)
+    val _ = db.u.purge(db.u.last_commit).unwrap()
+    assert_eq(db.u.data.allocated(), before + 1, "the table's empty root")
+    pc_check(db)
+
+@test
+a_value_whose_chain_is_larger_than_the_pool_is_refused_whole_and_a_smaller_one_is_not()
+    val db = pc_db()
+    pc_insert(db, 1, pc_one(pc_value(20, 1)))
+    db.pool.capacity = 10
+    val t = db.u.begin()
+    pc_refused(db, t, "T1008", u -> pc_code(u.insert(t, 100, pc_key(2).view(), 1, pc_one(pc_value(600000, 5)).view())), "thirty-seven pages in ten frames")
+    assert_eq(db.pool.reserved_data, 0)
+    pc_done(db.u.insert(t, 100, pc_key(2).view(), 1, pc_one(pc_value(60000, 5)).view()))
+    assert(db.u.commit(t).is_some())
+    pc_holds(db, 2, pc_one(pc_value(60000, 5)), "the smaller value")
+    pc_check(db)
+
+
+// -- undo ------------------------------------------------------------------------------------------
+
+/** Rows 0..<`n` with `m` versions each over a pool of 12 frames, far less than their undo takes; answers a
+ * snapshot taken after each version.
+ */
+private pv_versions(db: PcDb, n: usize, m: usize) -> Buf[u64]
+    db.pool.capacity = 12
+    val at = buf[u64]()
+
+    for v in 0..<m
+        for k in 0..<n
+            if v == 0 then pc_insert(db, k, pc_one(pc_value(3000, k))) else pc_update(db, k, pc_one(pc_value(3000, k + 100 * v)))
+
+        at.push(db.u.last_commit)
+        db.u.snapshots.push(db.u.last_commit)
+
+    assert(db.u.space.next_page - db.u.space.base > 20, "the undo is larger than the pool")
+    at
+
+@test
+old_versions_are_read_from_undo_that_was_evicted()
+    val db = pc_db()
+    val at = pv_versions(db, 20, 8)
+
+    for v in 0..<8
+        for k in 0..<20
+            assert(pc_read(db, k, at[v]).unwrap() == Some(pc_one(pc_value(3000, k + 100 * v))), s"version $v of row $k")
+            assert(db.pool.size() - db.pool.kept.len() <= 12)
+
+    assert_eq(db.pool.fixed_pages(), 0)
+    db.pool.capacity = 64
+    pc_check(db)
+
+@test
+a_rollback_whose_undo_and_rows_were_all_evicted_brings_everything_back()
+    val db = pc_db()
+    val _ = pv_versions(db, 20, 1 + 7)
+    val t = db.u.begin()
+
+    for v in 0..<6
+        for k in 0..<20
+            pc_done(db.u.update(t, 100, pc_key(k).view(), 1, pc_one(pc_value(3100 + v, 900 + k)).view()))
+
+    pc_done(db.u.insert(t, 100, pc_key(50).view(), 1, pc_one(pc_value(40000, 1)).view()))
+    pv_empty(db.pool)
+    assert_eq(db.pool.size(), 1)
+    assert_eq(db.u.abort(t), Ok(true))
+    assert_eq(db.u.log_failure(), None)
+
+    for k in 0..<20
+        pc_holds(db, k, pc_one(pc_value(3000, k + 700)), s"row $k")
+
+    assert_eq(pc_read(db, 50, db.u.last_commit), Ok(None))
+    db.pool.capacity = 64
+    pc_check(db)
+
+@test
+a_purge_of_evicted_undo_takes_the_ghosts_and_the_pages()
+    val db = pc_db()
+    val _ = pv_versions(db, 20, 8)
+
+    for k in 0..<10
+        pc_delete(db, k)
+
+    pv_empty(db.pool)
+    db.u.snapshots.clear()
+    val _ = db.u.purge(db.u.last_commit).unwrap()
+    assert(db.u.space.next_page - db.u.space.base <= 1)
+
+    for k in 0..<20
+        if k < 10
+            assert_eq(pc_read(db, k, db.u.last_commit), Ok(None))
+        else
+            pc_holds(db, k, pc_one(pc_value(3000, k + 700)), s"row $k")
+
+    assert_eq(db.pool.fixed_pages(), 0)
+    pc_check(db)
+
+@test
+an_undo_page_truncated_away_after_its_eviction_leaves_no_trace_in_the_pool()
+    val db = pc_db()
+    val _ = pv_versions(db, 20, 4)
+    pv_empty(db.pool)
+    db.u.snapshots.clear()
+    val _ = db.u.purge(db.u.last_commit).unwrap()
+
+    for (pid, _) in db.pool.unsynced.pages
+        assert(pid & UndoSpaceTag == 0 || (pid & PidNumberMask) >= db.u.space.base, s"undo page $pid is gone")
+
+    for (pid, _) in db.pool.away
+        assert(pid & UndoSpaceTag == 0 || (pid & PidNumberMask) >= db.u.space.base, s"undo page $pid is gone")
+
+@test
+a_statement_refused_a_frame_leaves_its_transaction_as_it_was_and_it_rolls_back()
+    val db = pc_db()
+    pc_insert(db, 1, pc_one(pc_value(3000, 1)))
+    val t = db.u.begin()
+    pc_done(db.u.update(t, 100, pc_key(1).view(), 1, pc_one(pc_value(3000, 2)).view()))
+    db.pool.capacity = 1
+    pc_refused(db, t, "T1008", u -> pc_code(u.update(t, 100, pc_key(1).view(), 1, pc_one(pc_value(3000, 3)).view())), "one frame")
+    // A rollback takes the frames it needs.
+    assert_eq(db.u.abort(t), Ok(true))
+    assert_eq(db.u.log_failure(), None)
+    db.pool.capacity = 8
+    pc_holds(db, 1, pc_one(pc_value(3000, 1)), "the row as it was")
+    assert(db.pool.size() - db.pool.kept.len() <= 8)
+
+
+// -- frames set aside ------------------------------------------------------------------------------
+
+@test
+frames_set_aside_count_against_the_limit_and_come_back_with_the_scope()
+    val d = pv_tree(64, 10)
+    pv_empty(d.pool)
+    val scope = d.tree.space.enter()
+    d.tree.space.reserve(6).unwrap()
+    assert_eq(d.pool.reserved_data, 6)
+    d.tree.space.reserve(4).unwrap()
+    assert_eq(d.pool.reserved_data, 6, "a smaller reservation is within it")
+
+    for i in 0..<4
+        val _ = d.pool.hold(pv_any(d, u64(i))).unwrap()
+
+    assert_eq(pv_code(d.pool.hold(pv_any(d, 4))), "T1008", "six are set aside")
+    assert_eq(pv_code(d.tree.space.reserve(7)), "T1008")
+    d.tree.space.leave(scope)
+    assert_eq(d.pool.reserved_data, 0)
+    assert_eq(d.pool.fixed_pages(), 0)
+    assert(d.pool.fix(pv_any(d, 4)).is_ok())
+
+@test
+scopes_nest_and_each_gives_back_its_own()
+    val d = pv_tree(64)
+    val a = d.tree.space.enter()
+    val _ = d.pool.hold(pv_any(d, 0)).unwrap()
+    val b = d.tree.space.enter()
+    val _ = d.pool.hold(pv_any(d, 0)).unwrap()
+    val _ = d.pool.hold(pv_any(d, 1)).unwrap()
+    assert_eq(d.pool.fix_count(pv_any(d, 0)), u32(2))
+    d.tree.space.leave(b)
+    assert_eq(d.pool.fix_count(pv_any(d, 0)), u32(1))
+    assert_eq(d.pool.fix_count(pv_any(d, 1)), u32(0))
+    d.tree.space.leave(a)
+    assert_eq(d.pool.fixed_pages(), 0)
+
+@test
+an_insisting_step_goes_past_the_limit_and_the_pool_comes_back_under_it()
+    val d = pv_tree(64, 2)
+    pv_empty(d.pool)
+    val scope = d.tree.space.enter()
+    d.pool.insist()
+
+    for i in 0..<5
+        val _ = d.pool.hold(pv_any(d, u64(i))).unwrap()
+
+    d.pool.relent()
+    assert_eq(pv_used(d.pool), 5)
+    assert_eq(pv_code(d.pool.hold(pv_any(d, 5))), "T1008")
+    d.tree.space.leave(scope)
+    assert(d.pool.fix(pv_any(d, 5)).is_ok())
+    assert_eq(pv_used(d.pool), 2)
+
+@test
+a_page_freed_in_the_scope_that_reached_it_goes_with_its_fixes()
+    val d = pv_tree(64)
+    val pid = pv_any(d, 2)
+    val scope = d.tree.space.enter()
+    val _ = d.pool.hold(pid).unwrap()
+    val _ = d.pool.hold(pid).unwrap()
+    d.pool.drop(pid)
+    assert(!d.pool.resident(pid))
+    // The page comes back in a new frame, which the scope's old fixes do not touch.
+    val f = d.pool.new_page_frame(pid)
+    d.tree.space.leave(scope)
+    assert_eq(f.fixes, u32(1))
+
+@test(should_trap: "is dropped while fixed")
+dropping_a_page_a_cursor_is_on_stops_the_program()
+    val d = pv_tree(64)
+    val c = d.tree.cursor(KeyAny, KeyAny, true).unwrap()
+    d.pool.drop(pv_pid_at(d, 0, 1))
+    assert(!c.done)
+
+
+// -- failures --------------------------------------------------------------------------------------
+
+@test
+an_eviction_whose_write_fails_fails_the_read_that_needed_the_frame_and_loses_nothing()
+    val d = pv_tree(64)
+    val dirty = d.pool.dirty.count()
+    d.pool.capacity = pv_used(d.pool)
+    val other = btree(d.tree.space, 44)
+    // The new root needs a frame: the first victim's write fails with none of it taken, then half of it.
+    assert(other.is_ok())
+    val again = d.pool.dirty.count()
+
+    for took in [u8(0), 5]
+        d.disk().schedule(d.disk().next_op(), DkWriteError(took))
+        val at = d.log.next
+        assert_eq(pv_code(btree(d.tree.space, 45)), "D4004", s"sectors $took")
+        assert_eq(d.log.next, at, "nothing is logged")
+        assert_eq(d.pool.dirty.count(), again, "the page stays dirty")
+        assert_eq(d.pool.fixed_pages(), 0)
+        assert_eq(d.pool.reserved_data, 0)
+        assert_eq(d.pool.sink.failure(), None, "the log goes on")
+
+    assert(dirty > 0)
+    assert(btree(d.tree.space, 45).is_ok())
+    // The torn write is under a good one before anything reads it.
+    val one = buf[u64]()
+    pv_empty_but(d.pool, one)
+    assert_eq(tree_scan(d.tree, KeyAny, KeyAny, true).len(), 64)
+
+@test
+an_eviction_whose_log_flush_fails_writes_nothing()
+    val d = pv_tree(64)
+    d.pool.capacity = pv_used(d.pool)
+    d.log.refuse = true
+    val n = d.disk().next_op()
+    assert_eq(pv_code(btree(d.tree.space, 45)), "D4004")
+    assert_eq(d.disk().next_op(), n, "no write")
+    assert_eq(d.pool.owing.len(), 0)
+    d.log.refuse = false
+    assert(btree(d.tree.space, 45).is_ok())
+    pv_holds_entries(d)
+
+private pv_holds_entries(d: PvDb) = assert_eq(tree_scan(d.tree, KeyAny, KeyAny, true).len(), 64)
+
+@test
+a_read_back_that_fails_fails_the_operation_and_the_next_one_works()
+    val d = pv_tree(256, 8)
+    pv_empty(d.pool)
+
+    for level in 0..<2
+        pv_empty(d.pool)
+        d.disk().schedule(d.disk().next_op() + u64(level), DkReadError)
+        assert_eq(pv_code(d.tree.get(pt_wide(9).view())), "D4004", s"level $level")
+        assert_eq(d.pool.fixed_pages(), 0)
+        assert(tree_get(d.tree, pt_wide(9).view()) == Some(pt_value(700, 9)))
+
+    assert_eq(d.pool.sink.failure(), None)
+
+@test
+after_the_log_has_failed_nothing_is_evicted_and_resident_pages_are_still_read()
+    val d = pv_tree(64)
+    d.pool.capacity = pv_used(d.pool)
+    d.log.broken = true
+    val n = d.disk().next_op()
+    assert_eq(pv_code(d.pool.reserve_data(1)), "D4004")
+    assert_eq(d.disk().next_op(), n)
+    assert_eq(d.pool.evictions, u64(0))
+    pv_holds_entries(d)
+
+@test
+after_a_failed_sync_nothing_is_evicted()
+    val d = pv_tree(64)
+    pv_empty(d.pool)
+    d.disk().fail_next_sync(KeepNone)
+    assert_eq(pv_code(d.pool.sync_segments()), "D4004")
+    d.pool.capacity = 1
+    assert(d.pool.resident(0))
+    val a = d.pool.fix(pv_any(d, 0))
+    // The one frame is free, so the page may be read; the next needs an eviction.
+    val _ = a.is_ok()
+    assert_eq(pv_code(d.pool.fix(pv_any(d, 1))), "D4004")
+    assert_eq(pv_code(d.pool.write_back(pv_any(d, 0), 0xFFFFFFFFFFFF)), "D4004")
+
+@test
+a_write_lost_before_its_sync_is_found_on_read_back_and_stops_the_log()
+    val d = pv_tree(64)
+    val leaf = pv_pid_at(d, 30, 1)
+    pv_empty(d.pool)
+    d.pool.sync_segments().unwrap()
+    val old = pv_on_disk(d, leaf)
+    assert_eq(d.tree.update(pt_wide(30).view(), pt_value(700, 99).view()), Ok(true))
+    pv_empty(d.pool)
+    // The system drops the write it took: the page reads back sound, as it was before.
+    d.disk().write_page(leaf, old.view()).unwrap()
+    val e = d.tree.get(pt_wide(30).view()).unwrap_err()
+    assert_eq(e.code, "D4004")
+    assert(e.message.contains(s"page $leaf does not read back"), e.message)
+    assert_eq(d.pool.sink.failure().unwrap().code, "D4004")
+    assert_eq(pv_code(d.pool.sync_segments()), "D4004")
+    assert_eq(d.pool.fixed_pages(), 0)
+
+@test
+a_damaged_page_evicted_since_the_last_sync_stops_the_log_and_one_from_before_does_not()
+    for synced in [true, false]
+        val d = pv_tree(64)
+        val leaf = pv_pid_at(d, 30, 1)
+        pv_empty(d.pool)
+        if synced then d.pool.sync_segments().unwrap()
+        val bad = pv_on_disk(d, leaf)
+        bad[9000] = bad[9000] ^ 1
+        d.disk().write_page(leaf, bad.view()).unwrap()
+        assert_eq(pv_code(d.tree.get(pt_wide(30).view())), if synced then "D1001" else "D4004")
+        assert_eq(d.pool.sink.failure().is_some(), !synced)
+
+@test
+a_page_freed_after_its_eviction_is_forgotten_and_its_place_used_again()
+    val d = pv_tree(64)
+    pv_empty(d.pool)
+    val (other, root) = (btree(d.tree.space, 44).unwrap(), d.tree.space.allocated())
+    pv_empty(d.pool)
+    assert(d.pool.away.has(other.root))
+    var m = mtr(d.tree.space.sink, 0)
+    m.free(&*d.tree.space, other.root)
+    m.commit()
+    assert(!d.pool.away.has(other.root))
+    assert(d.pool.unsynced.entry(other.root).is_none())
+    assert_eq(d.tree.space.allocated(), root - 1)
+    val new = btree(d.tree.space, 46).unwrap()
+    assert_eq(new.root, other.root, "the same page")
+    assert(new.insert(pt_wide(1).view(), pt_value(700, 1).view()).unwrap())
+    pv_empty(d.pool)
+    assert(tree_get(new, pt_wide(1).view()) == Some(pt_value(700, 1)))
+
+@test
+a_growth_that_fails_its_sync_with_an_unsynced_page_evicted_stops_the_log()
+    for gone in [false, true]
+        val d = pv_tree(64)
+        val leaf = pv_pid_at(d, 30, 1)
+        val d0 = d.pool.dirty.entry(leaf).unwrap()
+
+        if gone
+            pv_empty(d.pool)
+        else
+            assert(d.pool.write_back(leaf, d0.end + 1).unwrap())
+
+        d.disk().fail_next_sync(KeepNone)
+        assert_eq(pv_code(d.pool.make_room(DataSegmentStep)), "D4004")
+        assert_eq(d.pool.sink.failure().is_some(), gone)
+        assert_eq(d.pool.resident(leaf), !gone)
+        if !gone then assert_eq(d.pool.dirty.entry(leaf), Some(d0), "dirty again, as it was")

@@ -328,6 +328,8 @@ A **child reference** is the 8-byte value of an inner-node slot, or the inner no
    the page into the I/O buffer and unswizzles in the copy; the frame's own bytes keep their swizzled pointers.
 5. No reference other than a child reference is ever swizzled. Overflow PIDs, undo addresses and the catalog's
    root PIDs always resolve through the page table.
+6. A page that leaves memory MUST first have every swizzled reference to it replaced by its PID. A page that an
+   operation, an open mini-transaction or a cursor still points into MUST NOT leave.
 
 *Rationale:* a single tag bit makes "is it in memory?" one test on the hot path and makes unswizzling a bit-clear
 plus a load (LeanStore, Umbra). Clearing the tag in the write copy (rule 4) means a swizzled child never blocks
@@ -1199,6 +1201,13 @@ CONTROL is not written, and a later checkpoint writes the page again. A failed s
 a failed write or sync of CONTROL, stops the engine as well (D14). Where a segment's growth fails its sync, which
 refuses only the change that needed the room (§6.3 rule 4), every page written to that segment since its last good
 sync is dirty again with the `rec_lsn` it had (Q723).
+
+**Eviction.** A dirty page MAY also be written between checkpoints, or during one, to give its memory to another page.
+The write obeys §6.5 rule 1 and carries its checksum as a checkpoint's does, its segment owes a sync, and it never moves
+`redo_lsn`. A checkpoint that finds a listed page written this way passes over it, and step 2's syncs cover the write. A
+write that fails leaves the page in memory and dirty. Until the segment is synced the engine MUST be able to tell that
+such a write was lost: a page that does not read back as it was written, and a growth's sync that fails after it,
+stop the engine as a failed sync does (D14), and recovery rebuilds the page from `redo_lsn` (Q732).
 
 **When.** On-disk mode takes a checkpoint 60 seconds after the last one if the WAL grew or a transaction committed
 since, after 1 GiB of WAL since the last whatever the time, and at a clean close; a due one is spread over the

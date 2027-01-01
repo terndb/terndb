@@ -1,0 +1,451 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.rand.{Rng, rng}
+
+// Whole databases kept on disk whose page pool is far smaller than they are
+// (`docs/design/buffer.md` § Eviction from the page pool), over the simulated disks of
+// `checkpoint_tests.sysl`: a statement mix with a fault at every I/O it makes on every device (a crash, a
+// torn write, a failed write, read and sync), evictions between every two steps of a checkpoint,
+// recoveries with a small `memory_limit` and with one frame, and a random run of writes, checkpoints,
+// faults and crashes. Each is compared with a model, and each recovery page by page with memory mode's.
+
+/** The device a test breaks. */
+private const PeData: u8 = 0
+private const PeUndo: u8 = 1
+private const PeLog: u8 = 2
+
+/** The frames of the pool of the statement mix: a statement that changes a table with an index fits. */
+private const PeFrames: usize = 24
+
+private pe_disk(db: *CkDb, which: u8) -> &SimDisk = which match
+    PeData -> db.segs.disk(DataSpace, 0).unwrap()
+    PeUndo -> db.segs.disk(UndoSpace, 0).unwrap()
+    _ -> db.log.disk(wal_segment_name(1, (db.dir.wal.durable_lsn() >> CkShift) << CkShift)).unwrap()
+
+/** A model of table `m`, the value of each key. */
+private pe_model(keys: usize) -> Buf[Option[string]]
+    val m = buf[Option[string]]()
+
+    for _ in 0..<keys
+        m.push(None)
+
+    m
+
+/** One random write of table `m`, applied to `next`, as a statement. */
+private pe_write(g: *Rng, next: Buf[Option[string]], tag: usize) -> string
+    val k = usize(g.below(u64(next.len())))
+    val sizes: [5]usize = [0, 12, 700, 3500, 26000]
+    val v = dr_text(sizes[usize(g.below(5))], tag)
+    val had = next[k].is_some()
+
+    if had && g.below(4) == 0
+        next[k] = None
+        return s"DELETE FROM m WHERE id = $k"
+
+    next[k] = Some(v)
+    if had then s"UPDATE m SET v = '$v' WHERE id = $k" else s"INSERT INTO m VALUES ($k, '$v')"
+
+/** A database of table `m` with an index and 40 rows, larger than the pool, with one checkpoint taken and
+ * every page evicted, and its model.
+ */
+private pe_base(name: string, seed: u64) -> (CkDb, Buf[Option[string]])
+    var db = ck_empty(name, seed)
+    db.s.ok("CREATE TABLE m (id int64 PRIMARY KEY, v text); CREATE INDEX m_v ON m (id, v) WHERE length(v) < 20")
+    val m = pe_model(40)
+
+    for k in 0..<40
+        val v = dr_text(if k % 5 == 0 then 12 else 3000, k)
+        db.s.ok(s"INSERT INTO m VALUES ($k, '$v')")
+        m[k] = Some(v)
+
+    db.dir.checkpoint().unwrap()
+    pv_empty(db.pool())
+    db.pool().capacity = PeFrames
+    (db, m)
+
+/** What the statement mix came to: the rows every answered commit leaves, and, when the last statement
+ * failed in a way that may have committed it, the rows if it did.
+ */
+private struct PeRun
+    m: Buf[Option[string]]
+    doubt: Option[Buf[Option[string]]]
+    failed: usize
+
+/** Runs 16 steps on `db`, whose model is `m`: writes, rollbacks, purges, and a checkpoint that runs beside
+ * them. A step may fail. A device that dies goes on failing until the run ends.
+ */
+private pe_run(db: *CkDb, start: Buf[Option[string]]) -> PeRun
+    var g = rng(9, 0x7065)
+    var m = start.copy()
+    var doubt: Option[Buf[Option[string]]] = None
+    var failed: usize = 0
+
+    for i in 0..<16
+        if i == 3
+            if db.dir.checkpoint_begin().is_err() then failed += 1
+        elif i == 12
+            if db.dir.checkpointing.is_some() && db.dir.checkpoint_finish(CkptAll).is_err() then failed += 1
+        elif i > 3 && i < 12 && db.dir.checkpointing.is_some()
+            if db.dir.checkpoint_step(2).is_err() then failed += 1
+
+        if i == 6
+            if db.store().purge().is_err() then failed += 1
+        elif i % 5 == 4
+            val gone = m.copy()
+            val a = db.s.code("BEGIN")
+            val b = db.s.code(pe_write(&g, gone, 300 + i))
+            val c = db.s.code("ROLLBACK")
+            if a != "ok" || b != "ok" || c != "ok" then failed += 1
+        else
+            val next = m.copy()
+            val code = db.s.code(pe_write(&g, next, 200 + i))
+
+            if code == "ok"
+                m = next
+            else
+                failed += 1
+                // A failed sync of the log leaves the commit unknown; the first is the last one tried.
+                if doubt.is_none() && db.dir.wal.failure().is_some() then doubt = Some(next)
+
+    PeRun(m, doubt, failed)
+
+/** `db` holds the rows of `r`, and goes on: sound, and with a write, a checkpoint and a power loss. */
+private pe_whole(db: *CkDb, r: PeRun, what: string)
+    val got = db.s.rows("SELECT * FROM m ORDER BY id")
+    val sure = got == dr_model_rows(r.m)
+
+    val other = r.doubt match
+        Some(n) -> got == dr_model_rows(n)
+        None -> false
+
+    assert(sure || other, s"$what: the committed rows")
+    ck_sound(db)
+    db.pool().capacity = PeFrames
+    db.s.ok("INSERT INTO m VALUES (90, 'after')")
+    db.dir.checkpoint().unwrap()
+    pv_empty(db.pool())
+    var again = ck_crash(db, KeepNone)
+    assert_eq(again.dir.opened.unwrap().redo.seen, u64(0), s"$what: nothing to redo")
+    assert_eq(again.s.rows("SELECT * FROM m").len(), got.len() + 1, what)
+    ck_done(&again)
+
+/** The kinds of the I/Os the statement mix makes on a device when nothing fails. */
+private pe_kinds(which: u8) -> Buf[DiskOp]
+    var (db, m) = pe_base("evict-count", 300)
+    val d = pe_disk(&db, which)
+    val ks = buf[DiskOp]()
+    d.kinds = Some(ks)
+    val r = pe_run(&db, m)
+    d.kinds = None
+    assert_eq(r.failed, 0, "with no fault nothing fails")
+    assert(db.pool().evictions > 60, s"the pool is small: ${db.pool().evictions} evictions")
+    assert(db.s.rows("SELECT * FROM m ORDER BY id") == dr_model_rows(r.m))
+    assert_eq(db.pool().fixed_pages(), 0)
+    ck_done(&db)
+    ks
+
+/** The mix with `fault` at each I/O of kind `at` (any, when none) on one device, then a crash, and the
+ * database recovered.
+ */
+private pe_each(which: u8, at: Option[DiskOp], fault: (u64) -> DiskFault, what: string)
+    val ks = pe_kinds(which)
+    var tried: usize = 0
+
+    for k in 0..<ks.len()
+        val fits = at match
+            Some(op) -> ks[k] == op
+            None -> true
+
+        if !fits then continue
+        tried += 1
+        var (db, m) = pe_base("evict-fault", 300)
+        val d = pe_disk(&db, which)
+        d.schedule(d.next_op() + u64(k), fault(u64(k)))
+        val r = pe_run(&db, m)
+        assert_eq(db.pool().fixed_pages(), 0, s"$what at I/O $k: no fix is left")
+        assert_eq(db.pool().reserved_data, 0)
+
+        // A database that goes on answers as its model does.
+        if db.dir.wal.failure().is_none() && db.pool().sink.failure().is_none() && !d.is_down()
+            assert(db.s.rows("SELECT * FROM m ORDER BY id") == dr_model_rows(r.m), s"$what at I/O $k: the rows before the crash")
+            check_pool(db.rows().data, db.pool()).unwrap()
+
+        db = ck_crash(&db, if k % 3 == 0 then KeepNone else KeepDrawn)
+        pe_whole(&db, r, s"$what at I/O $k")
+
+    assert(tried > 0, s"$what: the mix has such an I/O")
+
+private pe_order(k: u64) -> Buf[u8]
+    val o = buf[u8]()
+
+    for i in 0..<4
+        o.push(u8((u64(i) + k) % 4))
+
+    o
+
+
+// -- a fault at every I/O --------------------------------------------------------------------------
+
+@test
+a_crash_at_each_io_of_the_data_segment_while_evicting_is_recovered_from()
+    pe_each(PeData, None, _ -> DkCrash(KeepDrawn), "a crash of the data segment")
+
+@test
+a_crash_at_each_io_of_the_undo_segment_while_evicting_is_recovered_from()
+    pe_each(PeUndo, None, _ -> DkCrash(KeepDrawn), "a crash of the undo segment")
+
+@test
+a_crash_at_each_io_of_the_log_while_evicting_is_recovered_from()
+    pe_each(PeLog, None, _ -> DkCrash(KeepDrawn), "a crash of the log")
+
+@test
+each_data_page_torn_by_an_eviction_is_restored_from_its_image()
+    pe_each(PeData, Some(DiskWrite), k -> DkTornWrite(pe_order(k), 1 + usize(k % 3), KeepDrawn), "a torn data page")
+
+@test
+each_undo_page_torn_by_an_eviction_is_restored()
+    pe_each(PeUndo, Some(DiskWrite), k -> DkTornWrite(pe_order(k), 1 + usize(k % 3), KeepDrawn), "a torn undo page")
+
+@test
+each_failed_write_of_a_data_page_fails_one_step_and_loses_nothing()
+    pe_each(PeData, Some(DiskWrite), k -> DkWriteError(u8(k % 16)), "a failed data write")
+
+@test
+each_failed_write_of_an_undo_page_fails_one_step_and_loses_nothing()
+    pe_each(PeUndo, Some(DiskWrite), k -> DkWriteError(u8(k % 16)), "a failed undo write")
+
+@test
+each_failed_read_of_a_data_page_fails_one_step_and_loses_nothing()
+    pe_each(PeData, Some(DiskRead), _ -> DkReadError, "a failed data read")
+
+@test
+each_failed_sync_of_the_data_segment_while_evicting_loses_nothing()
+    pe_each(PeData, Some(DiskSync), _ -> DkSyncFail(KeepDrawn), "a failed data sync")
+
+@test
+each_failed_sync_of_the_undo_segment_while_evicting_loses_nothing()
+    pe_each(PeUndo, Some(DiskSync), _ -> DkSyncFail(KeepDrawn), "a failed undo sync")
+
+@test
+each_failed_sync_of_the_log_while_evicting_loses_nothing()
+    pe_each(PeLog, Some(DiskSync), _ -> DkSyncFail(KeepDrawn), "a failed log sync")
+
+
+// -- beside a checkpoint ---------------------------------------------------------------------------
+
+/** A change that makes pages of the table, an overflow chain and the undo log dirty. */
+private pe_change(db: *CkDb, m: Buf[Option[string]], k: usize, tag: usize)
+    val v = dr_text(if k % 2 == 0 then 30000 else 2500, tag)
+    db.s.ok(s"UPDATE m SET v = '$v' WHERE id = $k")
+    m[k] = Some(v)
+
+@test
+every_page_evicted_before_and_after_a_change_at_each_step_of_a_checkpoint_survives()
+    for stop in [CkptAfterBegin, CkptAfterHalf, CkptAfterWrite, CkptAfterSync, CkptAfterEnd, CkptAfterControl]
+        for keep in [KeepNone, KeepAll, KeepDrawn]
+            for before in [false, true]
+                var (db, m) = pe_base("evict-step", 400 + u64(stop))
+                val old = db.control().redo_lsn
+                pe_change(&db, m, 1, 500)
+                pe_change(&db, m, 2, 501)
+                if before then pv_empty(db.pool())
+                val t = db.dir.checkpoint_until(stop).unwrap()
+                pv_empty(db.pool())
+                pe_change(&db, m, 2, 502)
+                pe_change(&db, m, 3, 503)
+                pv_empty(db.pool())
+                assert_eq(db.control().redo_lsn, if stop == CkptAfterControl then t.redo_lsn else old, "an eviction moves no redo_lsn")
+
+                db = ck_crash(&db, keep)
+                pe_whole(&db, PeRun(m, None, 0), s"stopped after step $stop")
+
+@test
+a_checkpoint_whose_every_page_is_evicted_before_its_turn_syncs_what_the_evictions_wrote()
+    var (db, m) = pe_base("evict-plan", 410)
+    pe_change(&db, m, 1, 500)
+    pe_change(&db, m, 2, 501)
+    val b = db.dir.checkpoint_begin().unwrap()
+    pv_empty(db.pool())
+    assert_eq(db.pool().dirty.count(), usize(0))
+    assert(db.pool().owing.len() > 0)
+    db.dir.checkpoint_finish(CkptAll).unwrap()
+    assert_eq(db.control().redo_lsn, b)
+    assert_eq(db.pool().owing.len(), usize(0))
+    assert_eq(db.pool().away.len(), usize(0))
+    db = ck_crash(&db, KeepNone)
+    pe_whole(&db, PeRun(m, None, 0), "after the checkpoint")
+
+@test
+a_page_evicted_read_back_and_changed_during_a_checkpoint_has_its_image_after_the_begin()
+    var (db, m) = pe_base("evict-image", 411)
+    pe_change(&db, m, 1, 500)
+    db.dir.checkpoint_begin().unwrap()
+    pv_empty(db.pool())
+    pe_change(&db, m, 1, 501)
+    pv_empty(db.pool())
+    db.dir.checkpoint_finish(CkptAll).unwrap()
+    pe_change(&db, m, 3, 502)
+    // Every page write since the begin is torn or lost at the crash, and redo begins at the begin.
+    pv_empty(db.pool())
+    db = ck_crash(&db, KeepDrawn)
+    pe_whole(&db, PeRun(m, None, 0), "changed again")
+
+@test
+an_eviction_write_that_a_failed_sync_drops_is_redone_even_when_it_still_reads_back()
+    var (db, m) = pe_base("evict-readable", 412)
+    pe_change(&db, m, 1, 500)
+    pv_empty(db.pool())
+    val d = pe_disk(&db, PeData)
+    d.keep_unwritten_readable()
+    d.fail_next_sync(KeepNone)
+    assert_eq(ck_code(db.dir.checkpoint()), "D4004")
+    val next = m.copy()
+    val code = db.s.code("UPDATE m SET v = 'x' WHERE id = 2")
+    if code == "ok" then next[2] = Some("x")
+    db = ck_crash(&db, KeepNone)
+    pe_whole(&db, PeRun(next, Some(m), 0), "after the failed sync")
+
+
+// -- recovery --------------------------------------------------------------------------------------
+
+/** A database of more pages than 64 frames, never checkpointed, with a transaction left open that changed
+ * more pages than that too, and the rows committed.
+ */
+private pe_large(seed: u64) -> (CkDb, Buf[Option[string]])
+    var db = ck_empty("evict-redo", seed)
+    db.s.ok("CREATE TABLE m (id int64 PRIMARY KEY, v text)")
+    val m = pe_model(300)
+
+    for k in 0..<300
+        val v = dr_text(if k % 60 == 0 then 40000 else 3000, k)
+        db.s.ok(s"INSERT INTO m VALUES ($k, '$v')")
+        m[k] = Some(v)
+
+    var x = db.other()
+    x.ok("BEGIN")
+    x.ok(s"UPDATE m SET v = '${dr_text(3100, 7)}' WHERE id < 250")
+    x.ok("DELETE FROM m WHERE id > 280")
+    db.dir.wal.flush().unwrap()
+    (db, m)
+
+@test
+a_database_larger_than_memory_limit_is_recovered_within_it()
+    var (db, m) = pe_large(420)
+    db.dir.memory_limit = 1048576
+    db = ck_crash(&db)
+    assert_eq(db.pool().capacity, 64)
+    assert(db.pool().evictions > 100, s"${db.pool().evictions} evictions")
+    assert(db.rows().data.allocated() > 2 * 64)
+    assert_eq(db.pool().fixed_pages(), 0)
+    pe_whole(&db, PeRun(m, None, 0), "the large database")
+
+@test
+a_recovery_with_a_pool_of_one_frame_is_the_recovery_of_memory_mode()
+    var (db, m) = pe_large(421)
+    ck_die(&db, KeepNone)
+    val c = db.control()
+    val cfg = wal_config_sized(c.db_uuid.view(), c.timeline, CkShift)
+    val mem = dr_memory_of(db.log, db.segs, cfg, c.redo_lsn, c.checkpoint_lsn, true)
+    val w = wal_open(db.log, cfg, if c.redo_lsn == 0 then WalFirstLsn else c.redo_lsn, c.checkpoint_lsn).unwrap()
+    val r = recover_store_pooled(db.log, cfg, w, c.redo_lsn, c.checkpoint_lsn, db.segs, 1).unwrap()
+    assert_eq(r.store.rows.data.pool.unwrap().insisting, 0)
+    r.store.rows.data.pool.unwrap().capacity = 64
+    dr_same_as(r, mem)
+    assert(m.len() == 300)
+    ck_done(&db)
+
+@test
+a_crash_at_points_through_an_evicting_recovery_recovers_all_the_same()
+    var step: u64 = 0
+
+    while step < 400
+        var (db, m) = pe_large(422)
+        ck_die(&db, KeepDrawn)
+        val d = db.segs.disk(DataSpace, 0).unwrap()
+        d.schedule(d.next_op() + step, DkCrash(KeepDrawn))
+        val c = db.control()
+        val cfg = wal_config_sized(c.db_uuid.view(), c.timeline, CkShift)
+        val w = wal_open(db.log, cfg, if c.redo_lsn == 0 then WalFirstLsn else c.redo_lsn, c.checkpoint_lsn).unwrap()
+        val _ = recover_store_pooled(db.log, cfg, w, c.redo_lsn, c.checkpoint_lsn, db.segs, 20)
+        db.log.crash(KeepDrawn)
+        db.log.restart()
+        db.segs.crash_and_restart(KeepDrawn)
+        db = ck_open_again(&db)
+        pe_whole(&db, PeRun(m, None, 0), s"a crash $step I/Os into the recovery")
+        step += 57
+
+
+// -- a random run ----------------------------------------------------------------------------------
+
+private pe_rates(db: *CkDb, rates: FaultRates)
+    for (_, d) in db.segs.disks
+        d.rates = rates
+
+private pe_random(seed: u64)
+    var g = rng(seed, 0x7072)
+    var (db, m) = pe_base("evict-random", 3000 + seed)
+    var tag: usize = 0
+    var evicted: u64 = 0
+    var refused: usize = 0
+
+    for round in 0..<8
+        db.pool().capacity = PeFrames + usize(g.below(30))
+        db.dir.memory_limit = if g.below(2) == 0 then 1048576 else 0
+        val rates = if g.below(2) == 0 then no_disk_faults() else FaultRates(1500, 3000, 20000, 15000, 4000, 0)
+        var doubt: Option[Buf[Option[string]]] = None
+
+        for _ in 0..<14
+            tag += 1
+            if doubt.is_some() || db.pool().sink.failure().is_some() then break
+            pe_rates(&db, rates)
+            val next = m.copy()
+
+            g.below(8) match
+                0 -> if db.dir.checkpointing.is_none() then val _ = db.dir.checkpoint_begin()
+                1 -> if db.dir.checkpointing.is_some() then val _ = db.dir.checkpoint_step(1 + g.below(6))
+                2 -> if db.dir.checkpointing.is_some() then val _ = db.dir.checkpoint_finish(CkptAll)
+                3 -> val _ = db.store().purge()
+                _ ->
+                    var code = db.s.code("BEGIN")
+
+                    for i in 0..<1 + usize(g.below(5))
+                        if code == "ok" then code = db.s.code(pe_write(&g, next, tag + 100 * i))
+
+                    if code == "ok" && g.below(5) > 0
+                        code = db.s.code("COMMIT")
+
+                        if code == "ok"
+                            m = next
+                        elif db.pool().sink.failure().is_some()
+                            doubt = Some(next)
+                    else
+                        if code != "ok" then refused += 1
+                        val _ = db.s.code("ROLLBACK")
+
+            pe_rates(&db, no_disk_faults())
+            assert_eq(db.pool().fixed_pages(), 0, s"seed $seed, round $round")
+
+            if db.pool().sink.failure().is_none() && !pe_disk(&db, PeData).is_down() && !pe_disk(&db, PeUndo).is_down()
+                check_pool(db.rows().data, db.pool()).unwrap()
+                if g.below(4) == 0 then assert(db.s.rows("SELECT * FROM m ORDER BY id") == dr_model_rows(m), s"seed $seed, round $round, before the crash")
+
+        evicted += db.pool().evictions
+        db = ck_crash(&db, if g.below(3) == 0 then KeepNone else KeepDrawn)
+        val got = db.s.rows("SELECT * FROM m ORDER BY id")
+
+        doubt match
+            Some(n) -> if got == dr_model_rows(n) then m = n
+            None -> ()
+
+        assert(got == dr_model_rows(m), s"seed $seed, round $round")
+        ck_sound(&db)
+
+    assert(evicted > 200, s"seed $seed: $evicted evictions")
+    ck_done(&db)
+
+@test
+a_random_run_with_a_small_pool_agrees_with_a_model_and_memory_mode()
+    for seed in 0..<12
+        pe_random(u64(seed))
