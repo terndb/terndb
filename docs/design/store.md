@@ -152,7 +152,7 @@ version older than the newest committed image's aborts with `schema_changed` (`d
   its unique checks, and is empty when the call returns.
 - **`lookup_unique(t, table, ids, value)`** finds the visible row holding `value` in a unique or primary key, for
   an upsert's conflict check (logged as a read of every column).
-- **`check_reference(t, fk, value)`**, **`referencing(t, fk, values)`**, **`holds_key`** and **`defer_check`** are
+- **`check_reference(t, fk, value)`**, **`referencing(t, fk, values)`**, **`holds_key`**, **`defer_child`** and **`defer_parent`** are
   the foreign-key primitives (below); the actions themselves are the executor's (`exec_dml.sysl`, `fk_effects`),
   since they compute defaults and generated columns and check the rows they change.
 
@@ -222,8 +222,9 @@ some live serializable transaction had an older snapshot, and that same snapshot
 purge (§5.5 of the disk format). A row's images are read only when an entry of the predicate log could match it:
 one on its table that is a predicate, or a point read of its key. A record that cannot be read refuses the commit
 with its error. What a transaction holds in memory for each row it wrote (`rows_held`) is therefore nothing; for
-each row with a foreign-key check deferred to the commit it is that check, and at serializable each read is an
-entry of the predicate log.
+each row with a foreign-key check deferred to the commit it is that check, its key's octets and a reference to the
+key's definition. At serializable each read is an entry of the predicate log, which is not one for each row
+written: a foreign-key check of a referenced row is logged only while a savepoint is set (Q767).
 
 Any error inside a transaction aborts it with that error's code (§5.1); later operations answer
 `transaction_aborted` (`W2003`), and its `commit` answers the code that aborted it. Operations on a committed

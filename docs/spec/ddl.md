@@ -162,7 +162,8 @@ Every constraint has a name unique in the table's namespace, and is one of:
 3. **Foreign keys under isolation.** A check that a referenced row exists MUST hold at commit against concurrent
    deletes. At every level the check MUST take the referenced row's write lock as `LOCK_ONLY` ([DISK] §4.1), held to
    the end of the transaction, so a concurrent delete or key update of that row waits or fails under [ISO] §4.2; at
-   serializable the check is in addition a point read of the referenced value, logged and validated ([ISO] §4.3).
+   serializable a check made while a savepoint is set is in addition a point read of the referenced value, logged
+   and validated ([ISO] §4.3), since a rollback to the savepoint may let the row go; the lock protects any other.
    *Rationale: a log alone does not protect a serializable referencing transaction from a snapshot or read
    committed delete, which validates nothing and may commit after it (§3.4 allows weaker transactions to cause
    anomalies, but not to break a constraint).* The check reads the referenced value as an insert reads its key
