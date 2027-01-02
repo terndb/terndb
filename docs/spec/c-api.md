@@ -1197,7 +1197,7 @@ alias could not be compared with `null`. Item 12 is not met. The text below is e
 ### 15.2 The C test driver
 
 The driver is a C program in `tests/capi/`, built against the installed header and library only, run in both
-builds and under ASan and TSan. Its tests:
+builds and under ASan and TSan (§15.3). Its tests:
 
 | Test | Properties |
 |---|---|
@@ -1208,9 +1208,10 @@ builds and under ASan and TSan. Its tests:
 | `use_after_free_every_kind`, `wrong_kind_every_kind` (D) | 5 |
 | `conn_concurrent_use` | 6 |
 | `sink_reentry` | 7, 27 |
+| `sink_many_threads` (records emitted by several caller threads and the engine's at once) | 27 |
 | `inputs_scribbled` | 8 |
 | `batch_outlives_db` | 9 |
-| `borrowed_pointers_asan` | 10 |
+| `borrowed_pointers_stable` (under ASan too) | 10 |
 | `golden_vectors_embedded`, `golden_vectors_network` | 11 |
 | `decode_vectors`, `decode_corrupt` | 12 |
 | `random_nested_walk` (seeded, 10,000 results) | 13 |
@@ -1232,6 +1233,32 @@ builds and under ASan and TSan. Its tests:
 | `dir_roundtrip`, `dir_close_with_handles_open`, `dir_close_while_writing`, `dir_close_during_snapshot`, `dir_exit_without_close`, `dir_sigkill_…`, `dir_timed_snapshot` | 29 |
 | `dir_…_refused`, `dir_damaged_control`, `dir_open_cancelled`, `dir_open_freed`, `dir_many_opens` | 30 |
 | `implicit_commit_fails`, `dir_close_fails`, `dir_snapshot_fails` | 31 |
+
+### 15.3 The sanitizer runs
+
+`tests/capi/run.zsh` runs the driver in the modes `CAPI_MODES` names: `release` and `debug` by default, `asan` and
+`tsan` on request. The last two build the library and the driver with the sanitizer. sysl instruments every function
+it compiles, TernDB's, the packages' and the standard library's, for the sanitizer `SYSL_EXTRA_CFLAGS` names, and a
+library that came out without the sanitizer's checks fails the run.
+
+| Mode | Library | What it sees | What it does not see |
+|---|---|---|---|
+| `asan` | release, AddressSanitizer | Every load and store of the library and the driver outside a block of memory or in a freed one; wrong arguments to the C functions it intercepts; a block freed twice. In the driver alone, undefined behaviour (UndefinedBehaviorSanitizer). | An access outside one value but inside its block: a page of a region of frames, the room a buffer has not filled. Undefined behaviour in the library, which sysl does not instrument for it. Leaks, which properties 3, 4 and 30 check by counting. What OpenSSL does inside. |
+| `tsan` | release, ThreadSanitizer | Two accesses to one address, at least one a write, by two threads with nothing ordering them, whether or not they met: in the library, the driver, and the non-atomic counts of shared values. sysl's locks and condition variables are atomics it follows. | An interleaving no test makes. What OpenSSL does inside. |
+
+1. Both are release builds. *Rationale: a debug build keeps every freed handle's memory (§2.4 rule 2), so a use after
+   a free reaches no freed memory; its own checks are what the debug run tests.*
+2. Each mode first makes its mistakes on purpose, `sees_…`, and fails unless each is reported, as what it is and
+   where it is. `asan`: an overflow and a use after free in the driver and in the library, and an integer overflow in
+   the driver. `tsan`: a data race in the driver and in the library.
+3. A report fails the test it is made in, however the test ends, and so does one from a child the test starts. Nothing
+   is suppressed.
+4. Every test runs in every mode, those that fork, kill a child or count threads, descriptors and octets among them,
+   except the ones a release build skips, each with its reason printed. Time limits are multiplied by 5 in `asan` and
+   by 10 in `tsan`.
+5. The count of the library's memory (`terndb.memory.bytes`) is a relaxed atomic. *Rationale: every allocation of every
+   thread changes it, and an ordered one would make each look to ThreadSanitizer like a handoff from the last, hiding
+   the races around it.*
 
 ## 16. Open questions
 

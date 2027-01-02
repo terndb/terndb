@@ -1,7 +1,8 @@
 /* The C ABI's conformance driver (docs/spec/c-api.md §15.2): built against the generated terndb.h and
- * libterndb only, with `cc -Wall -Wextra -Werror`, and run in a release and a debug build by
- * tests/capi/run.zsh. Every test runs in a child process of its own, so a test that expects the
- * library to abort (a debug build's handle checks, §2.4) is judged by how the child ended.
+ * libterndb only, with `cc -Wall -Wextra -Werror`, and run in a release and a debug build, and in release
+ * builds under AddressSanitizer and ThreadSanitizer, by tests/capi/run.zsh. Every test runs in a child
+ * process of its own, so a test that expects the library to abort (a debug build's handle checks, §2.4) is
+ * judged by how the child ended.
  *
  *   driver            runs every test, printing one line each and a summary; exits 1 on a failure
  *   driver <name>...  runs the named tests only
@@ -26,6 +27,21 @@
 #include "inputs.h"
 
 /* ---- the harness ------------------------------------------------------------------------------ */
+
+/* The sanitizer this driver and the library beside it are built with, and how many times the time limits of a
+ * plain build its tests get. */
+#define ASAN __has_feature(address_sanitizer)
+#define TSAN __has_feature(thread_sanitizer)
+#if ASAN
+#define SLOWER 5
+#define UNDER " under AddressSanitizer"
+#elif TSAN
+#define SLOWER 10
+#define UNDER " under ThreadSanitizer"
+#else
+#define SLOWER 1
+#define UNDER ""
+#endif
 
 #define CHECK(cond)                                                                                  \
     do {                                                                                             \
@@ -614,7 +630,8 @@ struct sink_state {
     terndb_queue *q;
     terndb_op *op;
     pthread_t thread;
-    int calls, threads_differ, wrong_thread, blocked, records, saw_open, bad_level;
+    atomic_int calls; /* read while the sink runs; the others once it is removed */
+    int threads_differ, wrong_thread, blocked, records, saw_open, bad_level;
 };
 static struct sink_state sink;
 
@@ -641,7 +658,7 @@ static void sink_fn(void *ctx, const terndb_log_record *rec) {
             uint64_t tags[4];
             if (s->q && terndb_queue_wait(s->q, tags, 4, -1) == 0) s->wrong_thread++;
         }
-        if (now_ms() - t0 > 1000) s->blocked++;
+        if (now_ms() - t0 > 1000 * SLOWER) s->blocked++;
     }
 }
 
@@ -657,7 +674,7 @@ static void test_sink_reentry(void) {
     terndb_db *db2 = open_db(); /* emits "database opened" */
     terndb_conn *c2 = session(db2);
     terndb_conn_close(c2);
-    for (int i = 0; i < 200 && sink.calls < 2; i++) usleep(10000);
+    for (int i = 0; i < 200 * SLOWER && sink.calls < 2; i++) usleep(10000);
     EXPECT_OK(terndb_set_log_sink(0, NULL, NULL, &err_));
     CHECK(sink.calls >= 1);
     CHECK(sink.saw_open >= 1);
@@ -682,7 +699,7 @@ static void test_sink_levels_and_removal(void) {
     CHECK(sink.calls == 0);
     EXPECT_OK(terndb_set_log_sink(TERNDB_LOG_INFO, sink_fn, &sink, &err_));
     terndb_db *db3 = open_db();
-    for (int i = 0; i < 200 && sink.calls < 1; i++) usleep(10000);
+    for (int i = 0; i < 200 * SLOWER && sink.calls < 1; i++) usleep(10000);
     CHECK(sink.calls == 1);
     /* Once removed, the old sink is not called again. */
     EXPECT_OK(terndb_set_log_sink(0, NULL, NULL, &err_));
@@ -706,7 +723,7 @@ static void field_of(const terndb_log_record *r, const char *key, char *out, siz
     }
 }
 
-static int fields_ok;
+static atomic_int fields_ok;
 static void sink_fields(void *ctx, const terndb_log_record *r) {
     (void)ctx;
     char db[32];
@@ -723,9 +740,30 @@ static void test_log_record_fields(void) {
     terndb_db *db = open_db();
     terndb_conn *c = session(db);
     terndb_conn_close(c);
-    for (int i = 0; i < 200 && fields_ok < 3; i++) usleep(10000);
+    for (int i = 0; i < 200 * SLOWER && fields_ok < 3; i++) usleep(10000);
     EXPECT_OK(terndb_set_log_sink(0, NULL, NULL, &err_));
     CHECK(fields_ok >= 3); /* opened, session opened, session closed */
+}
+
+enum { LOGGERS = 4, LOGGED = 100 };
+static void *logger_main(void *arg) {
+    for (int i = 0; i < LOGGED; i++) terndb_conn_close(session(arg));
+    return NULL;
+}
+
+/* Records queued by several of the caller's threads and the engine's at once, while the sink takes them:
+ * every one arrives once and whole. */
+static void test_sink_many_threads(void) {
+    init();
+    EXPECT_OK(terndb_set_log_sink(TERNDB_LOG_DEBUG, sink_fields, NULL, &err_));
+    terndb_db *db = open_db();
+    pthread_t t[LOGGERS];
+    for (int i = 0; i < LOGGERS; i++) CHECK(pthread_create(&t[i], NULL, logger_main, db) == 0);
+    for (int i = 0; i < LOGGERS; i++) pthread_join(t[i], NULL);
+    int want = 1 + 2 * LOGGERS * LOGGED; /* opened, and each session opened and closed */
+    for (int i = 0; i < 2000 * SLOWER && fields_ok < want; i++) usleep(10000);
+    EXPECT_OK(terndb_set_log_sink(0, NULL, NULL, &err_));
+    CHECK(fields_ok == want);
 }
 
 /* ---- §1 rule 6 inputs are copied -------------------------------------------------------------- */
@@ -734,7 +772,7 @@ static void test_inputs_scribbled(void) {
     init();
     terndb_db *db = NULL;
     terndb_conn *c = with_table(&db);
-    uint8_t *env = malloc(ENV_SELECT_T_LEN);
+    uint8_t *env = malloc(ENV_SELECT_T_LEN > ENV_COUNT_T_LEN ? ENV_SELECT_T_LEN : ENV_COUNT_T_LEN);
     memcpy(env, ENV_SELECT_T, ENV_SELECT_T_LEN);
     terndb_op *op = terndb_execute_async(c, NULL, NULL, NULL, env, ENV_SELECT_T_LEN, NULL, 0, NULL, 0);
     memset(env, 0xA5, ENV_SELECT_T_LEN);
@@ -1072,7 +1110,7 @@ static void test_queue_exactly_once(void) {
     int got = 0;
     while (got < N) {
         uint64_t tags[16];
-        size_t n = terndb_queue_wait(q, tags, 16, 5000);
+        size_t n = terndb_queue_wait(q, tags, 16, 5000 * SLOWER);
         CHECK(n > 0);
         for (size_t k = 0; k < n; k++) {
             CHECK(tags[k] >= 1000 && tags[k] < 1000 + N);
@@ -1158,7 +1196,7 @@ static void test_op_free_pending(void) {
     uint64_t tags[4];
     size_t n = 0;
     int64_t t0 = now_ms();
-    while (now_ms() - t0 < 3000) {
+    while (now_ms() - t0 < 3000 * SLOWER) {
         n += terndb_queue_wait(q, tags + n, 4 - n, 100);
         if (n > 0 && tags[n - 1] == 8) break;
     }
@@ -1228,7 +1266,7 @@ static void test_pipeline_txn(void) {
     uint64_t order[4];
     size_t n = 0;
     while (n < 4) {
-        size_t k = terndb_queue_wait(q, order + n, 4 - n, 5000);
+        size_t k = terndb_queue_wait(q, order + n, 4 - n, 5000 * SLOWER);
         CHECK(k > 0);
         n += k;
     }
@@ -2269,7 +2307,7 @@ static void test_metrics(void) {
     /* Once its one session closes, the session gauge falls back to 0 (the engine thread counts it). */
     terndb_conn_close(c);
     int64_t sessions = -1;
-    for (int i = 0; i < 200 && sessions != 0; i++) {
+    for (int i = 0; i < 200 * SLOWER && sessions != 0; i++) {
         EXPECT_OK(terndb_metrics_snapshot(db, &m, &err_));
         sessions = metric(m, "terndb.sessions", NULL);
         terndb_metrics_free(m);
@@ -2303,7 +2341,7 @@ static void test_event_loop_integration(void) {
     size_t rows = 0;
     while (completed < N) {
         struct kevent got;
-        struct timespec ts = {5, 0};
+        struct timespec ts = {5 * SLOWER, 0};
         int n = kevent(kq, NULL, 0, &got, 1, &ts);
         CHECK(n == 1);
         uint64_t tags[64];
@@ -2373,6 +2411,7 @@ static const struct test tests[] = {
     {"sink_reentry", test_sink_reentry, NULL},
     {"sink_levels_and_removal", test_sink_levels_and_removal, NULL},
     {"log_record_fields", test_log_record_fields, NULL},
+    {"sink_many_threads", test_sink_many_threads, NULL},
     {"inputs_scribbled", test_inputs_scribbled, NULL},
     {"batch_outlives_db", test_batch_outlives_db, NULL},
     {"borrowed_pointers_stable", test_borrowed_pointers_stable, NULL},
@@ -2458,48 +2497,224 @@ static const struct test tests[] = {
     {"dir_wal_metric", test_dir_wal_metric, NULL},
 };
 
-/* Runs one test in a child; answers 0 passed, 1 failed, 2 skipped. */
-static int run_one(const struct test *t, int debug) {
+/* ---- what the sanitizer sees -------------------------------------------------------------------- */
+
+/* A mistake made on purpose, in the driver or by a library call that breaks the caller's side of the
+ * contract, which the sanitizer this driver is built for must report: `report` is the kind it names, and
+ * `where` is what the report's first frame names, so a report of something else does not count. A
+ * sanitizer that misses one proves nothing by its silence on the tests. */
+struct mistake {
+    const char *name;
+    void (*fn)(void);
+    const char *report;
+    const char *where;
+};
+
+#if ASAN
+static void sees_overflow(void) {
+    volatile char *p = malloc(40);
+    volatile size_t i = 40;
+    p[i] = 1;
+}
+static void sees_use_after_free(void) {
+    volatile char *p = malloc(40);
+    free((void *)p);
+    (void)p[8];
+}
+static void sees_undefined(void) {
+    volatile int n = INT32_MAX;
+    n = n + 1;
+}
+/* A type whose last octet the buffer does not hold, given the length of the whole. */
+static void sees_overflow_in_library(void) {
+    init();
+    uint8_t *cut = malloc(GOLD_V16_TYPE_LEN - 1);
+    memcpy(cut, GOLD_V16_TYPE, GOLD_V16_TYPE_LEN - 1);
+    terndb_type *ty = NULL;
+    EXPECT_OK(terndb_type_decode(cut, GOLD_V16_TYPE_LEN, &ty, &err_));
+}
+static const struct mistake mistakes[] = {
+    {"sees_overflow", sees_overflow, "heap-buffer-overflow", "driver.c"},
+    {"sees_use_after_free", sees_use_after_free, "heap-use-after-free", "driver.c"},
+    {"sees_undefined", sees_undefined, "signed integer overflow", "driver.c"},
+    {"sees_overflow_in_library", sees_overflow_in_library, "heap-buffer-overflow", "libterndb"},
+    {"sees_use_after_free_in_library", abort_batch_after_free, "heap-use-after-free", "libterndb"},
+};
+#elif TSAN
+static int raced;
+static void *race_main(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 1000; i++) raced++;
+    return NULL;
+}
+static void *race_in_library_main(void *arg) {
+    for (int i = 0; i < 1000; i++) EXPECT_OK(terndb_txn_options_set_read_only(arg, i & 1, &err_));
+    return NULL;
+}
+static void race(void *(*fn)(void *), void *arg) {
+    pthread_t a, b;
+    CHECK(pthread_create(&a, NULL, fn, arg) == 0);
+    CHECK(pthread_create(&b, NULL, fn, arg) == 0);
+    pthread_join(a, NULL);
+    pthread_join(b, NULL);
+}
+static void sees_race(void) { race(race_main, NULL); }
+/* Two threads set one options object, which §2.3 allows one thread at a time to do. */
+static void sees_race_in_library(void) {
+    init();
+    terndb_txn_options *to = NULL;
+    EXPECT_OK(terndb_txn_options_new(&to, &err_));
+    race(race_in_library_main, to);
+}
+static const struct mistake mistakes[] = {
+    {"sees_race", sees_race, "data race", "driver.c"},
+    {"sees_race_in_library", sees_race_in_library, "data race", "libterndb"},
+};
+#endif
+
+/* ---- running ------------------------------------------------------------------------------------ */
+
+/* What the last child wrote on stderr, its own children among the writers; what does not fit is dropped. */
+static char err[1 << 20];
+
+/* The process group of the running test, for a driver that is told to end to end it too. */
+static volatile pid_t running;
+static void end_running(int sig) {
+    if (running > 0) kill(-running, SIGKILL);
+    _exit(128 + sig);
+}
+
+/* Runs `fn` in a child, and answers its status. The child and every child of its own are one process
+ * group, which is killed when the child ends, or `limit` seconds after it began (`SLOWER` times as many under
+ * a sanitizer), so no test waits for ever on a process another one left. */
+static int in_child(void (*fn)(void), unsigned limit, int must_abort) {
     int pipefd[2];
-    if (pipe(pipefd) != 0) return 1;
+    CHECK(pipe(pipefd) == 0);
     fflush(stdout);
+    limit *= SLOWER;
+    int64_t deadline = now_ms() + (int64_t)limit * 1000;
     pid_t pid = fork();
     if (pid == 0) {
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        setpgid(0, 0);
         close(pipefd[0]);
         dup2(pipefd[1], 2);
-        alarm(120);
-        t->fn();
-        if (t->abort_code && debug) {
+        close(pipefd[1]);
+        alarm(limit + 30);
+        fn();
+        if (must_abort) {
             fprintf(stderr, "did not abort\n");
             _exit(1);
         }
         _exit(0);
     }
+    CHECK(pid > 0);
+    setpgid(pid, pid);
+    running = pid;
     close(pipefd[1]);
-    char err[8192];
     size_t n = 0;
-    ssize_t k;
-    while ((k = read(pipefd[0], err + n, sizeof err - 1 - n)) > 0) n += (size_t)k;
+    char more[4096];
+    int status = 0, ended = 0, late = 0;
+    for (;;) {
+        struct pollfd p = {pipefd[0], POLLIN, 0};
+        int got = poll(&p, 1, 50);
+        if (!ended && waitpid(pid, &status, WNOHANG) == pid) {
+            ended = 1;
+            kill(-pid, SIGKILL);
+        }
+        if (!ended && !late && now_ms() > deadline) {
+            late = 1;
+            kill(-pid, SIGKILL);
+        }
+        if (got <= 0) continue;
+        int full = n == sizeof err - 1;
+        ssize_t k = full ? read(pipefd[0], more, sizeof more) : read(pipefd[0], err + n, sizeof err - 1 - n);
+        if (k <= 0) break;
+        if (!full) n += (size_t)k;
+    }
     err[n] = 0;
     close(pipefd[0]);
-    int status;
-    waitpid(pid, &status, 0);
+    if (!ended) {
+        waitpid(pid, &status, 0);
+        kill(-pid, SIGKILL);
+    }
+    running = 0;
+    if (late) printf("  ended at its limit, %u s\n", limit);
+    return status;
+}
+
+/* The first sanitizer report in `err`, or NULL. */
+static const char *report(void) {
+    static const char *const marks[] = {"ERROR: AddressSanitizer", "ThreadSanitizer:", "runtime error: "};
+    const char *first = NULL;
+    for (size_t i = 0; i < sizeof marks / sizeof *marks; i++) {
+        const char *at = strstr(err, marks[i]);
+        if (at && (!first || at < first)) first = at;
+    }
+    return first;
+}
+
+static void failure(int status) {
+    if (WIFSIGNALED(status)) printf("  killed by signal %d\n", WTERMSIG(status));
+    printf("%s\n", err);
+}
+
+/* Most tests take a few seconds. Three open a database many times and take about a minute each with the
+ * machine to itself: the mode change, killed 80 times with a recovery after each, among them. */
+static unsigned limit_of(const struct test *t) {
+    int opens_many = t->fn == test_dir_sigkill_mode_change || t->fn == test_dir_many_opens || t->fn == test_dir_open_freed;
+    return opens_many ? 600 : 120;
+}
+
+/* Runs one test; answers 0 passed, 1 failed, 2 skipped. A sanitizer's report fails it however it ended, in a
+ * child of its own too, since those share its stderr. */
+static int run_one(const struct test *t, int debug) {
     int result;
-    if (t->abort_code && debug)
+    if (t->abort_code && !debug) {
+        printf("SKIP: a release build's behaviour is undefined here (§1 rule 7)\nSKIP %s\n", t->name);
+        return 2;
+    }
+    int64_t t0 = now_ms();
+    int status = in_child(t->fn, limit_of(t), t->abort_code != NULL);
+    int64_t took = (now_ms() - t0) / 1000;
+    if (took >= 10) printf("  %s took %lld s\n", t->name, (long long)took);
+    if (report())
+        result = 1;
+    else if (t->abort_code)
         result = (WIFSIGNALED(status) && strstr(err, t->abort_code) != NULL) ? 0 : 1;
-    else if (t->abort_code && !debug)
-        result = 2; /* a release build's behaviour is undefined here (§1 rule 7) */
     else if (WIFEXITED(status) && WEXITSTATUS(status) == 77)
         result = 2;
     else
         result = (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : 1;
     printf("%s %s\n", result == 0 ? "PASS" : result == 2 ? "SKIP" : "FAIL", t->name);
-    if (result == 1) {
-        if (WIFSIGNALED(status)) printf("  killed by signal %d\n", WTERMSIG(status));
-        printf("%s", err);
-    }
+    if (result == 1) failure(status);
     return result;
 }
+
+#if ASAN || TSAN
+/* Makes one mistake; answers 0 when it is reported as itself. */
+static int make_one(const struct mistake *m) {
+    int status = in_child(m->fn, 120, 0);
+    const char *at = report();
+    int seen = 0;
+    if (at) {
+        const char *kind = strstr(at, m->report);
+        const char *frame = strstr(at, "#0 ");
+        if (kind && frame && kind < frame) {
+            char line[1024];
+            snprintf(line, sizeof line, "%.*s", (int)strcspn(frame, "\n"), frame);
+            seen = strstr(line, m->where) != NULL;
+        }
+    }
+    printf("%s %s\n", seen ? "PASS" : "FAIL", m->name);
+    if (!seen) {
+        printf("  expected a report of %s in %s\n", m->report, m->where);
+        failure(status);
+    }
+    return !seen;
+}
+#endif
 
 static int debug_build(void) {
     pid_t pid = fork();
@@ -2509,21 +2724,33 @@ static int debug_build(void) {
     return WIFEXITED(status) && WEXITSTATUS(status) == 1;
 }
 
+static int chosen(const char *name, int argc, char **argv) {
+    for (int a = 1; a < argc; a++)
+        if (strcmp(argv[a], name) == 0) return 1;
+    return argc == 1;
+}
+
 int main(int argc, char **argv) {
+    signal(SIGTERM, end_running);
+    signal(SIGINT, end_running);
     int debug = debug_build();
     size_t count = sizeof tests / sizeof *tests;
     int passed = 0, failed = 0, skipped = 0;
+#if ASAN || TSAN
+    for (size_t i = 0; i < sizeof mistakes / sizeof *mistakes; i++) {
+        if (!chosen(mistakes[i].name, argc, argv)) continue;
+        if (make_one(&mistakes[i])) failed++;
+        else passed++;
+    }
+#endif
     for (size_t i = 0; i < count; i++) {
-        int chosen = argc == 1;
-        for (int a = 1; a < argc; a++)
-            if (strcmp(argv[a], tests[i].name) == 0) chosen = 1;
-        if (!chosen) continue;
+        if (!chosen(tests[i].name, argc, argv)) continue;
         switch (run_one(&tests[i], debug)) {
         case 0: passed++; break;
         case 1: failed++; break;
         default: skipped++; break;
         }
     }
-    printf("%s build: %d passed, %d failed, %d skipped\n", debug ? "debug" : "release", passed, failed, skipped);
+    printf("%s build%s: %d passed, %d failed, %d skipped\n", debug ? "debug" : "release", UNDER, passed, failed, skipped);
     return failed == 0 ? 0 : 1;
 }

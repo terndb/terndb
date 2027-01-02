@@ -80,9 +80,21 @@ static int64_t rows_in(const char *path) {
     return n;
 }
 
+#if TSAN
+static void *nothing_main(void *arg) { return arg; }
+#endif
+
 /* The process's threads, one that has ended and was not joined among them. The kernel lists a joined
  * thread a moment longer; the thread library does not, so a listed one it does not know is not counted. */
 static int threads_now(void) {
+#if TSAN
+    /* ThreadSanitizer starts a thread of its own beside the process's first and keeps it: it is there
+     * before the first count, so no count includes it that another compared with it does not. */
+    static int first = 1;
+    pthread_t t;
+    if (first) CHECK(pthread_create(&t, NULL, nothing_main, NULL) == 0 && pthread_join(t, NULL) == 0);
+    first = 0;
+#endif
     thread_act_array_t list;
     mach_msg_type_number_t n = 0;
     int known = 0;
@@ -591,7 +603,7 @@ static void test_dir_open_async(void) {
         memset(mine, 'x', sizeof mine); /* inputs are copied (§1 rule 6) */
         terndb_config_free(cfg);
         uint64_t tags[2];
-        CHECK(terndb_queue_wait(q, tags, 2, 30000) == 1 && tags[0] == 7);
+        CHECK(terndb_queue_wait(q, tags, 2, 30000 * SLOWER) == 1 && tags[0] == 7);
         CHECK(terndb_op_poll(op) == 1);
         EXPECT_OK(terndb_op_error(op, &err_));
         terndb_db *db = terndb_op_take_db(op);
@@ -660,7 +672,7 @@ static void test_dir_open_cancelled(void) {
             terndb_op *op = terndb_open_async(path, strlen(path), NULL, NULL, 0);
             usleep((useconds_t)(i * 150));
             terndb_op_cancel(op);
-            CHECK(terndb_op_wait(op, 30000) == 1);
+            CHECK(terndb_op_wait(op, 30000 * SLOWER) == 1);
             terndb_error *e = NULL;
             int rc = terndb_op_error(op, &e);
             db = terndb_op_take_db(op);
@@ -758,7 +770,7 @@ static void test_dir_close_with_handles_open(void) {
         close_ok(db);
         CHECK(threads_now() == threads - 1);
         for (int i = 0; i < 8; i++) {
-            CHECK(terndb_op_wait(ops[i], 5000) == 1);
+            CHECK(terndb_op_wait(ops[i], 5000 * SLOWER) == 1);
             terndb_error *e = NULL;
             if (terndb_op_error(ops[i], &e) != 0) CHECK(strcmp(code_of(e), "T1007") == 0);
             terndb_error_free(e);
@@ -1362,7 +1374,7 @@ static void test_dir_close_during_snapshot(void) {
         usleep((useconds_t)(i * 300));
         close_ok(db);
         for (int k = 0; k < 2; k++) {
-            CHECK(terndb_op_wait(ops[k], 5000) == 1);
+            CHECK(terndb_op_wait(ops[k], 5000 * SLOWER) == 1);
             terndb_error *e = NULL;
             if (terndb_op_error(ops[k], &e) != 0) CHECK(strcmp(code_of(e), "T1007") == 0);
             terndb_error_free(e);
@@ -1409,7 +1421,7 @@ static void test_dir_wal_metric(void) {
         RUN(c, NULL, ENV_INSERT_T);
         terndb_conn_close(c);
         int64_t after = before;
-        for (int i = 0; i < 200 && after == before; i++) {
+        for (int i = 0; i < 200 * SLOWER && after == before; i++) {
             EXPECT_OK(terndb_metrics_snapshot(db, &s, &err_));
             after = metric(s, "terndb.wal.bytes", NULL);
             terndb_metrics_free(s);
