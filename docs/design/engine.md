@@ -39,6 +39,11 @@ syncs, started by `Engine.sync_aside` and ended by `sync_inline`:
 - **A commit is published and not waited for.** `Store.commit_unanswered` appends the commit record, publishes the
   commit, and answers the end of the log prefix that must be durable before the client is told (`until`). The engine asks
   the syncing thread for it and goes on with the next request.
+- **A session alone is synced for on the engine's thread**, at the end of the turn its commits came in (`Engine.end_turn`),
+  so that those it sent together still share one sync. Handing a sync to the other thread and back costs one client
+  up to a third of its commits per second on a busy machine, and buys nothing when nobody else is there. A session is
+  alone when it is the only one connected, or no other has begun or ended anything for 100 ms (`LoneAfterMs`). The first
+  request of another waits for the sync running then, one at most, and from there on the syncing thread is used.
 - **The session holds the answer.** `Finished`, `Ended` and a `Failure` carry `until`; for one that is not 0 the session
   keeps the terminal message (`Req.ending`) and asks `Executor.may_answer` at each tick. Once it holds one, nothing
   replaces it but the log's failure: no cancel, no timeout, no `Rollback`. A shutdown whose grace is over waits for it.
@@ -46,9 +51,12 @@ syncs, started by `Engine.sync_aside` and ended by `sync_inline`:
   condition variable. That tick sends every answer the sync covered.
 - **One sync covers what was appended when it began** (`wal.md` § Group commit). The thread syncs as soon as it is asked
   and idle, with no delay, so a client on its own waits for one sync, and under load each sync takes the commits that
-  arrived during the one before.
+  arrived during the one before. Told to stop, it syncs what it was asked for first.
 - **An append that overfills the log's buffer flushes it on the engine's thread** (`wal.md` § Appending), after a flush
   the other thread has begun. The commits it covers are told at the next tick, and a failure there is theirs as any is.
+- **A checkpoint or a snapshot may begin while commits wait**, and takes them as committed. Its end is made durable, and
+  the log before it with it, before the status files and `CONTROL` name them so and the transaction table may forget
+  them (`undo.md` § The transaction table); when that sync fails neither happens.
 - **What waits for what** is `isolation.md` §6. `Txn.seen` is the end of the newest commit record when the transaction
   last took a snapshot; a transaction that wrote nothing waits for that, and for the newest sequence reservation
   (`CatalogVersions.reserved`), from which it may have drawn.
@@ -135,8 +143,8 @@ itself. Tests: `engine_privileges_tests.sysl`.
 per connection, on **one thread** with non-blocking sockets and one `sysl.io.poll` poller, because the store is
 single-threaded; only the syncs of the log for commits are another's (§ Commits and the log). Each turn of the
 loop (`Server.turn`) waits for readiness, reads what arrived on each connection into its reassembler and hands
-the arrivals to its session, then **ticks every session** at the engine clock's reading, and writes what the sessions answered; output a socket will not take yet waits for
-writability. The tick is what resumes a parked statement once its holder, on another connection, has ended,
+the arrivals to its session, then **ticks every session** at the engine clock's reading, and writes what the
+sessions answered; output a socket will not take yet waits for writability. The tick is what resumes a parked statement once its holder, on another connection, has ended,
 and what ends one whose `lock_timeout_ms` is spent, so a parked statement is served no later than the next
 turn (`wire-protocol.md` §7.5 rules 2 and 5). `Server.run` turns every 10 ms while any request is in flight and
 every second otherwise. The engine's statement time (`Engine.now`) is set from the wall clock each turn. A

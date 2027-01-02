@@ -96,22 +96,76 @@ struct Engine
      * ended first, until they are durable.
      */
     private undurable: Buf[Undurable] = buf[Undurable]()
+    /** Whether the caller of `sync_aside` calls `end_turn`, which one session alone needs for its syncs. */
+    private turns: bool = false
+    /** The log prefix asked for by the one session there is, which `end_turn` makes durable; 0 for none. */
+    private owed: u64 = 0
+    /** How many connections were made, the newest's number, and how many there are; the one heard from
+     * last; and until when, on `clock`, more than one counts as active (`heard`).
+     */
+    private made: u64 = 0
+    private held: u64 = 0
+    private last_heard: u64 = 0
+    private shared_until: u64 = 0
 
     /** Has the log `wal`, which the store logs to, synced for commits by a thread of its own
      * (`log_syncer.sysl`), so that commits of several sessions share a sync. From here on a commit at
      * `synchronous = on` is answered in two steps: `finish` and `commit` give its answer with the log
      * prefix it waits for, and `may_answer` says when that is durable. `done` is called on the
      * syncing thread after each sync, for the caller to ask again. `sync_inline` ends it, and the log
-     * must live until then.
+     * must live until then. With `turns` the caller promises to call `end_turn` after each round of
+     * requests it hands over, before it ticks the sessions.
      */
-    sync_aside(*self, wal: *Wal, done: &sync Fn() -> unit)
+    sync_aside(*self, wal: *Wal, done: &sync Fn() -> unit, turns: bool = false)
         self.sync_inline()
         self.syncer = log_syncer(wal, done)
+        self.turns = turns
+
+    /** The end of a round of requests (`sync_aside` with `turns`). When one session alone is active its
+     * commits of this round are synced here, on the caller's thread: nobody is there to share a sync
+     * with the other thread or to be held up by this one, and handing the sync over and back would cost
+     * that session a tenth of its speed. A failure is the log's to keep.
+     */
+    end_turn(*self)
+        val until = self.owed
+        if until == 0 then return
+        self.owed = 0
+        if self.alone() then _ = self.store.rows.wait_durable(until) else self.hand_over(until)
+
+    /** Whether commits wait for an `end_turn`: those a tick made, which the caller then ends the round of
+     * and ticks again.
+     */
+    owes(self) -> bool = self.owed > 0
+
+    /** Connection `conn` has begun or ended a transaction or a statement. */
+    private heard(*self, conn: u64)
+        if self.last_heard != 0 && self.last_heard != conn then self.shared_until = self.clock.now_ms() + LoneAfterMs
+        self.last_heard = conn
+
+    /** A connection has gone, and is no second session any more: one left by itself is alone at once. */
+    private left(*self)
+        self.held -= 1
+        if self.held <= 1
+            self.last_heard = 0
+            self.shared_until = 0
+
+    // Whether no second session has been heard from for `LoneAfterMs`.
+    private alone(self) -> bool = self.turns && self.clock.now_ms() >= self.shared_until
+
+    private hand_over(*self, until: u64)
+        self.syncer match
+            Some(s) ->
+                var on = s
+                on.request(until)
+            None -> ()
 
     /** Ends what `sync_aside` began: once it returns no other thread uses the log, and each commit
      * syncs it itself.
      */
     sync_inline(*self)
+        // What was put off is synced with the rest before the thread ends.
+        if self.owed > 0 then self.hand_over(self.owed)
+        self.owed = 0
         self.syncer match
             Some(s) ->
                 var on = s
@@ -119,7 +173,8 @@ struct Engine
             None -> ()
         self.syncer = None
 
-    /** Asks the syncing thread for the log prefix `until`, if it is not durable yet. Answers what a
+    /** Asks for the log prefix `until`, if it is not durable yet, of the syncing thread, or of `end_turn`
+     * for a session alone. Answers what a
      * session must wait for: `until`, or 0 when it is durable already.
      */
     private ask_for(*self, until: u64) -> u64
@@ -127,11 +182,8 @@ struct Engine
         self.store.rows.is_durable(until) match
             Ok(true) -> 0
             Ok(false) ->
-                self.syncer match
-                    Some(s) ->
-                        var on = s
-                        on.request(until)
-                    None -> ()
+                if !self.alone() then self.hand_over(until)
+                elif until > self.owed then self.owed = until
                 until
             Err(_) -> until
 
@@ -186,7 +238,10 @@ struct Engine
     /** A connection of role `role`, as a server session drives it; its handshake makes the role the
      * user it authenticated.
      */
-    connect(&self, role: string) -> &EngineConn = EngineConn(self, role, role, buf(), seq_session())
+    connect(&self, role: string) -> &EngineConn
+        self.made += 1
+        self.held += 1
+        EngineConn(self, role, role, buf(), seq_session(), self.made)
 
     /** The catalog version now: the newest committed one's. */
     catalog_version(self) -> u64 = self.store.latest_catalog().version
@@ -419,6 +474,9 @@ engine(catalog: MemCatalog, now: i64, clock: &Clock) -> &Engine = engine_over(me
 engine_over(store: &Store, now: i64, clock: &Clock, home: Option[&DataDir] = None) -> &Engine =
     Engine(store, now, clock, 1, buf(), buf(), home, buf(), if home.is_some() then None else Some(status_held(store.rows, clock)))
 
+/** How long after a second session was last heard from the one that goes on counts as alone. */
+private const LoneAfterMs: u64 = 100
+
 /** One connection to an engine, of role `role`: the `Executor` its server session drives. A server
  * session's handshake makes the role the user it authenticated.
  */
@@ -431,6 +489,10 @@ struct EngineConn
     private running: Buf[&Running]
     /** The connection's sequence values (`current_value`, `last_drawn_value`; `query-tree.md` §7.12). */
     private seqs: &SeqSession
+    /** Its number among the engine's connections, from 1. */
+    private number: u64
+    /** Whether its session has ended. */
+    private gone: bool = false
 
     private find(self, cursor: u64) -> Option[&Running]
         for r in self.running
@@ -589,11 +651,13 @@ impl Executor for EngineConn
         sql_request_tree(sql, self.engine.store.catalog)
 
     begin(*self, options: TxnOptions) -> Result[Begun, Failure]
+        self.engine.heard(self.number)
         val t = self.engine.begin(options)?
         self.engine.open.push(Opened(t, options.lock_timeout_ms))
         Ok(Begun(t.id, t.snapshot, t.level))
 
     start(*self, s: Invocation) -> Result[Started, Failure]
+        self.engine.heard(self.number)
         val store = self.engine.store
         var explicit: Option[&Txn] = None
         if s.txid != 0 then explicit = Some(self.engine.explicit(s.txid)?)
@@ -695,11 +759,16 @@ impl Executor for EngineConn
             None -> ()
 
     commit(*self, txid: u64) -> Result[Ended, Failure]
+        self.engine.heard(self.number)
         val t = self.engine.explicit(txid)?
         self.engine.close(txid)
         self.engine.commit(t)
 
     override may_answer(*self, txid: u64, until: u64, wait: bool) -> Result[bool, Failure] = self.engine.may_answer(txid, until, wait)
+
+    override ended(*self)
+        if !self.gone then self.engine.left()
+        self.gone = true
 
     rollback(*self, txid: u64)
         self.engine.explicit(txid) match

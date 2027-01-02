@@ -238,8 +238,8 @@ counting as new. `durability` and `snapshot_interval_ms` are for memory mode, so
 | `terndb_connect`, after checking the URL's form | `network` |
 
    `threads` and `max_snapshot_age_ms` are checked and accepted, and do not yet change anything: a database runs on
-   one engine thread. `memory_limit` bounds the pages a disk-mode database holds in memory (§9 rule 3); memory mode
-   accepts it and keeps the whole database in memory.
+   one engine thread, with a second that syncs the log of one kept in a directory (§4.3 rule 5).
+   `memory_limit` bounds the pages a disk-mode database holds in memory (§9 rule 3); memory mode accepts it and keeps the whole database in memory.
 
 ### 4.3 Close
 
@@ -261,8 +261,8 @@ counting as new. `durability` and `snapshot_interval_ms` are for memory mode, so
    steps. The host runs no loop for it and calls nothing. A database nobody changes wakes no thread. A commit at
    `synchronous = on` is durable before it is answered, and commits made at once on several connections share a sync,
    which a thread of the database's own makes, so the engine thread serves every connection meanwhile ([ISO] §6).
-   One at `off` is durable at the next `on` commit, snapshot, checkpoint or close. When the log, a snapshot or a checkpoint fails, a requested one (§4.4) included, the database
-   **stops being served**, as the server stops ([DISK] §9 D14): its sessions end as rule 1 says, the directory is let
+   One at `off` is durable at the next `on` commit, snapshot, checkpoint or close. When the log, a snapshot or a
+   checkpoint fails, a requested one (§4.4) included, the database **stops being served**, as the server stops ([DISK] §9 D14): its sessions end as rule 1 says, the directory is let
    go as a crash would let it go and its lock released, `terndb_session` and `terndb_close` fail with that failure,
    and the next open recovers. The handle still has to be closed.
 6. **A process that ends without closing** leaves what a crash leaves: the system releases the lock and the next open

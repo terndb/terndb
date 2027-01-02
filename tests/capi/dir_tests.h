@@ -735,6 +735,7 @@ static void test_dir_close_with_handles_open(void) {
     EACH_MODE(m) {
         char path[256];
         new_dir(path);
+        int threads = threads_now();
         terndb_conn *c;
         terndb_db *db = made(path, MODES[m], &c);
         RUN(c, NULL, ENV_CREATE_BIG);
@@ -754,9 +755,9 @@ static void test_dir_close_with_handles_open(void) {
         CHECK(terndb_result_next(r, &b, &(terndb_error *){NULL}) == 1);
         terndb_op *ops[8];
         for (int i = 0; i < 8; i++) ops[i] = terndb_execute_async(c2, NULL, NULL, NULL, ENV_COUNT_T, ENV_COUNT_T_LEN, NULL, 0, NULL, 0);
-        int threads = threads_now();
+        CHECK(threads_now() > threads);
         close_ok(db);
-        CHECK(threads_now() == threads - 1);
+        CHECK(threads_now() == threads);
         for (int i = 0; i < 8; i++) {
             CHECK(terndb_op_wait(ops[i], 5000) == 1);
             terndb_error *e = NULL;
@@ -848,13 +849,14 @@ static void test_dir_close_fails(void) {
     EACH_MODE(m) {
         char path[256];
         new_dir(path);
+        int threads = threads_now();
         terndb_conn *c;
         terndb_db *db = made(path, MODES[m], &c);
-        int threads = threads_now();
+        CHECK(threads_now() > threads);
         limit_files(4096);
         EXPECT_CODE("D4004", terndb_close(db, &err_));
         limit_files(RLIM_INFINITY);
-        CHECK(threads_now() == threads - 1);
+        CHECK(threads_now() == threads);
         EXPECT_CODE("C1006", terndb_begin(c, NULL, &(terndb_txn *){NULL}, &err_));
         terndb_conn_close(c);
         CHECK(rows_in(path) == 3); /* every commit was in the log */
