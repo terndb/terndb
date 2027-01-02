@@ -472,7 +472,9 @@ a non-idempotent transaction. The harness uses the same query to resolve `info` 
 The outcomes are kept in the database (`on-disk-format.md` §2.4), so a restart, a clean close and a change of mode forget
 none of them. `status_horizon` is the first id of the oldest status file, which is deleted once its newest outcome is
 24 hours old, counting only the time the database is open; and no id is given out twice (`on-disk-format.md` §2.2). An
-in-memory database with no directory answers for every transaction since it was made. In particular:
+in-memory database with no directory keeps the same outcomes for the same 24 hours, in memory and coded as a status
+file codes them, which is at most 3 octets a transaction and next to none where they end in order (Q782); they end with
+it. In particular:
 
 - `committed` carries `c` for a transaction that took a commit sequence number, and no number for one with an empty
   write set (§5.5).

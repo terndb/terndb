@@ -10,10 +10,12 @@ import sysl.text.from_utf8
 // (`on-disk-format.md` §2.4, `isolation.md` §5.4). Nothing here runs at a commit: a checkpoint or a
 // snapshot captures the transaction table at its begin (`capture`), writes what ended since the last
 // one once its `CHECKPOINT_END` is durable (`write`, `sync`), and takes it as kept once `CONTROL` names
-// it (`settled`). Until then the log still holds the same outcomes, and what was written is not read.
+// it (`settled`). Until then the log still holds the same outcomes, and what was written is not read, and
+// the transaction table forgets none of them. A database in memory alone has no files: its outcomes are
+// kept as the same chunks in memory (`hold`).
 
 /** The most ids one chunk is of. */
-private const StatusChunkIds: u64 = 65536
+const StatusChunkIds: u64 = 65536
 
 /** A status file is not added to once it is this long, or its first chunk this old. */
 const StatusFileOctets: u64 = 64 * 1024 * 1024
@@ -65,9 +67,11 @@ struct StatusFile derives Eq
 
 /** What a checkpoint or a snapshot keeps: the chunks of the ids in [`from`, `next`) and of the
  * transactions open at the last capture that have ended since, and the ids below `next` still open.
- * `file` and `len` say where the files end with these in them, once `write` has run.
+ * `file` and `len` say where the files end with these in them, once `write` has run. `rows` are the rows
+ * whose transaction table it was taken from.
  */
 struct StatusCapture
+    rows: &UndoRows
     next: u64
     open: Buf[u64]
     chunks: Buf[StatusChunk]
@@ -129,6 +133,8 @@ struct StatusLog
     /** `open_ms` as `CONTROL` had it, and the clock when this open began to count; `None` before. */
     base_ms: u64
     from_ms: Option[u64]
+    /** The payload of each of `chunks`, for a database in memory alone; `None` when they are in files. */
+    held: Option[Buf[Buf[u8]]] = None
 
     /** How long the database has been open in all, in milliseconds (§2.4). */
     open_ms(self) -> u64 = self.from_ms match
@@ -156,7 +162,7 @@ struct StatusLog
      * mini-transactions, with the checkpoint's or the snapshot's counters. It changes nothing here.
      */
     capture(self, rows: &UndoRows, next: u64) -> &StatusCapture
-        val c: &StatusCapture = StatusCapture(next, buf(), buf(), buf())
+        val c: &StatusCapture = StatusCapture(rows, next, buf(), buf(), buf())
         val ms = self.open_ms()
         val ended = buf[u64]()
 
@@ -214,10 +220,42 @@ struct StatusLog
         if c.file != self.tail then status_io(self.dir.sync(), "a sync", self.dir.name())?
         Ok(())
 
-    /** `CONTROL` names `c`: its outcomes are kept, and files whose newest is past its time are deleted. */
-    settled(*self, c: &StatusCapture)
+    /** Keeps the outcomes of `rows`, a database in memory alone, whose next transaction id is `next`, in
+     * memory: as chunks, which are a fraction of what the transaction table takes for them. Those
+     * of an age past `StatusKeepMs` go.
+     */
+    hold(*self, rows: &UndoRows, next: u64)
+        val c = self.capture(rows, next)
+        val payloads = self.held.unwrap_or(buf())
+        self.chunks.extend(c.chunks.view())
+        payloads.extend(c.payloads.view())
+        self.kept(c)
+        val now = self.open_ms()
+        var gone: usize = 0
+
+        while gone < self.chunks.len() && now - self.chunks[gone].open_ms >= StatusKeepMs
+            gone += 1
+
+        if gone > 0
+            val chunks = buf[StatusChunk]()
+            val left = buf[Buf[u8]]()
+            chunks.extend(self.chunks.view()[gone..])
+            left.extend(payloads.view()[gone..])
+            self.chunks = chunks
+            self.held = Some(left)
+        else
+            self.held = Some(payloads)
+
+    // The outcomes of `c` are where `outcome` finds them, so the transaction table may forget them.
+    private kept(*self, c: &StatusCapture)
         self.next = c.next
         self.open = c.open
+        val rows = c.rows
+        rows.txns.outcomes_kept(c.next, c.open)
+
+    /** `CONTROL` names `c`: its outcomes are kept, and files whose newest is past its time are deleted. */
+    settled(*self, c: &StatusCapture)
+        self.kept(c)
 
         if c.chunks.len() > 0
             self.fresh = false
@@ -431,7 +469,7 @@ struct StatusLog
 
         span match
             Some(i) ->
-                val e = self.in_span(self.chunks[i], txid)?
+                val e = self.in_span(i, txid)?
                 if e.code != StatusOpen then return Ok(Some(e))
                 from = i + 1
             None -> ()
@@ -440,7 +478,7 @@ struct StatusLog
             val k = self.chunks[i]
 
             if k.kind == StatusLate && k.first <= txid && txid < k.end
-                self.in_late(k, txid)? match
+                self.in_late(i, txid)? match
                     Some(e) -> return Ok(Some(e))
                     None -> ()
 
@@ -460,8 +498,9 @@ struct StatusLog
             if j == 0 then return 0
             j -= 1
 
-    private in_span(*self, k: StatusChunk, txid: u64) -> Result[StatusEnd, CodecError]
-        val bytes = self.payload(k)?
+    private in_span(*self, i: usize, txid: u64) -> Result[StatusEnd, CodecError]
+        val k = self.chunks[i]
+        val bytes = self.payload(i)?
         var r = Reader(bytes.view(), 0)
         var id = k.first
         var expect = k.base_seq
@@ -482,8 +521,9 @@ struct StatusLog
 
         status_bad(k)
 
-    private in_late(*self, k: StatusChunk, txid: u64) -> Result[Option[StatusEnd], CodecError]
-        val bytes = self.payload(k)?
+    private in_late(*self, i: usize, txid: u64) -> Result[Option[StatusEnd], CodecError]
+        val k = self.chunks[i]
+        val bytes = self.payload(i)?
         var r = Reader(bytes.view(), 0)
         var id = k.first
 
@@ -499,7 +539,12 @@ struct StatusLog
 
         Ok(None)
 
-    private payload(*self, k: StatusChunk) -> Result[Buf[u8], CodecError]
+    private payload(*self, i: usize) -> Result[Buf[u8], CodecError]
+        self.held match
+            Some(p) -> return Ok(p[i])
+            None -> ()
+
+        val k = self.chunks[i]
         val name = status_file_name(k.file)
         val dev = if k.file == self.tail && self.device.is_some() && !self.fresh then self.device.unwrap() else status_io(self.dir.open(name), "an open", name)?
         val from = k.offset + u64(StatusChunkHeader)
@@ -513,6 +558,16 @@ end StatusLog
  */
 status_log(dir: &WalDir, home: Option[string], db_uuid: Buf[u8], base_ms: u64) -> &StatusLog =
     StatusLog(dir, home, db_uuid, buf(), buf(), 0, 1, buf(), 0, 0, 0, false, None, MonotonicClock(), base_ms, None)
+
+/** The outcomes of `rows`, a database in memory alone, counting time on `clock`: none yet but what its
+ * transaction table has. What ended before the table's first id is not known.
+ */
+status_held(rows: &UndoRows, clock: &Clock) -> &StatusLog
+    val s = status_log(file_wal_dir(""), None, buf(), 0)
+    s.held = Some(buf())
+    s.start(clock)
+    s.attach(rows.txns.told, rows.txns.owed.copy())
+    s
 
 /** How transaction `t` stands, as a chunk codes it. */
 private status_code(t: UndoTxn) -> u8
@@ -533,14 +588,14 @@ private span_chunk(c: &StatusCapture, rows: &UndoRows, first: u64, end: u64, ms:
     var id = first
 
     while id < end
-        val t = rows.txns[usize(id - 1)]
+        val t = rows.txn_of(id).unwrap()
         val code = status_code(t)
         val from = id
         if code == StatusOpen then c.open.push(id)
         id += 1
 
         while id < end
-            val u = rows.txns[usize(id - 1)]
+            val u = rows.txn_of(id).unwrap()
             if status_code(u) != code || (code == StatusCommitted && u.commit != t.commit + (id - from)) then break
             if code == StatusOpen then c.open.push(id)
             id += 1
@@ -565,7 +620,7 @@ private late_chunk(c: &StatusCapture, rows: &UndoRows, ids: []const u64, ms: u64
     var at = ids[0]
 
     for id in ids
-        val t = rows.txns[usize(id - 1)]
+        val t = rows.txn_of(id).unwrap()
         val code = status_code(t)
         push_uvar(out, id - at)
         push_uvar(out, u64(code))

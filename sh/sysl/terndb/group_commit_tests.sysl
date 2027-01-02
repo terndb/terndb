@@ -543,6 +543,95 @@ private gc_checkpointed(mode: u8, other: u8)
     moved.close().unwrap()
     remove_dir_all(root).unwrap()
 
+@test
+a_commit_a_checkpoint_found_waiting_is_told_of_only_once_durable() = gc_captured(ControlModeDisk)
+
+@test
+a_commit_a_snapshot_found_waiting_is_told_of_only_once_durable() = gc_captured(ControlModeMemory)
+
+// A checkpoint or a snapshot begun while commits wait takes them as committed. It names them so in
+// `CONTROL`, and the transaction table forgets them, only after the log is durable past them.
+private gc_captured(mode: u8)
+    val root = gc_root("captured")
+    val (d, e) = gc_data(root, Some(mode))
+    var dir = d
+    var a = ew_duo(e)
+    var b = ew_duo(e)
+    esq_run(&a, 0, "CREATE TABLE t (id int64 PRIMARY KEY, n int64)")
+    e.sync_aside(&*d.wal, () -> gc_nothing())
+    _ = d.wal.io.lock_raw()
+    val s = gc_insert(&a, 1)
+    val txid = gc_txid(&a, s)
+    if mode == ControlModeDisk then _ = dir.checkpoint_begin().unwrap() else _ = dir.snapshot_begin().unwrap()
+    _ = e.store.rows.purge(e.store.horizon).unwrap()
+    assert(!e.store.rows.txns.forgotten(txid), "its outcome is in no file yet")
+    assert(gc_status(&b, txid).state == InProgress, "captured, and not told")
+    a.tick(0)
+    assert(!gc_ended(&a, s), "nor is its client")
+    d.wal.io.unlock_raw()
+
+    if mode == ControlModeDisk then _ = dir.checkpoint_finish(CkptAll).unwrap() else _ = dir.snapshot_finish(SnapAll).unwrap()
+    assert_eq(gc_end(&a, s), "header complete")
+    val c = ew_complete(a.on(s)).1
+    _ = e.store.rows.purge(e.store.horizon).unwrap()
+    assert(e.store.rows.txns.forgotten(txid), "the status files have it now")
+    val t = gc_status(&b, txid)
+    assert(t.state == Committed && t.commit == c, "committed under the number its client was told")
+    e.sync_inline()
+    d.abandon()
+
+    val (again, e2) = gc_data(root, None)
+    var x = ew_duo(e2)
+    val u = gc_status(&x, txid)
+    assert(u.state == Committed && u.commit == c, "and after a crash")
+    assert_eq(gc_rows(&x, x.send(esq_sql(0, "SELECT id FROM t"))), 1)
+    again.close().unwrap()
+    remove_dir_all(root).unwrap()
+
+@test
+a_commit_a_checkpoint_found_waiting_is_not_forgotten_when_the_sync_fails() = gc_captured_lost(ControlModeDisk)
+
+@test
+a_commit_a_snapshot_found_waiting_is_not_forgotten_when_the_sync_fails() = gc_captured_lost(ControlModeMemory)
+
+private gc_captured_lost(mode: u8)
+    val root = gc_root("captured-lost")
+    val sim = sim_wal_dir(60)
+    val w: &WalDir = sim
+    val d = open_data_dir_over(join(root, "db"), CreateIfMissing, 20, Some(w), None, Some(mode)).unwrap()
+    val e = d.serve_engine(1700000000000000, ManualClock(0)).unwrap()
+    var dir = d
+    var a = ew_duo(e)
+    var b = ew_duo(e)
+    esq_run(&a, 0, "CREATE TABLE t (id int64 PRIMARY KEY, n int64)")
+    e.sync_aside(&*d.wal, () -> gc_nothing())
+    _ = d.wal.io.lock_raw()
+    val s = gc_insert(&a, 1)
+    val txid = gc_txid(&a, s)
+    if mode == ControlModeDisk then _ = dir.checkpoint_begin().unwrap() else _ = dir.snapshot_begin().unwrap()
+    sim.disk(wal_segment_name(d.control.timeline, (d.wal.durable_lsn() >> 20) << 20)).unwrap().fail_next_sync(KeepNone)
+    d.wal.io.unlock_raw()
+
+    val ended = if mode == ControlModeDisk then dir.checkpoint_finish(CkptAll).is_ok() else dir.snapshot_finish(SnapAll).is_ok()
+    assert(!ended, "it cannot end on a failed log")
+    assert_eq(gc_code(&a, s), "T2001")
+    val _ = e.store.rows.purge(e.store.horizon)
+    assert(!e.store.rows.txns.forgotten(txid), "no file has its outcome")
+    assert(gc_status(&b, txid).state == InProgress, "and nobody is told one")
+    e.sync_inline()
+    d.abandon()
+
+    // Nothing of the commit reached the disk, so recovery finds it aborted.
+    sim.crash(KeepNone)
+    sim.restart()
+    val again = open_data_dir_over(join(root, "db"), CreateIfMissing, 20, Some(w), None, None).unwrap()
+    val e2 = again.serve_engine(1700000000000000, ManualClock(0)).unwrap()
+    var x = ew_duo(e2)
+    assert(gc_status(&x, txid).state == Aborted, "recovery decided it")
+    assert_eq(gc_rows(&x, x.send(esq_sql(0, "SELECT id FROM t"))), 0)
+    again.close().unwrap()
+    remove_dir_all(root).unwrap()
+
 // -- the syncing thread itself ------------------------------------------------------------------------
 
 private gc_count(n: &sync Atomic[u32])
@@ -582,6 +671,34 @@ a_syncing_thread_never_asked_stops_and_one_let_go_stops_by_itself()
     for _ in 0..<50
         gc_let_go(&*w)
     assert_eq(w.flushes(), u64(0))
+
+@test
+a_stop_syncs_what_was_asked_for_first()
+    val (_, w) = wt_new(35)
+    val n: &sync Atomic[u32] = Atomic(0)
+    // The thread has mostly not begun, or not woken, when it is told to stop.
+    for i in 1..<201
+        var s = log_syncer(&*w, () -> gc_count(n)).unwrap()
+        val a = w.append(wt_commit(u64(i))).unwrap()
+        s.request(a.end)
+        s.stop()
+        assert(w.durable_lsn() >= a.end, s"round $i is durable once the thread has ended")
+        assert_eq(n.load(), u32(i))
+
+@test
+commits_that_wait_are_answered_when_their_syncing_thread_gives_way_to_another()
+    val g = gc_open(36)
+    var a = ew_duo(g.e)
+    for i in 1..<101
+        val s = gc_insert(&a, u64(i))
+        g.e.sync_aside(&*g.wal, () -> gc_nothing())
+        assert_eq(gc_end(&a, s), "header complete", s"round $i")
+        val t = gc_insert(&a, u64(i) + 1000)
+        g.done()
+        a.tick(0)
+        assert_eq(ew_kinds(a.on(t)), "header complete", s"round $i, with no thread after it")
+        g.e.sync_aside(&*g.wal, () -> gc_nothing())
+    g.done()
 
 private gc_let_go(w: *Wal)
     val s = log_syncer(w, () -> gc_nothing()).unwrap()

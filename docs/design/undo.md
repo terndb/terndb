@@ -33,7 +33,7 @@ layouts and rollback to a record) and `undo_model_tests.sysl` (a seeded model te
   so page 0's first address is 32 and 0 stays "none" (§1 rule 8). Checksums, LSNs and key versions
   stay 0 in memory (§3.1 rule 3, §8.1 rule 3).
 - **`UndoRows`** is the rows of the store: the undo space, the leaf and its layouts, the transactions by
-  id, the visible horizon `h` (`isolation.md` §4.1) as `last_commit`, the live snapshots, the horizon of
+  id (§ The transaction table), the visible horizon `h` (`isolation.md` §4.1) as `last_commit`, the live snapshots, the horizon of
   the last purge, and `undone`, the records rolled back to a savepoint. A transaction is active,
   committed with its commit number, or rolled back, and keeps `last`, the head of its rollback chain.
 
@@ -103,6 +103,74 @@ layouts and rollback to a record) and `undo_model_tests.sysl` (a seeded model te
   reaches the end of the log the lane leaves its page first, so an emptied log holds no page and the
   next record starts a new page number.
 
+## The transaction table
+
+`txn_table.sysl` holds how each transaction the engine may still ask about stands, 24 octets each: its commit number,
+the head of its rollback chain, its state, and whether it wrote. A row names its writer for ever, but the
+table does not keep one entry for each id ever given out. **An id below the table with no entry is of a
+transaction that committed at or before the purge horizon, which every snapshot sees** (§4.1, Q780).
+
+**Who asks, and of which ids.**
+
+| Reader | Ids it asks about | What it needs |
+|---|---|---|
+| `sees`, for `version_of`, scans, point reads, catalog reads, jobs | the writer of a version on a row's chain | committed at or before the snapshot? |
+| `is_active`, `holder`, `lock_of` | the `txn` of a row's newest version, `LOCK_ONLY` included | still active? |
+| `newest_committed` | the same as `sees` | its commit number, compared with a snapshot; 0 and no writer when every snapshot sees it |
+| `purge` | the transaction of each record from `undo_low` on | whether to act on the record, and whether it is below the horizon |
+| `names_old_chains`, `newest_naming` | the same | was it rolled back? |
+| `first_writes` (validation) | the transactions of `Store.history` committed after the reader's snapshot | the head of the rollback chain |
+| a checkpoint's `CHECKPOINT_END` | the active ones | the head of the rollback chain |
+| a checkpoint's or snapshot's capture (`txn_status.sysl`) | those since the last one, and those open then | how each ended |
+| `transaction_status` | any | how it ended: the entry, else the status files |
+
+**When an id may be forgotten** (`TxnTable.forget`, called by every `purge`). It has ended, its outcome is in the
+status files as `CONTROL` names them (`outcomes_kept`), and one of:
+
+1. *It wrote no undo record.* No row, entry or record names it.
+2. *It committed at or before the purge horizon.* That horizon is never above the oldest live snapshot and never
+   goes down, and a later snapshot is taken at `h`, which is not below it. So `c ≤ s` holds for every reader
+   there will be. Its undo need not be purged: purge finds "committed, at 0" and acts on its records, as it
+   would have. Which of them were rolled back to a savepoint is in `undone`, or found from the version chain
+   (Q740), and never asked of the table.
+3. *It was rolled back, and every record of its chain is below `undo_low`.* No reader meets it, since a rollback
+   restores each row and entry before the transaction is marked rolled back. Purge does meet its
+   records, and would free an overflow chain that the rollback gave back to its row if it took them for
+   those of a committed one. So it stays until purge has passed them.
+
+**The cases that could have broken the rule:**
+
+- *A rollback cut short by a crash.* The transaction is a loser with an entry, active, until recovery has undone
+  it, which is before anything is served. One the log shows rolled back may have records above `undo_low` that
+  recovery does not chain, so such an entry stays until the undo log recovery found is purged (`blind`).
+- *A rollback that fails at run time* leaves the transaction active, so its entry stays, and stops the log (Q686).
+- *Transactions that ended before the checkpoint*: recovery gives them no entry. One of them that was rolled back
+  may have records left; those are below `recovered.end`, where purge asks the version chain and not the
+  table (Q740).
+- *`LOCK_ONLY` rows.* The row keeps the locker's id. Not active, it locks nothing. The version's writer is found from the
+  LOCK record, or is "seen by all" below `undo_low`.
+- *Trees kept back for a damaged page* (Q697). A kept tree is one whose drop has committed. Nobody reads its rows
+  and entries; it is only walked to free its pages.
+- *Index entries* name an undo address and no transaction; `max_txn` of a leaf is read by no one. *Overflow pages*
+  name a relation. *Catalog rows* are rows, written and rolled back as any other.
+
+**What holds it back.** A snapshot left open keeps the entry of each transaction that committed after it, and so of
+each id given out from the first of those on: it may have to judge any of them. That is every open transaction, at any level: one at
+read committed holds the snapshot of its last statement. Their undo, several times as large, stays for the same
+reason. When the snapshot ends, each later purge lets go of at most 4,096, so no transaction pays for all of
+them. **An open transaction that does not hold the horizon back keeps its own entry only**: one
+that a walk must pass over moves from the array to a short list sorted by id. So do those rolled back whose undo an old
+writer holds.
+
+**The shape.** The ids from `base` up are an array, found by a subtraction. Below `base` the list is searched when it
+is not empty, and when it is empty, as it is most of the time, one comparison says "seen by all". The
+array gives its front back when at least half of it, and 1,024 entries, are forgotten.
+
+**What it holds.** The ids since the last checkpoint or snapshot began, whose outcomes are not in the files yet, those the
+oldest snapshot does not see, and a few more. An open makes an entry for each id from the checkpoint's `next_txn_id` on:
+the ones in the log, and those a crash left unused below `txn_id_limit`, at most 1,048,576 (Q772). In a database in
+memory alone the engine keeps the outcomes itself, in memory, each 65,536 ids (Q782).
+
 ## The invariant checker
 
 `check_undo(rows)` fails with `data_corrupted` (`D1001`) naming the page, record, transaction or row at
@@ -113,7 +181,7 @@ the records packing each page to its end (or to the lane's position, with zero b
 `undo_low` a record boundary; each record's transaction known, its links running backward and its
 `txn_prev` one of the same transaction's records; each
 transaction's rollback chain reaching exactly its records at or above `undo_low` but those rolled back to
-a savepoint (for a transaction that recovery found committed, whose chain's head is not kept, the chain from the
+a savepoint (for a transaction that recovery found committed, or that the transaction table has forgotten, whose chain's head is not kept, the chain from the
 newest of its records that a row or an index entry holds reaching every other such record), and a live transaction's never falling below it; the B+tree check of every table's tree
 (`check_btrees`, which covers key order); and each row with no flag but `DELETED` and `LOCK_ONLY` (never
 both), an undo address, a writer that began and was not rolled back, no ghost whose DELETE was purged, and
