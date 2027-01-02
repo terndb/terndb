@@ -1,0 +1,681 @@
+module sh.sysl.terndb
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.checksum.crc32c
+import sysl.encoding.{get_u16_le, get_u32_le, get_u64_le, put_u16_le, put_u32_le, put_u64_le}
+import sysl.fs.{IoError, NotFound, exists, make_dir}
+import sysl.text.from_utf8
+
+// The outcomes of ended transactions, kept in the status files for `transaction_status`
+// (`on-disk-format.md` §2.4, `isolation.md` §5.4). Nothing here runs at a commit: a checkpoint or a
+// snapshot captures the transaction table at its begin (`capture`), writes what ended since the last
+// one once its `CHECKPOINT_END` is durable (`write`, `sync`), and takes it as kept once `CONTROL` names
+// it (`settled`). Until then the log still holds the same outcomes, and what was written is not read.
+
+/** The most ids one chunk is of. */
+private const StatusChunkIds: u64 = 65536
+
+/** A status file is not added to once it is this long, or its first chunk this old. */
+const StatusFileOctets: u64 = 64 * 1024 * 1024
+const StatusFileMs: u64 = 60 * 60 * 1000
+
+/** How long an outcome is kept, in time the database is open. */
+const StatusKeepMs: u64 = 24 * 60 * 60 * 1000
+
+private const StatusBlock: u64 = 4096
+private const StatusChunkHeader: usize = 64
+private const StatusFormat: u16 = 1
+
+private const StatusSpan: u8 = 1
+private const StatusLate: u8 = 2
+
+/** How a transaction stood at a capture, as a chunk codes it. */
+const StatusOpen: u8 = 0
+const StatusAborted: u8 = 1
+/** Committed with an empty write set, which has no commit sequence number. */
+const StatusEmpty: u8 = 2
+const StatusCommitted: u8 = 3
+
+private status_magic() -> []const u8 = "TERNTST1".bytes
+
+/** How a transaction ended: one of the codes above but open, and the commit sequence number of a
+ * `StatusCommitted`.
+ */
+struct StatusEnd derives Eq
+    code: u8
+    seq: u64
+
+/** A chunk's header, and the file it is in. */
+struct StatusChunk derives Eq
+    kind: u8
+    first: u64
+    end: u64
+    base_seq: u64
+    open_ms: u64
+    payload_len: u32
+    payload_crc: u32
+    file: u64 = 0
+    offset: u64 = 0
+
+/** A status file that outcomes are read from: the times of its first and newest chunk. */
+struct StatusFile derives Eq
+    number: u64
+    first_ms: u64
+    last_ms: u64
+
+/** What a checkpoint or a snapshot keeps: the chunks of the ids in [`from`, `next`) and of the
+ * transactions open at the last capture that have ended since, and the ids below `next` still open.
+ * `file` and `len` say where the files end with these in them, once `write` has run.
+ */
+struct StatusCapture
+    next: u64
+    open: Buf[u64]
+    chunks: Buf[StatusChunk]
+    payloads: Buf[Buf[u8]]
+    file: u64 = 0
+    len: u64 = 0
+
+/** The name of status file `n`: 12 hexadecimal digits and `.tstat` (§2 rule 1). */
+status_file_name(n: u64) -> string
+    val digits = "0123456789abcdef".bytes
+    val out = buf[u8]()
+
+    for i in 0..<12
+        out.push(digits[usize(n >> u64(44 - 4 * i) & 15)])
+
+    s"${from_utf8(out.view()).unwrap()}.tstat"
+
+/** The number of the status file named `name`, if it is a name of one. */
+parse_status_file(name: string) -> Option[u64]
+    if name.len != 18 || !name.ends_with(".tstat") then return None
+    var n: u64 = 0
+
+    for i in 0..<12
+        val b = name.bytes[i]
+
+        if b >= 0x30 && b <= 0x39
+            n = n << 4 | u64(b - 0x30)
+        elif b >= 0x61 && b <= 0x66
+            n = n << 4 | u64(b - 0x61 + 10)
+        else
+            return None
+
+    Some(n)
+
+/** The status files of an open database: where they are, what is in them, and how long the database
+ * has been open. Every id from `next` up has its outcome in the log and in memory alone.
+ */
+struct StatusLog
+    dir: &WalDir
+    /** The host directory to make before the first file, `None` when `dir` is there. */
+    home: Option[string]
+    db_uuid: Buf[u8]
+    /** The files, oldest first, and their chunks in the order they were written. */
+    files: Buf[StatusFile]
+    chunks: Buf[StatusChunk]
+    /** The chunks from here on are followed by every chunk written after them. */
+    sure_from: usize
+    next: u64
+    /** The transactions below `next` whose end is not in a file, though it is known or still to come. */
+    open: Buf[u64]
+    /** The file and length `CONTROL` names, and the highest number a file was made with. */
+    tail: u64
+    tail_len: u64
+    made: u64
+    /** The next chunks go to a new file: the last may not be added to. */
+    fresh: bool
+    device: Option[&BlockDevice]
+    clock: &Clock
+    /** `open_ms` as `CONTROL` had it, and the clock when this open began to count; `None` before. */
+    base_ms: u64
+    from_ms: Option[u64]
+
+    /** How long the database has been open in all, in milliseconds (§2.4). */
+    open_ms(self) -> u64 = self.from_ms match
+        Some(f) ->
+            val now = self.clock.now_ms()
+            self.base_ms + (if now > f then now - f else 0)
+        None -> self.base_ms
+
+    /** Counts the time open from now on, on `clock`. */
+    start(*self, clock: &Clock)
+        self.base_ms = self.open_ms()
+        self.clock = clock
+        self.from_ms = Some(clock.now_ms())
+
+    /** Takes the store an open recovered: every id from `next` up is in its transaction table, and
+     * `ended` are those below it whose end the log held.
+     */
+    attach(*self, next: u64, ended: Buf[u64])
+        self.next = next
+        self.open = ended
+
+    // -- writing ------------------------------------------------------------------------------------
+
+    /** The outcomes to keep as of now, `next` being the next transaction id: taken between
+     * mini-transactions, with the checkpoint's or the snapshot's counters. It changes nothing here.
+     */
+    capture(self, rows: &UndoRows, next: u64) -> &StatusCapture
+        val c: &StatusCapture = StatusCapture(next, buf(), buf(), buf())
+        val ms = self.open_ms()
+        val ended = buf[u64]()
+
+        for id in self.open
+            if rows.is_active(id) then c.open.push(id) else ended.push(id)
+
+        var at: usize = 0
+
+        while at < ended.len()
+            val n = if ended.len() - at < usize(StatusChunkIds) then ended.len() - at else usize(StatusChunkIds)
+            late_chunk(c, rows, ended.view()[at..<at + n], ms)
+            at += n
+
+        var first = self.next
+
+        while first < next
+            val end = if next - first < StatusChunkIds then next else first + StatusChunkIds
+            span_chunk(c, rows, first, end, ms)
+            first = end
+
+        c
+
+    /** Writes the chunks of `c` after the last ones `CONTROL` names, in that file or in a new one, and
+     * notes in `c` where they end. Nothing that `CONTROL` names is written over, so after a failure
+     * the files are as they were. With nothing to keep nothing is written.
+     */
+    write(*self, c: &StatusCapture) -> Result[unit, CodecError]
+        var out = c
+        out.file = self.tail
+        out.len = self.tail_len
+        if c.chunks.len() == 0 then return Ok(())
+
+        if self.fresh || self.tail == 0 || self.tail_len >= StatusFileOctets || self.aged(c.chunks[0].open_ms) then self.begin_file(c)?
+
+        val dev = self.tail_device(out.file)?
+
+        for i in 0..<c.chunks.len()
+            var k = c.chunks[i]
+            k.file = out.file
+            k.offset = out.len
+            out.chunks[i] = k
+            out.len += write_chunk(dev, k, c.payloads[i].view())?
+
+        Ok(())
+
+    /** Makes what `write` wrote for `c` durable. From here until `settled` a `CONTROL` that names it may
+     * be on the disk whatever a write of it answered, so nothing goes over it: the chunks written
+     * next begin a new file.
+     */
+    sync(*self, c: &StatusCapture) -> Result[unit, CodecError]
+        if c.chunks.len() == 0 then return Ok(())
+        self.fresh = true
+        val dev = self.device.unwrap()
+        status_io(dev.sync(), "a sync", dev.name())?
+        if c.file != self.tail then status_io(self.dir.sync(), "a sync", self.dir.name())?
+        Ok(())
+
+    /** `CONTROL` names `c`: its outcomes are kept, and files whose newest is past its time are deleted. */
+    settled(*self, c: &StatusCapture)
+        self.next = c.next
+        self.open = c.open
+
+        if c.chunks.len() > 0
+            self.fresh = false
+
+            if c.file != self.tail || self.files.len() == 0
+                self.files.push(StatusFile(c.file, c.chunks[0].open_ms, 0))
+
+            val last = self.files.len() - 1
+            self.files[last] = StatusFile(c.file, self.files[last].first_ms, c.chunks[c.chunks.len() - 1].open_ms)
+            self.chunks.extend(c.chunks.view())
+            self.tail = c.file
+            self.tail_len = c.len
+
+        self.trim()
+
+    /** Deletes, oldest first, each file but the last whose newest outcome has been kept long enough. One
+     * that cannot be deleted stays until the next time.
+     */
+    private trim(*self)
+        val now = self.open_ms()
+
+        while self.files.len() > 1 && self.files[0].last_ms + StatusKeepMs <= now
+            val n = self.files[0].number
+
+            self.dir.remove(status_file_name(n)) match
+                Ok(_) -> ()
+                Err(NotFound) -> ()
+                Err(_) -> return
+
+            self.files.remove(0)
+            val kept = buf[StatusChunk]()
+
+            for k in self.chunks
+                if k.file != n then kept.push(k)
+
+            val gone = self.chunks.len() - kept.len()
+            self.chunks = kept
+            self.sure_from = if self.sure_from > gone then self.sure_from - gone else 0
+
+    private aged(self, now: u64) -> bool =
+        self.files.len() > 0 && self.files[self.files.len() - 1].first_ms + StatusFileMs <= now
+
+    /** Makes the directory of the files, if it is not there. */
+    make_home(*self) -> Result[unit, CodecError]
+        self.home match
+            Some(path) ->
+                if !exists(path)
+                    status_io(make_dir(path), "a create", path)?
+                    status_io(dir_sync(parent_of(path)), "a sync", path)?
+            None -> ()
+
+        Ok(())
+
+    // A new file, which `c` goes to, with its header.
+    private begin_file(*self, c: &StatusCapture) -> Result[unit, CodecError]
+        self.make_home()?
+
+        val n = self.made + 1
+        val name = status_file_name(n)
+        self.device = None
+        val dev = status_io(self.dir.create(name), "a create", name)?
+        self.made = n
+        self.device = Some(dev)
+        // Until `CONTROL` names this file, the chunks after it may not go to it or to the one before.
+        self.fresh = true
+        status_io(dev.write_blocks(0, file_header(self.db_uuid.view(), n, self.tail, self.tail_len).view()), "a write", name)?
+        var out = c
+        out.file = n
+        out.len = StatusBlock
+        Ok(())
+
+    private tail_device(*self, n: u64) -> Result[&BlockDevice, CodecError]
+        if self.device.is_none()
+            val name = status_file_name(n)
+            self.device = Some(status_io(self.dir.open(name), "an open", name)?)
+
+        Ok(self.device.unwrap())
+
+    // -- reading ------------------------------------------------------------------------------------
+
+    /** Finds the chunks of the files that `CONTROL` names by the last one, `file`, and its length, going
+     * from each to the one before it. A file that is not there ends them, as a trimmed one does. One
+     * that is damaged, or the last one missing, does not stop the open: the chunks past the damage are
+     * not known, and an outcome that would take them is not either (`outcome`). Files `CONTROL` does not
+     * lead to are deleted.
+     */
+    load(*self, file: u64, len: u64)
+        self.tail = file
+        self.tail_len = len
+        self.made = file
+        val found = buf[Buf[StatusChunk]]()
+        val files = buf[StatusFile]()
+        var unsure = false
+        var newer: usize = 0
+        var n = file
+        var octets = len
+        var bound_ms = self.base_ms
+
+        while n != 0
+            val chunks = buf[StatusChunk]()
+            val name = status_file_name(n)
+
+            val dev = self.dir.open(name) match
+                Ok(d) -> d
+                Err(NotFound) ->
+                    // A file deleted for its age: nothing before it is there either.
+                    if n == file then unsure = true
+                    break
+                Err(_) ->
+                    unsure = true
+                    files.push(StatusFile(n, bound_ms, bound_ms))
+                    found.push(chunks)
+                    break
+
+            var at = StatusBlock
+
+            val before = self.read_file_header(dev, n) match
+                Some(p) -> p
+                None ->
+                    // Kept as long as what comes after it, since its own age is not known.
+                    unsure = true
+                    files.push(StatusFile(n, bound_ms, bound_ms))
+                    found.push(chunks)
+                    break
+
+            while at < octets
+                read_chunk_header(dev, n, at, octets) match
+                    Some(k) ->
+                        chunks.push(k)
+                        at += chunk_octets(u64(k.payload_len))
+                    None ->
+                        unsure = true
+                        at = octets
+
+            if !unsure then newer += chunks.len()
+            val last = if chunks.len() > 0 then chunks[chunks.len() - 1].open_ms else bound_ms
+            if chunks.len() > 0 then bound_ms = chunks[0].open_ms
+            files.push(StatusFile(n, bound_ms, last))
+            found.push(chunks)
+            n = before.0
+            octets = before.1
+
+        self.files = buf()
+        self.chunks = buf()
+
+        for i in 0..<files.len()
+            self.files.push(files[files.len() - 1 - i])
+            self.chunks.extend(found[files.len() - 1 - i].view())
+
+        self.sure_from = if unsure then self.chunks.len() - newer else 0
+        self.fresh = unsure
+        self.remove_strays(unsure)
+
+    // Deletes the files that are not among those found: what a checkpoint that did not finish, or a
+    // deletion cut short, left. With damage only those past the last one are known to be that.
+    private remove_strays(*self, unsure: bool)
+        val there = self.home match
+            Some(path) -> exists(path)
+            None -> true
+
+        if !there then return
+
+        self.dir.list() match
+            Ok(names) ->
+                for name in names
+                    parse_status_file(name) match
+                        Some(n) -> if n > self.tail || (!unsure && !self.holds(n)) then _ = self.dir.remove(name)
+                        None -> ()
+            Err(_) -> ()
+
+    private holds(self, n: u64) -> bool
+        for f in self.files
+            if f.number == n then return true
+
+        false
+
+    // The number and length of the file before `n`, or `None` when its header is not whole.
+    private read_file_header(self, dev: &BlockDevice, n: u64) -> Option[(u64, u64)]
+        var page = buf_filled(DbPageSize, u8(0))
+        if dev.read_page(0, page.view_mut()).is_err() then return None
+        val h = page.view()[0..<usize(StatusBlock)]
+        if get_u32_le(h[0..<4]).unwrap() != crc32c(h[4..<h.len]) then return None
+
+        for i in 0..<8
+            if h[4 + i] != status_magic()[i] then return None
+
+        for i in 0..<16
+            if h[16 + i] != self.db_uuid[i] then return None
+
+        if get_u16_le(h[12..<14]).unwrap() != StatusFormat || get_u64_le(h[32..<40]).unwrap() != n then return None
+        val prev = get_u64_le(h[40..<48]).unwrap()
+        if prev >= n then return None
+        Some((prev, get_u64_le(h[48..<56]).unwrap()))
+
+    /** How transaction `txid`, below `next`, ended, or `None` when the files do not tell: it is older than
+     * the first of them, or what would tell is damaged. A chunk that is damaged where the outcome would
+     * be is `data_corrupted` (`D1001`), and a read that fails `io_error` (`D4004`).
+     */
+    outcome(*self, txid: u64) -> Result[Option[StatusEnd], CodecError]
+        var span: Option[usize] = None
+        // The spans are in id order, with late chunks among them.
+        var lo: usize = 0
+        var hi = self.chunks.len()
+
+        while lo < hi
+            val mid = (lo + hi) / 2
+            if self.span_end_by(mid) <= txid then lo = mid + 1 else hi = mid
+
+        if lo < self.chunks.len() && self.chunks[lo].kind == StatusSpan && self.chunks[lo].first <= txid then span = Some(lo)
+        var from: usize = 0
+
+        span match
+            Some(i) ->
+                val e = self.in_span(self.chunks[i], txid)?
+                if e.code != StatusOpen then return Ok(Some(e))
+                from = i + 1
+            None -> ()
+
+        for i in from..<self.chunks.len()
+            val k = self.chunks[i]
+
+            if k.kind == StatusLate && k.first <= txid && txid < k.end
+                self.in_late(k, txid)? match
+                    Some(e) -> return Ok(Some(e))
+                    None -> ()
+
+        // Open when the last checkpoint after it was taken, and no commit of it was found since.
+        span match
+            Some(i) -> if i >= self.sure_from then return Ok(Some(StatusEnd(StatusAborted, 0)))
+            None -> ()
+
+        Ok(None)
+
+    // The end of the last span among the chunks up to `i`, or 0: it never goes down as `i` goes up.
+    private span_end_by(self, i: usize) -> u64
+        var j = i
+
+        loop
+            if self.chunks[j].kind == StatusSpan then return self.chunks[j].end
+            if j == 0 then return 0
+            j -= 1
+
+    private in_span(*self, k: StatusChunk, txid: u64) -> Result[StatusEnd, CodecError]
+        val bytes = self.payload(k)?
+        var r = Reader(bytes.view(), 0)
+        var id = k.first
+        var expect = k.base_seq
+
+        while id < k.end
+            val head = status_uvar(&r)?
+            val code = u8(head & 3)
+            val n = (head >> 2) + 1
+            if n > k.end - id then return status_bad(k)
+            var s: u64 = 0
+
+            if code == StatusCommitted
+                s = status_seq(&r, expect, k)?
+                expect = s + n
+
+            if txid < id + n then return Ok(StatusEnd(code, if code == StatusCommitted then s + (txid - id) else 0))
+            id += n
+
+        status_bad(k)
+
+    private in_late(*self, k: StatusChunk, txid: u64) -> Result[Option[StatusEnd], CodecError]
+        val bytes = self.payload(k)?
+        var r = Reader(bytes.view(), 0)
+        var id = k.first
+
+        while r.left() > 0
+            val step = status_uvar(&r)?
+            if step >= k.end - id then return status_bad(k)
+            id += step
+            val code = status_uvar(&r)?
+            if code < u64(StatusAborted) || code > u64(StatusCommitted) then return status_bad(k)
+            val s: u64 = if code == u64(StatusCommitted) then status_seq(&r, k.base_seq, k)? else 0
+            if id == txid then return Ok(Some(StatusEnd(u8(code), s)))
+            if id > txid then return Ok(None)
+
+        Ok(None)
+
+    private payload(*self, k: StatusChunk) -> Result[Buf[u8], CodecError]
+        val name = status_file_name(k.file)
+        val dev = if k.file == self.tail && self.device.is_some() && !self.fresh then self.device.unwrap() else status_io(self.dir.open(name), "an open", name)?
+        val from = k.offset + u64(StatusChunkHeader)
+        val bytes = status_io(read_octets(dev, from, usize(k.payload_len)), "a read", name)?
+        if crc32c(bytes.view()) != k.payload_crc then return status_bad(k)
+        Ok(bytes)
+end StatusLog
+
+/** The status files of the database `db_uuid` in `dir`, not yet looked for (`load`), `base_ms` being the
+ * time it has been open.
+ */
+status_log(dir: &WalDir, home: Option[string], db_uuid: Buf[u8], base_ms: u64) -> &StatusLog =
+    StatusLog(dir, home, db_uuid, buf(), buf(), 0, 1, buf(), 0, 0, 0, false, None, MonotonicClock(), base_ms, None)
+
+/** How transaction `t` stands, as a chunk codes it. */
+private status_code(t: UndoTxn) -> u8
+    if t.state == UndoTxnAborted then return StatusAborted
+    if t.state == UndoTxnActive then return StatusOpen
+    if t.numbered then StatusCommitted else StatusEmpty
+
+private add_chunk(c: &StatusCapture, kind: u8, first: u64, end: u64, base: u64, ms: u64, payload: Buf[u8])
+    c.chunks.push(StatusChunk(kind, first, end, base, ms, u32(payload.len()), crc32c(payload.view())))
+    c.payloads.push(payload)
+
+// The span of the ids in [`first`, `end`), the open ones among them noted in `c`.
+private span_chunk(c: &StatusCapture, rows: &UndoRows, first: u64, end: u64, ms: u64)
+    val out = buf[u8]()
+    var base: u64 = 0
+    var based = false
+    var expect: u64 = 0
+    var id = first
+
+    while id < end
+        val t = rows.txns[usize(id - 1)]
+        val code = status_code(t)
+        val from = id
+        if code == StatusOpen then c.open.push(id)
+        id += 1
+
+        while id < end
+            val u = rows.txns[usize(id - 1)]
+            if status_code(u) != code || (code == StatusCommitted && u.commit != t.commit + (id - from)) then break
+            if code == StatusOpen then c.open.push(id)
+            id += 1
+
+        push_uvar(out, (id - from - 1) << 2 | u64(code))
+
+        if code == StatusCommitted
+            if !based
+                based = true
+                base = t.commit
+                expect = t.commit
+
+            push_svar(out, i64(t.commit) - i64(expect))
+            expect = t.commit + (id - from)
+
+    add_chunk(c, StatusSpan, first, end, base, ms, out)
+
+// The ends of `ids`, in id order, each of a transaction that was open at an earlier capture.
+private late_chunk(c: &StatusCapture, rows: &UndoRows, ids: []const u64, ms: u64)
+    val out = buf[u8]()
+    var base: u64 = 0
+    var at = ids[0]
+
+    for id in ids
+        val t = rows.txns[usize(id - 1)]
+        val code = status_code(t)
+        push_uvar(out, id - at)
+        push_uvar(out, u64(code))
+        at = id
+
+        if code == StatusCommitted
+            if base == 0 then base = t.commit
+            push_svar(out, i64(t.commit) - i64(base))
+
+    add_chunk(c, StatusLate, ids[0], at + 1, base, ms, out)
+
+private file_header(db_uuid: []const u8, n: u64, prev: u64, prev_len: u64) -> Buf[u8]
+    var b = buf_filled(usize(StatusBlock), u8(0))
+    val v = b.view_mut()
+
+    for i in 0..<8
+        v[4 + i] = status_magic()[i]
+
+    put_u16_le(v[12..<14], StatusFormat)
+
+    for i in 0..<16
+        v[16 + i] = db_uuid[i]
+
+    put_u64_le(v[32..<40], n)
+    put_u64_le(v[40..<48], prev)
+    put_u64_le(v[48..<56], prev_len)
+    put_u32_le(v[0..<4], crc32c(v[4..<v.len]))
+    b
+
+/** How much of its file a chunk of `payload` octets takes: whole blocks. */
+private chunk_octets(payload: u64) -> u64 = (u64(StatusChunkHeader) + payload + StatusBlock - 1) / StatusBlock * StatusBlock
+
+private chunk_header(k: StatusChunk) -> Buf[u8]
+    var b = buf_filled(StatusChunkHeader, u8(0))
+    val v = b.view_mut()
+    put_u32_le(v[4..<8], k.payload_crc)
+    put_u64_le(v[8..<16], k.offset)
+    put_u64_le(v[16..<24], k.first)
+    put_u64_le(v[24..<32], k.end)
+    put_u64_le(v[32..<40], k.base_seq)
+    put_u64_le(v[40..<48], k.open_ms)
+    put_u32_le(v[48..<52], k.payload_len)
+    v[52] = k.kind
+    put_u32_le(v[0..<4], crc32c(v[4..<StatusChunkHeader]))
+    b
+
+// Writes chunk `k` with its payload at its offset, a page's blocks at a time. How many octets it took.
+private write_chunk(dev: &BlockDevice, k: StatusChunk, payload: []const u8) -> Result[u64, CodecError]
+    val total = chunk_octets(u64(payload.len))
+    val b = chunk_header(k)
+    b.extend(payload)
+
+    while u64(b.len()) < total
+        b.push(0)
+
+    var done: u64 = 0
+
+    while done < total
+        val at = k.offset + done
+        val room = u64(DbPageSize) - at % u64(DbPageSize)
+        val n = if total - done < room then total - done else room
+        status_io(dev.write_blocks(at / StatusBlock, b.view()[usize(done)..<usize(done + n)]), "a write", dev.name())?
+        done += n
+
+    Ok(total)
+
+// The header of the chunk at `at` of file `n`, or `None` when it is not whole or runs past `len`.
+private read_chunk_header(dev: &BlockDevice, n: u64, at: u64, len: u64) -> Option[StatusChunk]
+    val h = read_octets(dev, at, StatusChunkHeader) match
+        Ok(b) -> b
+        Err(_) -> return None
+
+    val v = h.view()
+    if get_u32_le(v[0..<4]).unwrap() != crc32c(v[4..<StatusChunkHeader]) then return None
+    if get_u64_le(v[8..<16]).unwrap() != at then return None
+    val size = get_u32_le(v[48..<52]).unwrap()
+    if chunk_octets(u64(size)) > len - at then return None
+    val k = StatusChunk(v[52], get_u64_le(v[16..<24]).unwrap(), get_u64_le(v[24..<32]).unwrap(), get_u64_le(v[32..<40]).unwrap(),
+        get_u64_le(v[40..<48]).unwrap(), size, get_u32_le(v[4..<8]).unwrap(), n, at)
+    if (k.kind != StatusSpan && k.kind != StatusLate) || k.first == 0 || k.first >= k.end then return None
+    Some(k)
+
+private read_octets(dev: &BlockDevice, from: u64, n: usize) -> Result[Buf[u8], IoError]
+    val out = buf[u8]()
+    var page = buf_filled(DbPageSize, u8(0))
+
+    while out.len() < n
+        val at = from + u64(out.len())
+        val skip = usize(at % u64(DbPageSize))
+        val take = if n - out.len() < DbPageSize - skip then n - out.len() else DbPageSize - skip
+        dev.read_page(at / u64(DbPageSize), page.view_mut())?
+        out.extend(page.view()[skip..<skip + take])
+
+    Ok(out)
+
+private status_io[T](r: Result[T, IoError], what: string, file: string) -> Result[T, CodecError] = r match
+    Ok(v) -> Ok(v)
+    Err(e) -> Err(wal_io_error(what, file, e))
+
+private status_bad[T](k: StatusChunk) -> Result[T, CodecError] =
+    Err(refusal("D1001", s"the outcomes of transactions ${k.first} to ${k.end - 1} are damaged", [Detail("file", status_file_name(k.file))]))
+
+private status_uvar(r: *Reader) -> Result[u64, CodecError] = r.uvar() match
+    Ok(v) -> Ok(v)
+    Err(e) -> fail("D1001", s"an outcome does not parse: ${e.message}")
+
+private status_seq(r: *Reader, expect: u64, k: StatusChunk) -> Result[u64, CodecError]
+    val d = r.svar() match
+        Ok(v) -> v
+        Err(e) -> return fail("D1001", s"an outcome does not parse: ${e.message}")
+
+    if d < 0 && u64(-(d + 1)) >= expect then return status_bad(k)
+    Ok(if d < 0 then expect - u64(-(d + 1)) - 1 else expect + u64(d))

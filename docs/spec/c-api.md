@@ -349,8 +349,8 @@ counting as new. `durability` and `snapshot_interval_ms` are for memory mode, so
 7. `terndb_txn_free(txn)` frees the handle; an open transaction is rolled back first. A transaction with a commit in
    flight is not rolled back: the commit completes and its outcome is reported to its operation.
 8. `terndb_transaction_status(conn, txid, &state, &seq, err)` is [WIRE] `TransactionStatus`: `state` is
-   `TERNDB_TXN_STATUS_COMMITTED` (with `*seq`), `_ABORTED` or `_IN_PROGRESS`; a txid older than `status_horizon` is
-   `W2010`.
+   `TERNDB_TXN_STATUS_COMMITTED` (with `*seq`, 0 when the write set was empty), `_ABORTED` or `_IN_PROGRESS`; a
+   txid older than `status_horizon`, or one never given out, is `W2010`.
 
 ## 6. Synchronous and asynchronous execution
 

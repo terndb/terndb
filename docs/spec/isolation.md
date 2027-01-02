@@ -469,9 +469,20 @@ it answers with the error `status_horizon_passed` (`W2010`, `errors.md` §5), an
 the client. A client MUST resolve an unknown outcome this way before retrying
 a non-idempotent transaction. The harness uses the same query to resolve `info` records.
 
-This release answers for every transaction of the current run, and, after a restart, for those whose end is in the
-log it recovered: `status_horizon` is then the first id given out after the last checkpoint or snapshot, which a
-clean close takes, so it may pass sooner than 24 hours (Q748).
+The outcomes are kept in the database (`on-disk-format.md` §2.4), so a restart, a clean close and a change of mode forget
+none of them. `status_horizon` is the first id of the oldest status file, which is deleted once its newest outcome is
+24 hours old, counting only the time the database is open; and no id is given out twice (`on-disk-format.md` §2.2). An
+in-memory database with no directory answers for every transaction since it was made. In particular:
+
+- `committed` carries `c` for a transaction that took a commit sequence number, and no number for one with an empty
+  write set (§5.5).
+- A transaction with an empty write set that wrote no lock record leaves nothing in the log. One that committed after
+  the last checkpoint before a crash is answered `aborted`, as is every transaction recovery did not find
+  committed. It had no effect, so running it again is safe.
+- A commit whose log write failed (`commit_unknown`) is `in_progress` until the database is opened again, when
+  recovery decides it (Q773).
+- An id that was never given out is `status_horizon_passed` too: it is of another database, or of a history this one
+  was restored to before.
 
 ### 5.5 Read-only transactions
 

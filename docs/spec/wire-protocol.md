@@ -472,7 +472,7 @@ TxnCommitted  := uvar txid
                  opt<uvar> commit                                     (absent when the write set was empty)
 
 TxnStatus     := enum { committed, aborted, in_progress }
-                 opt<uvar> commit                                     (present iff committed)
+                 opt<uvar> commit                                     (rule 2)
 
 Error         := §8.1
 ```
@@ -480,7 +480,8 @@ Error         := §8.1
 1. A `result_type` that is present MUST be a relation type (§4.3 rule 3); any other, and a type node that does
    not decode, is `W1008`.
 2. `Complete.counts` has one entry per parameter tuple, so it is never empty; `TxnStatus.commit` is present
-   exactly when the state is `committed`. A breach of either is `W1001`.
+   only when the state is `committed`. A breach of either is `W1001`. A committed transaction whose write set was
+   empty has no commit number, in `TxnStatus` as in `TxnCommitted`.
 3. `Prepared.params` is present from wire 1.2 (absent, not empty, at a lower minor): the types of the
    statement's `ParamDecl`s ([QT] §12.2) in declaration order, by which the client encodes a parameter block
    (§4.2) for it. For `PrepareSql` they are the types the front end gave `$1`, `$2`, … (§4.7 rule 6); for
@@ -760,7 +761,7 @@ tree envelope.
    the outcome ([ISO] §5.4).
 2. It resolves it on any connection to the same primary with `TransactionStatus(txid)`, using the `txid` from
    `TxnBegun` or `ResultHeader`. The server answers `committed` with the commit number, `aborted`, or
-   `in_progress` ([ISO] §5.4). A txid older than `status_horizon` is `W2010`.
+   `in_progress` ([ISO] §5.4). A txid older than `status_horizon`, or one never given out, is `W2010`.
 3. `in_progress` means the client should ask again; a server MUST NOT answer `in_progress` for a transaction whose
    connection has ended and whose commit record is not in the WAL.
 
