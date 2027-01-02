@@ -210,10 +210,10 @@ back a transaction open at the snapshot, keeping everything over a clean close, 
 A due snapshot runs stepwise across turns (Q665–Q667): the tick that finds it due begins it and streams
 `step_pages` pages (256), each later turn streams the next 256 with writes landing in the WAL between them, the
 turn that leaves none finishes it, and no second begins while one runs; the triggers restart at the barrier
-(Q666). A failed begin, step or finish ends it and goes to `Server.data_failure`; a clean close finishes a running
-one. `snapshot_trigger_tests.sysl` also covers a snapshot spanning several ticks with writes between them that
-survive a crash mid-snapshot, the step bound per tick, no second snapshot begun while one runs, and an unwritable
-directory failing the tick, stopping the server and leaving `data_failure`.
+(Q666). A failed begin, step or finish ends it and goes to `Server.data_failure`; a clean close gives a running one
+up for a last one of its own (Q774). `snapshot_trigger_tests.sysl` also covers a snapshot spanning several ticks with
+writes between them that survive a crash mid-snapshot, the step bound per tick, no second snapshot begun while one
+runs, and an unwritable directory failing the tick, stopping the server and leaving `data_failure`.
 Undo truncation and the purge horizon are logged: `UndoSpace.truncate_to` appends `UNDO_TRUNCATE` before it drops
 a page, only when `undo_low` advances (Q645); purge appends `PURGE_HORIZON` when a round's horizon passes the last
 one, and `CHECKPOINT_END` carries it as `purge_horizon` (Q646). Analysis keeps the largest of each, a lower record
