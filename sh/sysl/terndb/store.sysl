@@ -96,15 +96,6 @@ struct TableData
     codecs: Buf[SchemaCodec]
     indexes: Buf[&SecIndex]
 
-/** One row a transaction wrote: its key, the newest committed image it replaced and the image it
- * installed (§4.3 `before(w)` and `after(w)`); `None` is absent or deleted.
- */
-struct Write
-    table: u64
-    key: Value
-    before: Option[StoredRow]
-    after: Option[StoredRow]
-
 /** One entry of the predicate log: a table, the predicate of a read of it, and, for a point lookup,
  * the key it looked up, which then decides membership by itself.
  */
@@ -113,37 +104,23 @@ struct LogEntry
     pred: Pred
     key: Option[Value]
 
-/** A row `install` wrote, kept so that the unique checks of a batch find the rows it wrote and so
- * that undoing a statement restores `t`'s write list: a first write of the row (`pushed`), or a
- * later one, with the `after` the write at `write_at` had before it. The versions themselves are
- * undone through the undo log.
- */
-struct Undo
-    table: u64
-    key: Value
-    pushed: bool
-    write_at: usize
-    prev_after: Option[StoredRow]
-
-/** How much of a transaction's statement log, writes, lock-only locks and deferred checks existed
- * when a statement (or one batch of its writes) began, and the head of its rollback chain in the
- * undo log then (`UndoRows.last_record`).
+/** How many rows a transaction had written and how many checks it had deferred when a statement (or
+ * one batch of its writes) began, and the head of its rollback chain in the undo log then
+ * (`UndoRows.last_record`).
  */
 struct Mark
-    undo: usize
-    writes: usize
-    locks: usize
+    written: usize
     deferred: usize
     addr: u64
 
 /** A transaction: its id, level, whether it was declared read-only, its snapshot (at read committed,
- * the current statement's), its state, its predicate log (serializable only), its writes, one per
- * row, and the transaction whose row lock it is waiting for (0 for none); the rows it holds a
- * lock on without having written them (`LOCK_ONLY`, `ddl.md` §2.6 rule 3), the foreign-key checks
- * deferred to its commit, the undo log and mark of its current statement, and its savepoints, oldest
- * first (`store_savepoint.sysl`). While a savepoint is set the undo log runs from the oldest one,
- * not from the current statement. `sync` is its `synchronous` level, which decides what its commit
- * waits for (`Store.commit`, `isolation.md` §6); `On` unless the session asked otherwise.
+ * the current statement's), its state, its predicate log (serializable only), how many rows it has
+ * written, and the transaction whose row lock it is waiting for (0 for none); the foreign-key checks
+ * deferred to its commit, the keys of the rows the write call in progress has written in a table with
+ * secondary indexes, which its unique checks read, the mark of its current statement, and its
+ * savepoints, oldest first (`store_savepoint.sysl`). The rows it wrote or locked are in the undo log
+ * and nowhere else (`store_written.sysl`). `sync` is its `synchronous` level, which decides what its
+ * commit waits for (`Store.commit`, `isolation.md` §6); `On` unless the session asked otherwise.
  */
 struct Txn
     id: u64
@@ -152,11 +129,10 @@ struct Txn
     snapshot: u64
     state: TxnPhase
     log: Buf[LogEntry]
-    writes: Buf[Write]
+    written: usize
     waits_for: u64
-    locks: Buf[Value]
     deferred: Buf[Deferred]
-    undo: Buf[Undo]
+    batch: Buf[Value]
     mark: Mark
     saves: Buf[Save]
     sync: Synchronous
@@ -193,12 +169,13 @@ enum RowChange
     Replace(key: Value, row: StoredRow)
     Remove(key: Value)
 
-/** The writes of a committed transaction, kept for validating the serializable transactions that
- * were running when it committed (§4.3 retention).
+/** A transaction that committed writes, and its commit number, kept for validating the serializable
+ * transactions that were running when it committed (§4.3 retention). What it wrote is read from its
+ * undo records (`store_written.sysl`), which purge keeps as long.
  */
 struct CommittedWrites
     c: u64
-    writes: Buf[Write]
+    txn: u64
 
 /** The fault-injected builds of §7.1 "prove the checker can fail". All off in a real store.
  * `si_statement_snapshot` takes a snapshot transaction's snapshot afresh at each statement, as read
@@ -216,7 +193,7 @@ struct Faults
  * counters, the visible horizon `h` (§4.1), each table's place, the rows of every table with their
  * undo log and transaction table (`rows`: one B+tree per table over 16 KB pages, rows in the row
  * format, old versions in undo records, `on-disk-format.md` §8.1), the live transactions, the
- * retained committed write sets, and the catalog's committed versions. `horizon` is always
+ * committed ones retained for validation, and the catalog's committed versions. `horizon` is always
  * `rows.last_commit`, and a transaction's id is its id in `rows`.
  */
 struct Store
@@ -263,7 +240,7 @@ struct Store
     /** A transaction at `level`, with its snapshot `s = h` (§4.1). */
     begin(*self, level: Isolation, read_only: bool = false) -> &Txn
         val id = self.rows.begin()
-        val t: &Txn = Txn(id, level, read_only, self.snapshot_now(), Live, buf(), buf(), 0, buf(), buf(), buf(), Mark(0, 0, 0, 0, 0), buf(), On, self.rows.commit_end)
+        val t: &Txn = Txn(id, level, read_only, self.snapshot_now(), Live, buf(), 0, 0, buf(), buf(), Mark(0, 0, 0), buf(), On, self.rows.commit_end)
         self.next_txid = id + 1
         self.active.push(t)
         t
@@ -279,7 +256,6 @@ struct Store
         if t.state == Live && fresh
             t.snapshot = self.snapshot_now()
             self.saw_newest(t)
-        if t.saves.len() == 0 then t.undo.clear()
         t.mark = self.mark_of(t)
 
     /** `t` reads the newest committed state now, so its answer depends on every commit published so
@@ -473,7 +449,7 @@ struct Store
         // locks, which are no versions, end with it, and when it took any its commit record closes
         // them. With no commit record it waits for what it saw, and for the newest sequence
         // reservation, which it may have drawn from (`ddl.md` §2.7 rule 5).
-        if t.writes.len() == 0 && !self.has_ddl(t)
+        if t.written == 0 && !self.has_ddl(t)
             val logged = self.rows.wrote_any(t.id)
             val _ = self.rows.commit_at(t.id, t.snapshot, self.now)
             t.state = CommittedAt(t.snapshot)
@@ -482,10 +458,18 @@ struct Store
             val seen = if logged then self.rows.commit_end else t.seen
             return Ok(Published(t.snapshot, if !waits then 0 elif self.cat.reserved > seen then self.cat.reserved else seen))
 
-        if t.level == Serializable && !self.faults.skip_validation && !self.valid(t)
-            self.drop_reservations(t.id)
-            self.rollback(t, "T1001")
-            return fail("T1001", "a write committed during the transaction matches a read it made")
+        if t.level == Serializable && !self.faults.skip_validation
+            val judged = self.valid(t) match
+                Ok(true) -> Ok(())
+                Ok(false) -> fail("T1001", "a write committed during the transaction matches a read it made")
+                Err(e) -> Err(e)
+
+            judged match
+                Ok(_) -> ()
+                Err(e) ->
+                    self.drop_reservations(t.id)
+                    self.rollback(t, e.code)
+                    return Err(e)
 
         // Commit changes no row: whether a snapshot sees `t`'s versions is read from its commit
         // number, and its row locks, which are its id in the rows' `txn`, lapse with it (§4.1).
@@ -496,7 +480,7 @@ struct Store
         self.publish_catalog(t, c)
         self.horizon = c
         t.state = CommittedAt(c)
-        self.history.push(CommittedWrites(c, t.writes))
+        self.history.push(CommittedWrites(c, t.id))
         self.retire(t)
         self.still_logging()?
         Ok(Published(c, if waits then end else 0))
@@ -739,14 +723,7 @@ struct Store
 
         if own
             self.put_version(t, d, key, found, after)?
-
-            for i in 0..<t.writes.len()
-                val w = t.writes[i]
-
-                if w.table == d.oid && cmp(d.key_type, w.key, key) == 0
-                    t.undo.push(Undo(d.oid, key, false, i, w.after))
-                    t.writes[i] = Write(w.table, w.key, w.before, after)
-
+            if d.indexes.len() > 0 && after.is_some() then t.batch.push(key)
             self.index_image(t, d, key, prior, after)?
             return Ok(Done(1))
 
@@ -771,8 +748,9 @@ struct Store
             _ -> ()
 
         self.put_version(t, d, key, found, after)?
-        t.writes.push(Write(d.oid, key, before, after))
-        t.undo.push(Undo(d.oid, key, true, 0, None))
+        t.written += 1
+        // A removed row holds no value to check.
+        if d.indexes.len() > 0 && after.is_some() then t.batch.push(key)
         self.index_image(t, d, key, prior, after)?
         Ok(Done(1))
     end install
@@ -819,47 +797,6 @@ struct Store
             if a.id == id then return a.waits_for
 
         0
-
-    // -- validation (§4.3) ------------------------------------------------------------------------
-
-    // Whether no write committed during `t`'s lifetime matches an entry of its predicate log.
-    private valid(self, t: &Txn) -> bool
-        for h in self.history
-            if h.c > t.snapshot
-                for w in h.writes
-                    val kt = self.key_type_of(w.table)
-
-                    for e in t.log
-                        if e.table == w.table && self.changes(e, w) && (matches(kt, e, w, w.before) || matches(kt, e, w, w.after))
-                            return false
-
-        true
-
-    // The record type of table `oid`'s primary key, if the store has its rows.
-    private key_type_of(self, oid: u64) -> Option[Type]
-        for d in self.tables
-            if d.oid == oid then return Some(d.key_type)
-
-        None
-
-    // Whether `w` changes visibility or a column `e` read.
-    private changes(self, e: LogEntry, w: Write) -> bool
-        val (b, a) = (w.before, w.after) match
-            (Some(b), Some(a)) -> (b, a)
-            _ -> return true
-
-        if e.pred.every then return b != a
-
-        for id in e.pred.columns
-            val x = self.column_value(w.table, b, id)
-            val y = self.column_value(w.table, a, id)
-
-            (x, y) match
-                (Some((ty, u)), Some((_, v))) -> if !same(ty, u, v) then return true
-                (None, None) -> ()
-                _ -> return true
-
-        false
 
     // -- the catalog ------------------------------------------------------------------------------
 
@@ -1287,7 +1224,7 @@ struct Store
             None -> Ok(true)
 
     // The type and value of column `id` in `r`, read through `r`'s own schema version.
-    private column_value(self, oid: u64, r: StoredRow, id: u32) -> Option[(Type, Value)]
+    private[terndb] column_value(self, oid: u64, r: StoredRow, id: u32) -> Option[(Type, Value)]
         val columns = self.columns_at(oid, r.schema)?
 
         val fields = r.value match
@@ -1325,13 +1262,15 @@ struct Store
     private[terndb] rollback(*self, t: &Txn, code: string)
         self.forget_pending(t.id)
         val _ = self.rows.abort(t.id)
-        t.locks.clear()
         t.saves.clear()
         t.state = AbortedWith(code)
         self.retire(t)
 
     private[terndb] retire(*self, t: &Txn)
         t.waits_for = 0
+        t.batch = buf[Value]()
+        t.deferred = buf[Deferred]()
+        t.log = buf[LogEntry]()
 
         for i in 0..<self.active.len()
             if self.active[i].id == t.id
@@ -1408,16 +1347,3 @@ private held(ns: Buf[usize], j: usize) -> bool
         if n == j then return true
 
     false
-
-// Whether the image `img` of write `w` satisfies the log entry `e`; an absent image matches nothing.
-// A point read matches the write of its key's value (by `cmp` under the table's key type `kt`, so
-// `1.5` and `1.50` are one key).
-private matches(kt: Option[Type], e: LogEntry, w: Write, img: Option[StoredRow]) -> bool = img match
-    Some(r) -> e.key match
-        Some(k) -> kt match
-            Some(t) -> cmp(t, w.key, k) == 0
-            None -> w.key == k
-        None ->
-            val f = e.pred.matches
-            f(r)
-    None -> false

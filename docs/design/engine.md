@@ -47,6 +47,8 @@ syncs, started by `Engine.sync_aside` and ended by `sync_inline`:
 - **One sync covers what was appended when it began** (`wal.md` § Group commit). The thread syncs as soon as it is asked
   and idle, with no delay, so a client on its own waits for one sync, and under load each sync takes the commits that
   arrived during the one before.
+- **An append that overfills the log's buffer flushes it on the engine's thread** (`wal.md` § Appending), after a flush
+  the other thread has begun. The commits it covers are told at the next tick, and a failure there is theirs as any is.
 - **What waits for what** is `isolation.md` §6. `Txn.seen` is the end of the newest commit record when the transaction
   last took a snapshot; a transaction that wrote nothing waits for that, and for the newest sequence reservation
   (`CatalogVersions.reserved`), from which it may have drawn.

@@ -19,7 +19,7 @@ and the undo check over everything the store holds; `store_pages_tests.sysl` exe
 - **`Store`** holds the `MemCatalog` of the operation in progress and the catalog's committed versions (below),
   the transaction-id counter, the visible horizon `h` (the last commit sequence number), one `TableData` per
   table that has been touched, **`rows`** (an `UndoRows`: the data space with every table's tree, the undo space,
-  and the transaction table), the live transactions and the retained committed write sets. A transaction's id is
+  and the transaction table), the live transactions and the committed ones retained for validation. A transaction's id is
   its id in `rows`, and `h` is always `rows.last_commit`.
 - **`TableData`** is a table's place in the store: its primary key's columns, their record type and their §4.6
   key encoding (each component ascending), the **`SchemaCodec`** of each schema version a row has been written in,
@@ -143,15 +143,16 @@ version older than the newest committed image's aborts with `schema_changed` (`d
   removals first, so a key a row leaves is free for the row moving into it.
 - **`usable(t)`** refuses a statement in an ended transaction, and **`abort_with(t, e)`** aborts `t` with the
   code of an error raised outside the store (validation, a runtime error, a check constraint).
-- **`statement(t)`** begins a statement: a new snapshot at read committed, and a **`Mark`**: where `t`'s statement
-  log (the rows it wrote, for the batch's unique checks and its write list), writes, `LOCK_ONLY` locks, deferred
-  checks and undo rollback chain stand. **`undo_statement(t)`** takes the statement back when it must wait
-  part-way (a cascade meeting a locked row, a foreign-key check meeting a locked referenced row): the undo records
-  after the mark are rolled back (`UndoRows.rollback_to`), which restores the rows and lets their locks go, and
-  the lists are cut back. `write_rows` uses the same mark to undo its own batch.
+- **`statement(t)`** begins a statement: a new snapshot at read committed, and a **`Mark`**: how many rows `t` has
+  written and checks it has deferred, and where its undo rollback chain stands. **`undo_statement(t)`** takes the
+  statement back when it must wait part-way (a cascade meeting a locked row, a foreign-key check meeting a locked
+  referenced row): the undo records after the mark are rolled back (`UndoRows.rollback_to`), which restores the
+  rows and lets their locks go, and the deferred checks are cut back. `write_rows` uses the same mark to undo its
+  own batch. `Txn.batch` holds the keys of the rows one call has written in a table with secondary indexes, for
+  its unique checks, and is empty when the call returns.
 - **`lookup_unique(t, table, ids, value)`** finds the visible row holding `value` in a unique or primary key, for
   an upsert's conflict check (logged as a read of every column).
-- **`check_reference(t, fk, value)`**, **`referencing(t, fk, values)`**, **`holds_key`** and **`defer_check`** are
+- **`check_reference(t, fk, value)`**, **`referencing(t, fk, values)`**, **`holds_key`**, **`defer_child`** and **`defer_parent`** are
   the foreign-key primitives (below); the actions themselves are the executor's (`exec_dml.sysl`, `fk_effects`),
   since they compute defaults and generated columns and check the rows they change.
 
@@ -203,13 +204,27 @@ and, for a point lookup, the key. A `Pred` is a closure over a `StoredRow` (the 
 read nested levels, §4.5 N3) and the column ids the read used (`C`), or `every`. A write statement logs its
 predicate too; its `C` must name the columns its change reads.
 
-Each transaction keeps one `Write` per row it wrote: `before` the newest committed image its first write replaced,
-`after` the image its last write left. At commit a serializable transaction with writes is validated against the
-write sets of the transactions that committed after its snapshot, exactly as §4.3's procedure: a write aborts it
-when it changes visibility or a column of `C` and either image matches `L` (for a point entry, when the image is of
-that key). Committed write sets are retained while some live serializable transaction has a snapshot below their
-`c`, and dropped as soon as none has. A transaction with an empty write set skips validation and answers its
-snapshot as its serialization point (§5.5).
+A transaction's write set is one `Write` per row it wrote: `before` the newest committed image its first write
+replaced, `after` the image its last write left. At commit a serializable transaction with writes is validated
+against the write sets of the transactions that committed after its snapshot, exactly as §4.3's procedure: a write
+aborts it when it changes visibility or a column of `C` and either image matches `L` (for a point entry, when the
+image is of that key). A transaction with an empty write set skips validation and answers its snapshot as its
+serialization point (§5.5).
+
+**No write set is kept in memory** (`store_written.sysl`, Q765; tests `store_written_tests.sysl`). `Txn.written`
+counts the rows, and the set itself is read from the transaction's undo records when something asks for it:
+`FirstWrites` walks its rollback chain and answers the record of each row's first write (an INSERT, or an UPDATE
+or DELETE over a version not its own, or over its own `LOCK_ONLY` lock), and `write_of` walks that row's version
+chain to the images on either side of the transaction's versions. Reconciliation reads a live transaction's own
+set, whose records purge never passes, and only when a DDL statement committed since the transaction's oldest
+statement planned. Validation reads the committed ones: `history` names the transactions that committed while
+some live serializable transaction had an older snapshot, and that same snapshot keeps their undo records from
+purge (§5.5 of the disk format). A row's images are read only when an entry of the predicate log could match it:
+one on its table that is a predicate, or a point read of its key. A record that cannot be read refuses the commit
+with its error. What a transaction holds in memory for each row it wrote (`rows_held`) is therefore nothing; for
+each row with a foreign-key check deferred to the commit it is that check, its key's octets and a reference to the
+key's definition. At serializable each read is an entry of the predicate log, which is not one for each row
+written: a foreign-key check of a referenced row is logged only while a savepoint is set (Q767).
 
 Any error inside a transaction aborts it with that error's code (§5.1); later operations answer
 `transaction_aborted` (`W2003`), and its `commit` answers the code that aborted it. Operations on a committed
@@ -220,10 +235,9 @@ transaction answer `unknown_transaction` (`W2001`), the handle being closed.
 `store_savepoint.sysl` (`wire-protocol.md` §5.5); tests `store_savepoint_tests.sysl`, and through the wire
 `engine_savepoint_tests.sysl`.
 
-- **A savepoint** is a `Save` in `Txn.saves`: its name, the `Mark` of the undo log, writes, `LOCK_ONLY` locks and
-  deferred checks when it was set, and how many DDL statements and catalog locks the transaction had. While one
-  is set, `statement` keeps the undo log instead of clearing it, so the log reaches back to the oldest savepoint.
-  The newest savepoint of a name answers to it.
+- **A savepoint** is a `Save` in `Txn.saves`: its name, the `Mark` of the rollback chain, the rows written and the
+  deferred checks when it was set, and how many DDL statements and catalog locks the transaction had. The newest
+  savepoint of a name answers to it.
 - **`rollback_to(t, name)`** runs `undo_to` from the savepoint's mark — the versions installed after it are popped
   or restored (their row locks going with them), the writes, lock-only locks and deferred checks taken after it
   dropped — so a unique-key entry the span installed matches no version any more and lapses. Its catalog side

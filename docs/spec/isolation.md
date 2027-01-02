@@ -342,7 +342,7 @@ contributes to the result), then `P ⇒ L`. `L` MAY be wider than `P`; it MUST N
 | catalog lookup of table `t` (every access to `t`) | the catalog entry of `t` (§5.6) |
 | an `Update`'s or `Delete`'s target rows | its `filter` (`true` with `from`/`using`, whose own scans are logged as inputs of a join) |
 | an upsert's conflict check of key `k` | `key = k`, found or not; for a secondary unique key, the rows holding `k` in its columns |
-| a foreign-key check of referenced value `v` | the rows of the referenced table holding `v` in the referenced columns (`key = v` for a primary key), found or not |
+| a foreign-key check of referenced value `v`, made while a savepoint is set ([DDL] §2.6 rule 3) | the rows of the referenced table holding `v` in the referenced columns (`key = v` for a primary key), found or not |
 | the referencing rows of a deleted or changed referenced value `v` | the rows holding `v` in the referencing columns |
 
 A read's `C` is every column of the table the statement names through the read's binder (or the

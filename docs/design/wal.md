@@ -33,6 +33,10 @@ only those to the media.
   when the rest of the segment cannot hold all of it a pad fills the segment and it starts the next. No record,
   pad included, ever comes between two records of one mini-transaction. A mini-transaction longer than a segment
   holds (2²⁶ − 4,096 bytes) is refused with `D2003`, as is a single record that long.
+- **At most `WalBufferMax`, 8 MiB, waits to be written** (Q766), beyond the last mini-transaction: an append that
+  leaves more flushes the buffer itself, exactly as a committer does, so a transaction that logs more than that
+  before it commits does not hold its log in memory (`buffered` is how much waits). The append has succeeded
+  whatever the flush does; a flush that fails fails the log, and the next append, wait or commit answers it.
 - **The caller's `MTR_CONT` and LSN are ignored**; the appender sets both. A caller may not append a pad: the log
   writes its own.
 
