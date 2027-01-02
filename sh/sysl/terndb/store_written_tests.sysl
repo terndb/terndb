@@ -1,0 +1,436 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_temp_dir, remove_dir_all}
+
+// The rows a transaction wrote (`store_written.sysl`): that none of them is held in memory however many
+// there are, in either mode and through savepoints, rollbacks, updates and deletes; that they are read
+// back from its undo records, each once, with the images on either side of it; and that validation and
+// reconciliation, which read them, judge as `isolation.md` §4.3 and `ddl.md` §6.4 say. The fixtures are
+// `store_tests.sysl`'s; `u` has a unique key and `c` a deferred foreign key to `p`.
+
+private sw_catalog() -> MemCatalog
+    var c = st_catalog()
+    c = cat_ok(c, cat_table("u", [cat_col("id", Int64), cat_col("n", Int64)], ["id"], [cat_unique("u_n", ["n"])]))
+    c
+
+private sw_store() -> &Store = mem_store(sw_catalog())
+
+/** Inserts the rows `(k, k + 1000000)` for `n` keys from `from` into `table`, `size` to a batch, after
+ * each of which `t` must hold none of them.
+ */
+private sw_load(s: &Store, t: &Txn, table: u64, from: usize, n: usize, size: usize = 500)
+    var at = from
+
+    while at < from + n
+        val batch = buf[RowChange]()
+        s.statement(t)
+
+        while batch.len() < size && at < from + n
+            batch.push(Put(store_row(s, table, rec([Int(i128(at)), Int(i128(at) + 1000000)]))))
+            at += 1
+
+        val want = batch.len()
+        assert_eq(st_done(s.write_rows(t, table, batch)), want)
+        assert_eq(s.rows_held(t), 0, "a batch applied leaves no row held")
+
+private sw_rows(s: &Store, table: u64) -> usize = s.scan(s.begin(Snapshot), table, all_rows()).unwrap().len()
+
+private sw_keys(s: &Store, t: &Txn, table: u64) -> string
+    val d = s.table_data(table).unwrap()
+    var out = ""
+
+    for a in s.written_in(t, table).unwrap()
+        val k = s.written_key(d, a).unwrap() match
+            Value.Record(fs) -> st_int(fs[0])
+            _ -> -1
+
+        out = if out.len == 0 then s"$k" else s"$out $k"
+
+    out
+
+/** What transaction `id` did to row `k` of `acct`, as `before>after` balances, `-` for no row. */
+private sw_write(s: &Store, id: u64, k: i128) -> string
+    val d = s.table_data(st_oid(s, "acct")).unwrap()
+    val slot = s.slot_at(d, st_key(k)).unwrap().unwrap()
+
+    val bal: &Fn(Option[StoredRow]) -> string = r -> r match
+        Some(x) -> s"${st_int(x.at(1))}"
+        None -> "-"
+
+    s.write_of(d, id, st_key(k), slot.kb.view()).unwrap() match
+        Some(w) -> s"${bal(w.before)}>${bal(w.after)}"
+        None -> "none"
+
+private sw_remove(s: &Store, t: &Txn, k: i128) -> usize =
+    st_done(s.delete_where(t, st_oid(s, "acct"), st_key_is(k, [st_col(s, "acct", "id")])))
+
+// -- nothing is held ---------------------------------------------------------------------------------
+
+@test
+a_load_holds_none_of_its_rows_with_a_unique_key_or_without()
+    val s = sw_store()
+
+    for name in ["acct", "u"]
+        for _ in 0..<3
+            val t = s.begin(Snapshot)
+            val from = sw_rows(s, st_oid(s, name))
+            sw_load(s, t, st_oid(s, name), from, 3000)
+            assert_eq(t.written, 3000)
+            st_commit(s, t)
+            assert_eq(sw_rows(s, st_oid(s, name)), from + 3000)
+
+    assert_eq(s.retained(), 0)
+
+@test
+updates_and_deletes_of_rows_written_before_hold_nothing()
+    val s = sw_store()
+    val u = st_oid(s, "u")
+    val t = s.begin(Snapshot)
+    sw_load(s, t, u, 0, 1000)
+    assert_eq(st_done(s.update_where(t, u, all_rows(), st_add(1))), 1000)
+    assert_eq(st_done(s.update_where(t, u, all_rows(), st_add(1))), 1000)
+    assert_eq(s.rows_held(t), 0)
+    assert_eq(t.written, 1000)
+    assert_eq(st_done(s.delete_where(t, u, all_rows())), 1000)
+    assert_eq(s.rows_held(t), 0)
+    st_commit(s, t)
+    assert_eq(sw_rows(s, u), 0)
+
+@test
+a_savepoint_over_a_load_holds_nothing_and_a_rollback_to_it_takes_the_load_back()
+    val s = sw_store()
+    val u = st_oid(s, "u")
+    val t = s.begin(Snapshot)
+    sw_load(s, t, u, 0, 600)
+    assert_eq(st_code(s.savepoint(t, "a")), "ok")
+    sw_load(s, t, u, 600, 2000)
+    assert_eq(st_done(s.update_where(t, u, all_rows(), st_add(1))), 2600)
+    assert_eq(s.rows_held(t), 0)
+    assert_eq(t.written, 2600)
+    assert_eq(st_code(s.rollback_to(t, "a")), "ok")
+    assert_eq(t.written, 600)
+    assert_eq(s.written_in(t, u).unwrap().len(), 600)
+    // The values the rollback freed are free, and those before it are still taken.
+    sw_load(s, t, u, 600, 2000)
+    st_commit(s, t)
+    assert_eq(sw_rows(s, u), 2600)
+    assert_eq(st_int(s.get(s.begin(Snapshot), u, st_key(5)).unwrap().unwrap().at(1)), 1000005)
+
+@test
+a_rolled_back_load_leaves_no_row_and_no_undo()
+    val s = sw_store()
+    val u = st_oid(s, "u")
+    val t = s.begin(Serializable)
+    sw_load(s, t, u, 0, 2000)
+    s.abort(t).unwrap()
+    assert_eq(s.rows_held(t), 0)
+    assert_eq(sw_rows(s, u), 0)
+    assert_eq(s.retained(), 0)
+
+@test
+a_batch_refused_or_waiting_holds_nothing()
+    val s = sw_store()
+    val u = st_oid(s, "u")
+    val first = s.begin(ReadCommitted)
+    sw_load(s, first, u, 0, 10)
+    val t = s.begin(ReadCommitted)
+
+    // Row 20 is new; its `n` is one the other transaction is writing.
+    val batch = buf[RowChange]()
+    batch.push(Put(store_row(s, u, rec([Int(21), Int(21)]))))
+    batch.push(Put(store_row(s, u, rec([Int(20), Int(1000003)]))))
+    assert_eq(st_waits(s.write_rows(t, u, batch)), first.id)
+    assert_eq(s.rows_held(t), 0)
+    assert_eq(t.written, 0)
+    st_commit(s, first)
+    s.statement(t)
+    assert_eq(st_code(s.write_rows(t, u, batch)), "T3001")
+    assert_eq(s.rows_held(t), 0)
+
+// -- what is read back -------------------------------------------------------------------------------
+
+@test
+each_row_written_is_read_back_once_in_the_order_of_its_first_write()
+    val s = st_bank()
+    val a = st_oid(s, "acct")
+    val t = s.begin(Snapshot)
+    assert_eq(sw_keys(s, t, a), "")
+    assert_eq(s.written_tables(t).unwrap().len(), 0)
+    st_done(st_bump(s, t, 2, 1))
+    st_insert(s, t, a, [Int(3), Int(7)])
+    st_done(st_bump(s, t, 2, 1))
+    st_done(st_bump(s, t, 3, 1))
+    st_done(st_bump(s, t, 1, 1))
+    st_insert(s, t, st_oid(s, "grp"), [Int(1), Int(1), Int(1)])
+    assert_eq(sw_keys(s, t, a), "2 3 1")
+    assert_eq(t.written, 4)
+
+    // `grp` only gained a row, `acct` had rows replaced.
+    for (oid, changed) in s.written_tables(t).unwrap()
+        assert_eq(changed, oid == a)
+
+    assert_eq(s.written_tables(t).unwrap().len(), 2)
+
+@test
+a_row_rolled_back_to_a_savepoint_is_not_read_back_until_it_is_written_again()
+    val s = st_bank()
+    val a = st_oid(s, "acct")
+    // Keeps the versions of `t` readable once it has committed.
+    val old = s.begin(Snapshot)
+    val t = s.begin(Snapshot)
+    st_done(st_bump(s, t, 1, 1))
+    assert_eq(st_code(s.savepoint(t, "p")), "ok")
+    st_done(st_bump(s, t, 2, 1))
+    st_done(st_bump(s, t, 1, 1))
+    assert_eq(st_code(s.rollback_to(t, "p")), "ok")
+    assert_eq(sw_keys(s, t, a), "1")
+    st_done(st_bump(s, t, 2, 5))
+    assert_eq(sw_keys(s, t, a), "1 2")
+    st_commit(s, t)
+    assert_eq(sw_write(s, t.id, 2), "100>105")
+    s.abort(old).unwrap()
+
+@test
+the_images_of_a_write_are_those_on_either_side_of_the_transactions_versions()
+    val s = st_bank()
+    val a = st_oid(s, "acct")
+    // Keeps every version below readable.
+    val old = s.begin(Snapshot)
+    val t = s.begin(Snapshot)
+    st_done(st_bump(s, t, 1, 1))
+    st_done(st_bump(s, t, 1, 1))
+    assert_eq(sw_remove(s, t, 2), 1)
+    st_insert(s, t, a, [Int(3), Int(7)])
+    st_done(st_bump(s, t, 3, 1))
+    st_insert(s, t, a, [Int(4), Int(9)])
+    assert_eq(sw_remove(s, t, 4), 1)
+    assert_eq(sw_write(s, t.id, 1), "100>102")
+    st_commit(s, t)
+
+    // A later writer puts rows over its versions, over the deleted ones too.
+    val later = s.begin(Snapshot)
+    st_done(st_bump(s, later, 1, 10))
+    st_insert(s, later, a, [Int(2), Int(50)])
+    assert_eq(sw_remove(s, later, 3), 1)
+    st_commit(s, later)
+
+    assert_eq(sw_write(s, t.id, 1), "100>102")
+    assert_eq(sw_write(s, t.id, 2), "100>-")
+    assert_eq(sw_write(s, t.id, 3), "->8")
+    assert_eq(sw_write(s, t.id, 4), "->-")
+    assert_eq(sw_write(s, later.id, 1), "102>112")
+    assert_eq(sw_write(s, later.id, 2), "->50")
+    assert_eq(sw_write(s, later.id, 3), "8>-")
+    s.abort(old).unwrap()
+
+@test
+a_row_deleted_and_inserted_again_is_one_write_from_the_old_row_to_the_new()
+    val s = st_bank()
+    val a = st_oid(s, "acct")
+    val t = s.begin(Snapshot)
+    assert_eq(sw_remove(s, t, 1), 1)
+    st_insert(s, t, a, [Int(1), Int(3)])
+    assert_eq(sw_keys(s, t, a), "1")
+    assert_eq(t.written, 1)
+    assert_eq(sw_write(s, t.id, 1), "100>3")
+    st_commit(s, t)
+
+@test
+a_row_locked_only_is_no_write_and_one_locked_then_written_is()
+    val s = st_bank()
+    val a = st_oid(s, "acct")
+    val t = s.begin(Snapshot)
+    val d = s.table_data(a).unwrap()
+
+    for k in [1, 2]
+        s.rows.lock(t.id, a, s.slot_at(d, st_key(k)).unwrap().unwrap().kb.view()).unwrap()
+
+    assert_eq(sw_keys(s, t, a), "")
+    st_done(st_bump(s, t, 2, 4))
+    assert_eq(sw_keys(s, t, a), "2")
+    assert_eq(sw_write(s, t.id, 2), "100>104")
+    st_commit(s, t)
+
+// -- validation (§4.3) -------------------------------------------------------------------------------
+
+/** How a serializable transaction commits that read `acct` through `p` and then wrote `grp`, when
+ * `other` was done in between by another transaction, which committed.
+ */
+private sw_judged(s: &Store, p: Pred, other: &Fn(&Txn) -> unit) -> string
+    val a = st_oid(s, "acct")
+    val t = s.begin(Serializable)
+    s.scan(t, a, p).unwrap()
+    val w = s.begin(Snapshot)
+    other(w)
+    st_commit(s, w)
+    assert_eq(s.rows_held(w), 0)
+    st_insert(s, t, st_oid(s, "grp"), [Int(i128(t.id)), Int(1), Int(1)])
+    val r = st_code(s.commit(t))
+    assert_eq(s.retained(), 0)
+    r
+
+@test
+a_load_committed_since_conflicts_only_with_a_read_it_matches()
+    val s = st_bank()
+    val a = st_oid(s, "acct")
+    val id = st_col(s, "acct", "id")
+    assert_eq(sw_judged(s, st_key_is(2999, [id]), w -> sw_load(s, w, a, 10, 2000)), "ok")
+    assert_eq(sw_judged(s, st_key_is(2999, [id]), w -> sw_load(s, w, a, 2010, 2000)), "T1001")
+    assert_eq(sw_judged(s, all_rows(), w -> sw_load(s, w, a, 4010, 1)), "T1001")
+
+@test
+a_row_made_and_removed_in_one_transaction_or_put_back_as_it_was_conflicts_with_no_read()
+    val s = st_bank()
+    val a = st_oid(s, "acct")
+
+    val made_and_removed: &Fn(&Txn) -> unit = w ->
+        st_insert(s, w, a, [Int(9), Int(9)])
+        assert_eq(sw_remove(s, w, 9), 1)
+
+    val put_back: &Fn(&Txn) -> unit = w ->
+        st_done(st_bump(s, w, 1, 5))
+        st_done(st_bump(s, w, 1, -5))
+
+    val elsewhere: &Fn(&Txn) -> unit = w -> st_insert(s, w, st_oid(s, "nest"), [Int(1), Value.Text("x"), Value.Relation(buf())])
+
+    assert_eq(sw_judged(s, all_rows(), made_and_removed), "ok")
+    assert_eq(sw_judged(s, all_rows(), put_back), "ok")
+    assert_eq(sw_judged(s, all_rows(), elsewhere), "ok")
+
+@test
+a_write_counts_by_its_columns_and_by_both_its_images()
+    val s = st_bank()
+    val a = st_oid(s, "acct")
+    val bal = st_col(s, "acct", "bal")
+    val id = st_col(s, "acct", "id")
+    val poor = pred([bal], r -> st_int(r.at(1)) < 50)
+    val rich = pred([bal], r -> st_int(r.at(1)) >= 150)
+    val by_id = pred([id], r -> st_int(r.at(0)) == 1)
+
+    // Row 1 goes 100 > 30 > 160: the 30 in between is no image of the write.
+    val up: &Fn(&Txn) -> unit = w ->
+        st_done(st_bump(s, w, 1, -70))
+        st_done(st_bump(s, w, 1, 130))
+
+    assert_eq(sw_judged(s, poor, up), "ok")
+    assert_eq(sw_judged(s, rich, w -> st_done(st_bump(s, w, 1, -100))), "T1001")
+    assert_eq(sw_judged(s, by_id, w -> st_done(st_bump(s, w, 1, 100))), "ok")
+    assert_eq(sw_judged(s, by_id, w -> sw_remove(s, w, 1)), "T1001")
+    assert_eq(st_int(s.get(s.begin(Snapshot), a, st_key(2)).unwrap().unwrap().at(1)), 100)
+
+@test
+every_commit_since_the_snapshot_is_judged_though_later_ones_wrote_over_it()
+    val s = st_bank()
+    val a = st_oid(s, "acct")
+    val t = s.begin(Serializable)
+    s.scan(t, a, pred([st_col(s, "acct", "bal")], r -> st_int(r.at(1)) == 101)).unwrap()
+
+    // Row 1 is 101 after the first of these only.
+    for d in [1, 1, 1]
+        val w = s.begin(Snapshot)
+        st_done(st_bump(s, w, 1, d))
+        st_commit(s, w)
+
+    assert_eq(s.retained(), 3)
+    st_insert(s, t, st_oid(s, "grp"), [Int(1), Int(1), Int(1)])
+    assert_eq(st_code(s.commit(t)), "T1001")
+    assert_eq(s.retained(), 0)
+    // Nothing holds the undo log back any more.
+    assert(s.rows.space.low == s.rows.space.end(), "the undo log is empty")
+
+@test
+a_commit_whose_validation_cannot_read_a_write_is_refused_and_rolled_back()
+    val s = st_bank()
+    val a = st_oid(s, "acct")
+    val t = s.begin(Serializable)
+    s.scan(t, a, all_rows()).unwrap()
+    val w = s.begin(Snapshot)
+    st_done(st_bump(s, w, 1, 1))
+    st_commit(s, w)
+
+    // The undo log is purged past `w` although `t`, whose snapshot is older, still needs it.
+    s.rows.purge(s.horizon).unwrap()
+    st_insert(s, t, st_oid(s, "grp"), [Int(1), Int(1), Int(1)])
+    assert_eq(st_code(s.commit(t)), "D1001")
+    assert(t.state == AbortedWith("D1001"))
+    assert_eq(sw_rows(s, st_oid(s, "grp")), 0)
+
+// -- reconciliation (`ddl.md` §6.4) ------------------------------------------------------------------
+
+/** How a transaction that loaded `n` rows into `acct`, and made the `bal` of row `dup` that of row 0,
+ * commits once `unique (bal)` was added during it.
+ */
+private sw_reconciled(n: usize, dup: Option[i128]) -> string
+    val s = st_store()
+    val a = st_oid(s, "acct")
+    val t = s.begin(ReadCommitted)
+    s.statement(t)
+    s.enter(t).unwrap()
+
+    sql_statements("INSERT INTO acct (id, bal) VALUES (1, 1)", "app", s.catalog).unwrap()[0].action match
+        SqlTree(env) -> s.note_read(t, env)
+        _ -> assert(false, "an INSERT is a tree")
+
+    sw_load(s, t, a, 0, n)
+
+    dup match
+        Some(k) -> st_done(st_bump(s, t, k, -k))
+        None -> ()
+
+    val x = s.begin(Snapshot)
+    s.ddl(x, envelope([], cat_alter("acct", [AddConstraint(cat_unique("acct_bal", ["bal"]), false)])), BootstrapRole).unwrap()
+    st_commit(s, x)
+    s.enter(t).unwrap()
+    val r = st_code(s.commit(t))
+    assert_eq(s.rows_held(t), 0)
+    assert_eq(sw_rows(s, a), if r == "ok" then n else 0)
+    r
+
+@test
+a_unique_key_added_during_a_load_is_checked_on_every_row_of_it()
+    // On either side of how many rows are checked at a time, and the last row of the last part.
+    for n in [usize(1), 1023, 1024, 1025, 2500]
+        assert_eq(sw_reconciled(n, None), "ok", s"$n rows")
+
+    for k in [1, 1023, 1024, 2499]
+        assert_eq(sw_reconciled(2500, Some(i128(k))), "T3001", s"row $k")
+
+// -- a database kept on disk -------------------------------------------------------------------------
+
+@test
+a_load_larger_than_the_pool_holds_nothing_and_is_validated_from_evicted_pages()
+    for mode in [ControlModeDisk, ControlModeMemory]
+        val path = make_temp_dir("terndb-sw").unwrap()
+        val d = open_data_dir_over(path, CreateIfMissing, 20, None, None, Some(mode)).unwrap()
+        d.memory_limit = 1048576
+        val e = d.serve_engine(1700000000000000, ManualClock(0)).unwrap()
+        var q = SqSession(e, ew_duo(e), 0)
+        q.ok("CREATE TABLE acct (id int64 PRIMARY KEY, bal int64); CREATE TABLE grp (k int64 PRIMARY KEY, g int64, v int64)")
+        val s = e.store
+        val a = s.latest_catalog().table_at(QualName("public", "acct")).map(i -> s.latest_catalog().tables[i].oid).unwrap()
+        val g = s.latest_catalog().table_at(QualName("public", "grp")).map(i -> s.latest_catalog().tables[i].oid).unwrap()
+        s.enter_latest()
+
+        val near = s.begin(Serializable)
+        val far = s.begin(Serializable)
+        s.scan(near, a, pred_all(r -> st_int(r.at(0)) == 3)).unwrap()
+        s.scan(far, a, pred_all(r -> st_int(r.at(0)) == 30000)).unwrap()
+
+        for round in 0..<2
+            val t = s.begin(Snapshot)
+            sw_load(s, t, a, round * 15000, 8000)
+            assert_eq(st_code(s.savepoint(t, "p")), "ok")
+            sw_load(s, t, a, round * 15000 + 8000, 7000)
+            if round == 0 then assert_eq(st_code(s.rollback_to(t, "p")), "ok")
+            st_commit(s, t)
+
+        if mode == ControlModeDisk then assert(s.rows.data.pool.unwrap().evictions > 0,"the pool is smaller than the load")
+        st_insert(s, near, g, [Int(1), Int(1), Int(1)])
+        st_insert(s, far, g, [Int(2), Int(1), Int(1)])
+        assert_eq(st_code(s.commit(near)), "T1001")
+        assert_eq(st_code(s.commit(far)), "ok")
+        assert_eq(sw_rows(s, a), 23000)
+        d.close().unwrap()
+        remove_dir_all(path).unwrap()

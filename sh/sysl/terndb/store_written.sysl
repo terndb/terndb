@@ -1,0 +1,239 @@
+module sh.sysl.terndb
+
+import sysl.buf.{Buf, buf}
+
+// The rows a transaction wrote, read back from its own undo records (`store.md` § The predicate log
+// and validation). Each row's first write by a transaction is one record on its rollback chain, and
+// the row's version chain holds the image before it and the image after the last write, so a
+// transaction keeps no list of its writes, however many it makes: the log's pages have them, which a
+// database on disk may evict. A chain is there to read while anyone may ask for it: a live
+// transaction's own, since purge stops at it, and a committed one's while a live serializable
+// transaction has an older snapshot, which is as long as `Store.history` names it.
+
+/** One row a transaction wrote: its key, the newest committed image it replaced and the image it
+ * installed (§4.3 `before(w)` and `after(w)`); `None` is absent or deleted.
+ */
+struct Write
+    table: u64
+    key: Value
+    before: Option[StoredRow]
+    after: Option[StoredRow]
+
+/** A walk down the rollback chain of transaction `txn`, newest record first, over the records that
+ * are its first write of a row of a table: one for each row it wrote. Records of the system trees,
+ * which hold the catalog's rows, are passed over. `at` is the address of the next record to look at,
+ * and `found` that of the record last answered.
+ */
+struct FirstWrites
+    rows: &UndoRows
+    txn: u64
+    at: u64
+    found: u64
+
+    next(*self) -> Result[Option[UndoRecord], CodecError]
+        while self.at != 0
+            val a = self.at
+            val rec = self.rows.space.read(a)?
+            if rec.txn != self.txn then return corrupt("a rollback chain names another transaction's undo record")
+            if rec.txn_prev >= a then return corrupt("a rollback chain that does not run backward")
+            self.at = rec.txn_prev
+
+            if first_write(rec) && !is_system_tree(rec.oid)
+                self.found = a
+                return Ok(Some(rec))
+
+        Ok(None)
+
+/** The first writes of transaction `txn`, newest first. */
+private first_writes(rows: &UndoRows, txn: u64) -> FirstWrites = FirstWrites(rows, txn, rows.last_record(txn), 0)
+
+// Whether `rec` is its transaction's first write of the row it names: an INSERT, or an UPDATE or
+// DELETE over a version that is not the transaction's own, a row it only holds a lock on included.
+private first_write(rec: UndoRecord) -> bool =
+    (rec.kind == UndoInsert || rec.kind == UndoUpdate || rec.kind == UndoDelete) && (rec.prev_txn != rec.txn || rec.flags & UndoOldLockOnly != 0)
+
+// Whether `rec`, a first write, replaced or removed a row, rather than making one where there was
+// none or a ghost.
+private over_a_row(rec: UndoRecord) -> bool = rec.kind == UndoDelete || (rec.kind == UndoUpdate && rec.flags & UndoOldDeleted == 0)
+
+impl Store
+    /** How many rows `t` holds in memory, by key or by image, of those it wrote or locked: the rows of
+     * the batch a write call is applying, until their unique keys are checked, and the rows whose
+     * foreign-key checks are deferred to the commit. Every other row is in the undo log alone.
+     */
+    rows_held(self, t: &Txn) -> usize = t.batch.len() + t.deferred.len()
+
+    /** The tables `t` wrote, each with whether it replaced or removed a row there. */
+    private[terndb] written_tables(self, t: &Txn) -> Result[Buf[(u64, bool)], CodecError]
+        val out = buf[(u64, bool)]()
+        var it = first_writes(self.rows, t.id)
+
+        loop
+            val rec = it.next()? match
+                Some(r) -> r
+                None -> return Ok(out)
+
+            val changed = over_a_row(rec)
+            var known = false
+
+            for i in 0..<out.len()
+                if out[i].0 == rec.oid
+                    known = true
+                    if changed && !out[i].1 then out[i] = (rec.oid, true)
+
+            if !known then out.push((rec.oid, changed))
+
+    /** The addresses of the records of `t`'s first write of each row it wrote in `table`, in the order
+     * it wrote them.
+     */
+    private[terndb] written_in(self, t: &Txn, table: u64) -> Result[Buf[u64], CodecError]
+        val newest_first = buf[u64]()
+        var it = first_writes(self.rows, t.id)
+
+        loop
+            val rec = it.next()? match
+                Some(r) -> r
+                None -> break
+
+            if rec.oid == table then newest_first.push(it.found)
+
+        val out = buf[u64]()
+        var i = newest_first.len()
+
+        while i > 0
+            i -= 1
+            out.push(newest_first[i])
+
+        Ok(out)
+
+    /** The key of the row of `d` the undo record at `a` names. */
+    private[terndb] written_key(*self, d: &TableData, a: u64) -> Result[Value, CodecError]
+        val rec = self.rows.space.read(a)?
+        self.key_value(d, rec.key.view())
+
+    /** What transaction `id` did to the row of `d` keyed `key`, encoded `kb`, which it wrote: the
+     * images on either side of its versions in the row's version chain. None when the chain holds no
+     * version of it.
+     */
+    private[terndb] write_of(*self, d: &TableData, id: u64, key: Value, kb: []const u8) -> Result[Option[Write], CodecError]
+        var cur = self.rows.current(d.oid, kb)? match
+            Some(img) -> img
+            None -> return Ok(None)
+
+        while self.rows.writer_of(cur)? != id
+            cur = self.version_before(cur)? match
+                Some(prev) -> prev
+                None -> return Ok(None)
+
+        val after = self.image_row(d, key, cur)?
+
+        loop
+            cur = self.version_before(cur)? match
+                Some(prev) -> prev
+                None -> return Ok(Some(Write(d.oid, key, None, after)))
+
+            if self.rows.writer_of(cur)? != id then return Ok(Some(Write(d.oid, key, self.image_row(d, key, cur)?, after)))
+
+    // The version `img` replaced; none under a row's first. One whose record purge has dropped is an
+    // error: no walk here goes below the versions of a transaction whose records are kept.
+    private version_before(*self, img: RowImage) -> Result[Option[RowImage], CodecError]
+        if img.header.undo < self.rows.space.low then return corrupt("a transaction's write needs an undo record below undo_low")
+        undo_back(img, self.rows.space.read(img.header.undo)?)
+
+    /** Whether no write committed during `t`'s lifetime matches an entry of its predicate log
+     * (§4.3).
+     */
+    private[terndb] valid(*self, t: &Txn) -> Result[bool, CodecError]
+        if t.log.len() == 0 then return Ok(true)
+
+        for h in self.history
+            if h.c > t.snapshot
+                var it = first_writes(self.rows, h.txn)
+
+                loop
+                    val rec = it.next()? match
+                        Some(r) -> r
+                        None -> break
+
+                    if self.touches(t, h.txn, rec)? then return Ok(false)
+
+        Ok(true)
+
+    // Whether the write of transaction `id` whose first record is `rec` matches a read `t` logged. The
+    // row's images are read only when some entry could match: one of a predicate, or of this key. A
+    // row with no version of `id` left to judge matches.
+    private touches(*self, t: &Txn, id: u64, rec: UndoRecord) -> Result[bool, CodecError]
+        var logged = false
+
+        for e in t.log
+            if e.table == rec.oid
+                logged = true
+                break
+
+        if !logged then return Ok(false)
+
+        val d = self.place_of(rec.oid) match
+            Some(d) -> d
+            None -> return Ok(true)
+
+        val key = self.key_value(d, rec.key.view())?
+        var possible = false
+
+        for e in t.log
+            if e.table == rec.oid && keyed(d, e, key)
+                possible = true
+                break
+
+        if !possible then return Ok(false)
+
+        val w = self.write_of(d, id, key, rec.key.view())? match
+            Some(w) -> w
+            None -> return Ok(true)
+
+        for e in t.log
+            if e.table == w.table && keyed(d, e, key) && self.changes(e, w) && (matches(e, w.before) || matches(e, w.after))
+                return Ok(true)
+
+        Ok(false)
+
+    // The store's place for table `oid`, if it has one.
+    private place_of(self, oid: u64) -> Option[&TableData]
+        for d in self.tables
+            if d.oid == oid then return Some(d)
+
+        None
+
+    // Whether `w` changes visibility or a column `e` read.
+    private changes(self, e: LogEntry, w: Write) -> bool
+        val (b, a) = (w.before, w.after) match
+            (Some(b), Some(a)) -> (b, a)
+            _ -> return true
+
+        if e.pred.every then return b != a
+
+        for id in e.pred.columns
+            val x = self.column_value(w.table, b, id)
+            val y = self.column_value(w.table, a, id)
+
+            (x, y) match
+                (Some((ty, u)), Some((_, v))) -> if !same(ty, u, v) then return true
+                (None, None) -> ()
+                _ -> return true
+
+        false
+end Store
+
+// Whether `e` may have read the row of `d` keyed `key`: always for a predicate, and for a point entry
+// when it looked that key up.
+private keyed(d: &TableData, e: LogEntry, key: Value) -> bool = e.key match
+    Some(k) -> cmp(d.key_type, key, k) == 0
+    None -> true
+
+// Whether `img` is a row `e`, which may have read its key (`keyed`), counts as one it read.
+private matches(e: LogEntry, img: Option[StoredRow]) -> bool = img match
+    Some(r) -> e.key match
+        Some(_) -> true
+        None ->
+            val f = e.pred.matches
+            f(r)
+    None -> false
