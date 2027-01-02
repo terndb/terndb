@@ -72,10 +72,13 @@ served() {
     step=$1
     text=$2
     shift 2
+    # The output of the step before has a startup line too: read before this server's shell has emptied
+    # the file, it would have the SIGTERM sent to that shell, which loses it.
+    rm -f "$scratch/out"
     "$bin" serve --socket "$sock" "$@" >"$scratch/out" 2>&1 &
     srv_pid=$!
     tries=0
-    while kill -0 "$srv_pid" 2>/dev/null && [ $tries -lt 100 ] && ! grep -q "database directory" "$scratch/out"; do
+    while kill -0 "$srv_pid" 2>/dev/null && [ $tries -lt 100 ] && ! grep -q "database directory" "$scratch/out" 2>/dev/null; do
         tries=$((tries + 1))
         sleep 0.1
     done

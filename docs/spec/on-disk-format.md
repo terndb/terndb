@@ -48,13 +48,15 @@ A database is a directory. Its contents:
   wal/
     <timeline>-<first lsn>.twal  …      WAL segments, 64 MiB each (§6.6)
     <timeline>.thist  …                 timeline history files (`replication.md` §1.2)
+  status/
+    <number>.tstat  …                   the outcomes of ended transactions (§2.4)
   archive/                              optional: WAL kept for backup and PITR
   slots/                                replication slots (`replication.md` §5.8)
     <name>.tslot  …
 ```
 
 1. File names are lowercase hexadecimal, zero-padded to the widths shown: data segment number 8 digits, undo
-   segment number 12 digits, WAL timeline 8 digits and WAL first-LSN 16 digits.
+   segment number 12 digits, WAL timeline 8 digits, WAL first-LSN 16 digits and status file number 12 digits.
 2. A file not named here MUST be ignored on open, with one exception: a `data.<g>` or `undo.<g>` directory whose
    generation is not the one in CONTROL is garbage from an interrupted snapshot (§8.2) or change of mode (§8.3) and
    MUST be deleted on open.
@@ -118,7 +120,11 @@ one with the higher `sequence`. If neither is valid, the open MUST fail.
 | 120 | 8  | `feature_flags` | bit 0 = columnar projections present (reserved, §3.10); bit 1 = encryption at rest (reserved, §3.1); others reserved |
 | 128 | 4  | `fence_term` | the highest term this node has accepted to exist (`replication.md` §10.1); at least `timeline` |
 | 132 | 16 | `fence_promotion_id` | the `promotion_id` of the term in `fence_term` |
-| 148 | 3948 | reserved | |
+| 148 | 8  | `txn_id_limit` | no transaction id at or above this was given to a client; the next open gives out none below it (below). 0 when no id was ever given out |
+| 156 | 8  | `status_file` | the number of the last status file (§2.4), 0 when there is none |
+| 164 | 8  | `status_len` | how many octets of that file are valid, a multiple of 4,096 |
+| 172 | 8  | `open_ms` | how long the database has been open in all, in milliseconds (§2.4) |
+| 180 | 3916 | reserved | |
 
 A slot is valid when its CRC holds and its `magic` is `TERNCTL1`. Creation writes slot 0 with `sequence` 1 and
 leaves slot 1 all zeros. Neither slot valid is `data_corrupted`, as is a valid slot whose `format_min` exceeds its
@@ -130,6 +136,15 @@ An open MUST write the slot it reads again, the same bytes at the same offset, a
 before it deletes the generation the other slot may name (§2 rule 2) and before it writes the other slot. The slot
 may otherwise only read back, its own sync having failed (D14), and a power loss would then leave the older slot
 naming a generation that is gone (Q705).
+
+**Transaction ids are never given out twice.** A client may hold the id of a transaction that left no durable record:
+one that only read, or one whose records a crash lost. Were that id given to another transaction after the crash,
+`transaction_status` would answer the first client with the second one's outcome. So before the engine gives a client
+an id at or above `txn_id_limit`, it writes CONTROL with a higher limit and syncs it, and an open starts from the larger
+of `txn_id_limit` and the `next_txn_id` recovery finds. The limit is raised to the next id plus the number of ids
+this open has given out, at least 16,384 and at most 1,048,576, so a raise costs one sync among that many
+transactions and a crash skips at most as many ids. A failed raise gives out no id and is not tried again (D14). A
+clean close writes the next id itself, and skips none (Q772).
 
 *Rationale:* the two alternating slots give an atomic control update without a rename, as in InnoDB's doublewritten
 header and SQLite's two-step journal header.
@@ -154,6 +169,78 @@ whose page 0 was never written. Such a segment is **not opened**: after redo the
 segment above 0 whose page 0 is all zeros or missing, and the next allocation that needs the segment opens it. A
 segment 0 like that, or one followed by a segment whose bitmap page was written, is an error (`io_error` when the
 page is missing, else `data_corrupted`; Q712).
+
+### 2.4 Status files
+
+`status/` holds how each transaction of at least the last 24 hours ended, for `transaction_status` (`isolation.md`
+§5.4). The WAL already holds every commit and abort since the checkpoint, so a transaction's end logs nothing more and
+waits for nothing more. A checkpoint or a snapshot moves the redo start past those records, and it is what
+writes the outcomes, in both modes: it takes them at its begin (§6.8 step 1) or barrier (§8.2 step 1), appends them
+to the last status file once its `CHECKPOINT_END` is durable, syncs the file, and then writes CONTROL, whose
+`status_file` and `status_len` make them count. Octets past `status_len` and files past `status_file` are a
+checkpoint that did not finish; they MUST NOT be read. So the files hold exactly the outcomes of the transactions
+below the checkpoint's `next_txn_id`, as of its capture, and the log from `redo_lsn` holds the rest (Q770). The
+directory is made when the database is opened, if it is not there.
+
+A status file is a header block of 4,096 octets, then **chunks**, each starting at a multiple of 4,096 and padded with
+zeros to the next. The header:
+
+| off | size | field | meaning |
+|----:|-----:|-------|---------|
+| 0  | 4  | `crc` | CRC32C over [4, 4096) |
+| 4  | 8  | `magic` | ASCII `TERNTST1` |
+| 12 | 2  | `status_format` | 1 |
+| 14 | 2  | reserved | |
+| 16 | 16 | `db_uuid` | CONTROL's |
+| 32 | 8  | `number` | this file's number |
+| 40 | 8  | `prev_number` | the file before this one, 0 when there is none |
+| 48 | 8  | `prev_len` | how many octets of that file are valid |
+| 56 | 4040 | reserved | |
+
+A chunk's header, before its payload:
+
+| off | size | field | meaning |
+|----:|-----:|-------|---------|
+| 0  | 4  | `crc` | CRC32C over [4, 64) |
+| 4  | 4  | `payload_crc` | CRC32C over the payload |
+| 8  | 8  | `offset` | where in the file this chunk starts |
+| 16 | 8  | `first_id` | |
+| 24 | 8  | `end_id` | the chunk is of ids in [`first_id`, `end_id`) |
+| 32 | 8  | `base_seq` | the commit sequence number the payload counts from |
+| 40 | 8  | `open_ms` | CONTROL's `open_ms` when the chunk was taken |
+| 48 | 4  | `payload_len` | |
+| 52 | 1  | `kind` | 1 = span, 2 = late |
+| 53 | 11 | reserved | |
+
+1. A **span** chunk says how each id of its range stood, at most 65,536 of them, as runs in id order. A run is
+   `uvar((n − 1) << 2 | code)` for `n` ids, the code being 0 open at the capture, 1 aborted, 2 committed with an empty
+   write set, which has no commit sequence number, and 3 committed. A run of code 3 is of consecutive
+   numbers, and is followed by `svar(s − e)`, where `s` is its first number and `e` the one after the run of code 3
+   before it (`base_seq` for the first). The spans of successive checkpoints follow one another with no id between them.
+2. A **late** chunk says how transactions that were open at an earlier capture ended, at most 65,536, in id order: for
+   each, `uvar` of its id less the one before it (`first_id` for the first), then `uvar(code)`, and after code 3
+   `svar(s − base_seq)`.
+3. An id whose span says open and that no late chunk names was open when the database stopped and is not committed: every
+   commit found in the log of such a transaction is a late entry of the next checkpoint. It is `aborted`. This
+   holds only while every chunk after the span is there to be read.
+4. An id no span covers, and one in or before a part of the files that is missing or damaged and would be needed to
+   tell, is not known (`status_horizon_passed`). A chunk whose header is whole and whose payload is not is
+   `data_corrupted` when it is asked for. Neither stops an open.
+
+**Trimming.** A new file is begun when the last holds 64 MiB or its first chunk is an hour old, and a file is deleted,
+oldest first, once the newest chunk of it is 24 hours old. Age is measured in `open_ms`, which counts only time the
+database was open, by a monotonic clock, and which goes back by what was not yet written to CONTROL when a crash comes.
+It therefore never runs ahead of real time, and no change of the wall clock touches it: an outcome is kept for at least 24
+hours after its checkpoint, and longer by the time the database was closed, in which no transaction
+ran (Q771).
+
+**Size.** One octet a run, and one or two more for where a run of commits begins: 2 octets a transaction when
+each commits out of id order among fewer than 64 others, next to nothing when they commit in order, and 3 at worst
+among fewer than 8,192. At 5,000 commits a second that is at most 864 MB for 24 hours with fewer than 64 sessions
+committing at once. Each checkpoint adds at most one partly filled block a chunk, which is 6 MB a day.
+
+A database that has never written a status file has `status_file` 0, and its outcomes begin at the `next_txn_id` of the
+checkpoint it opened from.
 
 ---
 
@@ -1188,7 +1275,8 @@ A checkpoint is fuzzy, in the Postgres manner: work continues while it runs.
    the I/O, each as it is when it is written. A page freed or truncated away since B is passed over. Then sync every
    segment written to since its last sync, by an earlier checkpoint that failed as well.
 3. Write `CHECKPOINT_END` with `begin_lsn` = B and `redo_lsn` = B, and the active-transaction table and counters as
-   of B, and make it durable. That makes durable the record that freed each page passed over, too.
+   of B, and make it durable. That makes durable the record that freed each page passed over, too. Then append the
+   outcomes as of B to the status files and sync them (§2.4).
 4. Write CONTROL with `checkpoint_lsn` = the END record's LSN, `redo_lsn` = B, `undo_low` and the counters, and
    sync it.
 5. Only then recycle the WAL segments wholly below B (§6.6).
@@ -1407,10 +1495,10 @@ be loaded: the ghost goes, and a later purge frees the chain (Q708).
 
 All three consume the WAL defined above, with no second format.
 
-1. **Online backup** copies CONTROL, every segment of the live generation and the WAL from the backup's starting
-   checkpoint `redo_lsn` to the stop LSN. A restore sets `min_recovery_lsn` to the stop LSN, and the database MUST
-   NOT accept connections before redo passes it. FPIs make the torn copy of a page that was being written during
-   the copy harmless, exactly as for a crash.
+1. **Online backup** copies CONTROL, every segment of the live generation, the status files (§2.4) and the WAL from
+   the backup's starting checkpoint `redo_lsn` to the stop LSN. A restore sets `min_recovery_lsn` to the stop LSN,
+   and the database MUST NOT accept connections before redo passes it. FPIs make the torn copy of a page that was
+   being written during the copy harmless, exactly as for a crash.
 2. **PITR** replays archived WAL up to a target: an LSN, a `RESTORE_POINT` or a `commit_time`. It then starts a new
    timeline with `TIMELINE_SWITCH`, so the abandoned future and the new history cannot be confused.
 3. **A replica** receives the WAL byte for byte, applies redo continuously and never runs the undo phase. A
@@ -1521,13 +1609,15 @@ To take one, fork-free:
 4. **Seal.** It writes a `CHECKPOINT_END` record holding the barrier's active-transaction table and counters, with
    `redo_lsn` = `snapshot_lsn`, appended to the WAL. In `snapshot` mode nothing else is appended after recovery, so
    the seal is the last record and redo from it finds nothing (Q640). It syncs every file of the generation, the WAL
-   and the directories, and only then writes CONTROL with `generation` = g, `snapshot_lsn`, `checkpoint_lsn`,
-   `redo_lsn`, the counters and `undo_low`. `checkpoint_lsn` is the LSN of the `CHECKPOINT_END` record, while
-   `redo_lsn` stays the barrier's `snapshot_lsn`. The previous generation is deleted after CONTROL is durable.
+   and the directories, appends the outcomes as of the barrier to the status files and syncs them (§2.4), and only
+   then writes CONTROL with `generation` = g, `snapshot_lsn`, `checkpoint_lsn`, `redo_lsn`, the counters and
+   `undo_low`. `checkpoint_lsn` is the LSN of the `CHECKPOINT_END` record, while `redo_lsn` stays the barrier's
+   `snapshot_lsn`. The previous generation is deleted after CONTROL is durable.
 
 A server streams a running snapshot a bounded number of pages per turn (`step_pages`, 256 by default), its writers
 running between turns, and finishes it in the turn that leaves no page (Q665); the snapshot triggers count from the
-barrier (Q666).
+barrier (Q666). A clean close takes a snapshot that begins after the last commit: a running one is given up, since a
+commit made after its barrier is not in it, and in `snapshot` mode not in the log either.
 
 The pages of one generation are therefore the state at a single instant, uncommitted changes included, along with
 the undo that can remove them. *Rationale:* a transaction-consistent dump would need a quiescent database; an
@@ -1568,6 +1658,7 @@ in place: torn, it could not be restored. The open therefore:
 5. Deletes generation g and recycles the WAL below `redo_lsn`.
 
 What steps 2 and 3 log MUST be what recovery in memory mode can redo, since until step 4 that is who would read it.
+The status files are the same in both modes: step 3 appends to them as any checkpoint does.
 The database need not fit in memory. The files take the space of two generations until step 5.
 
 *Disk to memory* (Q752). The open recovers on disk and takes a checkpoint there; loads the pages in use into frames;
@@ -1661,8 +1752,9 @@ sync, and reorder writes issued before one sync. "Recover" means run §6.9 (or �
 - **D17.** No live snapshot ever needs an undo address below `undo_low`.
 - **D18.** After recovery, no row's `txn` names a transaction that is neither committed, nor active, nor a loser
   being rolled back.
-- **D19.** Undo addresses, LSNs, transaction ids, commit sequence numbers and object ids are strictly increasing, and survive every crash
-  without reuse. (Recovery raises each counter above every value it sees.)
+- **D19.** Undo addresses, LSNs, transaction ids, commit sequence numbers and object ids are strictly increasing, and survive
+  every crash without reuse. (Recovery raises each counter above every value it sees, and the transaction counter
+  to `txn_id_limit`, §2.2, since an id may have been given to a client and left nothing to see.)
 
 **Structure**
 
@@ -1684,6 +1776,12 @@ sync, and reorder writes issued before one sync. "Recover" means run §6.9 (or �
 - **D25.** A crash at any point of a format upgrade (§7.3) recovers to a database that opens, every page of which
   has a `format` in [`format_min`, `format_current`].
 - **D26.** A clone and its source never observe each other's writes made after the clone.
+
+**Outcomes**
+
+- **D27.** After any crash, restart or change of mode, `transaction_status` answers `committed(c)` only for a transaction
+  whose commit at `c` recovery kept, and `aborted` only for one it did not keep or that wrote nothing. Any id it cannot
+  tell of is `status_horizon_passed`, and none given out in the last 24 hours is (§2.4).
 
 ---
 

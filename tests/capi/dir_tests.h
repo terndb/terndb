@@ -1201,10 +1201,17 @@ static void test_transaction_status_after_crash(void) {
             CHECK(st != TERNDB_TXN_STATUS_IN_PROGRESS);
             terndb_conn_close(c);
             close_ok(db);
-            /* After a clean close the log no longer says, and no guess is made. */
+            /* After a clean close the directory still says, and no guess is made of an id not given out. */
             db = open_with(path, NULL);
             c = session(db);
-            EXPECT_CODE("W2010", terndb_transaction_status(c, ids[0], &st, NULL, &err_));
+            uint64_t again = 0;
+            EXPECT_OK(terndb_transaction_status(c, ids[0], &st, &again, &err_));
+            CHECK(st == TERNDB_TXN_STATUS_COMMITTED && again == seq);
+            EXPECT_OK(terndb_transaction_status(c, ids[1], &st, NULL, &err_));
+            CHECK(st == TERNDB_TXN_STATUS_ABORTED);
+            EXPECT_OK(terndb_transaction_status(c, ids[2], &st, NULL, &err_));
+            CHECK(rows == (st == TERNDB_TXN_STATUS_COMMITTED ? 5 : 4));
+            EXPECT_CODE("W2010", terndb_transaction_status(c, UINT64_MAX, &st, NULL, &err_));
             terndb_conn_close(c);
             close_ok(db);
             drop_dir(path);

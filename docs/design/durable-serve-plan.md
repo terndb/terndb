@@ -313,6 +313,11 @@ and checkpoints against a model and memory mode.
 
 Slice 6 is built: § A change of mode.
 
+The outcomes of ended transactions are kept in status files (`on-disk-format.md` §2.4, Q770-Q773), which
+`txn_status.sysl` writes at the end of each checkpoint and snapshot. `txn_status_tests.sysl` covers the files alone over
+a simulated directory, and a database in each mode and at each durability: closes, crashes, changes of mode, a fault at
+every I/O of a checkpoint, a snapshot and a close, and 24 hours on a clock the test sets.
+
 #### A change of mode
 
 An open that names the other mode than `CONTROL`'s changes the directory in `DataDir.recover` (`to_disk`, `to_memory`;

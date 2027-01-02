@@ -1,0 +1,1021 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{exists, make_temp_dir, remove_dir_all}
+import sysl.rand.{Rng, rng}
+
+// The outcomes of ended transactions (`txn_status.sysl`, `on-disk-format.md` §2.4, D27). First the status
+// files alone, over a simulated directory and a transaction table made by hand: every code, the chunk's
+// size, late ends, trimming, a new file, damage, what a checkpoint that did not finish leaves, and a
+// random run against a table of what is true. Then a database, in each mode and at each durability: every
+// transaction of several runs asked for after each restart, closed, crashed and changed of mode; a crash
+// and a failure at every I/O of a checkpoint, of a close and of the first transaction after an open; ids
+// never given out twice; 24 hours on a clock the test sets; a directory with no status files yet.
+
+// -- the files alone -------------------------------------------------------------------------------------
+
+/** Status files over `dir`, the transaction table they are captured from, and the clock. */
+private struct TsBench
+    dir: &SimWalDir
+    log: &StatusLog
+    rows: &UndoRows
+    clock: &ManualClock
+
+    next(self) -> u64 = u64(self.rows.txns.len()) + 1
+
+    /** Adds `n` transactions that stand as `t`, the numbers of committed ones going up by one. Their
+     * first id.
+     */
+    add(*self, t: UndoTxn, n: u64 = 1) -> u64
+        val first = self.next()
+
+        for i in 0..<n
+            self.rows.txns.push(UndoTxn(if t.numbered then t.commit + i else t.commit, 0, t.state, t.numbered))
+
+        first
+
+    set(*self, id: u64, t: UndoTxn)
+        self.rows.txns[usize(id - 1)] = t
+
+    /** A whole capture, as a checkpoint makes one that finishes. */
+    keep(*self)
+        val c = self.log.capture(self.rows, self.next())
+        self.log.write(c).unwrap()
+        self.log.sync(c).unwrap()
+        self.log.settled(c)
+
+    /** The files as the next open finds them, by what `CONTROL` would say. */
+    again(*self)
+        val l = status_log(self.dir, None, ts_uuid(), self.log.open_ms())
+        l.start(self.clock)
+        l.load(self.log.tail, self.log.tail_len)
+        l.attach(self.log.next, buf())
+        self.log = l
+
+    says(*self, id: u64) -> string = ts_end(self.log.outcome(id))
+
+private ts_uuid() -> Buf[u8]
+    val id = buf[u8]()
+
+    for i in 0..<16
+        id.push(u8(i + 1))
+
+    id
+
+private ts_end(r: Result[Option[StatusEnd], CodecError]) -> string = r match
+    Ok(Some(e)) -> if e.code == StatusCommitted then s"committed ${e.seq}" else if e.code == StatusEmpty then "committed" else if e.code == StatusAborted then "aborted" else "open"
+    Ok(None) -> "unknown"
+    Err(e) -> e.code
+
+private ts_bench(seed: u64 = 1) -> TsBench
+    val dir = sim_wal_dir(seed)
+    val clock: &ManualClock = ManualClock(5000)
+    val rows = mem_store(mem_catalog()).rows
+    rows.txns = buf()
+    val log = status_log(dir, None, ts_uuid(), 0)
+    log.start(clock)
+    TsBench(dir, log, rows, clock)
+
+private ts_committed(c: u64) -> UndoTxn = UndoTxn(c, 0, UndoTxnCommitted, true)
+private ts_empty() -> UndoTxn = UndoTxn(7, 0, UndoTxnCommitted)
+private ts_aborted() -> UndoTxn = UndoTxn(0, 0, UndoTxnAborted)
+private ts_open() -> UndoTxn = UndoTxn(0, 0, UndoTxnActive)
+
+/** What the table says of `id`, in the words of `TsBench.says`. */
+private ts_true(rows: &UndoRows, id: u64) -> string
+    val t = rows.txns[usize(id - 1)]
+    if t.state == UndoTxnAborted || t.state == UndoTxnActive then return "aborted"
+    if t.numbered then s"committed ${t.commit}" else "committed"
+
+@test
+a_status_file_is_named_by_twelve_hexadecimal_digits()
+    for n in [u64(1), 15, 16, 0xabcdef, 0xffffffffffff]
+        assert_eq(parse_status_file(status_file_name(n)), Some(n))
+
+    assert_eq(status_file_name(0xa1), "0000000000a1.tstat")
+
+    for name in ["", "1.tstat", "00000000000g.tstat", "00000000000A.tstat", "0000000000001.tstat", "000000000001.tsta", "000000000001.tstat~"]
+        assert_eq(parse_status_file(name), None, name)
+
+@test
+nothing_to_keep_writes_nothing()
+    var b = ts_bench()
+    b.keep()
+    assert_eq(b.dir.files.len(), usize(0))
+    assert_eq(b.log.tail, u64(0))
+    b.again()
+    assert_eq(b.says(1), "unknown")
+    b.add(ts_aborted())
+    b.keep()
+    val len = b.log.tail_len
+    b.keep()
+    assert_eq(b.log.tail_len, len, "and no more the second time")
+
+@test
+each_way_a_transaction_ends_is_told_apart()
+    var b = ts_bench()
+    b.add(ts_committed(1))
+    b.add(ts_committed(9000000000000000000))
+    b.add(ts_committed(2))
+    b.add(ts_empty(), 2)
+    b.add(ts_aborted(), 3)
+    b.add(ts_committed(3), 4)
+    b.keep()
+
+    for _ in 0..<2
+        for id in 1..<b.next()
+            assert_eq(b.says(id), ts_true(b.rows, id), s"$id")
+
+        assert_eq(b.says(b.next()), "unknown")
+        assert_eq(b.says(0), "unknown")
+        b.again()
+
+@test
+a_chunk_is_of_65536_ids_at_most_and_the_next_goes_on_from_it()
+    for n in [u64(1), 65535, 65536, 65537, 131072, 131073]
+        var b = ts_bench()
+        b.add(ts_committed(1), n)
+        b.keep()
+        b.again()
+        assert_eq(b.log.chunks.len(), usize((n + 65535) / 65536))
+
+        for id in [u64(1), n / 2 + 1, n - 1, n]
+            if id >= 1 then assert_eq(b.says(id), s"committed $id", s"$id of $n")
+
+        assert_eq(b.says(n + 1), "unknown")
+
+@test
+commits_in_order_take_one_block_and_those_out_of_order_two_octets_each()
+    var b = ts_bench()
+    b.add(ts_committed(1), 65536)
+    b.keep()
+    assert_eq(b.log.tail_len, u64(8192), "the file's header and one block")
+
+    // Each pair commits the other way round, as two sessions' transactions may.
+    b = ts_bench()
+
+    for i in 0..<u64(32768)
+        b.add(ts_committed(2 * i + 2))
+        b.add(ts_committed(2 * i + 1))
+
+    b.keep()
+    val payload = b.log.chunks[0].payload_len
+    assert(payload <= 131072, s"$payload octets")
+    assert(b.says(65535) == "committed 65536" && b.says(65536) == "committed 65535")
+
+@test
+a_transaction_open_at_a_capture_is_told_by_a_later_one()
+    var b = ts_bench()
+    val a = b.add(ts_open())
+    val c = b.add(ts_open())
+    val d = b.add(ts_open())
+    val e = b.add(ts_open())
+    b.keep()
+    assert_eq(b.log.open.len(), usize(4))
+    b.set(a, ts_committed(12))
+    b.set(c, ts_aborted())
+    b.keep()
+    b.set(d, ts_committed(5))
+    val f = b.add(ts_committed(13))
+    b.keep()
+    assert_eq(b.log.open.len(), usize(1))
+
+    for _ in 0..<2
+        assert_eq(b.says(a), "committed 12")
+        assert_eq(b.says(c), "aborted")
+        assert_eq(b.says(d), "committed 5")
+        assert_eq(b.says(e), "aborted", "open when the database stopped")
+        assert_eq(b.says(f), "committed 13")
+        b.again()
+
+@test
+a_commit_the_log_held_of_a_transaction_open_at_the_checkpoint_is_kept_by_the_next()
+    var b = ts_bench()
+    val a = b.add(ts_open())
+    b.keep()
+    b.again()
+    val ended = buf[u64]()
+    ended.push(a)
+    b.log.attach(b.next(), ended)
+    b.set(a, ts_committed(4))
+    b.keep()
+    b.again()
+    assert_eq(b.says(a), "committed 4")
+
+@test
+an_outcome_is_kept_for_24_hours_of_open_time_and_no_wall_clock_is_asked()
+    var b = ts_bench()
+    val old = b.add(ts_committed(1))
+    val slow = b.add(ts_open())
+    b.keep()
+    b.clock.ms += StatusFileMs
+    b.set(slow, ts_committed(2))
+    b.add(ts_aborted())
+    b.keep()
+    assert_eq(b.log.tail, u64(2), "the first file is an hour old")
+    b.clock.ms += StatusKeepMs - StatusFileMs - 1
+    b.add(ts_aborted())
+    b.keep()
+    assert_eq(b.says(old), "committed 1", "24 hours less a millisecond")
+    b.clock.ms += 1
+    b.add(ts_aborted())
+    b.keep()
+    assert_eq(b.says(old), "unknown", "24 hours")
+    assert(!b.dir.has(status_file_name(1)).unwrap(), "its file is deleted")
+    assert_eq(b.says(slow), "committed 2", "one that began before it and ended after it is told still")
+    b.again()
+    assert_eq(b.says(old), "unknown")
+    assert_eq(b.says(slow), "committed 2")
+    assert_eq(b.says(3), "aborted")
+
+@test
+the_time_open_goes_on_from_the_last_run_and_never_back()
+    var b = ts_bench()
+    assert_eq(b.log.open_ms(), u64(0))
+    b.clock.ms += 700
+    assert_eq(b.log.open_ms(), u64(700))
+    // The next run's clock starts anywhere.
+    b.clock.ms = 3
+    assert_eq(b.log.open_ms(), u64(0), "a clock behind where it began counts nothing")
+    b.clock.ms = 5700
+    b.again()
+    b.clock.ms += 50
+    assert_eq(b.log.open_ms(), u64(750))
+
+@test
+a_file_past_its_length_is_not_added_to()
+    var b = ts_bench()
+    b.add(ts_aborted())
+    b.keep()
+    b.add(ts_committed(1))
+    b.keep()
+    assert_eq(b.log.tail, u64(1))
+    b.log.tail_len = StatusFileOctets
+    val c = b.log.capture(b.rows, b.next())
+    assert_eq(c.chunks.len(), usize(0))
+    b.add(ts_aborted())
+    val d = b.log.capture(b.rows, b.next())
+    b.log.write(d).unwrap()
+    assert_eq(d.file, u64(2))
+
+@test
+what_a_checkpoint_that_did_not_finish_wrote_is_not_read()
+    for synced in [false, true]
+        var b = ts_bench()
+        val a = b.add(ts_committed(1))
+        val x = b.add(ts_open())
+        b.keep()
+        b.set(x, ts_committed(2))
+        b.add(ts_committed(3))
+        val c = b.log.capture(b.rows, b.next())
+        b.log.write(c).unwrap()
+        if synced then b.log.sync(c).unwrap()
+        b.again()
+        assert_eq(b.says(a), "committed 1")
+        assert_eq(b.says(x), "aborted", "no CONTROL says it committed")
+        assert_eq(b.says(3), "unknown")
+        // The same place is written again by the run that recovers.
+        b.set(x, ts_aborted())
+        b.set(3, ts_aborted())
+        val ended = buf[u64]()
+        ended.push(x)
+        b.log.attach(3, ended)
+        b.keep()
+        b.again()
+        assert(b.says(a) == "committed 1" && b.says(x) == "aborted" && b.says(3) == "aborted")
+
+@test
+after_a_control_that_may_be_there_the_next_outcomes_go_to_a_new_file()
+    var b = ts_bench()
+    b.add(ts_committed(1))
+    b.keep()
+    b.add(ts_committed(2))
+    val c = b.log.capture(b.rows, b.next())
+    b.log.write(c).unwrap()
+    b.log.sync(c).unwrap()
+    // The write of CONTROL failed, and it may have reached the disk.
+    b.add(ts_committed(3))
+    b.keep()
+    assert_eq(b.log.tail, u64(2))
+    b.log.tail = c.file
+    b.log.tail_len = c.len
+    b.log.next = 3
+    b.again()
+    assert(b.says(1) == "committed 1" && b.says(2) == "committed 2" && b.says(3) == "unknown", "what the first CONTROL names is whole")
+    assert(!b.dir.has(status_file_name(2)).unwrap(), "and the other is garbage")
+
+@test
+a_write_or_a_sync_that_fails_leaves_the_files_as_they_were()
+    for fault in [DkWriteError(0), DkWriteError(1), DkSyncFail(KeepNone), DkSyncFail(KeepAll)]
+        var b = ts_bench()
+        b.add(ts_committed(1))
+        b.keep()
+        val x = b.add(ts_committed(2))
+        val c = b.log.capture(b.rows, b.next())
+        val fuse = sim_fuse(if fault == DkWriteError(0) || fault == DkWriteError(1) then 0 else 1, fault)
+        b.dir.arm(fuse)
+        val w = b.log.write(c)
+        val s = if w.is_ok() then b.log.sync(c) else w
+        assert_eq(dd_code(s), "D4004")
+        assert(fuse.blown)
+        b.dir.restart()
+        assert_eq(b.says(1), "committed 1")
+        b.keep()
+        b.again()
+        assert(b.says(1) == "committed 1" && b.says(x) == "committed 2")
+
+private dd_code[T](r: Result[T, CodecError]) -> string = r match
+    Ok(_) -> "ok"
+    Err(e) -> e.code
+
+/** Three files of one chunk each, and a transaction open at the first capture that commits in the last:
+ * ids 1 and 2, 3, and 4, the second being the one that was open.
+ */
+private ts_three() -> TsBench
+    var b = ts_bench()
+    b.add(ts_committed(1))
+    val x = b.add(ts_open())
+    b.keep()
+    b.clock.ms += StatusFileMs
+    b.add(ts_committed(2))
+    b.keep()
+    b.clock.ms += StatusFileMs
+    b.add(ts_committed(3))
+    b.set(x, ts_committed(4))
+    b.keep()
+    assert_eq(b.log.tail, u64(3))
+    b.again()
+    assert(b.says(1) == "committed 1" && b.says(2) == "committed 4" && b.says(3) == "committed 2" && b.says(4) == "committed 3")
+    b
+
+private ts_flip(b: *TsBench, file: u64, at: u64) = b.dir.disk(status_file_name(file)).unwrap().flip_bit(at / 16384, at % 16384 * 8)
+
+@test
+a_damaged_payload_is_an_error_for_its_own_ids_alone()
+    var b = ts_three()
+    ts_flip(&b, 2, 4096 + 64)
+    b.again()
+    assert_eq(b.says(3), "D1001")
+    assert(b.says(1) == "committed 1" && b.says(2) == "committed 4" && b.says(4) == "committed 3")
+
+    // The late chunk of the third file is its first.
+    b = ts_three()
+    ts_flip(&b, 3, 4096 + 64)
+    b.again()
+    assert_eq(b.says(2), "D1001", "the chunk that would tell")
+    assert(b.says(1) == "committed 1" && b.says(4) == "committed 3")
+
+@test
+what_is_lost_with_a_damaged_header_is_not_guessed()
+    // A chunk's header: that chunk and those after it in the file are gone.
+    var b = ts_three()
+    ts_flip(&b, 3, 4096 + 20)
+    b.again()
+    assert_eq(b.says(4), "unknown")
+    assert_eq(b.says(2), "unknown", "it may have committed in what is lost")
+    assert(b.says(1) == "committed 1" && b.says(3) == "committed 2")
+    // What is written next goes to a new file, and what is not known stays so.
+    b.add(ts_committed(9))
+    b.log.attach(5, buf())
+    b.keep()
+    assert_eq(b.log.tail, u64(4))
+    b.again()
+    assert(b.says(5) == "committed 9" && b.says(4) == "unknown" && b.says(2) == "unknown" && b.says(1) == "committed 1")
+
+    // A file's header: nothing leads to the files before it.
+    b = ts_three()
+    ts_flip(&b, 2, 100)
+    b.again()
+    assert(b.says(4) == "committed 3" && b.says(2) == "committed 4", "what the last file tells")
+    assert(b.says(1) == "unknown" && b.says(3) == "unknown")
+    assert(b.dir.has(status_file_name(1)).unwrap(), "nothing is deleted on the word of a damaged file")
+
+@test
+a_missing_file_hides_no_more_than_it_held()
+    var b = ts_three()
+    b.dir.remove(status_file_name(1)).unwrap()
+    b.again()
+    assert(b.says(1) == "unknown" && b.says(2) == "committed 4" && b.says(3) == "committed 2")
+    b = ts_three()
+    b.dir.remove(status_file_name(3)).unwrap()
+    b.again()
+
+    for id in 1..4
+        assert_eq(b.says(id), "unknown", "the last is the one that leads to the others")
+
+    b.add(ts_committed(9))
+    b.log.attach(5, buf())
+    b.keep()
+    b.again()
+    assert_eq(b.says(5), "committed 9")
+
+@test
+files_control_does_not_lead_to_are_deleted_and_no_other_file_is()
+    var b = ts_three()
+    val _ = b.dir.create(status_file_name(4)).unwrap()
+    val _ = b.dir.create(status_file_name(9)).unwrap()
+    val _ = b.dir.create("notes.txt").unwrap()
+    b.again()
+    assert(!b.dir.has(status_file_name(4)).unwrap() && !b.dir.has(status_file_name(9)).unwrap())
+    assert(b.dir.has("notes.txt").unwrap() && b.dir.has(status_file_name(1)).unwrap())
+    b.log.load(0, 0)
+    assert_eq(b.dir.files.len(), usize(1), "with none named, all of them")
+
+@test
+a_file_of_another_database_is_not_read()
+    var b = ts_three()
+    val other = ts_uuid()
+    other[3] = 99
+    val l = status_log(b.dir, None, other, 0)
+    l.load(3, b.log.tail_len)
+    assert_eq(ts_end(l.outcome(1)), "unknown")
+
+@test
+every_outcome_of_a_random_run_is_as_the_table_has_it()
+    for seed in u64(1)..12
+        var r = rng(0x7a7a_0000 + seed, 7)
+        var b = ts_bench(seed)
+        var seq: u64 = 0
+        // Commits are numbered as they come, out of id order while transactions are open.
+        val live = buf[u64]()
+
+        for _ in 0..<40
+            for _ in 0..<r.below(400)
+                if live.len() > 0 && r.below(3) == 0
+                    val at = usize(r.below(u64(live.len())))
+                    val id = live[at]
+                    live.remove(at)
+
+                    val how = r.below(4)
+                    if how < 2 then seq += 1
+                    b.set(id, if how < 2 then ts_committed(seq) else if how == 2 then ts_empty() else ts_aborted())
+                else
+                    live.push(b.add(ts_open()))
+
+            b.clock.ms += r.below(40) * 60000
+            b.keep()
+            if r.below(4) == 0 then b.again()
+
+            // What `again` forgot of the open ones, recovery would find in the log's table.
+            val open = buf[u64]()
+            for id in 1..<b.next()
+                if b.rows.is_active(id) then open.push(id)
+            b.log.attach(b.next(), open)
+
+        // Those open now are told as open: the database stops here.
+        b.again()
+
+        for id in 1..<b.next()
+            val said = b.says(id)
+            // Only an id of a deleted file may be unknown.
+            val gone = !b.log.chunks.iter().any((k) -> k.kind == 1 && k.first <= id && id < k.end)
+            assert(said == ts_true(b.rows, id) || (said == "unknown" && gone && b.log.files[0].number > 1), s"seed $seed, $id: $said, not ${ts_true(b.rows, id)}")
+
+
+// -- a database --------------------------------------------------------------------------------------------
+
+/** What an engine answers of `id`, in words: its commit's number, `committed` with none, or the code. */
+private ts_status(db: *MsDb, id: u64) -> string
+    var c = db.s.e.connect("terndb")
+
+    c.status(id) match
+        Ok(o) -> o.state match
+            Committed -> o.commit match
+                Some(n) -> s"committed $n"
+                None -> "committed"
+            Aborted -> "aborted"
+            InProgress -> "in progress"
+        Err(f) -> f.entries[0].code
+
+/** Begins a transaction on `s` and runs `sql` in it, left open. Its id. */
+private ts_begin(s: *SqSession, sql: string) -> u64
+    s.ok("BEGIN")
+    val active = s.e.store.active
+    val id = active[active.len() - 1].id
+    if sql.len > 0 then s.ok(sql)
+    id
+
+private ts_txn(s: *SqSession, sql: string, ending: string) -> u64
+    val id = ts_begin(s, sql)
+    s.ok(ending)
+    id
+
+/** A transaction and what must be answered of it, `saved` once a checkpoint holds that. */
+private struct TsFate
+    id: u64
+    want: string
+    saved: bool
+
+/** The mode and durability pairs a database can have. */
+private ts_kinds() -> [3](u8, u8) =
+    [(ControlModeDisk, ControlDurabilityLog), (ControlModeMemory, ControlDurabilityLog), (ControlModeMemory, ControlDurabilitySnapshot)]
+
+private ts_check(db: *MsDb, fates: Buf[TsFate], what: string, file: string = __FILE__, line: long = __LINE__)
+    for f in fates
+        assert_eq(ts_status(db, f.id), f.want, s"$what: transaction ${f.id}", file, line)
+
+/** Runs of a database, each ended in turn by a close, a crash, a checkpoint and a crash, and a checkpoint
+ * with more after it and a crash; each opened in the mode it was in, or with `change` in the other. Every
+ * transaction of every run is asked for in each.
+ */
+private ts_runs(mode: u8, durability: u8, change: bool)
+    val k = ms_disks("fates", 900)
+    val fates = buf[TsFate]()
+    var at = mode
+    var db = ms_open(k, Some(mode), 0, durability)
+    db.s.ok("CREATE TABLE t (id int64 PRIMARY KEY, v text)")
+    var key = 0
+
+    for run in 0..<12
+        val first = fates.len()
+
+        for part in 0..<2
+            key += 10
+            val done = ts_txn(&db.s, s"INSERT INTO t VALUES ($key, 'x')", "COMMIT")
+            fates.push(TsFate(done, ts_status(&db, done), false))
+            assert(fates[fates.len() - 1].want.starts_with("committed "))
+            fates.push(TsFate(ts_txn(&db.s, s"INSERT INTO t VALUES (${key + 1}, 'x')", "ROLLBACK"), "aborted", false))
+            fates.push(TsFate(ts_txn(&db.s, "SELECT id FROM t", "COMMIT"), "committed", false))
+            fates.push(TsFate(ts_txn(&db.s, "", "ROLLBACK"), "aborted", false))
+
+            // One open across the checkpoint that then commits, and one that never ends.
+            var x = db.other()
+            val across = ts_begin(&x, s"INSERT INTO t VALUES (${key + 2}, 'x')")
+            var y = db.other()
+            val left = ts_begin(&y, s"INSERT INTO t VALUES (${key + 3}, 'x')")
+            assert_eq(ts_status(&db, left), "in progress")
+
+            if run % 4 >= 2 && part == 0
+                ms_checkpoint(&db)
+
+                for i in first..<fates.len()
+                    fates[i].saved = true
+
+            x.ok("COMMIT")
+            fates.push(TsFate(across, ts_status(&db, across), false))
+            y.ok("ROLLBACK")
+            fates.push(TsFate(left, "aborted", false))
+            if run % 4 == 2 then break
+
+        var z = db.other()
+        fates.push(TsFate(ts_begin(&z, s"INSERT INTO t VALUES (${key + 4}, 'x')"), "aborted", false))
+        var idle = db.other()
+        fates.push(TsFate(ts_begin(&idle, ""), "aborted", false))
+        ts_check(&db, ts_ended(&db, fates), s"run $run")
+
+        for i in 0..<fates.len()
+            for j in 0..<i
+                assert(fates[i].id != fates[j].id, "an id is given out once")
+
+        val closed = run % 4 == 0
+
+        if closed
+            db.dir.close().unwrap()
+        else
+            db.dir.wal.flush().unwrap()
+            db.dir.abandon()
+
+            // A crash forgets a commit that wrote nothing, and one no snapshot holds.
+            for i in 0..<fates.len()
+                if !fates[i].saved && (fates[i].want == "committed" || (at == ControlModeMemory && durability == ControlDurabilitySnapshot)) then fates[i].want = "aborted"
+
+        k.die(KeepNone)
+
+        for i in 0..<fates.len()
+            fates[i].saved = true
+
+        if change then at = ms_other(at)
+        db = ms_open(k, Some(at), 0, if at == ControlModeMemory then durability else ControlDurabilityLog)
+        ts_check(&db, fates, s"after run $run")
+
+        // Settled: what recovery found is saved only by the next checkpoint, so some ask again after a crash.
+        if run % 3 == 0
+            db.dir.abandon()
+            k.die(KeepNone)
+            db = ms_open(k, None, 0, if at == ControlModeMemory then durability else ControlDurabilityLog)
+            ts_check(&db, fates, s"after run $run and another crash")
+
+    ms_done(&db)
+
+// Those of `fates` whose transaction is over in `db`.
+private ts_ended(db: *MsDb, fates: Buf[TsFate]) -> Buf[TsFate]
+    val out = buf[TsFate]()
+
+    for f in fates
+        if ts_status(db, f.id) != "in progress" then out.push(f)
+
+    out
+
+@test
+every_outcome_outlives_closes_crashes_and_checkpoints_on_disk() = ts_runs(ControlModeDisk, ControlDurabilityLog, false)
+
+@test
+every_outcome_outlives_closes_crashes_and_snapshots_in_memory_mode() = ts_runs(ControlModeMemory, ControlDurabilityLog, false)
+
+@test
+every_outcome_outlives_closes_crashes_and_snapshots_at_snapshot_durability() = ts_runs(ControlModeMemory, ControlDurabilitySnapshot, false)
+
+@test
+every_outcome_outlives_changes_of_mode() = ts_runs(ControlModeDisk, ControlDurabilityLog, true)
+
+@test
+every_outcome_outlives_changes_of_mode_at_snapshot_durability() = ts_runs(ControlModeMemory, ControlDurabilitySnapshot, true)
+
+@test
+an_id_given_out_before_a_crash_is_never_given_out_again()
+    for (mode, durability) in ts_kinds()
+        val k = ms_disks("once", 910)
+        var db = ms_open(k, Some(mode), 0, durability)
+        db.s.ok("CREATE TABLE t (id int64 PRIMARY KEY, v text)")
+        ms_checkpoint(&db)
+
+        for run in 0..<3
+            // Neither leaves a record: one only read, and the other's were never synced.
+            val read = ts_txn(&db.s, "SELECT id FROM t", "COMMIT")
+            var x = db.other()
+            val lost = ts_begin(&x, "INSERT INTO t VALUES (1, 'a')")
+            db.dir.abandon()
+            k.die(KeepNone)
+            db = ms_open(k, None, 0, durability)
+            val next = ts_txn(&db.s, s"INSERT INTO t VALUES (${run + 10}, 'b')", "COMMIT")
+            assert(next > lost && lost > read, s"$read, $lost, then $next")
+            assert_eq(ts_status(&db, lost), "aborted", "and not the outcome of another")
+            assert_eq(ts_status(&db, read), "aborted")
+            assert(ts_status(&db, next).starts_with("committed "))
+
+        ms_done(&db)
+
+@test
+a_clean_close_skips_no_id()
+    for (mode, durability) in ts_kinds()
+        val k = ms_disks("noskip", 911)
+        var db = ms_open(k, Some(mode), 0, durability)
+        db.s.ok("CREATE TABLE t (id int64 PRIMARY KEY, v text)")
+        val last = ts_txn(&db.s, "", "COMMIT")
+        db.dir.close().unwrap()
+        db = ms_open(k, None, 0, durability)
+        assert_eq(ts_txn(&db.s, "", "COMMIT"), last + 1)
+        ms_done(&db)
+
+@test
+room_for_ids_is_made_once_for_many_transactions_and_grows_with_their_number()
+    val k = ms_disks("room", 912)
+    var db = ms_open(k, Some(ControlModeMemory))
+    db.s.ok("CREATE TABLE t (id int64 PRIMARY KEY, v text)")
+    val first = k.control().unwrap()
+    assert(first.txn_id_limit >= TxnIdRoomMin)
+
+    for _ in 0..<100
+        ts_txn(&db.s, "", "COMMIT")
+
+    assert_eq(k.control().unwrap(), first, "and CONTROL is not written again meanwhile")
+    val from = db.dir.first_id
+    db.dir.make_ids(from + 50000).unwrap()
+    assert_eq(k.control().unwrap().txn_id_limit, from + 100000)
+    db.dir.make_ids(from + 9000000).unwrap()
+    assert_eq(k.control().unwrap().txn_id_limit, from + 9000000 + TxnIdRoomMax)
+    ms_done(&db)
+
+@test
+no_id_is_given_out_once_control_cannot_be_written_for_it()
+    for (mode, durability) in ts_kinds()
+        val k = ms_disks("noroom", 913)
+        var db = ms_open(k, Some(mode), 0, durability)
+        db.s.ok("CREATE TABLE t (id int64 PRIMARY KEY, v text); INSERT INTO t VALUES (1, 'a')")
+        db.dir.close().unwrap()
+        db = ms_open(k, None, 0, durability)
+        k.ctl.fail_next_sync(KeepNone)
+        assert_eq(db.s.code("INSERT INTO t VALUES (2, 'b')"), "D4004")
+        assert_eq(db.s.code("SELECT id FROM t"), "D4004", "the sync is not tried again")
+        assert(db.dir.close().is_err())
+        k.die(KeepNone)
+        db = ms_open(k, None, 0, durability)
+        assert_eq(db.s.rows("SELECT id FROM t").len(), usize(1))
+        ms_done(&db)
+
+@test
+an_id_never_given_out_has_no_outcome()
+    for (mode, durability) in ts_kinds()
+        val k = ms_disks("never", 914)
+        var db = ms_open(k, Some(mode), 0, durability)
+        val id = ts_txn(&db.s, "", "COMMIT")
+
+        for never in [u64(0), id + 1, id + 100000, 0xffffffffffffffff]
+            assert_eq(ts_status(&db, never), "W2010", s"$never")
+
+        ms_done(&db)
+
+@test
+a_commit_the_log_failed_at_is_in_progress_until_recovery_decides_it()
+    for mode in [ControlModeDisk, ControlModeMemory]
+        for keep in [KeepNone, KeepAll]
+            val k = ms_disks("unsure", 915)
+            var db = ms_open(k, Some(mode))
+            db.s.ok("CREATE TABLE t (id int64 PRIMARY KEY, v text)")
+            val id = ts_begin(&db.s, "INSERT INTO t VALUES (1, 'a')")
+
+            for f in k.log.files
+                f.disk.fail_next_sync(keep)
+
+            assert_eq(db.s.code("COMMIT"), "T2001")
+            assert_eq(ts_status(&db, id), "in progress")
+            db.dir.abandon()
+            k.die(KeepNone)
+            db = ms_open(k)
+            val rows = db.s.rows("SELECT id FROM t").len()
+            assert_eq(ts_status(&db, id).starts_with("committed "), rows == 1)
+            assert(rows == 1 || ts_status(&db, id) == "aborted")
+            ms_done(&db)
+
+// The object id of table `name` of `c`.
+private cat_table_named(c: MemCatalog, name: string) -> u64
+    for t in c.tables
+        if t.name == name then return t.oid
+
+    panic(s"no table $name")
+
+@test
+a_transaction_that_only_locked_has_no_number_after_a_crash_either()
+    for mode in [ControlModeDisk, ControlModeMemory]
+        val k = ms_disks("locked", 916)
+        var db = ms_open(k, Some(mode))
+        db.s.ok("CREATE TABLE t (id int64 PRIMARY KEY, v text); INSERT INTO t VALUES (1, 'a')")
+        val st = db.store()
+        val l = st.begin(Serializable)
+        val table = cat_table_named(st.latest_catalog(), "t")
+        val key = st.key_bytes(st.table_data(table).unwrap(), st_key(1)).unwrap()
+        assert(st.rows.lock(l.id, table, key.view()).is_ok())
+        l.locks.push(st_key(1))
+        st.commit(l).unwrap()
+        assert_eq(ts_status(&db, l.id), "committed")
+        db.s.ok("INSERT INTO t VALUES (2, 'b')")
+        db.dir.abandon()
+        k.die(KeepNone)
+        db = ms_open(k)
+        assert_eq(ts_status(&db, l.id), "committed")
+        ms_done(&db)
+
+@test
+the_wire_answers_for_a_transaction_of_an_earlier_run()
+    for (mode, durability) in ts_kinds()
+        val k = ms_disks("wire", 917)
+        var db = ms_open(k, Some(mode), 0, durability)
+        db.s.ok("CREATE TABLE t (id int64 PRIMARY KEY, v text)")
+        val done = ts_txn(&db.s, "INSERT INTO t VALUES (1, 'a')", "COMMIT")
+        val back = ts_txn(&db.s, "INSERT INTO t VALUES (2, 'a')", "ROLLBACK")
+        val empty = ts_txn(&db.s, "", "COMMIT")
+        val c = db.rows().last_commit
+        db.dir.close().unwrap()
+        db = ms_open(k, None, 0, durability)
+        var d = ew_duo(db.s.e)
+        assert(d.seen(d.send(TransactionStatus(done)))[0] == TxnStatus(Committed, Some(c)))
+        assert(d.seen(d.send(TransactionStatus(back)))[0] == TxnStatus(Aborted, None))
+        assert(d.seen(d.send(TransactionStatus(empty)))[0] == TxnStatus(Committed, None))
+        ms_done(&db)
+
+@test
+an_outcome_is_known_for_24_hours_of_the_database_s_time_whatever_the_restarts()
+    for (mode, durability) in ts_kinds()
+        val k = ms_disks("day", 918)
+        val clock: &ManualClock = ManualClock(777)
+        var db = ms_try(k, Some(mode), 0, durability, clock).unwrap()
+        db.s.ok("CREATE TABLE t (id int64 PRIMARY KEY, v text)")
+        val id = ts_txn(&db.s, "INSERT INTO t VALUES (1, 'a')", "COMMIT")
+        val was = ts_status(&db, id)
+        ms_checkpoint(&db)
+
+        // 23 hours and 59 minutes, closed every six hours, each run's clock starting lower than the last.
+        for i in 0..<4
+            clock.ms += 6 * 3600000 - (if i == 3 then 60000 else 0)
+            db.s.ok(s"INSERT INTO t VALUES (${i + 2}, 'b')")
+            db.dir.close().unwrap()
+            clock.ms = u64(700 - i)
+            db = ms_try(k, None, 0, durability, clock).unwrap()
+            assert_eq(ts_status(&db, id), was, s"close $i")
+
+        clock.ms += 59999
+        db.s.ok("INSERT INTO t VALUES (10, 'b')")
+        ms_checkpoint(&db)
+        assert_eq(ts_status(&db, id), was)
+        db.dir.close().unwrap()
+        db = ms_try(k, None, 0, durability, clock).unwrap()
+        assert_eq(ts_status(&db, id), was)
+        clock.ms += 1
+        db.s.ok("INSERT INTO t VALUES (11, 'b')")
+        ms_checkpoint(&db)
+        db.dir.close().unwrap()
+        db = ms_try(k, None, 0, durability, clock).unwrap()
+        assert_eq(ts_status(&db, id), "W2010", "24 hours after its checkpoint")
+        ms_done(&db)
+
+@test
+a_directory_with_no_status_files_opens_and_answers_from_its_checkpoint_on()
+    for (mode, durability) in ts_kinds()
+        val k = ms_disks("before", 919)
+        var db = ms_open(k, Some(mode), 0, durability)
+        db.s.ok("CREATE TABLE t (id int64 PRIMARY KEY, v text)")
+        val old = ts_txn(&db.s, "INSERT INTO t VALUES (1, 'a')", "COMMIT")
+        db.dir.close().unwrap()
+
+        // CONTROL as it is without the fields of the outcomes, in both slots.
+        var c = k.control().unwrap()
+        c.txn_id_limit = 0
+        c.status_file = 0
+        c.status_len = 0
+        c.open_ms = 0
+
+        for slot in 0..<u64(2)
+            k.ctl.write_blocks(slot, control_encode(c).view()).unwrap()
+
+        k.ctl.sync().unwrap()
+        k.status.files = buf()
+
+        db = ms_open(k, None, 0, durability)
+        assert_eq(db.s.rows("SELECT id FROM t").len(), usize(1))
+        assert_eq(ts_status(&db, old), "W2010")
+        val new = ts_txn(&db.s, "INSERT INTO t VALUES (2, 'b')", "COMMIT")
+        val was = ts_status(&db, new)
+        db.dir.close().unwrap()
+        db = ms_open(k, None, 0, durability)
+        assert_eq(ts_status(&db, old), "W2010")
+        assert_eq(ts_status(&db, new), was)
+        ms_done(&db)
+
+@test
+what_is_committed_while_a_snapshot_runs_is_kept_by_a_clean_close()
+    for durability in [ControlDurabilityLog, ControlDurabilitySnapshot]
+        val k = ms_disks("running", 920)
+        var db = ms_open(k, Some(ControlModeMemory), 0, durability)
+        db.s.ok("CREATE TABLE t (id int64 PRIMARY KEY, v text); INSERT INTO t VALUES (1, 'a')")
+        _ = db.dir.snapshot_begin().unwrap()
+        val id = ts_txn(&db.s, "INSERT INTO t VALUES (2, 'b')", "COMMIT")
+        val was = ts_status(&db, id)
+        db.dir.close().unwrap()
+        k.die(KeepNone)
+        db = ms_open(k, None, 0, durability)
+        assert_eq(db.s.rows("SELECT id FROM t").len(), usize(2), "both rows")
+        assert_eq(ts_status(&db, id), was)
+        ms_done(&db)
+
+
+// -- a fault at every I/O ------------------------------------------------------------------------------------
+
+/** A database with a transaction of each end before and after a checkpoint, and one open: for each that
+ * inserts a row, its id and the row's.
+ */
+private struct TsDead
+    k: &MsDisks
+    db: MsDb
+    fates: Buf[TsFate]
+    /** The transactions that inserted a row, and its key. */
+    rows: Buf[(u64, i64)]
+    last: u64
+
+private ts_dead(mode: u8, durability: u8) -> TsDead
+    val k = ms_disks("io", 930)
+    var db = ms_open(k, Some(mode), 0, durability)
+    val fates = buf[TsFate]()
+    val rows = buf[(u64, i64)]()
+    db.s.ok("CREATE TABLE t (id int64 PRIMARY KEY, v text)")
+    var x = db.other()
+    val across = ts_begin(&x, "INSERT INTO t VALUES (100, 'x')")
+
+    for i in 1..3
+        val id = ts_txn(&db.s, s"INSERT INTO t VALUES ($i, 'a')", "COMMIT")
+        fates.push(TsFate(id, ts_status(&db, id), i < 3))
+        rows.push((id, i64(i)))
+        val back = ts_txn(&db.s, s"INSERT INTO t VALUES (${i + 50}, 'a')", "ROLLBACK")
+        fates.push(TsFate(back, "aborted", i < 3))
+        rows.push((back, i64(i + 50)))
+
+        if i == 2
+            ms_checkpoint(&db)
+            x.ok("COMMIT")
+            fates.push(TsFate(across, ts_status(&db, across), false))
+            rows.push((across, 100))
+
+    val left = ts_begin(&x, "INSERT INTO t VALUES (200, 'x')")
+    fates.push(TsFate(left, "aborted", false))
+    rows.push((left, 200))
+    db.dir.wal.flush().unwrap()
+    TsDead(k, db, fates, rows, left)
+
+/** `db`, opened after a fault, answers of every transaction of `f` what its rows show, and of those whose
+ * end a log or a finished checkpoint held exactly what it answered before.
+ */
+private ts_agrees(db: *MsDb, f: TsDead, durable: bool, what: string)
+    for (id, key) in f.rows
+        val there = db.s.rows(s"SELECT id FROM t WHERE id = $key").len() == 1
+        val said = ts_status(db, id)
+        assert_eq(said.starts_with("committed "), there, s"$what: transaction $id, $said")
+        assert(there || said == "aborted", s"$what: transaction $id, $said")
+
+    for x in f.fates
+        if x.saved || durable then assert_eq(ts_status(db, x.id), x.want, s"$what: transaction ${x.id}")
+
+/** Each fault at each I/O of `act`, on a database of `ts_dead`: it opens, in its mode or the other, answers
+ * as its rows are, gives out no id twice, and answers the same after a close and after a crash.
+ */
+private ts_at_each_io(mode: u8, durability: u8, act: (*MsDb) -> Result[unit, CodecError])
+    var whole = ts_dead(mode, durability)
+    val count = sim_fuse(0xFFFFFFFF, DkCrash(KeepNone))
+    val before = ts_status_ios(whole.k)
+    whole.k.arm(count)
+    act(&whole.db).unwrap()
+    assert(ts_status_ios(whole.k) >= before + 2, "the status file is written and synced among them")
+    whole.k.die(KeepAll)
+    remove_dir_all(whole.k.path).unwrap()
+
+    for fault in [DkCrash(KeepNone), DkCrash(KeepDrawn), DkWriteError(0), DkSyncFail(KeepNone), DkSyncFail(KeepAll)]
+        for at in 0..<count.count
+            if !count.fits_at(at, fault) then continue
+            var f = ts_dead(mode, durability)
+            val fuse = sim_fuse(at, fault)
+            f.k.arm(fuse)
+            val how = ms_code(act(&f.db))
+            val what = s"I/O $at of ${count.count}, ${fuse.where}"
+            assert(fuse.blown && how == "D4004", s"$what: $how")
+            f.db.dir.abandon()
+            f.k.die(KeepDrawn)
+            val to = if at % 2 == 0 then mode else ms_other(mode)
+            val log = durability == ControlDurabilityLog
+            val with = if to == ControlModeMemory then durability else ControlDurabilityLog
+            var db = ms_open(f.k, Some(to), 0, with)
+            ts_agrees(&db, f, log, what)
+            val next = ts_txn(&db.s, "INSERT INTO t VALUES (300, 'n')", "COMMIT")
+            assert(next > f.last, s"$what: $next after ${f.last}")
+            f.rows.push((next, 300))
+
+            if at % 3 == 0
+                db.dir.close().unwrap()
+            else
+                ms_checkpoint(&db)
+                db.dir.abandon()
+
+            f.k.die(KeepNone)
+            db = ms_open(f.k, None, 0, with)
+            ts_agrees(&db, f, log, s"$what, and a restart")
+            ms_done(&db)
+
+private ts_status_ios(k: &MsDisks) -> u64
+    var n: u64 = 0
+
+    for f in k.status.files
+        n += f.disk.next_op()
+
+    n
+
+private ts_checkpoint(db: *MsDb) -> Result[unit, CodecError]
+    if db.dir.on_disk() then _ = db.dir.checkpoint()? else _ = db.dir.snapshot()?
+    Ok(())
+
+private ts_close(db: *MsDb) -> Result[unit, CodecError] = db.dir.close()
+
+@test
+a_fault_at_each_io_of_a_checkpoint_leaves_every_outcome_true() = ts_at_each_io(ControlModeDisk, ControlDurabilityLog, ts_checkpoint)
+
+@test
+a_fault_at_each_io_of_a_snapshot_leaves_every_outcome_true() = ts_at_each_io(ControlModeMemory, ControlDurabilityLog, ts_checkpoint)
+
+@test
+a_fault_at_each_io_of_a_snapshot_at_snapshot_durability_leaves_every_outcome_true() = ts_at_each_io(ControlModeMemory, ControlDurabilitySnapshot, ts_checkpoint)
+
+@test
+a_fault_at_each_io_of_a_close_leaves_every_outcome_true()
+    for (mode, durability) in ts_kinds()
+        ts_at_each_io(mode, durability, ts_close)
+
+@test
+a_checkpoint_stopped_before_control_names_its_outcomes_leaves_the_log_to_tell_them()
+    var d = ts_dead(ControlModeDisk, ControlDurabilityLog)
+    _ = d.db.dir.checkpoint_until(CkptAfterStatus).unwrap()
+    d.db.dir.abandon()
+    d.k.die(KeepNone)
+    var db = ms_open(d.k)
+    ts_agrees(&db, d, true, "a checkpoint")
+    ms_done(&db)
+    var m = ts_dead(ControlModeMemory, ControlDurabilityLog)
+    _ = m.db.dir.snapshot_until(SnapAfterStatus).unwrap()
+    m.db.dir.abandon()
+    m.k.die(KeepNone)
+    db = ms_open(m.k)
+    ts_agrees(&db, m, true, "a snapshot")
+    ms_done(&db)
+
+@test
+a_status_write_that_fails_ends_the_checkpoint_and_the_next_one_keeps_the_outcomes()
+    var d = ts_dead(ControlModeDisk, ControlDurabilityLog)
+    val old = d.k.control().unwrap()
+    val disk = d.k.status.disk(status_file_name(1)).unwrap()
+    disk.schedule(disk.next_op(), DkWriteError(0))
+    assert_eq(ms_code(d.db.dir.checkpoint()), "D4004")
+    assert_eq(d.k.control().unwrap().redo_lsn, old.redo_lsn)
+    assert_eq(d.db.s.code("INSERT INTO t VALUES (400, 'on')"), "ok", "nothing else stops")
+    d.db.dir.checkpoint().unwrap()
+    assert(d.k.control().unwrap().status_len > old.status_len)
+    d.db.dir.abandon()
+    d.k.die(KeepNone)
+    var db = ms_open(d.k)
+    ts_agrees(&db, d, true, "after the next checkpoint")
+    ms_done(&db)

@@ -13,13 +13,6 @@ import sysl.buf.{Buf, buf}
 // has ended, or failed with `lock_timeout` once it has waited its transaction's `lock_timeout_ms` on
 // the engine's `Clock` (`wire-protocol.md` §7.5).
 
-/** A transaction that committed through the engine, and its commit number, absent when its write
- * set was empty (`wire-protocol.md` §5.4 rule 1).
- */
-private struct Ended
-    txid: u64
-    commit: Option[u64]
-
 /** A statement in a role's plan cache (`wire-protocol.md` §4.4 rule 5): the tree of shape `shape`, the
  * catalog version it was last validated against, and its result type then.
  */
@@ -69,8 +62,7 @@ private struct Opened
 
 /** The database a server serves: its store (which holds the catalog), the statement time `now()`
  * answers, in microseconds since the epoch, which the server sets, the clock a row-lock wait is
- * measured on, the explicit transactions open on any connection, the commits made through it, and
- * the plan cache.
+ * measured on, the explicit transactions open on any connection, and the plan cache.
  */
 struct Engine
     store: &Store
@@ -78,14 +70,13 @@ struct Engine
     clock: &Clock
     private next_cursor: u64
     private open: Buf[Opened]
-    private ended: Buf[Ended]
     private cache: Buf[Cached]
-    /** `status_horizon` ([ISO] §5.4): an id below it is of a transaction that ended before the log this
-     * database was recovered from begins. Its outcome is known only where `ended` or `undone` has it.
+    /** The directory the database is in, which makes room for the transaction ids handed out and knows
+     * how the transactions of earlier runs ended; `None` for a database in memory alone.
      */
-    private status_horizon: u64
-    /** The transactions recovery found aborted, or rolled back. */
-    private undone: Buf[u64]
+    private home: Option[&DataDir]
+    /** The transactions whose commit the log failed at (`commit_unknown`): recovery decides them. */
+    private unsure: Buf[u64]
 
     /** A connection of role `role`, as a server session drives it; its handshake makes the role the
      * user it authenticated.
@@ -196,12 +187,21 @@ struct Engine
     /** A transaction with `options`, already filled from the connection's defaults; the server's
      * defaults are serializable, not read-only and `synchronous = on` (§5.2 rule 2). On a primary every `after` this
      * server acknowledged is within its horizon, so a larger one names a commit it never made
-     * (`token_not_in_history`).
+     * (`token_not_in_history`). The id the client is given is one no open after a crash gives out again
+     * (`DataDir.make_ids`).
      */
     private begin(*self, options: TxnOptions) -> Result[&Txn, Failure]
         val after = options.after.unwrap_or(0)
         if after > self.store.horizon then
             return Err(failure("T2003", s"commit $after is not in this server's history"))
+
+        self.home match
+            Some(d) ->
+                if self.store.next_txid >= d.control.txn_id_limit
+                    d.make_ids(self.store.next_txid) match
+                        Ok(_) -> ()
+                        Err(e) -> return Err(failure_of(e))
+            None -> ()
 
         val t = self.store.begin(options.isolation.unwrap_or(Serializable), options.read_only.unwrap_or(false))
         t.sync = options.synchronous.unwrap_or(On)
@@ -243,10 +243,10 @@ struct Engine
             Ok(c) ->
                 val store = self.store
                 if wrote then run_fills(store, t.id)
-                val commit = if wrote then Some(c) else None
-                self.ended.push(Ended(t.id, commit))
-                Ok(commit)
-            Err(e) -> Err(failure_in(e, t, None))
+                Ok(if wrote then Some(c) else None)
+            Err(e) ->
+                if e.code == "T2001" then self.unsure.push(t.id)
+                Err(failure_in(e, t, None))
 
     /** `f`, which happened in explicit transaction `t` if there is one, which it aborts (§5.3 rule 1). */
     private aborting(*self, t: Option[&Txn], f: Failure) -> Failure
@@ -256,35 +256,36 @@ struct Engine
                 Failure(f.entries, Some(x.id), f.tuple)
             None -> f
 
-    /** Takes what recovery found of the transactions before this start, for `status`: those its log
-     * holds the commit of are committed and those it undid aborted. Every transaction from
-     * `next_txn_id` on, the checkpoint's, has its end in that log if it committed; an older one the log
-     * says nothing of ended before it, no one knows how.
+    /** What became of transaction `txid` ([ISO] §5.4): as the store's transaction table has it when that
+     * can tell, and else as the status files do. No guess is made, since a client told `aborted` runs
+     * the transaction again: an id no one knows the end of, or that was never given out, is
+     * `status_horizon_passed` (`W2010`).
      */
-    recovered(&self, a: RecoveryAnalysis, next_txn_id: u64)
-        var e = self
-        e.status_horizon = next_txn_id
-
-        for c in a.commits
-            e.ended.push(Ended(c.txn, Some(c.commit_seq)))
-        for t in a.aborted
-            e.undone.push(t)
-        for l in a.losers
-            e.undone.push(l.txn)
-
     private status(self, txid: u64) -> Result[Outcome, Failure]
-        for e in self.ended
-            if e.txid == txid then return Ok(Outcome(Committed, e.commit))
+        val t = self.store.rows.txn_of(txid) match
+            Some(t) -> t
+            None -> return Err(failure("W2010", s"this database has given out no transaction $txid"))
 
-        if self.is_live(txid) then return Ok(Outcome(InProgress, None))
+        if t.state == UndoTxnActive
+            // Once the log has stopped, one whose rollback could not finish has no commit to come.
+            val ended = !self.is_live(txid) && self.store.rows.log_failure().is_some()
+            return Ok(Outcome(if ended then Aborted else InProgress, None))
 
-        // No guess is made for a transaction that ended before the recovered log begins: a client told
-        // `aborted` runs it again ([ISO] §5.4).
-        if txid < self.status_horizon && !self.undone.iter().any((t) -> t == txid)
-            return Err(failure("W2010", s"transaction $txid ended before the log this database was recovered from: its outcome is not known"))
+        if t.state == UndoTxnAborted then return Ok(Outcome(Aborted, None))
+        if self.unsure.iter().any((u) -> u == txid) then return Ok(Outcome(InProgress, None))
 
-        // Every other transaction not live and not committed was aborted ([ISO] §5.4).
-        Ok(Outcome(Aborted, None))
+        // An entry from before the log this run recovered says committed for want of anything else, and
+        // has no number.
+        val d = self.home match
+            Some(d) -> if txid >= d.table_from || t.commit != 0 then None else Some(d)
+            None -> None
+
+        d match
+            None -> Ok(Outcome(Committed, if t.numbered then Some(t.commit) else None))
+            Some(d) -> d.outcome(txid) match
+                Ok(Some(e)) -> Ok(Outcome(if e.code == StatusAborted then Aborted else Committed, if e.code == StatusCommitted then Some(e.seq) else None))
+                Ok(None) -> Err(failure("W2010", s"the outcome of transaction $txid is no longer kept"))
+                Err(e) -> Err(failure_of(e))
 end Engine
 
 /** An engine over a database whose catalog is `catalog` and which holds no rows yet, measuring
@@ -293,9 +294,9 @@ end Engine
 engine(catalog: MemCatalog, now: i64, clock: &Clock) -> &Engine = engine_over(mem_store(catalog), now, clock)
 
 /** An engine over `store`, whatever its rows and catalog (a new store's or a reopened one's), measuring
- * row-lock waits on `clock`.
+ * row-lock waits on `clock`. `home` is the directory the store was opened from, if there is one.
  */
-engine_over(store: &Store, now: i64, clock: &Clock) -> &Engine = Engine(store, now, clock, 1, buf(), buf(), buf(), 0, buf())
+engine_over(store: &Store, now: i64, clock: &Clock, home: Option[&DataDir] = None) -> &Engine = Engine(store, now, clock, 1, buf(), buf(), home, buf())
 
 /** One connection to an engine, of role `role`: the `Executor` its server session drives. A server
  * session's handshake makes the role the user it authenticated.
