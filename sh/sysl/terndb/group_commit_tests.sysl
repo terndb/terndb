@@ -1,0 +1,587 @@
+module sh.sysl.terndb
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_temp_dir, remove_dir_all}
+import sysl.path.join
+import sysl.process.pid
+import sysl.sync.Atomic
+import sysl.time.{millis, monotonic, sleep}
+
+// Commits of several sessions sharing a sync of the log (`engine.sysl` `sync_aside`,
+// `log_syncer.sysl`, `isolation.md` §6): what each session is told, and when, while the log is not
+// durable yet. The syncing thread is held back by the log's own file lock, which a flush takes before
+// it looks at what is appended: while a test holds it, no sync can begin, and everything appended by
+// the time the test lets go is in the next one. So the tests go by order and counts, never by time.
+
+/** An engine over a log in a simulated directory, its commits synced by a thread. */
+private struct Gc
+    dir: &SimWalDir
+    wal: &Wal
+    e: &Engine
+
+private gc_nothing() = ()
+
+/** `t (id int64 primary key, n int64)` holding row 0, over a log of its own. */
+private gc_open(seed: u64) -> Gc
+    val (d, w) = wt_new(seed)
+    val e = engine_over(mem_store_with(sql_catalog(), wal_sink(w)), 1700000000000000, ManualClock(0))
+    var c = ew_duo(e)
+    esq_run(&c, 0, "CREATE TABLE t (id int64 PRIMARY KEY, n int64)")
+    esq_run(&c, 0, "INSERT INTO t VALUES (0, 0)")
+    e.sync_aside(&*w, () -> gc_nothing())
+    Gc(d, w, e)
+
+impl Gc
+    /** No sync begins until `go`. */
+    hold(self)
+        val _ = self.wal.io.lock_raw()
+
+    go(self) = self.wal.io.unlock_raw()
+
+    /** Ends the syncing thread, which must be before the log goes. */
+    done(self) = self.e.sync_inline()
+
+/** Ticks `d` until stream `s` has ended, or ten seconds pass; the kinds of its replies. */
+private gc_end(d: *Duo, s: u64) -> string
+    val deadline = monotonic().us + 10_000_000
+    loop
+        d.tick(d.now)
+        val k = ew_kinds(d.on(s))
+        if gc_ended(d, s) || monotonic().us >= deadline then return k
+        sleep(millis(1))
+
+private gc_ended(d: *Duo, s: u64) -> bool
+    for m in d.on(s)
+        if is_terminal(m) then return true
+    false
+
+/** The code of the error that ended `s`, or "ok" for another end. */
+private gc_code(d: *Duo, s: u64) -> string
+    _ = gc_end(d, s)
+    for m in d.on(s)
+        m match
+            ErrorReply(e) -> return e.entries[0].code
+            _ -> ()
+    "ok"
+
+private gc_insert(d: *Duo, id: u64) -> u64 = d.send(esq_sql(0, s"INSERT INTO t VALUES ($id, $id)"))
+
+/** The transaction id in the `ResultHeader` on `s`. */
+private gc_txid(d: *Duo, s: u64) -> u64
+    for m in d.on(s)
+        m match
+            ResultHeaderMsg(h) -> return h.txid
+            _ -> ()
+    0
+
+private gc_status(d: *Duo, txid: u64) -> TxnStatusSeen
+    for m in d.on(d.send(TransactionStatus(txid)))
+        m match
+            TxnStatus(s, c) -> return TxnStatusSeen(s, c)
+            _ -> ()
+    panic("TransactionStatus answers")
+
+private struct TxnStatusSeen
+    state: TxnState
+    commit: Option[u64]
+
+private gc_rows(d: *Duo, s: u64) -> usize = ew_rows(d.on(s)).len()
+
+private gc_options(level: Isolation, sync: Option[Synchronous] = None, read_only: bool = false) -> TxnOptions =
+    TxnOptions(Some(level), sync, Some(read_only), None, None, None, None)
+
+// -- sharing a sync -------------------------------------------------------------------------------
+
+@test
+the_commits_of_many_sessions_that_wait_together_share_one_sync_and_keep_their_order()
+    val g = gc_open(1)
+    val clients = buf[Duo]()
+    for _ in 0..<8
+        clients.push(ew_duo(g.e))
+    val before = g.wal.flushes()
+    val base = g.e.store.horizon
+    g.hold()
+    val streams = buf[u64]()
+    for i in 0..<8
+        streams.push(gc_insert(&clients[i], u64(i) + 1))
+
+    // All eight are published, in the order they came, and none is told.
+    assert_eq(g.e.store.horizon, base + 8)
+    for i in 0..<8
+        clients[i].tick(0)
+        assert_eq(ew_kinds(clients[i].on(streams[i])), "header", s"client $i is not told before the sync")
+    assert_eq(g.wal.flushes(), before)
+
+    g.go()
+    for i in 0..<8
+        assert_eq(gc_end(&clients[i], streams[i]), "header complete")
+        assert(ew_complete(clients[i].on(streams[i])).1 == Some(base + u64(i) + 1), s"client $i has its own commit number")
+    assert_eq(g.wal.flushes(), before + 1)
+    assert(g.wal.durable_lsn() >= g.e.store.rows.commit_end, "durable before it was told")
+    g.done()
+
+@test
+an_explicit_commit_waits_and_shares_as_an_implicit_one_does()
+    val g = gc_open(2)
+    var a = ew_duo(g.e)
+    var b = ew_duo(g.e)
+    for d in [&a, &b]
+        _ = d.send(Begin(1, no_txn_options()))
+    esq_run(&a, 1, "INSERT INTO t VALUES (1, 1)")
+    esq_run(&b, 1, "INSERT INTO t VALUES (2, 2)")
+    val before = g.wal.flushes()
+    g.hold()
+    val ca = a.send(Commit(1))
+    val cb = b.send(Commit(1))
+    assert_eq(ew_kinds(a.on(ca)), "")
+    assert_eq(ew_kinds(b.on(cb)), "")
+    g.go()
+    assert_eq(gc_end(&a, ca), "committed")
+    assert_eq(gc_end(&b, cb), "committed")
+    assert_eq(g.wal.flushes(), before + 1)
+    g.done()
+
+@test
+a_session_on_its_own_makes_one_sync_a_commit()
+    val g = gc_open(3)
+    var a = ew_duo(g.e)
+    val before = g.wal.flushes()
+    for i in 1..<9
+        assert_eq(gc_end(&a, gc_insert(&a, u64(i))), "header complete")
+    assert_eq(g.wal.flushes(), before + 8)
+    g.done()
+
+@test
+a_sessions_next_statement_sees_its_commit_that_is_not_durable_yet()
+    val g = gc_open(4)
+    var a = ew_duo(g.e)
+    g.hold()
+    val s = gc_insert(&a, 1)
+    val q = a.send(esq_sql(0, "SELECT id FROM t"))
+    assert_eq(gc_rows(&a, q), 2)
+    assert(!gc_ended(&a, s) && !gc_ended(&a, q), "neither is told as done")
+    g.go()
+    assert_eq(gc_end(&a, s), "header complete")
+    assert_eq(gc_end(&a, q), "header batch complete")
+    g.done()
+
+// -- what depends on a commit that is not durable ---------------------------------------------------
+
+@test
+a_reader_at_on_that_saw_a_commit_ends_only_once_it_is_durable()
+    for level in [Serializable, Snapshot, ReadCommitted]
+        val g = gc_open(5)
+        var a = ew_duo(g.e)
+        var b = ew_duo(g.e)
+        g.hold()
+        val s = gc_insert(&a, 1)
+        val one = b.send(esq_sql(0, "SELECT id FROM t"))
+        _ = b.send(Begin(1, gc_options(level, None, true)))
+        assert_eq(gc_rows(&b, b.send(esq_sql(1, "SELECT id FROM t"))), 2)
+        val two = b.send(Commit(1))
+        b.tick(0)
+        assert(!gc_ended(&b, one) && !gc_ended(&b, two), "the reader is not told before the writer's commit is durable")
+        g.go()
+        assert_eq(gc_end(&b, one), "header batch complete")
+        assert_eq(gc_end(&b, two), "committed")
+        assert_eq(gc_end(&a, s), "header complete")
+        g.done()
+
+@test
+a_reader_whose_snapshot_is_older_than_the_commit_ends_at_once()
+    val g = gc_open(6)
+    var a = ew_duo(g.e)
+    var b = ew_duo(g.e)
+    _ = b.send(Begin(1, gc_options(Snapshot, None, true)))
+    g.hold()
+    val s = gc_insert(&a, 1)
+    assert_eq(gc_rows(&b, b.send(esq_sql(1, "SELECT id FROM t"))), 1)
+    assert_eq(ew_kinds(b.on(b.send(Commit(1)))), "committed")
+    assert(!gc_ended(&a, s), "the writer still waits")
+    g.go()
+    assert_eq(gc_end(&a, s), "header complete")
+    g.done()
+
+@test
+a_duplicate_key_found_against_a_commit_that_is_not_durable_is_told_once_it_is()
+    val g = gc_open(7)
+    var a = ew_duo(g.e)
+    var b = ew_duo(g.e)
+    g.hold()
+    val s = gc_insert(&a, 1)
+    val dup = gc_insert(&b, 1)
+    _ = b.send(Begin(1, no_txn_options()))
+    val inside = b.send(esq_sql(1, "INSERT INTO t VALUES (1, 9)"))
+    b.tick(0)
+    assert(!gc_ended(&b, dup) && !gc_ended(&b, inside), "a row a crash could lose is not told as there")
+    g.go()
+    assert_eq(gc_code(&b, dup), "T3001")
+    assert_eq(gc_code(&b, inside), "T3001")
+    assert_eq(gc_code(&b, b.send(Commit(1))), "T3001")
+    assert_eq(gc_code(&a, s), "ok")
+    g.done()
+
+@test
+a_retryable_failure_waits_for_nothing()
+    val g = gc_open(8)
+    var a = ew_duo(g.e)
+    var b = ew_duo(g.e)
+    _ = b.send(Begin(1, gc_options(Snapshot)))
+    esq_run(&b, 1, "SELECT id FROM t")
+    g.hold()
+    val s = a.send(esq_sql(0, "UPDATE t SET n = 1 WHERE id = 0"))
+    val late = b.send(esq_sql(1, "UPDATE t SET n = 2 WHERE id = 0"))
+    assert(gc_ended(&b, late), "told at once")
+    assert(gc_code(&b, late).starts_with("T1"), "a serialization failure")
+    g.go()
+    assert_eq(gc_code(&a, s), "ok")
+    g.done()
+
+@test
+a_statement_that_waited_for_a_row_lock_waits_for_the_commit_that_let_it_go()
+    val g = gc_open(9)
+    var a = ew_duo(g.e)
+    var b = ew_duo(g.e)
+    _ = a.send(Begin(1, no_txn_options()))
+    esq_run(&a, 1, "DELETE FROM t WHERE id = 0")
+    _ = b.send(Begin(1, gc_options(ReadCommitted)))
+    val w = b.send(esq_sql(1, "UPDATE t SET n = 5 WHERE id = 0"))
+    assert(!gc_ended(&b, w), "parked on the row")
+    g.hold()
+    val ca = a.send(Commit(1))
+    b.tick(0)
+    assert_eq(ew_complete(b.on(w)).0[0], 0, "the row is gone")
+    val cb = b.send(Commit(1))
+    b.tick(0)
+    assert(!gc_ended(&b, cb), "having changed nothing, it still depends on the delete")
+    g.go()
+    assert_eq(gc_end(&a, ca), "committed")
+    assert_eq(gc_end(&b, cb), "committed")
+    g.done()
+
+@test
+a_sequence_value_is_told_once_its_reservation_is_durable()
+    val g = gc_open(10)
+    var a = ew_duo(g.e)
+    esq_run(&a, 0, "CREATE SEQUENCE q")
+    g.hold()
+    val s = a.send(esq_sql(0, "SELECT nextval('q')"))
+    a.tick(0)
+    assert(!gc_ended(&a, s), "the reservation is not durable yet")
+    g.go()
+    assert_eq(gc_end(&a, s), "header batch complete")
+    assert(g.wal.durable_lsn() >= g.e.store.cat.reserved, "durable")
+    g.done()
+
+@test
+a_commit_at_off_and_a_reader_at_off_wait_for_nothing()
+    val g = gc_open(11)
+    var a = ew_duo(g.e)
+    var off = ew_duo(g.e, SessionDefaults(None, Some(Off), None, None, None))
+    g.hold()
+    val s = gc_insert(&a, 1)
+    assert_eq(esq_kinds(&off, 0, "INSERT INTO t VALUES (2, 2)"), "header complete")
+    assert_eq(esq_kinds(&off, 0, "SELECT id FROM t"), "header batch complete")
+    assert_eq(esq_code(&off, 0, "INSERT INTO t VALUES (1, 1)"), "T3001")
+    assert(!gc_ended(&a, s), "the commit at on still waits")
+
+    // A reader at on waits for the commit at off it saw.
+    var b = ew_duo(g.e)
+    val q = b.send(esq_sql(0, "SELECT id FROM t"))
+    assert(!gc_ended(&b, q), "what it saw is not durable")
+    g.go()
+    assert_eq(gc_end(&a, s), "header complete")
+    assert_eq(gc_end(&b, q), "header batch complete")
+    g.done()
+
+@test
+a_ddl_commit_is_durable_when_it_returns_and_carries_the_commits_before_it()
+    val g = gc_open(12)
+    var a = ew_duo(g.e)
+    var b = ew_duo(g.e)
+    g.hold()
+    val s = gc_insert(&a, 1)
+    g.go()
+    esq_run(&b, 0, "CREATE TABLE u (id int64 PRIMARY KEY)")
+    assert(g.wal.durable_lsn() >= g.e.store.rows.commit_end, "its catalog is durable before anyone sees it")
+    a.tick(0)
+    assert_eq(ew_kinds(a.on(s)), "header complete")
+    g.done()
+
+// -- the outcome of a commit that waits -------------------------------------------------------------
+
+@test
+a_commit_that_waits_is_in_progress_to_every_session_and_committed_once_durable()
+    val g = gc_open(13)
+    var a = ew_duo(g.e)
+    var b = ew_duo(g.e)
+    g.hold()
+    val s = gc_insert(&a, 1)
+    val txid = gc_txid(&a, s)
+    assert(gc_status(&a, txid).state == InProgress && gc_status(&b, txid).state == InProgress, "in progress while it can be lost")
+    g.go()
+    assert_eq(gc_end(&a, s), "header complete")
+    val t = gc_status(&b, txid)
+    assert(t.state == Committed && t.commit == ew_complete(a.on(s)).1, "committed under its number")
+    g.done()
+
+@test
+a_session_lost_while_its_commit_waits_leaves_it_committed_and_the_others_answered()
+    val g = gc_open(14)
+    var a = ew_duo(g.e)
+    var b = ew_duo(g.e)
+    val before = g.wal.flushes()
+    g.hold()
+    val s = gc_insert(&a, 1)
+    val txid = gc_txid(&a, s)
+    val t = gc_insert(&b, 2)
+    _ = a.s.lost()
+    assert(gc_status(&b, txid).state == InProgress, "nobody is told more than is known")
+    g.go()
+    assert_eq(gc_end(&b, t), "header complete")
+    assert_eq(g.wal.flushes(), before + 1)
+    assert(gc_status(&b, txid).state == Committed, "the commit stood")
+    assert_eq(ew_rows(b.on(gc_ended_select(&b))).len(), 3)
+    g.done()
+
+private gc_ended_select(d: *Duo) -> u64
+    val q = d.send(esq_sql(0, "SELECT id FROM t"))
+    _ = gc_end(d, q)
+    q
+
+@test
+a_cancel_and_a_timeout_leave_a_commit_that_waits_alone()
+    val g = gc_open(15)
+    var a = ew_duo(g.e)
+    g.hold()
+    val timed = ExecOptions(None, None, None, Some(5))
+    val s = a.send(ExecuteSqlMsg(ExecuteSql(0, None, timed, "INSERT INTO t VALUES (1, 1)", esq_none(), None)))
+    a.cancel(s)
+    a.tick(1000)
+    assert(!gc_ended(&a, s), "it has committed, so it can no longer be cancelled")
+    g.go()
+    assert_eq(gc_end(&a, s), "header complete")
+    g.done()
+
+@test
+a_shutdown_whose_grace_is_over_waits_for_the_sync_and_tells_the_outcome()
+    val g = gc_open(16)
+    var a = ew_duo(g.e)
+    g.hold()
+    val s = gc_insert(&a, 1)
+    a.take_server(a.s.shutdown(0, 0))
+    g.go()
+    a.take_server(a.s.tick(0))
+    assert_eq(ew_kinds(a.on(s)), "header complete")
+    assert(a.server_closed, "and the connection closes")
+    g.done()
+
+// -- a failed sync ----------------------------------------------------------------------------------
+
+@test
+a_failed_sync_leaves_every_commit_that_waited_for_it_unknown()
+    for keep in [KeepNone, KeepAll, KeepDrawn]
+        val g = gc_open(17)
+        val clients = buf[Duo]()
+        for _ in 0..<5
+            clients.push(ew_duo(g.e))
+        g.hold()
+        val streams = buf[u64]()
+        for i in 0..<4
+            streams.push(gc_insert(&clients[i], u64(i) + 1))
+        // The fifth does not commit: it finds a row of a commit that may be lost.
+        val dup = gc_insert(&clients[4], 1)
+        wt_seg(g.dir, g.wal.end_lsn() / WtSeg).fail_next_sync(keep)
+        g.go()
+
+        for i in 0..<4
+            assert_eq(gc_code(&clients[i], streams[i]), "T2001", s"client $i")
+        assert_eq(gc_code(&clients[4], dup), "D4004")
+        for i in 0..<4
+            assert(gc_status(&clients[4], gc_txid(&clients[i], streams[i])).state == InProgress, s"the outcome of client $i is recovery's to say")
+
+        // The log takes nothing more, and no sync is tried again.
+        val flushes = g.wal.flushes()
+        assert_eq(gc_code(&clients[4], gc_insert(&clients[4], 9)), "D4004")
+        assert_eq(g.wal.flushes(), flushes)
+        g.done()
+
+@test
+a_session_lost_before_the_sync_fails_leaves_its_commit_unknown()
+    val g = gc_open(18)
+    var a = ew_duo(g.e)
+    var b = ew_duo(g.e)
+    g.hold()
+    val txid = gc_txid(&a, gc_insert(&a, 1))
+    val s = gc_insert(&b, 2)
+    _ = a.s.lost()
+    wt_seg(g.dir, g.wal.end_lsn() / WtSeg).fail_next_sync(KeepNone)
+    g.go()
+    assert_eq(gc_code(&b, s), "T2001")
+    assert(gc_status(&b, txid).state == InProgress, "nothing says it committed")
+    g.done()
+
+@test
+a_reader_that_waits_for_a_sync_that_fails_is_told_so()
+    val g = gc_open(19)
+    var a = ew_duo(g.e)
+    var b = ew_duo(g.e)
+    g.hold()
+    _ = gc_insert(&a, 1)
+    val q = b.send(esq_sql(0, "SELECT id FROM t"))
+    wt_seg(g.dir, g.wal.end_lsn() / WtSeg).fail_next_sync(KeepNone)
+    g.go()
+    assert_eq(gc_code(&b, q), "T2001")
+    g.done()
+
+// -- the other users of the log ---------------------------------------------------------------------
+
+private gc_root(name: string) -> string = make_temp_dir(f"terndb-gc-${pid()}-${name}-").unwrap()
+
+private gc_data(root: string, mode: Option[u8]) -> (&DataDir, &Engine)
+    val d = open_data_dir_over(join(root, "db"), CreateIfMissing, 20, None, None, mode).unwrap()
+    (d, d.serve_engine(1700000000000000, ManualClock(0)).unwrap())
+
+@test
+a_checkpoint_taken_while_commits_wait_makes_them_durable_and_keeps_them() = gc_checkpointed(ControlModeDisk, ControlModeMemory)
+
+@test
+a_snapshot_taken_while_commits_wait_makes_them_durable_and_keeps_them() = gc_checkpointed(ControlModeMemory, ControlModeDisk)
+
+private gc_checkpointed(mode: u8, other: u8)
+    val root = gc_root("checkpoint")
+    val (d, e) = gc_data(root, Some(mode))
+    val clients = buf[Duo]()
+    for _ in 0..<4
+        clients.push(ew_duo(e))
+    esq_run(&clients[0], 0, "CREATE TABLE t (id int64 PRIMARY KEY, n int64)")
+    e.sync_aside(&*d.wal, () -> gc_nothing())
+
+    for round in 0..<5
+        val io = d.wal.io.lock_raw()
+        _ = io.seg_no
+        val streams = buf[u64]()
+        for i in 0..<4
+            streams.push(gc_insert(&clients[i], u64(round * 4 + i)))
+        d.wal.io.unlock_raw()
+
+        // The engine's thread and the syncing one now both sync and recycle the one log.
+        var dir = d
+        if mode == ControlModeDisk then _ = dir.checkpoint().unwrap() else _ = dir.snapshot().unwrap()
+        for i in 0..<4
+            clients[i].tick(0)
+            assert_eq(ew_kinds(clients[i].on(streams[i])), "header complete", "durable with the checkpoint")
+
+    // What commits after it is kept too, by a crash and then by a change of mode.
+    assert_eq(gc_end(&clients[0], gc_insert(&clients[0], 20)), "header complete")
+    e.sync_inline()
+    d.abandon()
+    val (again, e2) = gc_data(root, None)
+    var c = ew_duo(e2)
+    assert_eq(gc_rows(&c, c.send(esq_sql(0, "SELECT id FROM t"))), 21)
+    e2.sync_aside(&*again.wal, () -> gc_nothing())
+    assert_eq(gc_end(&c, gc_insert(&c, 21)), "header complete")
+    e2.sync_inline()
+    again.close().unwrap()
+
+    val (moved, e3) = gc_data(root, Some(other))
+    var m = ew_duo(e3)
+    assert_eq(gc_rows(&m, m.send(esq_sql(0, "SELECT id FROM t"))), 22)
+    moved.close().unwrap()
+    remove_dir_all(root).unwrap()
+
+// -- the syncing thread itself ------------------------------------------------------------------------
+
+private gc_count(n: &sync Atomic[u32])
+    _ = n.add(1)
+
+private gc_wait_for(f: () -> bool) -> bool
+    val deadline = monotonic().us + 10_000_000
+    while !f()
+        if monotonic().us >= deadline then return false
+        sleep(millis(1))
+    true
+
+@test
+the_syncing_thread_makes_what_it_is_asked_for_durable_and_says_when()
+    val (_, w) = wt_new(30)
+    val n: &sync Atomic[u32] = Atomic(0)
+    var s = log_syncer(&*w, () -> gc_count(n)).unwrap()
+    val a = w.append(wt_commit(1)).unwrap()
+    s.request(a.end)
+    assert(gc_wait_for(() -> n.load() == 1), "told once")
+    assert(w.durable_lsn() >= a.end, "durable when told")
+    assert_eq(w.flushes(), u64(1))
+
+    // What is durable already costs no sync, and is told all the same.
+    s.request(a.end)
+    assert(gc_wait_for(() -> n.load() == 2), "told again")
+    assert_eq(w.flushes(), u64(1))
+    s.stop()
+    s.stop()
+
+@test
+a_syncing_thread_never_asked_stops_and_one_let_go_stops_by_itself()
+    val (_, w) = wt_new(31)
+    for _ in 0..<50
+        var s = log_syncer(&*w, () -> gc_nothing()).unwrap()
+        s.stop()
+    for _ in 0..<50
+        gc_let_go(&*w)
+    assert_eq(w.flushes(), u64(0))
+
+private gc_let_go(w: *Wal)
+    val s = log_syncer(w, () -> gc_nothing()).unwrap()
+    _ = s
+
+@test
+the_syncing_thread_says_when_a_sync_failed_too()
+    val (d, w) = wt_new(32)
+    val n: &sync Atomic[u32] = Atomic(0)
+    var s = log_syncer(&*w, () -> gc_count(n)).unwrap()
+    val a = w.append(wt_commit(1)).unwrap()
+    wt_seg(d, 0).fail_next_sync(KeepNone)
+    s.request(a.end)
+    assert(gc_wait_for(() -> n.load() == 1), "told")
+    assert(w.failed() && w.is_durable(a.end).is_err(), "the log keeps its failure")
+    s.request(a.end)
+    assert(gc_wait_for(() -> n.load() == 2), "and goes on answering")
+    s.stop()
+
+@test
+an_engine_whose_syncing_thread_has_ended_syncs_each_commit_itself()
+    val g = gc_open(33)
+    g.done()
+    g.done()
+    var a = ew_duo(g.e)
+    val s = gc_insert(&a, 1)
+    assert_eq(ew_kinds(a.on(s)), "header complete")
+    assert(g.wal.durable_lsn() >= g.e.store.rows.commit_end, "durable when told")
+
+// -- the PostgreSQL listener ------------------------------------------------------------------------
+
+@test
+a_postgresql_client_is_told_committed_once_the_sync_it_shares_is_made()
+    val g = gc_open(34)
+    var a = ew_duo(g.e)
+    var p = pgs_login(g.e)
+    val before = g.wal.flushes()
+    g.hold()
+    val s = gc_insert(&a, 1)
+    val ms = p.send(pgs_query("BEGIN; INSERT INTO t VALUES (2, 2); COMMIT; SELECT count(*) FROM t"))
+    assert_eq(pgs_tags(ms), "BEGIN;INSERT 0 1")
+
+    // A cancel finds nothing left to stop.
+    assert_eq(pgs_tags(p.took(p.s.cancel(0))), "")
+    g.go()
+    assert_eq(gc_end(&a, s), "header complete")
+    val deadline = monotonic().us + 10_000_000
+    val rest = buf[PgsMsg]()
+    while pgs_status(rest) == "-" && monotonic().us < deadline
+        rest.extend(p.took(p.s.tick(0)).view())
+        sleep(millis(1))
+    assert_eq(pgs_tags(rest), "COMMIT;SELECT 1")
+    assert_eq(pgs_rows(rest), "3")
+    assert_eq(g.wal.flushes(), before + 1)
+    g.done()

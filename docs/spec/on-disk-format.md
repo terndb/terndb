@@ -1254,7 +1254,8 @@ recycled, its header, its preallocation and its name in the directory MUST all b
    known to be synced.
 2. A commit at `synchronous = on` MUST NOT be acknowledged until `durable_lsn` ≥ the end of its commit record. At
    `synchronous = off`, which is TernDB's asynchronous commit (`isolation.md` §6), it MAY be acknowledged before;
-   the flush rule is otherwise unchanged, so a crash loses only a WAL suffix.
+   the flush rule is otherwise unchanged, so a crash loses only a WAL suffix. Appending, and so committing, goes on
+   while a flush runs: the next flush makes durable together every commit that arrived during it.
 3. **No flush rewrites a durable block.** A flush that ends in the middle of a 4 KiB block MUST first pad to the
    block boundary with a PAD record, and the next flush starts in a fresh block. Where fewer than 32 bytes
    remain before the boundary, the PAD runs through the following block as well. *Rationale:* a torn rewrite of a

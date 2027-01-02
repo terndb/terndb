@@ -60,6 +60,13 @@ private struct Opened
     txn: &Txn
     lock_timeout_ms: Option[u64]
 
+/** A transaction whose commit is published and not known durable, and the end of the log prefix that
+ * makes it so.
+ */
+private struct Undurable
+    txid: u64
+    until: u64
+
 /** The database a server serves: its store (which holds the catalog), the statement time `now()`
  * answers, in microseconds since the epoch, which the server sets, the clock a row-lock wait is
  * measured on, the explicit transactions open on any connection, and the plan cache.
@@ -77,6 +84,100 @@ struct Engine
     private home: Option[&DataDir]
     /** The transactions whose commit the log failed at (`commit_unknown`): recovery decides them. */
     private unsure: Buf[u64]
+    /** The thread that syncs the log for the commits at `synchronous = on` (`sync_aside`); `None` when
+     * each commit syncs the log itself before it returns.
+     */
+    private syncer: Option[&LogSyncer] = None
+    /** The commits given to `syncer` that no session has been told of yet, and those whose session
+     * ended first, until they are durable.
+     */
+    private undurable: Buf[Undurable] = buf[Undurable]()
+
+    /** Has the log `wal`, which the store logs to, synced for commits by a thread of its own
+     * (`log_syncer.sysl`), so that commits of several sessions share a sync. From here on a commit at
+     * `synchronous = on` is answered in two steps: `finish` and `commit` give its answer with the log
+     * prefix it waits for, and `may_answer` says when that is durable. `done` is called on the
+     * syncing thread after each sync, for the caller to ask again. `sync_inline` ends it, and the log
+     * must live until then.
+     */
+    sync_aside(*self, wal: *Wal, done: &sync Fn() -> unit)
+        self.sync_inline()
+        self.syncer = log_syncer(wal, done)
+
+    /** Ends what `sync_aside` began: once it returns no other thread uses the log, and each commit
+     * syncs it itself.
+     */
+    sync_inline(*self)
+        self.syncer match
+            Some(s) ->
+                var on = s
+                on.stop()
+            None -> ()
+        self.syncer = None
+
+    /** Asks the syncing thread for the log prefix `until`, if it is not durable yet. Answers what a
+     * session must wait for: `until`, or 0 when it is durable already.
+     */
+    private ask_for(*self, until: u64) -> u64
+        if until == 0 then return 0
+        self.store.rows.is_durable(until) match
+            Ok(true) -> 0
+            Ok(false) ->
+                self.syncer match
+                    Some(s) ->
+                        var on = s
+                        on.request(until)
+                    None -> ()
+                until
+            Err(_) -> until
+
+    /** Failure `f` of a transaction at level `sync`, as it may be told: what it says may come from a
+     * commit that is not durable yet, so it waits for every commit published so far, as an answer
+     * does. A retryable failure says nothing of the data and waits for nothing, and nor does one that
+     * tells of the log's own failure.
+     */
+    private told(*self, f: Failure, sync: Synchronous) -> Failure
+        val code = f.entries[0].code
+        if self.syncer.is_none() || sync == Off || is_retryable_code(code) || code == "T2001" || code == "D4004" then return f
+        Failure(f.entries, f.txid, f.tuple, self.ask_for(self.store.rows.commit_end))
+
+    /** Notes that `txid`'s commit waits for `until`, and lets go of those durable since. */
+    private note_undurable(*self, txid: u64, until: u64)
+        val left = buf[Undurable]()
+        for u in self.undurable
+            if !self.durable(u.until) then left.push(u)
+        left.push(Undurable(txid, until))
+        self.undurable = left
+
+    private durable(*self, until: u64) -> bool = self.store.rows.is_durable(until) match
+        Ok(b) -> b
+        Err(_) -> false
+
+    /** Whether an answer about `txid` that waits for `until` may be sent (`Executor.may_answer`). A
+     * commit the log failed at is `commit_unknown`, and its outcome unknown from then on; any other
+     * answer is replaced by the log's error.
+     */
+    private may_answer(*self, txid: u64, until: u64, wait: bool) -> Result[bool, Failure]
+        val rows = self.store.rows
+        val r = if wait then rows.wait_durable(until).map((_) -> true) else rows.is_durable(until)
+
+        r match
+            Ok(false) -> return Ok(false)
+            _ -> ()
+
+        var commits = false
+        val left = buf[Undurable]()
+        for u in self.undurable
+            if u.txid == txid then commits = true else left.push(u)
+        self.undurable = left
+
+        r match
+            Ok(_) -> Ok(true)
+            Err(e) ->
+                if !commits then return Err(failure_of(e))
+                self.unsure.push(txid)
+                val f = failure_of(commit_unknown(e))
+                Err(Failure(f.entries, Some(txid), None))
 
     /** A connection of role `role`, as a server session drives it; its handshake makes the role the
      * user it authenticated.
@@ -234,19 +335,24 @@ struct Engine
 
         false
 
-    /** Commits `t`, answering its commit number, absent for an empty write set. */
-    private commit(*self, t: &Txn) -> Result[Option[u64], Failure]
+    /** Commits `t`, answering its commit number, absent for an empty write set, and, with a syncing
+     * thread, the log prefix that must be durable before it is told.
+     */
+    private commit(*self, t: &Txn) -> Result[Ended, Failure]
         val wrote = t.writes.len() > 0 || self.store.has_ddl(t)
         self.store.now = self.now
+        val store = self.store
+        val done = if self.syncer.is_some() then store.commit_unanswered(t, t.sync) else store.commit(t, t.sync).map((c) -> Published(c, 0))
 
-        self.store.commit(t, t.sync) match
-            Ok(c) ->
-                val store = self.store
+        done match
+            Ok(p) ->
                 if wrote then run_fills(store, t.id)
-                Ok(if wrote then Some(c) else None)
+                val until = self.ask_for(p.until)
+                if until > 0 then self.note_undurable(t.id, until)
+                Ok(Ended(if wrote then Some(p.c) else None, until))
             Err(e) ->
                 if e.code == "T2001" then self.unsure.push(t.id)
-                Err(failure_in(e, t, None))
+                Err(self.told(failure_in(e, t, None), t.sync))
 
     /** `f`, which happened in explicit transaction `t` if there is one, which it aborts (§5.3 rule 1). */
     private aborting(*self, t: Option[&Txn], f: Failure) -> Failure
@@ -273,6 +379,10 @@ struct Engine
 
         if t.state == UndoTxnAborted then return Ok(Outcome(Aborted, None))
         if self.unsure.iter().any((u) -> u == txid) then return Ok(Outcome(InProgress, None))
+
+        // A commit a crash could still lose is not told as one.
+        for u in self.undurable
+            if u.txid == txid && !self.durable(u.until) then return Ok(Outcome(InProgress, None))
 
         // An entry from before the log this run recovered says committed for want of anything else, and
         // has no number.
@@ -347,6 +457,9 @@ struct EngineConn
         val i = r.tuple
         val store = self.engine.store
         val tuple = if r.params.tuples.len() > 1 then Some(u64(i)) else None
+
+        // At read committed a write meets the newest committed rows, those since its snapshot included.
+        if r.txn.level == ReadCommitted then store.saw_newest(r.txn)
 
         // Other transactions ran since the statement started: its own view goes back in.
         store.enter(r.txn) match
@@ -548,7 +661,7 @@ impl Executor for EngineConn
                 Ok(None) -> r.since = None
                 Err(f) ->
                     self.drop(cursor)
-                    return Err(spanned(r.env, f))
+                    return Err(self.engine.told(spanned(r.env, f), r.txn.sync))
 
     finish(*self, cursor: u64) -> Result[Finished, Failure]
         val r = self.find(cursor) match
@@ -556,8 +669,8 @@ impl Executor for EngineConn
             None -> return Err(failure("W2001", s"no statement $cursor is running"))
 
         self.drop(cursor)
-        val commit = if r.implicit then self.engine.commit(r.txn)? else None
-        Ok(Finished(r.counts, commit))
+        val e = if r.implicit then self.engine.commit(r.txn)? else Ended(None)
+        Ok(Finished(r.counts, e.commit, e.until))
 
     cancel(*self, cursor: u64)
         self.find(cursor) match
@@ -570,10 +683,12 @@ impl Executor for EngineConn
                     val _ = self.engine.store.abort_with(r.txn, CodecError("T1007", "", "the statement was cancelled", buf(), 0))
             None -> ()
 
-    commit(*self, txid: u64) -> Result[Option[u64], Failure]
+    commit(*self, txid: u64) -> Result[Ended, Failure]
         val t = self.engine.explicit(txid)?
         self.engine.close(txid)
         self.engine.commit(t)
+
+    override may_answer(*self, txid: u64, until: u64, wait: bool) -> Result[bool, Failure] = self.engine.may_answer(txid, until, wait)
 
     rollback(*self, txid: u64)
         self.engine.explicit(txid) match

@@ -90,6 +90,12 @@ private struct Req
     waited: u64
     wait_since: Option[u64]
     timeout_ms: Option[u64]
+    /** The terminal message of a request that has ended, held until the log is durable through `until`
+     * (`Executor.may_answer`): what it says depends on a commit a crash could still lose. Nothing stops
+     * the request any more, a `Cancel` and a timeout included (§5.4 rule 4).
+     */
+    ending: Option[Message] = None
+    until: u64 = 0
 
 /** An open explicit transaction. */
 private struct Txn
@@ -183,7 +189,10 @@ struct ServerSession
 
         if self.phase == Draining && (now >= self.drain_until || self.in_flight() == 0)
             for r in self.pending
-                if !r.done && !r.tombstone then self.end_cancelled(r, "shutdown")
+                if !r.done && r.ending.is_some()
+                    // What has ended is told as it ended; that takes one sync of the log at most.
+                    val _ = self.conclude(r, true)
+                elif !r.done && !r.tombstone then self.end_cancelled(r, "shutdown")
             self.teardown()
             self.closing = true
         elif self.phase == Serving
@@ -291,7 +300,8 @@ struct ServerSession
     /** Every started statement stopped and every open transaction rolled back; nothing more is sent. */
     private teardown(*self)
         for r in self.pending
-            if r.started && !r.done then self.exec.cancel(r.cursor)
+            // One that has ended has no cursor left, and what it committed stands.
+            if r.started && !r.done && r.ending.is_none() then self.exec.cancel(r.cursor)
             r.done = true
 
         for t in self.txns
@@ -536,6 +546,30 @@ struct ServerSession
         self.send(r.stream, m)
         if is_terminal(m) then r.done = true
 
+    /** Ends request `r` with `m` once the log is durable through `until`, at once for 0. */
+    private reply_when(*self, r: &Req, m: Message, until: u64)
+        if until == 0 then return self.reply(r, m)
+        r.ending = Some(m)
+        r.until = until
+
+    /** Sends the held terminal message of `r` if the log is durable through its `until`, or the
+     * failure that takes its place if the log has failed; with `wait` it waits until one or the other
+     * is so. Answers whether anything was sent.
+     */
+    private conclude(*self, r: &Req, wait: bool) -> bool
+        self.exec.may_answer(r.txid.unwrap_or(0), r.until, wait) match
+            Ok(false) -> return false
+            Ok(true) -> self.reply(r, r.ending.unwrap())
+            Err(f) ->
+                // The transaction's effect is what the held answer would have said of it.
+                val effect = r.ending.unwrap() match
+                    ErrorReply(e) -> e.txn_state
+                    TxnCommitted(_, _) -> Closed
+                    _ -> Unaffected
+                self.reply(r, ErrorReply(wire_error(Failure(f.entries, if f.txid.is_some() then f.txid else r.txid, f.tuple), effect)))
+        r.ending = None
+        true
+
     // -- prepared statements (§4.4) --------------------------------------------------------------
 
     private do_prepare(*self, r: &Req, h: u64, envelope: Buf[u8])
@@ -649,7 +683,7 @@ struct ServerSession
             None -> Unaffected
 
         val txid = if f.txid.is_some() then f.txid else r.txid
-        self.reply(r, ErrorReply(wire_error(Failure(f.entries, txid, f.tuple), state)))
+        self.reply_when(r, ErrorReply(wire_error(Failure(f.entries, txid, f.tuple), state)), f.until)
 
     /** The transaction a request on handle `t` runs in, or the reply that refuses it: `W2001` for a
      * handle that is not open, `W2003` for an aborted one (§5.1 rule 2, §5.3 rule 2).
@@ -691,11 +725,12 @@ struct ServerSession
                 self.exec.rollback(txn.txid)
                 self.reply(r, error_message(code, s"transaction $t was aborted", Closed, Some(txn.txid)))
             None ->
+                r.txid = Some(txn.txid)
                 self.exec.commit(txn.txid) match
-                    Ok(c) -> self.reply(r, TxnCommitted(txn.txid, c))
+                    Ok(e) -> self.reply_when(r, TxnCommitted(txn.txid, e.commit), e.until)
                     Err(f) ->
                         val txid = if f.txid.is_some() then f.txid else Some(txn.txid)
-                        self.reply(r, ErrorReply(wire_error(Failure(f.entries, txid, f.tuple), Closed)))
+                        self.reply_when(r, ErrorReply(wire_error(Failure(f.entries, txid, f.tuple), Closed)), f.until)
 
     private do_savepoint(*self, r: &Req, t: u64, name: string)
         self.usable(r, t) match
@@ -813,13 +848,15 @@ struct ServerSession
      * its end, which needs no credit (§7.2 rules 3–5). Answers whether anything was sent.
      */
     private pump(*self, r: &Req, now: u64) -> bool
+        if r.ending.is_some() then return self.conclude(r, false)
+
         if r.held.is_none()
             self.exec.next(r.cursor) match
                 Ok(BatchReady(payload)) -> r.held = Some(payload)
                 Ok(NotYet) -> return false
                 Ok(NoMore) ->
                     self.exec.finish(r.cursor) match
-                        Ok(f) -> self.reply(r, Complete(f.counts, f.commit))
+                        Ok(f) -> self.reply_when(r, Complete(f.counts, f.commit), f.until)
                         Err(f) -> self.fail_in(r, r.txn, f)
                     return true
                 Err(f) ->
@@ -850,7 +887,7 @@ struct ServerSession
      */
     private expire_statements(*self, now: u64)
         for r in self.pending
-            if r.started && !r.done && r.timeout_ms.is_some()
+            if r.started && !r.done && r.ending.is_none() && r.timeout_ms.is_some()
                 val waiting = r.wait_since match
                     Some(since) -> now - since
                     None -> 0
@@ -889,7 +926,8 @@ struct ServerSession
                 r.m match
                     // A received Commit cannot be cancelled (§5.4 rule 4).
                     Commit(_) -> ()
-                    _ -> self.end_cancelled(r, "")
+                    // Neither can one that has ended, whose answer waits for the log.
+                    _ -> if r.ending.is_none() then self.end_cancelled(r, "")
             None -> ()
 
     private add_credit(*self, stream: u64, n: u64)
@@ -905,7 +943,7 @@ struct ServerSession
         if t == 0 then return
 
         for r in self.pending
-            if r.txn == t && !r.done && !r.tombstone
+            if r.txn == t && !r.done && !r.tombstone && r.ending.is_none()
                 val keeps = r.m match
                     Begin(_, _) | Commit(_) | Rollback(_) -> true
                     _ -> false

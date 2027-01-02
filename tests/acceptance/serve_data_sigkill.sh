@@ -4,12 +4,13 @@
 # is gone after restart; a second server on a directory in use is refused; a server
 # stopped with SIGTERM closes cleanly, writing a snapshot generation, and serves its rows
 # from it on restart. In disk mode the clean close takes a final checkpoint instead,
-# writing no generation, and the restart redoes nothing.
+# writing no generation, and the restart redoes nothing. A last server is killed while sixteen
+# clients commit at once: each commit a client was told of is there after the restart.
 #
 # Usage: sh tests/acceptance/serve_data_sigkill.sh <terndb binary> [scratch dir] [disk|memory]
 # The scratch dir (default, or when empty: a fresh one under $TMPDIR) is removed at exit.
 # The mode (default memory) is given at the first start only: the others find it.
-# Needs psql on PATH (for the transaction left open at the kill).
+# Needs psql on PATH (for the transaction left open at the first kill, and the sixteen clients).
 
 set -eu
 
@@ -180,6 +181,57 @@ got=$(native "SELECT id, v FROM t ORDER BY id;" 2>&1) || true
 if echo "$got" | grep -q kept && echo "$got" | grep -q snapshotted && ! echo "$got" | grep -q lost; then
     report "13 rows 1 and 3 served after the clean close, row 2 still gone" ok
 else report "13 rows 1 and 3 served after the clean close: $(echo "$got" | tr '\n' ' ')" FAIL; fi
+
+# Sixteen clients commit one row after another until the server is killed under them. Client c writes
+# rows c * 100000 + 1, + 2, and so on, and psql prints one "INSERT 0 1" for each it was told committed.
+native "CREATE TABLE many (id INT PRIMARY KEY);" >/dev/null
+c=1
+while [ $c -le 16 ]; do
+    awk -v c=$c 'BEGIN { for (i = 1; i <= 20000; i++) printf "INSERT INTO many VALUES (%d);\n", c * 100000 + i }' >"$scratch/many-$c.sql"
+    c=$((c + 1))
+done
+many_pids=
+c=1
+while [ $c -le 16 ]; do
+    psql -X -h "$sock" -p "$pg_port" -U terndb -d terndb -v ON_ERROR_STOP=1 -f "$scratch/many-$c.sql" >"$scratch/many-$c.out" 2>&1 &
+    many_pids="$many_pids $!"
+    c=$((c + 1))
+done
+# Killed once every client has been told of a few commits.
+tries=0
+ready=0
+while [ $ready -lt 16 ] && [ $tries -lt 300 ]; do
+    sleep 0.1
+    tries=$((tries + 1))
+    ready=0
+    c=1
+    while [ $c -le 16 ]; do
+        if [ "$(grep -c '^INSERT 0 1$' "$scratch/many-$c.out")" -ge 5 ]; then ready=$((ready + 1)); fi
+        c=$((c + 1))
+    done
+done
+kill_server
+for p in $many_pids; do wait "$p" 2>/dev/null || true; done
+if [ $ready -eq 16 ]; then report "14 kill -9 under 16 committing clients" ok
+else report "14 kill -9 under 16 committing clients (only $ready had commits)" FAIL; fi
+
+if start_server 4; then report "15 restart serve --data after it" ok
+else report "15 restart serve --data after it" FAIL; exit 1; fi
+
+psql -X -A -t -h "$sock" -p "$pg_port" -U terndb -d terndb -c "SELECT id FROM many ORDER BY id" >"$scratch/many.ids" 2>&1
+told=0
+lost=0
+c=1
+while [ $c -le 16 ]; do
+    acked=$(grep -c '^INSERT 0 1$' "$scratch/many-$c.out") || true
+    told=$((told + acked))
+    # The client's rows told committed are its first ones; at most the next may be there untold.
+    missing=$(awk -v c=$c -v n="$acked" '{ has[$1] = 1 } END { m = 0; for (i = 1; i <= n; i++) if (!((c * 100000 + i) in has)) m++; for (i = n + 2; i <= 20000; i++) if ((c * 100000 + i) in has) m++; print m }' "$scratch/many.ids")
+    lost=$((lost + missing))
+    c=$((c + 1))
+done
+if [ $lost -eq 0 ] && [ $told -ge 80 ]; then report "16 each of the $told commits told is there, and at most one more a client" ok
+else report "16 each of the $told commits told is there, and at most one more a client ($lost wrong)" FAIL; fi
 
 kill_server
 

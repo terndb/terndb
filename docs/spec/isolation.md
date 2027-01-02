@@ -479,8 +479,10 @@ in-memory database with no directory answers for every transaction since it was 
 - A transaction with an empty write set that wrote no lock record leaves nothing in the log. One that committed after
   the last checkpoint before a crash is answered `aborted`, as is every transaction recovery did not find
   committed. It had no effect, so running it again is safe.
+- A commit at `on` whose record is not durable yet is `in_progress`, and becomes `committed` once it is, whether or not
+  its client is still there to be told.
 - A commit whose log write failed (`commit_unknown`) is `in_progress` until the database is opened again, when
-  recovery decides it (Q773).
+  recovery decides it (Q773). One fsync that fails leaves every commit that waited for it so.
 - An id that was never given out is `status_horizon_passed` too: it is of another database, or of a history this one
   was restored to before.
 
@@ -542,6 +544,18 @@ in-memory database with no directory answers for every transaction since it was 
   Publication before durability is allowed at both settings: an unflushed commit may be visible to other
   transactions, but none of those can be acknowledged at `on` before it is durable, because their commit records
   (or snapshots) follow it in the WAL.
+- **What is told of a commit that is not durable.** A commit is published as soon as its record is in the WAL, whatever
+  its level, so a later transaction reads it, and takes the row locks it let go, without waiting for the fsync. What
+  that transaction is told is an outcome only in an answer that ends something, and at `on` the server MUST NOT send
+  one that depends on a commit a crash can still lose:
+  - a commit's own answer waits for its commit record, and for a transaction that wrote none, for the newest commit its
+    last snapshot saw, or, at read committed, that was published when its last statement ran;
+  - an error that ends a statement waits for every commit published when it was raised, since it can tell of one (a
+    `unique_violation` says that the other row is there). A retryable error waits for nothing: it says only to try
+    again. So does an error that tells of the WAL's own failure.
+
+  The rows and counts of a statement are provisional until the transaction's commit is answered, which for an implicit
+  one is the statement's own end, and are sent without a wait.
 - An fsync error MUST be treated as a crash of the WAL: the server stops accepting commits and recovers from the
   last durable state. It MUST NOT retry the fsync and continue.
 - Replication streams WAL that is durable on the primary (R4), in WAL order.

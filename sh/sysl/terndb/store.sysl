@@ -160,6 +160,18 @@ struct Txn
     mark: Mark
     saves: Buf[Save]
     sync: Synchronous
+    /** The end of the newest `TXN_COMMIT` in the log when the transaction last took a snapshot or read
+     * the newest committed rows: what it has seen is durable once the log is durable through it
+     * (`isolation.md` §6).
+     */
+    seen: u64
+
+/** A commit published in memory (`Store.publish`): its number, and the end of the log prefix that must
+ * be durable before it is answered, 0 when nothing is waited for.
+ */
+struct Published derives Eq
+    c: u64
+    until: u64
 
 /** A row a read returned: its key and its version visible to the reader. */
 struct Hit
@@ -251,7 +263,7 @@ struct Store
     /** A transaction at `level`, with its snapshot `s = h` (§4.1). */
     begin(*self, level: Isolation, read_only: bool = false) -> &Txn
         val id = self.rows.begin()
-        val t: &Txn = Txn(id, level, read_only, self.snapshot_now(), Live, buf(), buf(), 0, buf(), buf(), buf(), Mark(0, 0, 0, 0, 0), buf(), On)
+        val t: &Txn = Txn(id, level, read_only, self.snapshot_now(), Live, buf(), buf(), 0, buf(), buf(), buf(), Mark(0, 0, 0, 0, 0), buf(), On, self.rows.commit_end)
         self.next_txid = id + 1
         self.active.push(t)
         t
@@ -264,9 +276,17 @@ struct Store
      */
     statement(*self, t: &Txn)
         val fresh = t.level == ReadCommitted || t.level == Snapshot && self.faults.si_statement_snapshot
-        if t.state == Live && fresh then t.snapshot = self.snapshot_now()
+        if t.state == Live && fresh
+            t.snapshot = self.snapshot_now()
+            self.saw_newest(t)
         if t.saves.len() == 0 then t.undo.clear()
         t.mark = self.mark_of(t)
+
+    /** `t` reads the newest committed state now, so its answer depends on every commit published so
+     * far (`Txn.seen`).
+     */
+    saw_newest(*self, t: &Txn)
+        t.seen = self.rows.commit_end
 
     /** Undoes everything the current statement (begun by `statement`) wrote, locked and deferred, so
      * that a statement answering `Wait` part-way leaves no trace and is simply run again (§4.2 rule
@@ -364,8 +384,9 @@ struct Store
      * before its commit is published, carrying the store's `now` as its time and `CommitCatalog`
      * when it ran DDL. At `synchronous = on` (and, until replication, `remote` and `remote_apply`)
      * the answer waits until the log is durable through that record, and a transaction that writes
-     * no commit record waits through the newest one, which its snapshot's commit precedes; at
-     * `off` it answers once published. A log that has failed before the commit begins takes none:
+     * no commit record waits through the newest one its snapshot saw (`Txn.seen`); at `off` it
+     * answers once published. The wait is made here, holding the caller; `commit_unanswered` leaves
+     * it to the caller. A log that has failed before the commit begins takes none:
      * the transaction is rolled back and answers the log's error (`D4004`). One that fails after
      * the record is appended leaves the outcome unknown (`commit_unknown`, `T2001`); the commit
      * stays published in memory, and recovery decides it.
@@ -382,6 +403,31 @@ struct Store
      * a DDL commit leaves durable, an index a job was to build still `building` included.
      */
     private[terndb] commit_before_jobs(*self, t: &Txn, sync: Synchronous = On) -> Result[u64, CodecError]
+        val p = self.publish(t, sync)?
+
+        if p.until > 0
+            self.rows.wait_durable(p.until) match
+                Ok(_) -> ()
+                Err(e) -> return Err(commit_unknown(e))
+
+        Ok(p.c)
+
+    /** `commit`, but for the wait: the commit is published, and may be answered once the log is durable
+     * through `until`. So commits of other transactions follow it into the log before the sync that
+     * makes them all durable. A commit that changed the catalog is waited for here, `until` then
+     * being 0: the jobs it starts, and every statement validated after it, go by a catalog that no
+     * crash takes back.
+     */
+    commit_unanswered(*self, t: &Txn, sync: Synchronous = On) -> Result[Published, CodecError]
+        if !self.has_ddl(t) then return self.publish(t, sync)
+        Ok(Published(self.commit(t, sync)?, 0))
+
+    // `commit` up to the wait for the log.
+    private publish(*self, t: &Txn, sync: Synchronous) -> Result[Published, CodecError]
+        val waits = sync match
+            Off -> false
+            _ -> true
+
         t.state match
             Live -> ()
             CommittedAt(_) -> return fail("W2001", "the transaction has already committed")
@@ -424,21 +470,17 @@ struct Store
                 return Err(e)
 
         // A transaction with an empty write set is serialized at its snapshot; its `LOCK_ONLY`
-        // locks, which are no versions, end with it. It appends no commit record, so a sequence
-        // reservation it may have drawn from is waited for directly: the whole log appended so far
-        // (`ddl.md` §2.7 rule 5).
+        // locks, which are no versions, end with it, and when it took any its commit record closes
+        // them. With no commit record it waits for what it saw, and for the newest sequence
+        // reservation, which it may have drawn from (`ddl.md` §2.7 rule 5).
         if t.writes.len() == 0 && !self.has_ddl(t)
             val logged = self.rows.wrote_any(t.id)
             val _ = self.rows.commit_at(t.id, t.snapshot, self.now)
             t.state = CommittedAt(t.snapshot)
             self.retire(t)
-            val waits = sync match
-                Off -> false
-                _ -> true
-            val reserved = self.cat.reserved && waits
-            self.acknowledge(sync, if reserved then 0xffffffffffffffff else self.rows.commit_end, logged)?
-            if reserved then self.cat.reserved = false
-            return Ok(t.snapshot)
+            if logged then self.still_logging()?
+            val seen = if logged then self.rows.commit_end else t.seen
+            return Ok(Published(t.snapshot, if !waits then 0 elif self.cat.reserved > seen then self.cat.reserved else seen))
 
         if t.level == Serializable && !self.faults.skip_validation && !self.valid(t)
             self.drop_reservations(t.id)
@@ -456,28 +498,14 @@ struct Store
         t.state = CommittedAt(c)
         self.history.push(CommittedWrites(c, t.writes))
         self.retire(t)
-        self.acknowledge(sync, end, true)?
-        Ok(c)
-    end commit_before_jobs
+        self.still_logging()?
+        Ok(Published(c, if waits then end else 0))
+    end publish
 
-    // Whether a commit may be answered (`commit`): `logged` when it appended a commit record, which
-    // a failed log may have lost at any level; at `synchronous = on` once the log is durable through
-    // `end`.
-    private acknowledge(*self, sync: Synchronous, end: u64, logged: bool) -> Result[unit, CodecError]
-        if logged
-            self.rows.log_failure() match
-                Some(e) -> return fail("T2001", s"the log failed during the commit, which may or may not survive a restart (${e.code}: ${e.message})")
-                None -> ()
-
-        val wait = sync match
-            Off -> false
-            _ -> true
-
-        if !wait then return Ok(())
-
-        self.rows.wait_durable(end) match
-            Ok(_) -> Ok(())
-            Err(e) -> fail("T2001", s"the log failed during the commit, which may or may not survive a restart (${e.code}: ${e.message})")
+    // Refuses a commit whose record a failed log may have lost, whatever its level.
+    private still_logging(*self) -> Result[unit, CodecError] = self.rows.log_failure() match
+        Some(e) -> Err(commit_unknown(e))
+        None -> Ok(())
 
     /** Rolls `t` back at the client's request. Its writes are undone; none was ever visible. An
      * aborted transaction still holding its writes for a savepoint (`fail_txn`) lets them go now.
@@ -1329,6 +1357,10 @@ struct Store
 
         self.history = kept
 end Store
+
+/** The error of a commit whose record the log failed with `e` before it was durable. */
+private[terndb] commit_unknown(e: CodecError) -> CodecError =
+    CodecError("T2001", "", s"the log failed during the commit, which may or may not survive a restart (${e.code}: ${e.message})", buf(), 0)
 
 /** `r`, a translation, as a reader takes it: translation does not fail on a row its job proved, so a
  * conversion that fails is `data_corrupted` (`D1001`, `ddl.md` §5.3 rule 1).

@@ -727,7 +727,9 @@ tree envelope.
    pre-empted: it keeps its turn, so `Begin, Rollback` sent together opens and then closes the transaction.
    `Rollback` of an unknown handle is `W2001`.
 4. `Commit` cannot be cancelled: a `Cancel` naming a `Commit` MUST be ignored once the server has received it.
-   *Rationale: a cancellable commit would add a second unknown-outcome path.*
+   *Rationale: a cancellable commit would add a second unknown-outcome path.* The same holds of any request that has
+   ended and whose answer waits for the WAL ([ISO] §6), an implicit transaction's statement among them: a `Cancel`, a
+   statement timeout and the end of a shutdown's grace MUST NOT replace that answer.
 
 ### 5.5 Savepoints
 

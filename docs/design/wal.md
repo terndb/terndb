@@ -55,6 +55,10 @@ the range crosses, syncs each segment it wrote, and only then advances `durable_
 appended before a flush begins shares that flush's one sync, and the committers waiting meanwhile queue on `io`
 and mostly find their work done.
 
+A server's commits all come from its one engine thread, which does not wait itself: it asks the `LogSyncer` and uses
+`is_durable`, which answers from the counters with no wait (`engine.md` § Commits and the log). Checkpoints and snapshots
+still call `wait_durable` on the engine's thread, and share syncs with the other in the same way.
+
 The spec's `durable_lsn` is the name used (`durable_lsn()`); it is the "flushed LSN" recovery and the buffer
 manager ask for.
 
