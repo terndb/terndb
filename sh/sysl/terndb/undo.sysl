@@ -536,21 +536,6 @@ open_undo_space_pooled(pool: &PagePool, low: u64, end: u64) -> Result[&UndoSpace
 
 // -- rows over the undo log -------------------------------------------------------------------------
 
-const UndoTxnActive: u8 = 0
-const UndoTxnCommitted: u8 = 1
-const UndoTxnAborted: u8 = 2
-
-/** A transaction as the undo log knows it: active, committed with commit sequence number `commit`,
- * or rolled back; and `last`, the newest record it wrote, where its rollback chain starts (§5.3).
- * `numbered` says that `commit` is its own number, and not the snapshot an empty write set commits at.
- * There is one for every transaction, so the two small fields share a word.
- */
-struct UndoTxn derives Eq
-    commit: u64
-    last: u64
-    state: u8
-    numbered: bool = false
-
 /** One row of the clustered leaf: its table, its encoded primary key, and its current image. */
 struct LeafRow derives Eq
     oid: u64
@@ -595,7 +580,7 @@ struct RowLayout
 
 /** Rows whose earlier versions live in the undo log: the clustered leaf, one B+tree per table over
  * the data space `data` (trees sorted by oid), the column layout of each table and schema version,
- * the transactions by id (id `i` at index `i − 1`, so 0 stays "none"), the visible horizon `h`
+ * the transactions by id (`TxnTable`), the visible horizon `h`
  * (`isolation.md` §4.1) as `last_commit`, the live snapshots, and the horizon of the last purge,
  * which never decreases (§5.6).
  *
@@ -608,7 +593,7 @@ struct UndoRows
     data: &PageSpace
     trees: Buf[LeafTree]
     layouts: Buf[RowLayout]
-    txns: Buf[UndoTxn]
+    txns: TxnTable
     last_commit: u64
     snapshots: Buf[u64]
     purge_horizon: u64
@@ -619,10 +604,6 @@ struct UndoRows
     undone: Buf[u64]
     /** The secondary index trees (§4.9), one per index oid, sorted by oid, in the data space. */
     indexes: Buf[LeafTree]
-    /** Whether each transaction (by id, as `txns`) has appended an undo record, and so has records
-     * of its own in the log that its end must close with `TXN_COMMIT` or `TXN_ABORT` (§6.9).
-     */
-    wrote: Buf[bool]
     /** The end of the newest `TXN_COMMIT` appended (0 before the first): what a transaction that
      * writes no commit record waits for at `synchronous = on` (`isolation.md` §6).
      */
@@ -643,14 +624,10 @@ struct UndoRows
     drop_decodes: u64 = 0
 
     /** Starts a transaction and answers its id. */
-    begin(*self) -> u64
-        self.txns.push(UndoTxn(0, 0, UndoTxnActive))
-        self.wrote.push(false)
-        u64(self.txns.len())
+    begin(*self) -> u64 = self.txns.begin()
 
-    /** Transaction `id`, if it was ever begun. */
-    txn_of(self, id: u64) -> Option[UndoTxn] =
-        if id >= 1 && id <= u64(self.txns.len()) then Some(self.txns[usize(id - 1)]) else None
+    /** Transaction `id`, if it was ever begun. One the table has forgotten is committed at 0. */
+    txn_of(self, id: u64) -> Option[UndoTxn] = self.txns.get(id)
 
     is_active(self, id: u64) -> bool = self.txn_of(id) match
         Some(t) -> t.state == UndoTxnActive
@@ -1360,6 +1337,7 @@ struct UndoRows
      */
     sees(self, txn: u64, s: u64, own: u64) -> Result[bool, CodecError]
         if txn != 0 && txn == own then return Ok(true)
+        if self.txns.surely_forgotten(txn) then return Ok(true)
 
         self.txn_of(txn) match
             None -> corrupt("a row version names a transaction that never began")
@@ -1372,12 +1350,10 @@ struct UndoRows
     /** Appends `rec` for transaction `txn` and makes it the head of its rollback chain. */
     log(*self, txn: u64, rec: UndoRecord) -> Result[u64, CodecError]
         val addr = self.space.append_for(txn, encode_undo_record(rec).view())?
-        val t = self.txns[usize(txn - 1)]
-        self.txns[usize(txn - 1)] = UndoTxn(t.commit, addr, t.state)
-        self.wrote[usize(txn - 1)] = true
+        self.txns.set(txn, UndoTxn(0, addr, UndoTxnActive, false, true))
         Ok(addr)
 
-    private last_of(self, txn: u64) -> u64 = self.txns[usize(txn - 1)].last
+    private last_of(self, txn: u64) -> u64 = self.txns.get(txn).unwrap().last
 
     /** Inserts the row of `oid` and `key` with columns `cols` in schema version `schema`. Where no
      * row is there, the record is an INSERT. Over a ghost it is an UPDATE flagged "the old version
@@ -1541,7 +1517,7 @@ struct UndoRows
         if !self.is_active(txn) then return None
         val c = self.last_commit + 1
         self.log_commit(txn, time, c, flags)
-        self.txns[usize(txn - 1)] = UndoTxn(c, self.last_of(txn), UndoTxnCommitted, true)
+        self.txns.set(txn, UndoTxn(c, self.last_of(txn), UndoTxnCommitted, true, self.wrote_any(txn)))
         self.last_commit = c
         Some(c)
 
@@ -1602,7 +1578,9 @@ struct UndoRows
     wait_durable(*self, lsn: u64) -> Result[unit, CodecError] = self.space.sink.wait_durable(lsn)
 
     /** Whether `txn` has appended an undo record. */
-    wrote_any(self, txn: u64) -> bool = txn >= 1 && txn <= u64(self.wrote.len()) && self.wrote[usize(txn - 1)]
+    wrote_any(self, txn: u64) -> bool = self.txns.get(txn) match
+        Some(t) -> t.wrote
+        None -> false
 
     /** Rolls `txn` back by walking its rollback chain from the newest record (§5.3), applying each
      * record backward to the row it names, which must still carry `txn` and that record's address.
@@ -1612,9 +1590,11 @@ struct UndoRows
     abort(*self, txn: u64) -> Result[bool, CodecError]
         if !self.is_active(txn) then return Ok(false)
         self.roll_back(txn, 0, false)?
-        self.txns[usize(txn - 1)] = UndoTxn(0, self.last_of(txn), UndoTxnAborted)
+        self.set_aborted(txn)
         if self.wrote_any(txn) then self.log_abort(txn)
         Ok(true)
+
+    private set_aborted(*self, txn: u64) = self.txns.set(txn, UndoTxn(0, self.last_of(txn), UndoTxnAborted, false, self.wrote_any(txn)))
 
     /** The head of `txn`'s rollback chain: where a savepoint or a statement taken now would roll
      * back to.
@@ -1630,7 +1610,7 @@ struct UndoRows
     commit_at(*self, txn: u64, c: u64, time: i64 = 0, flags: u64 = 0) -> bool
         if !self.is_active(txn) then return false
         if self.wrote_any(txn) then self.log_commit(txn, time, c, flags)
-        self.txns[usize(txn - 1)] = UndoTxn(c, self.last_of(txn), UndoTxnCommitted)
+        self.txns.set(txn, UndoTxn(c, self.last_of(txn), UndoTxnCommitted, false, self.wrote_any(txn)))
         true
 
     /** Rolls back the records `txn` wrote after `stop`, an address its rollback chain held as its
@@ -1641,8 +1621,7 @@ struct UndoRows
     rollback_to(*self, txn: u64, stop: u64) -> Result[bool, CodecError]
         if !self.is_active(txn) then return Ok(false)
         self.roll_back(txn, stop, true)?
-        val t = self.txns[usize(txn - 1)]
-        self.txns[usize(txn - 1)] = UndoTxn(t.commit, stop, t.state)
+        self.txns.set(txn, UndoTxn(0, stop, UndoTxnActive, false, self.wrote_any(txn)))
         Ok(true)
 
     // Applies backward each record of `txn`'s rollback chain above `stop`; `partial` when `txn`
@@ -1853,7 +1832,7 @@ struct UndoRows
      * marks it rolled back when this store knows it as active.
      */
     recover_abort(*self, txn: u64)
-        if self.is_active(txn) then self.txns[usize(txn - 1)] = UndoTxn(0, self.last_of(txn), UndoTxnAborted)
+        if self.is_active(txn) then self.set_aborted(txn)
         self.log_abort(txn)
 
     /** The version of the row of `oid` and `key` that a reader with snapshot `s` in transaction `own`
@@ -1895,7 +1874,8 @@ struct UndoRows
      * that cannot be read, or whose row, entry or old chain cannot be, ends the walk as an unfinished
      * one does: what was purged before it stays purged, the error is answered, and the next purge begins
      * at that record (Q696, Q707). The drops of tables and indexes that failed, and the chains a
-     * rollback left, are tried again first (Q697, Q708).
+     * rollback left, are tried again first (Q697, Q708). Whatever it did, the transaction table then
+     * forgets what no one needs any more (`TxnTable.forget`).
      */
     purge(*self, upto: u64) -> Result[PurgeStats, CodecError]
         self.drop_unfreed()
@@ -1974,6 +1954,14 @@ struct UndoRows
             if x >= self.space.low then kept.push(x)
 
         self.undone = kept
+
+        // While some of the undo a recovery found is left, a transaction it found rolled back may have
+        // records there.
+        val blind: u64 = self.recovered match
+            Some(r) -> if self.space.low < r.end then r.txns else 0
+            None -> 0
+
+        self.txns.forget(self.space.low, hz, blind)
 
         failed match
             Some(e) -> Err(e)
@@ -2088,7 +2076,7 @@ undo_rows_with(sink: &RedoSink) -> &UndoRows = empty_rows(undo_space_with(sink),
 undo_rows_pooled(pool: &PagePool) -> Result[&UndoRows, CodecError] = Ok(empty_rows(undo_space_pooled(pool), page_space_pooled(pool)?))
 
 private empty_rows(space: &UndoSpace, data: &PageSpace) -> &UndoRows =
-    UndoRows(space, data, buf[LeafTree](), buf[RowLayout](), buf[UndoTxn](), 0, buf[u64](), 0, buf[u64](), buf[LeafTree](), buf[bool](), 0, buf[u64](), buf[ChainRoot]())
+    UndoRows(space, data, buf[LeafTree](), buf[RowLayout](), txn_table(), 0, buf[u64](), 0, buf[u64](), buf[LeafTree](), 0, buf[u64](), buf[ChainRoot]())
 
 // -- the leaf row ------------------------------------------------------------------------------------
 

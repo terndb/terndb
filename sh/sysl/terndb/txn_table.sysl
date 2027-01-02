@@ -1,0 +1,255 @@
+module sh.sysl.terndb
+
+import sysl.buf.{Buf, buf, buf_filled}
+
+// The transaction table (`docs/design/undo.md` § The transaction table): how each transaction the engine may
+// still ask about stands. A row names its writer for ever, so an id must be answered for however old
+// it is; but of most the answer is known without an entry. A transaction that was rolled back is named by
+// no row, and one that committed at or before the purge horizon is seen by every snapshot there is
+// or will be. So an id below the table with no entry is one of a transaction that every reader sees.
+//
+// The entries are in two parts. The newest ids, from `base` up, are in an array, one look-up away. Those
+// below `base` that are still needed (one open for a long time, one rolled back whose undo is not purged)
+// are in a short list sorted by id, so that none of them keeps the ids after it.
+
+const UndoTxnActive: u8 = 0
+const UndoTxnCommitted: u8 = 1
+const UndoTxnAborted: u8 = 2
+
+/** A transaction as the undo log knows it: active, committed with commit sequence number `commit`,
+ * or rolled back; and `last`, the newest record it wrote, where its rollback chain starts (§5.3).
+ * `numbered` says that `commit` is its own number, and not the snapshot an empty write set commits at, and
+ * `wrote` that it has appended an undo record, and so has records in the log that its end must close with
+ * `TXN_COMMIT` or `TXN_ABORT` (§6.9). The small fields share a word.
+ */
+struct UndoTxn derives Eq
+    commit: u64
+    last: u64
+    state: u8
+    numbered: bool = false
+    wrote: bool = false
+
+/** An entry below the array: transaction `id`. */
+struct OldTxn derives Eq
+    id: u64
+    txn: UndoTxn
+
+/** The most entries one `forget` passes over, and how many of the list it pays for a look at. */
+private const TxnForgetStep: u64 = 4096
+private const TxnSweepStep: usize = 16
+
+/** The array gives its front back once this many entries of it are forgotten, and at least half. */
+private const TxnGiveBack: usize = 1024
+
+/** What is known of a transaction that is forgotten: it committed, and every snapshot sees it. */
+private forgotten_txn() -> UndoTxn = UndoTxn(0, 0, UndoTxnCommitted)
+
+/** The transactions by id: ids begin at 1, so 0 stays "none". */
+struct TxnTable derives Eq
+    /** The id of `window`'s first entry, and the first of them that is not forgotten. */
+    origin: u64
+    base: u64
+    window: Buf[UndoTxn]
+    /** The entries still needed of ids below `base`, in id order. */
+    old: Buf[OldTxn]
+    /** The outcome of each id below this is kept elsewhere (`outcomes_kept`), those of `owed` apart, which
+     * are in id order.
+     */
+    told: u64
+    owed: Buf[u64]
+    /** How many entries of `old` the calls since its last sweep have paid for. */
+    credit: usize = 0
+
+    /** The id the next transaction gets. */
+    next(self) -> u64 = self.origin + u64(self.window.len())
+
+    /** How many entries are in memory, those forgotten but not yet given back included. */
+    entries(self) -> usize = self.window.len() + self.old.len()
+
+    /** Starts a transaction and answers its id. */
+    begin(*self) -> u64
+        self.window.push(UndoTxn(0, 0, UndoTxnActive))
+        self.next() - 1
+
+    /** Transaction `id`, if it was ever begun; one forgotten is committed at 0, which every snapshot sees. */
+    get(self, id: u64) -> Option[UndoTxn]
+        if id >= self.base
+            val i = id - self.origin
+            return if i < u64(self.window.len()) then Some(self.window[usize(i)]) else None
+
+        if id == 0 then return None
+
+        self.old_at(id) match
+            Some(i) -> Some(self.old[i].txn)
+            None -> Some(forgotten_txn())
+
+    /** Whether every snapshot sees transaction `id` for want of an entry, when that takes no search. */
+    surely_forgotten(self, id: u64) -> bool = id < self.base && id != 0 && self.old.len() == 0
+
+    /** Whether transaction `id` was begun and has no entry any more. */
+    forgotten(self, id: u64) -> bool = id < self.base && id != 0 && self.old_at(id).is_none()
+
+    /** Changes the entry of `id`, which has one. */
+    set(*self, id: u64, t: UndoTxn)
+        if id >= self.base
+            self.window[usize(id - self.origin)] = t
+        else
+            val i = self.old_at(id).unwrap()
+            self.old[i] = OldTxn(id, t)
+
+    // Where `id` is in `old`.
+    private old_at(self, id: u64) -> Option[usize]
+        var lo: usize = 0
+        var hi = self.old.len()
+
+        while lo < hi
+            val mid = (lo + hi) / 2
+            if self.old[mid].id < id then lo = mid + 1 else hi = mid
+
+        if lo < self.old.len() && self.old[lo].id == id then Some(lo) else None
+
+    /** The ids with an entry, in order. */
+    ids(self) -> Buf[u64]
+        val out = buf[u64]()
+
+        for o in self.old
+            out.push(o.id)
+
+        for id in self.base..<self.next()
+            out.push(id)
+
+        out
+
+    /** The transactions that are active and have a record on their rollback chain, in id order, each with
+     * the newest of them.
+     */
+    writing(self) -> Buf[(u64, u64)]
+        val out = buf[(u64, u64)]()
+
+        for o in self.old
+            if o.txn.state == UndoTxnActive && o.txn.last != 0 then out.push((o.id, o.txn.last))
+
+        for i in usize(self.base - self.origin)..<self.window.len()
+            val t = self.window[i]
+            if t.state == UndoTxnActive && t.last != 0 then out.push((self.origin + u64(i), t.last))
+
+        out
+
+    /** The outcome of every transaction below `next` is kept where `transaction_status` finds it without this
+     * table, but of those of `open`, which are in id order (§2.4). Until it is told so, the table forgets
+     * none.
+     */
+    outcomes_kept(*self, next: u64, open: Buf[u64])
+        self.told = next
+        self.owed = open
+
+    /** Forgets what no one can ask about any more, given `undo_low` and the purge horizon. A transaction that
+     * has ended and whose outcome is kept elsewhere goes:
+     *
+     * - when it wrote no undo record: no row, entry or record names it;
+     * - when it committed at or before `horizon`, which no snapshot is below;
+     * - when it was rolled back and every record of its rollback chain is below `low`. No row names it from
+     *   its rollback on, and purge, which must know not to act on its records, has passed them. Up to
+     *   id `blind` the chains of those rolled back are not known, so they stay.
+     *
+     * The first transaction that committed after `horizon` ends the walk, since there may be any number
+     * after it; an open one, or any other that must stay, is moved to the list. It costs a
+     * bounded time a call, and in all a constant for each transaction.
+     */
+    forget(*self, low: u64, horizon: u64, blind: u64)
+        self.sweep(low, horizon, blind)
+        val end = if self.told < self.next() then self.told else self.next()
+        if self.base >= end then return
+        val stop = if end - self.base > TxnForgetStep then self.base + TxnForgetStep else end
+
+        while self.base < stop
+            val t = self.window[usize(self.base - self.origin)]
+
+            if !self.spent(self.base, t, low, horizon, blind)
+                if t.state == UndoTxnCommitted && t.wrote && t.commit > horizon then break
+                self.old.push(OldTxn(self.base, t))
+
+            self.base += 1
+
+        val lead = usize(self.base - self.origin)
+
+        if lead >= TxnGiveBack && lead >= self.window.len() - lead
+            val rest = buf[UndoTxn]()
+            rest.extend(self.window.view()[lead..])
+            self.window = rest
+            self.origin = self.base
+
+    // Whether nothing can ask about `id`, which stands as `t`.
+    private spent(self, id: u64, t: UndoTxn, low: u64, horizon: u64, blind: u64) -> bool
+        if t.state == UndoTxnActive || self.is_owed(id) then return false
+        if !t.wrote then return true
+        if t.state == UndoTxnCommitted then return t.commit <= horizon
+        id > blind && t.last < low
+
+    private is_owed(self, id: u64) -> bool
+        var lo: usize = 0
+        var hi = self.owed.len()
+
+        while lo < hi
+            val mid = (lo + hi) / 2
+            if self.owed[mid] < id then lo = mid + 1 else hi = mid
+
+        lo < self.owed.len() && self.owed[lo] == id
+
+    // Takes what is spent out of `old`, once as many calls have come as pay for a look at all of it.
+    private sweep(*self, low: u64, horizon: u64, blind: u64)
+        if self.old.len() == 0 then return
+        self.credit += TxnSweepStep
+        if self.credit < self.old.len() then return
+        self.credit = 0
+        var n: usize = 0
+
+        for o in self.old
+            if self.spent(o.id, o.txn, low, horizon, blind) then n += 1
+
+        if n == 0 then return
+        val left = buf[OldTxn]()
+
+        for o in self.old
+            if !self.spent(o.id, o.txn, low, horizon, blind) then left.push(o)
+
+        self.old = left
+
+    /** A table of its own with the same entries. */
+    copy(self) -> TxnTable =
+        TxnTable(self.origin, self.base, self.window.copy(), self.old.copy(), self.told, self.owed.copy(), self.credit)
+end TxnTable
+
+/** A table in which no transaction was begun. */
+txn_table() -> TxnTable = TxnTable(1, 1, buf(), buf(), 1, buf())
+
+/** The table of a database opened by analysis `a` (§6.9): an entry for every id from the checkpoint's
+ * `next_txn_id` on, and for those before it that the log tells of. Each winner is committed at its commit
+ * sequence, each aborted one rolled back, each loser active with its rollback chain at its resume point, and
+ * one the log does not name rolled back, since it wrote nothing that lasted. An id before the
+ * checkpoint's with no entry ended before `redo_lsn` or wrote nothing, so it is as one forgotten: no
+ * snapshot taken now can tell how it ended.
+ */
+recovered_txns(a: RecoveryAnalysis) -> TxnTable
+    val first = a.first_txn_id
+    val next = if a.next_txn_id > first then a.next_txn_id else first
+    val before = a.ended_before()
+    val old = buf[OldTxn]()
+
+    for id in before
+        if id >= 1 && (old.len() == 0 || old[old.len() - 1].id != id) then old.push(OldTxn(id, UndoTxn(0, 0, UndoTxnAborted)))
+
+    var t = TxnTable(first, first, buf_filled(usize(next - first), UndoTxn(0, 0, UndoTxnAborted)), old, first, before)
+
+    for id in a.aborted
+        if id >= 1 && id < next then t.set(id, UndoTxn(0, 0, UndoTxnAborted, false, true))
+
+    // A transaction's first commit or abort ends it (Q532).
+    for i in 0..<a.commits.len()
+        val r = a.commits[a.commits.len() - 1 - i]
+        if r.txn >= 1 && r.txn < next then t.set(r.txn, UndoTxn(r.commit_seq, 0, UndoTxnCommitted, r.numbered, true))
+
+    for l in a.losers
+        if l.txn >= 1 && l.txn < next then t.set(l.txn, UndoTxn(0, l.resume(), UndoTxnActive, false, true))
+
+    t

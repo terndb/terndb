@@ -617,6 +617,15 @@ so a stored `txn` of a transaction that is not active never means "locked". *Rat
 lock. It keeps lock state on the page the writer already latches, and it lets rows of a crashed transaction stay
 locked while it is rolled back in the background (§6.10).
 
+**What an old `txn` means.** A row keeps its writer's id for ever, and the engine keeps no list of every id. An id
+given out of which the engine holds nothing is of a transaction that every snapshot sees. That holds because the
+engine MUST NOT let go of an id while it is anything else: active, its rollback not finished; committed after the
+horizon of the last `PURGE_HORIZON` (§5.6); or rolled back with records of its rollback chain at or above
+`undo_low`, which purge must pass without acting on them. No row, index entry or catalog row names a transaction
+whose rollback has finished (§5.5), so for a reader "nothing is held" is never an aborted one. How it ended, for
+`transaction_status`, is a question of its own, which the status files answer (§2.4): an id whose outcome is in the
+log alone is not let go of either (Q780).
+
 ### 4.2 Row body
 
 After the header, in order:
@@ -1441,9 +1450,11 @@ page is written to a segment until the next checkpoint (§6.8).
 is rebuilt from the redone pages: the data space from each segment's bitmap and the pages it marks allocated; the
 undo space from every undo page redo met, `undo_low` at the lowest, then raised to analysis' `undo_low` with
 every page wholly below it dropped and the high-water mark at least its page (an `undo_low` past the end of the
-undo log is `data_corrupted`; Q647, Q649); the transaction table up to `next_txn_id`, each
+undo log is `data_corrupted`; Q647, Q649); the transaction table, each
 winner committed at its sequence, each aborted transaction rolled back, each loser active at its resume point, and
-every transaction the log does not name committed at sequence 0 (it ended before `redo_lsn` or wrote nothing); the
+of those the log does not name, one from the checkpoint's `next_txn_id` on rolled back (it wrote nothing that
+lasted), and one before it seen by every snapshot, with no entry (it ended before `redo_lsn` or wrote nothing, §4.1).
+So the table, and the time to make it, are of the size of the log, not of the number of ids ever given out; the
 horizon at `last_commit_seq`, with purge's horizon at analysis' (Q537, Q647). The catalog is read back, `next_oid` at least
 analysis', and every tree attached at its committed root before undo, since a rollback step finds a row only
 through its table's tree; after undo every secondary index is synced and every `build_index` job left `building`
